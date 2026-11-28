@@ -13762,6 +13762,631 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 		seededBit27 := seedSnapshot(t, bit27Rows)
 		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/sibling_hold", seededBit27, holdD2.CommandID, mavcodec.MAVCmdNavLoiterUnlim, nowD2B.Add(4*time.Second))
 		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/bit27_disarm", seededBit27, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(5*time.Second))
+
+		// Rule 1 (#issuecomment-7241686354): Recovery and runtime continuity mark a command displaced
+		// ONLY when the evidence applies to THAT command across clock rollback, peer return,
+		// same-peer LinkTier changes, same-peer Domain changes, superseded same-cmdID siblings,
+		// terminal immunity, and admit-before vs admit-after recovery orderings.
+		t.Run("rule1_per_command_displacement_cross_product_and_reference_model", func(t *testing.T) {
+			for _, admitBeforeRec := range []bool{true, false} {
+				orderName := "admit_after_recovery"
+				if admitBeforeRec {
+					orderName = "admit_before_recovery"
+				}
+
+				// History 1: Hold(Peer A) -> timeout -> Peer B (Hold Displaced=1) -> return to Peer A ->
+				// wall clock steps BACK 10s -> fresh Disarm(Peer A) -> timeout -> restart with Peer A live.
+				t.Run("history1_clock_rollback_peer_return/"+orderName, func(t *testing.T) {
+					st := newStore(t)
+					targets1 := newFakeTargetSource()
+					now1 := time.Date(2026, 11, 28, 14, 10, 0, 0, time.UTC)
+					tg := mavlink.ActuationTarget{
+						SysID:                   1,
+						EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+						Domain:                  uxsvocab.DomainQuadcopter,
+						Armed:                   true,
+						CompanionMode:           uxsvocab.ModeTeleopVelocity,
+						Authority:               uxsvocab.AuthorityCompanionTeleop,
+						LinkTier:                uxsvocab.LinkTierSITLLocal,
+						PeerAddr:                peerA,
+						HeartbeatObservedUnixNs: now1.UnixNano(),
+					}
+					targets1.set(tg)
+					svc1, err := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: targets1, Sender: &fakeFrameSender{}, Store: st,
+						Now: func() time.Time { return now1 },
+					})
+					if err != nil {
+						t.Fatalf("NewService 1: %v", err)
+					}
+					now1 = now1.Add(10 * time.Millisecond)
+					holdRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+					if err != nil {
+						t.Fatalf("SubmitCommand Hold: %v", err)
+					}
+					now1 = now1.Add(1600 * time.Millisecond)
+					tg.HeartbeatObservedUnixNs = now1.UnixNano()
+					targets1.set(tg)
+					svc1.Advance(ctx, now1)
+
+					// Switch to Peer B -> Hold becomes Displaced=1.
+					now1 = now1.Add(50 * time.Millisecond)
+					tg.PeerAddr = peerB
+					tg.HeartbeatObservedUnixNs = now1.UnixNano()
+					targets1.set(tg)
+					svc1.Advance(ctx, now1)
+					if g := lookupStoredEntity(t, st, holdRes.CommandID); g.Displaced != DisplacedBroken {
+						t.Fatalf("Hold after switch to Peer B = %+v, want Displaced=1", g)
+					}
+
+					// Return to Peer A, then step wall clock BACKWARD by 10 seconds before issuing Disarm!
+					now1 = now1.Add(50 * time.Millisecond)
+					tg.PeerAddr = peerA
+					tg.HeartbeatObservedUnixNs = now1.UnixNano()
+					targets1.set(tg)
+					svc1.Advance(ctx, now1)
+
+					now1 = now1.Add(-10 * time.Second)
+					tg.HeartbeatObservedUnixNs = now1.UnixNano()
+					targets1.set(tg)
+					disarmRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+					if err != nil {
+						t.Fatalf("SubmitCommand Disarm after clock rollback: %v", err)
+					}
+					if disarmRes.IssuedMs >= holdRes.IssuedMs {
+						t.Fatalf("expected rolled-back Disarm.IssuedMs (%d) < Hold.IssuedMs (%d)", disarmRes.IssuedMs, holdRes.IssuedMs)
+					}
+					now1 = now1.Add(1600 * time.Millisecond)
+					tg.HeartbeatObservedUnixNs = now1.UnixNano()
+					targets1.set(tg)
+					svc1.Advance(ctx, now1)
+					if g := lookupStoredEntity(t, st, disarmRes.CommandID); g.Displaced != DisplacedIntact || g.PhaseState != PhaseCommitUnknown {
+						t.Fatalf("Disarm pre-restart = %+v, want PhaseCommitUnknown Displaced=-1", g)
+					}
+
+					// Restart with Peer A live in either admission order.
+					targets2 := newFakeTargetSource()
+					now2 := now1.Add(500 * time.Millisecond)
+					tg2 := tg
+					tg2.PeerAddr = peerA
+					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
+					svc2, err := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: targets2, Sender: &fakeFrameSender{}, Store: st,
+						Now: func() time.Time { return now2 },
+					})
+					if err != nil {
+						t.Fatalf("NewService 2: %v", err)
+					}
+					if admitBeforeRec {
+						targets2.set(tg2)
+						svc2.Advance(ctx, now2)
+					} else {
+						svc2.Advance(ctx, now2)
+						now2 = now2.Add(20 * time.Millisecond)
+						tg2.HeartbeatObservedUnixNs = now2.UnixNano()
+						targets2.set(tg2)
+						svc2.Advance(ctx, now2)
+					}
+
+					if gHold := lookupStoredEntity(t, st, holdRes.CommandID); gHold.Displaced != DisplacedBroken {
+						t.Fatalf("Hold after restart = %+v, want Displaced=1", gHold)
+					}
+					if gDisarm := lookupStoredEntity(t, st, disarmRes.CommandID); gDisarm.Displaced != DisplacedIntact || gDisarm.PhaseState != PhaseCommitUnknown {
+						t.Fatalf("rolled-back Disarm falsely displaced on restart = %+v, want PhaseCommitUnknown Displaced=-1", gDisarm)
+					}
+					assertPeerADisarmedAndAckedStaysUnknown(t, "History1/"+orderName, st, disarmRes.CommandID, mavcodec.MAVCmdComponentArmDisarm, now2.Add(time.Second))
+
+					// Now switch svc2 to Peer B -> Disarm's own continuity breaks, so Disarm becomes Displaced=1.
+					now2 = now2.Add(2 * time.Second)
+					tg2.PeerAddr = peerB
+					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
+					targets2.set(tg2)
+					svc2.Advance(ctx, now2)
+					if gDisarm := lookupStoredEntity(t, st, disarmRes.CommandID); gDisarm.Displaced != DisplacedBroken {
+						t.Fatalf("Disarm after post-restart switch to Peer B = %+v, want Displaced=1", gDisarm)
+					}
+				})
+
+				// History 2: Same-peer LinkTier change (sitl-local -> direct-bench) with both normal and
+				// rolled-back timestamps: SITL-only blackout is displaced while ordinary Hold stays Displaced=-1.
+				for _, rollback := range []bool{false, true} {
+					clockLabel := "monotonic_clock"
+					if rollback {
+						clockLabel = "rolled_back_clock"
+					}
+					t.Run("history2_same_peer_sitl_to_direct_bench/"+orderName+"/"+clockLabel, func(t *testing.T) {
+						st := newStore(t)
+						tr1, _ := mavlink.NewTracker("boxbotix", "bbops")
+						now1 := time.Date(2026, 11, 28, 14, 20, 0, 0, time.UTC)
+						svc1, err := NewService(Options{
+							Org: "boxbotix", Platform: "bbops", Targets: tr1, Sender: &fakeFrameSender{}, Store: st,
+							Now: func() time.Time { return now1 },
+						})
+						if err != nil {
+							t.Fatalf("NewService 1: %v", err)
+						}
+						deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now1), now1)
+						now1 = now1.Add(10 * time.Millisecond)
+						sitlRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout})
+						if err != nil {
+							t.Fatalf("SubmitCommand SITL blackout: %v", err)
+						}
+						now1 = now1.Add(1600 * time.Millisecond)
+						svc1.Advance(ctx, now1)
+
+						if rollback {
+							now1 = now1.Add(-10 * time.Second)
+						} else {
+							now1 = now1.Add(20 * time.Millisecond)
+						}
+						holdRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+						if err != nil {
+							t.Fatalf("SubmitCommand Hold: %v", err)
+						}
+						now1 = now1.Add(1600 * time.Millisecond)
+						svc1.Advance(ctx, now1)
+
+						// Restart when Peer A transitions to direct-bench (both pre-recovery and post-recovery).
+						tr2, _ := mavlink.NewTracker("boxbotix", "bbops")
+						now2 := now1.Add(500 * time.Millisecond)
+						svc2, err := NewService(Options{
+							Org: "boxbotix", Platform: "bbops", Targets: tr2, Sender: &fakeFrameSender{}, Store: st,
+							Now: func() time.Time { return now2 },
+						})
+						if err != nil {
+							t.Fatalf("NewService 2: %v", err)
+						}
+						if admitBeforeRec {
+							deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierDirectBench), peerA, now2), now2)
+							svc2.Advance(ctx, now2)
+						} else {
+							svc2.Advance(ctx, now2)
+							now2 = now2.Add(20 * time.Millisecond)
+							deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierDirectBench), peerA, now2), now2)
+							svc2.Advance(ctx, now2)
+						}
+
+						if gSitl := lookupStoredEntity(t, st, sitlRes.CommandID); gSitl.Displaced != DisplacedBroken {
+							t.Fatalf("SITL blackout on direct-bench = %+v, want Displaced=1", gSitl)
+						}
+						if gHold := lookupStoredEntity(t, st, holdRes.CommandID); gHold.Displaced != DisplacedIntact || gHold.PhaseState != PhaseCommitUnknown {
+							t.Fatalf("ordinary Hold falsely displaced by direct-bench LinkTier = %+v, want PhaseCommitUnknown Displaced=-1", gHold)
+						}
+
+						// Restart AGAIN from that persisted state (where SITL blackout already has Displaced=1 in KV):
+						// ordinary Hold MUST still stay Displaced=-1 on Peer A!
+						tr3, _ := mavlink.NewTracker("boxbotix", "bbops")
+						now3 := now2.Add(500 * time.Millisecond)
+						svc3, _ := NewService(Options{
+							Org: "boxbotix", Platform: "bbops", Targets: tr3, Sender: &fakeFrameSender{}, Store: st,
+							Now: func() time.Time { return now3 },
+						})
+						deliverTrackerOutcome(svc3, tr3.IngestFrame(makeHBWithDomainAndTier(t, 1, 30, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierDirectBench), peerA, now3), now3)
+						svc3.Advance(ctx, now3)
+						if gHold := lookupStoredEntity(t, st, holdRes.CommandID); gHold.Displaced != DisplacedIntact || gHold.PhaseState != PhaseCommitUnknown {
+							t.Fatalf("ordinary Hold after second restart = %+v, want PhaseCommitUnknown Displaced=-1", gHold)
+						}
+					})
+				}
+
+				// History 3: Same-peer Domain change (quadcopter -> rover) with normal and rolled-back clocks:
+				// quadcopter Hold gets Displaced=1 while rover Disarm issued on rover keeps Displaced=-1.
+				for _, rollback := range []bool{false, true} {
+					clockLabel := "monotonic_clock"
+					if rollback {
+						clockLabel = "rolled_back_clock"
+					}
+					t.Run("history3_same_peer_quadcopter_to_rover/"+orderName+"/"+clockLabel, func(t *testing.T) {
+						st := newStore(t)
+						tr1, _ := mavlink.NewTracker("boxbotix", "bbops")
+						now1 := time.Date(2026, 11, 28, 14, 30, 0, 0, time.UTC)
+						svc1, err := NewService(Options{
+							Org: "boxbotix", Platform: "bbops", Targets: tr1, Sender: &fakeFrameSender{}, Store: st,
+							Now: func() time.Time { return now1 },
+						})
+						if err != nil {
+							t.Fatalf("NewService 1: %v", err)
+						}
+						deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now1), now1)
+						now1 = now1.Add(10 * time.Millisecond)
+						quadHold, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+						if err != nil {
+							t.Fatalf("SubmitCommand quad Hold: %v", err)
+						}
+						now1 = now1.Add(1600 * time.Millisecond)
+						svc1.Advance(ctx, now1)
+
+						// Peer A changes Domain to rover -> quadHold becomes Displaced=1.
+						now1 = now1.Add(50 * time.Millisecond)
+						deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 2, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now1), now1)
+						svc1.Advance(ctx, now1)
+						if gQuad := lookupStoredEntity(t, st, quadHold.CommandID); gQuad.Displaced != DisplacedBroken {
+							t.Fatalf("quadcopter Hold after rover switch = %+v, want Displaced=1", gQuad)
+						}
+
+						if rollback {
+							now1 = now1.Add(-10 * time.Second)
+						} else {
+							now1 = now1.Add(20 * time.Millisecond)
+						}
+						roverDisarm, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+						if err != nil {
+							t.Fatalf("SubmitCommand rover Disarm: %v", err)
+						}
+						now1 = now1.Add(1600 * time.Millisecond)
+						svc1.Advance(ctx, now1)
+
+						// Restart while rover remains live on Peer A.
+						tr2, _ := mavlink.NewTracker("boxbotix", "bbops")
+						now2 := now1.Add(500 * time.Millisecond)
+						svc2, _ := NewService(Options{
+							Org: "boxbotix", Platform: "bbops", Targets: tr2, Sender: &fakeFrameSender{}, Store: st,
+							Now: func() time.Time { return now2 },
+						})
+						if admitBeforeRec {
+							deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
+							svc2.Advance(ctx, now2)
+						} else {
+							svc2.Advance(ctx, now2)
+							now2 = now2.Add(20 * time.Millisecond)
+							deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
+							svc2.Advance(ctx, now2)
+						}
+
+						if gQuad := lookupStoredEntity(t, st, quadHold.CommandID); gQuad.Displaced != DisplacedBroken {
+							t.Fatalf("quadcopter Hold after restart = %+v, want Displaced=1", gQuad)
+						}
+						if gRover := lookupStoredEntity(t, st, roverDisarm.CommandID); gRover.Displaced != DisplacedIntact || gRover.PhaseState != PhaseCommitUnknown {
+							t.Fatalf("rover Disarm falsely displaced by prior quadcopter Hold = %+v, want PhaseCommitUnknown Displaced=-1", gRover)
+						}
+					})
+				}
+
+				// History 4: Superseded same-cmdID open siblings (Arm + Disarm, both cmdID=400) + settled terminal command:
+				// both open siblings stay Displaced=-1 while Peer A holds, and BOTH become Displaced=1 when Peer B
+				// replaces Peer A after restart, while the settled terminal command stays PhaseConfirmed Displaced=-1.
+				t.Run("history4_superseded_same_cmdid_and_terminal_immunity/"+orderName, func(t *testing.T) {
+					st := newStore(t)
+					tr1, _ := mavlink.NewTracker("boxbotix", "bbops")
+					sender1 := &fakeFrameSender{}
+					now1 := time.Date(2026, 11, 28, 14, 40, 0, 0, time.UTC)
+					svc1, _ := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: tr1, Sender: sender1, Store: st,
+						Now: func() time.Time { return now1 },
+					})
+					deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now1), now1)
+
+					// Settled ModeAutonomous command (confirmed).
+					now1 = now1.Add(10 * time.Millisecond)
+					sender1.onSend = func(f mavcodec.Frame, _ netip.AddrPort) error {
+						if cl, ok := f.Message.(mavcodec.CommandLong); ok {
+							svc1.OnCommandAck(1, mavcodec.CommandAck{Command: cl.Command, Result: mavcodec.MAVResultAccepted}, now1.Add(time.Millisecond))
+						}
+						return nil
+					}
+					settledRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionModeAutonomous})
+					if err != nil {
+						t.Fatalf("SubmitCommand settled ModeAutonomous: %v", err)
+					}
+					sender1.onSend = nil
+
+					// First cmdID=400 (Arm) times out.
+					now1 = now1.Add(20 * time.Millisecond)
+					armRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+					if err != nil {
+						t.Fatalf("SubmitCommand Arm: %v", err)
+					}
+					now1 = now1.Add(1600 * time.Millisecond)
+					svc1.Advance(ctx, now1)
+
+					// Armed heartbeat on Peer A, then second cmdID=400 (Disarm) times out (superseding Arm on same cmdKey).
+					now1 = now1.Add(20 * time.Millisecond)
+					deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 5, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now1), now1)
+					now1 = now1.Add(10 * time.Millisecond)
+					disarmRes, err := svc1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+					if err != nil {
+						t.Fatalf("SubmitCommand Disarm: %v", err)
+					}
+					now1 = now1.Add(1600 * time.Millisecond)
+					svc1.Advance(ctx, now1)
+
+					// Restart with Peer A still live -> neither Arm nor Disarm is displaced yet.
+					targets2 := newFakeTargetSource()
+					now2 := now1.Add(500 * time.Millisecond)
+					tg2 := mavlink.ActuationTarget{
+						SysID:                   1,
+						EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+						Domain:                  uxsvocab.DomainQuadcopter,
+						Armed:                   true,
+						CompanionMode:           uxsvocab.ModeTeleopVelocity,
+						Authority:               uxsvocab.AuthorityCompanionTeleop,
+						LinkTier:                uxsvocab.LinkTierSITLLocal,
+						PeerAddr:                peerA,
+						HeartbeatObservedUnixNs: now2.UnixNano(),
+					}
+					svc2, _ := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: targets2, Sender: &fakeFrameSender{}, Store: st,
+						Now: func() time.Time { return now2 },
+					})
+					if admitBeforeRec {
+						targets2.set(tg2)
+						svc2.Advance(ctx, now2)
+					} else {
+						svc2.Advance(ctx, now2)
+						now2 = now2.Add(20 * time.Millisecond)
+						tg2.HeartbeatObservedUnixNs = now2.UnixNano()
+						targets2.set(tg2)
+						svc2.Advance(ctx, now2)
+					}
+					if gArm, gDis := lookupStoredEntity(t, st, armRes.CommandID), lookupStoredEntity(t, st, disarmRes.CommandID); gArm.Displaced != DisplacedIntact || gDis.Displaced != DisplacedIntact {
+						t.Fatalf("open same-cmdID commands displaced while Peer A intact: arm=%+v disarm=%+v", gArm, gDis)
+					}
+
+					// Peer B replaces Peer A -> BOTH Arm (detached in openContinuity) and Disarm become Displaced=1; settled stays Displaced=-1.
+					now2 = now2.Add(100 * time.Millisecond)
+					tg2.PeerAddr = peerB
+					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
+					targets2.set(tg2)
+					svc2.Advance(ctx, now2)
+					if gArm, gDis := lookupStoredEntity(t, st, armRes.CommandID), lookupStoredEntity(t, st, disarmRes.CommandID); gArm.Displaced != DisplacedBroken || gDis.Displaced != DisplacedBroken {
+						t.Fatalf("after switch to Peer B want BOTH same-cmdID open commands Displaced=1: arm=%+v disarm=%+v", gArm, gDis)
+					}
+					if gSettled := lookupStoredEntity(t, st, settledRes.CommandID); gSettled.PhaseState != PhaseConfirmed || gSettled.AckResult != 0 || gSettled.Displaced != DisplacedIntact {
+						t.Fatalf("settled command mutated: %+v", gSettled)
+					}
+				})
+			}
+
+			// Seeded per-command continuity reference-model property check (12 seeds per store backend):
+			// verifies across random interleavings of commands, fast ACKs, timeouts, peer switches & returns,
+			// domain switches, sitl-local <-> direct-bench switches, wall-clock rollbacks, and restarts that
+			// EVERY command's persisted Displaced predicate equals whether an observed target broke THAT
+			// command's own continuity while it was non-terminal, and terminal commands never mutate.
+			t.Run("seeded_per_command_reference_model", func(t *testing.T) {
+				type refCmd struct {
+					id         string
+					cmdID      int
+					peer       netip.AddrPort
+					domain     string
+					sitlOnly   bool
+					terminal   bool
+					wantPhase  string
+					wantAckRes int
+					displaced  int
+				}
+				var (
+					clockRollbacks    int
+					peerReturns       int
+					tierBreaks        int
+					domainBreaks      int
+					restarts          int
+					intactSurvivors   int
+					displacedCommands int
+					terminalUntouched int
+				)
+
+				for seed := int64(1); seed <= 12; seed++ {
+					rng := rand.New(rand.NewSource(0x72580000 + seed))
+					st := newStore(t)
+					curNow := time.Date(2026, 11, 28, 15, 0, 0, 0, time.UTC)
+					curPeer := peerA
+					curDomainStr := uxsvocab.DomainQuadcopter
+					curTierStr := uxsvocab.LinkTierSITLLocal
+					everLeftPeerA := false
+
+					targets := newFakeTargetSource()
+					sender := &fakeFrameSender{}
+					svc, err := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: targets, Sender: sender, Store: st,
+						Now: func() time.Time { return curNow },
+					})
+					if err != nil {
+						t.Fatalf("seed %d NewService: %v", seed, err)
+					}
+					emitHB := func() {
+						targets.set(mavlink.ActuationTarget{
+							SysID:                   1,
+							EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+							Domain:                  curDomainStr,
+							Armed:                   true,
+							CompanionMode:           uxsvocab.ModeTeleopVelocity,
+							Authority:               uxsvocab.AuthorityCompanionTeleop,
+							LinkTier:                curTierStr,
+							PeerAddr:                curPeer,
+							HeartbeatObservedUnixNs: curNow.UnixNano(),
+						})
+						svc.Advance(ctx, curNow)
+					}
+
+					var model []*refCmd
+					applyObservationToModel := func() {
+						for _, m := range model {
+							if m.terminal || m.displaced == DisplacedBroken {
+								continue
+							}
+							if curPeer != m.peer || curDomainStr != m.domain || (m.sitlOnly && curTierStr != uxsvocab.LinkTierSITLLocal) {
+								m.displaced = DisplacedBroken
+							}
+						}
+					}
+
+					emitHB()
+					for step := range 16 {
+						op := rng.Intn(7)
+						switch op {
+						case 0, 1:
+							// Submit a command (either fast-ACK settled or timed-out commit_unknown).
+							actions := []string{ActionHoldPosition, ActionDisarm, ActionModeTeleop}
+							if curTierStr == uxsvocab.LinkTierSITLLocal {
+								actions = append(actions, ActionSITLCompanionBlackout)
+							}
+							act := actions[rng.Intn(len(actions))]
+							settleFast := !isSITLOnlyAction(act) && rng.Intn(3) == 0
+							curNow = curNow.Add(15 * time.Millisecond)
+							targets.set(mavlink.ActuationTarget{
+								SysID:                   1,
+								EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+								Domain:                  curDomainStr,
+								Armed:                   true,
+								CompanionMode:           uxsvocab.ModeTeleopVelocity,
+								Authority:               uxsvocab.AuthorityCompanionTeleop,
+								LinkTier:                curTierStr,
+								PeerAddr:                curPeer,
+								HeartbeatObservedUnixNs: curNow.UnixNano(),
+							})
+							if settleFast {
+								ackRes := mavcodec.MAVResultAccepted
+								wantPh := PhaseConfirmed
+								if rng.Intn(2) == 0 {
+									ackRes = mavcodec.MAVResultDenied
+									wantPh = PhaseRejected
+								}
+								sender.onSend = func(f mavcodec.Frame, _ netip.AddrPort) error {
+									if cl, ok := f.Message.(mavcodec.CommandLong); ok {
+										svc.OnCommandAck(1, mavcodec.CommandAck{Command: cl.Command, Result: ackRes}, curNow.Add(time.Millisecond))
+									}
+									return nil
+								}
+								res, subErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: act})
+								sender.onSend = nil
+								if subErr != nil {
+									t.Fatalf("seed %d step %d fast SubmitCommand(%s): %v", seed, step, act, subErr)
+								}
+								hadPriorSamePool := false
+								for _, prev := range model {
+									if prev.cmdID == int(res.CmdID) && prev.peer == curPeer && (!prev.terminal || prev.wantAckRes == int(ackRes)) {
+										hadPriorSamePool = true
+										break
+									}
+								}
+								isTerm := commandTransitions.IsTerminal(res.Phase)
+								if !isTerm && !hadPriorSamePool {
+									t.Fatalf("seed %d step %d unambiguous fast ACK unexpectedly stayed non-terminal: %+v", seed, step, res)
+								}
+								if isTerm && res.Phase != wantPh {
+									t.Fatalf("seed %d step %d fast ACK phase = %s, want %s", seed, step, res.Phase, wantPh)
+								}
+								model = append(model, &refCmd{
+									id: res.CommandID, cmdID: int(res.CmdID), peer: curPeer, domain: curDomainStr,
+									sitlOnly: false, terminal: isTerm, wantPhase: res.Phase, wantAckRes: res.AckResult,
+									displaced: DisplacedIntact,
+								})
+							} else {
+								res, subErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: act})
+								if subErr != nil {
+									t.Fatalf("seed %d step %d timeout SubmitCommand(%s): %v", seed, step, act, subErr)
+								}
+								curNow = curNow.Add(1600 * time.Millisecond)
+								emitHB()
+								mc := &refCmd{
+									id: res.CommandID, cmdID: int(res.CmdID), peer: curPeer, domain: curDomainStr,
+									sitlOnly: isSITLOnlyAction(act), terminal: false,
+									wantPhase: PhaseCommitUnknown, wantAckRes: UnacknowledgedResult,
+									displaced: DisplacedIntact,
+								}
+								model = append(model, mc)
+							}
+						case 2:
+							// Toggle peer A <-> B.
+							curNow = curNow.Add(40 * time.Millisecond)
+							if curPeer == peerA {
+								curPeer = peerB
+								everLeftPeerA = true
+							} else {
+								curPeer = peerA
+								if everLeftPeerA {
+									peerReturns++
+								}
+							}
+							emitHB()
+							applyObservationToModel()
+						case 3:
+							// Toggle LinkTier sitl-local <-> direct-bench on same peer.
+							curNow = curNow.Add(40 * time.Millisecond)
+							if curTierStr == uxsvocab.LinkTierSITLLocal {
+								curTierStr = uxsvocab.LinkTierDirectBench
+								for _, m := range model {
+									if !m.terminal && m.displaced == DisplacedIntact && m.sitlOnly {
+										tierBreaks++
+									}
+								}
+							} else {
+								curTierStr = uxsvocab.LinkTierSITLLocal
+							}
+							emitHB()
+							applyObservationToModel()
+						case 4:
+							// Toggle Domain quadcopter <-> rover on same peer.
+							curNow = curNow.Add(40 * time.Millisecond)
+							if curDomainStr == uxsvocab.DomainQuadcopter {
+								curDomainStr = uxsvocab.DomainRover
+							} else {
+								curDomainStr = uxsvocab.DomainQuadcopter
+							}
+							for _, m := range model {
+								if !m.terminal && m.displaced == DisplacedIntact && m.domain != curDomainStr {
+									domainBreaks++
+								}
+							}
+							emitHB()
+							applyObservationToModel()
+						case 5:
+							// Step wall clock backward by 5 seconds!
+							curNow = curNow.Add(-5 * time.Second)
+							clockRollbacks++
+							emitHB()
+							applyObservationToModel()
+						case 6:
+							// Restart Service against existing store (either admit before or after recovery).
+							restarts++
+							curNow = curNow.Add(200 * time.Millisecond)
+							targets = newFakeTargetSource()
+							sender = &fakeFrameSender{}
+							var rErr error
+							svc, rErr = NewService(Options{
+								Org: "boxbotix", Platform: "bbops", Targets: targets, Sender: sender, Store: st,
+								Now: func() time.Time { return curNow },
+							})
+							if rErr != nil {
+								t.Fatalf("seed %d step %d restart NewService: %v", seed, step, rErr)
+							}
+							if rng.Intn(2) == 0 {
+								emitHB()
+							} else {
+								svc.Advance(ctx, curNow)
+								curNow = curNow.Add(20 * time.Millisecond)
+								emitHB()
+							}
+							applyObservationToModel()
+						}
+
+						// Verify EVERY command against independent per-command oracle!
+						for _, m := range model {
+							got := lookupStoredEntity(t, st, m.id)
+							if got.PhaseState != m.wantPhase || got.AckResult != m.wantAckRes || got.Displaced != m.displaced {
+								t.Fatalf("seed=%d step=%d op=%d cmd=%s (sitl=%v): got Phase=%s Ack=%d Displaced=%d, want Phase=%s Ack=%d Displaced=%d",
+									seed, step, op, m.id, m.sitlOnly, got.PhaseState, got.AckResult, got.Displaced, m.wantPhase, m.wantAckRes, m.displaced)
+							}
+						}
+					}
+
+					for _, m := range model {
+						if m.terminal {
+							terminalUntouched++
+						} else if m.displaced == DisplacedBroken {
+							displacedCommands++
+						} else {
+							intactSurvivors++
+						}
+					}
+				}
+
+				if clockRollbacks == 0 || peerReturns == 0 || tierBreaks == 0 || domainBreaks == 0 || restarts == 0 || intactSurvivors == 0 || displacedCommands == 0 || terminalUntouched == 0 {
+					t.Fatalf("insufficient boundary reach in reference model: rollbacks=%d peerReturns=%d tierBreaks=%d domainBreaks=%d restarts=%d intact=%d displaced=%d terminal=%d",
+						clockRollbacks, peerReturns, tierBreaks, domainBreaks, restarts, intactSurvivors, displacedCommands, terminalUntouched)
+				}
+			})
+		})
 	}
 
 	t.Run("fakeCommandStore", func(t *testing.T) {

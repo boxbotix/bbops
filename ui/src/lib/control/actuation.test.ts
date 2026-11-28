@@ -4519,4 +4519,443 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("never lets an older pending update overwrite a terminal or commit_unknown receipt across HTTP/WS2 arrival orders, clock rollback, or out-of-order responses", async () => {
+    const baseMs = Date.parse("2026-11-28T15:00:00.000Z");
+    let clockMs = baseMs;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const veh = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      },
+      { observedAt: new Date(clockMs - 10).toISOString() },
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: veh.id,
+        revision: 1,
+        payload: veh,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    const pendingDeferreds: Array<
+      (res: Awaited<ReturnType<ControlClient["submitCommand"]>>) => void
+    > = [];
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+      client: {
+        submitCommand() {
+          return new Promise((resolve) => {
+            pendingDeferreds.push(resolve);
+          });
+        },
+        async submitTeleop() {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const panel = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getVehicle(veh.id)!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    let rev = 2;
+    try {
+      // Order A on mounted ControlPanel: Graph(pending) arrives BEFORE HTTP(confirmed, ack_result: 0),
+      // then Graph(confirmed) arrives later.
+      const cmdA =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn7000100n0101010101010101c1";
+      const pA = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "hold-position",
+      );
+      expect(pendingDeferreds.length).toBe(1);
+
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdA,
+          revision: rev++,
+          sysid: 1,
+          cmdId: 17,
+          action: "hold-position",
+          phase: "pending",
+          ackResult: -1,
+          detail: "Dispatched",
+          issuedMs: clockMs,
+          updatedMs: clockMs,
+        }),
+      );
+      flushSync();
+      const badge = host.querySelector(
+        '[data-testid="control-command-status"]',
+      ) as HTMLElement;
+      expect(badge.dataset.phase).toBe("pending");
+
+      pendingDeferreds.shift()!({
+        ok: true,
+        result: {
+          command_id: cmdA,
+          sysid: 1,
+          cmd_id: 17,
+          action: "hold-position",
+          phase: "confirmed",
+          ack_result: 0,
+          detail: "Accepted by vehicle",
+          issued_ms: clockMs,
+        },
+      });
+      await pA;
+      flushSync();
+      // Immediately transitions PENDING -> COMMAND ACCEPTED despite Graph(pending) already in skgStore!
+      expect(controller.latestCommand?.id).toBe(cmdA);
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+      expect(controller.latestCommand?.kvRevision).toBe(0);
+      expect(badge.dataset.phase).toBe("confirmed");
+      expect(badge.textContent).toContain("COMMAND ACCEPTED");
+
+      // Terminal Graph(confirmed) arrives and takes over (kvRevision > 0).
+      const terminalRevA = rev++;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdA,
+          revision: terminalRevA,
+          sysid: 1,
+          cmdId: 17,
+          action: "hold-position",
+          phase: "confirmed",
+          ackResult: 0,
+          detail: "Accepted by vehicle",
+          issuedMs: clockMs,
+          updatedMs: clockMs + 5,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.kvRevision).toBe(terminalRevA);
+      expect(badge.dataset.phase).toBe("confirmed");
+      expect(badge.textContent).toContain("COMMAND ACCEPTED");
+
+      // Order B on mounted ControlPanel: HTTP(confirmed, ack_result: 0) resolves BEFORE stale Graph(pending),
+      // then stale Graph(pending) arrives, then Graph(confirmed) arrives.
+      clockMs += 100;
+      const cmdB =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn7000200n0101010101010101c2";
+      const pB = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "disarm",
+      );
+      pendingDeferreds.shift()!({
+        ok: true,
+        result: {
+          command_id: cmdB,
+          sysid: 1,
+          cmd_id: 400,
+          action: "disarm",
+          phase: "confirmed",
+          ack_result: 0,
+          detail: "Accepted by vehicle",
+          issued_ms: clockMs,
+        },
+      });
+      await pB;
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdB);
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+      expect(badge.dataset.phase).toBe("confirmed");
+      expect(badge.textContent).toContain("COMMAND ACCEPTED");
+
+      // Stale Graph(pending) arrives AFTER HTTP(confirmed) -> MUST NOT revert to PENDING!
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdB,
+          revision: rev++,
+          sysid: 1,
+          cmdId: 400,
+          action: "disarm",
+          phase: "pending",
+          ackResult: -1,
+          detail: "Dispatched",
+          issuedMs: clockMs,
+          updatedMs: clockMs,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdB);
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+      expect(controller.latestCommand?.kvRevision).toBe(0);
+      expect(badge.dataset.phase).toBe("confirmed");
+      expect(badge.textContent).toContain("COMMAND ACCEPTED");
+
+      // Terminal Graph(confirmed) arrives -> takes over cleanly.
+      const terminalRevB = rev++;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdB,
+          revision: terminalRevB,
+          sysid: 1,
+          cmdId: 400,
+          action: "disarm",
+          phase: "confirmed",
+          ackResult: 0,
+          detail: "Accepted by vehicle",
+          issuedMs: clockMs,
+          updatedMs: clockMs + 4,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.kvRevision).toBe(terminalRevB);
+      expect(badge.dataset.phase).toBe("confirmed");
+
+      // Order C: Graph(rejected) arrives BEFORE slow HTTP(pending), plus rejected/commit_unknown vs stale Graph(pending).
+      clockMs += 100;
+      const cmdC =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn7000300n0101010101010101c3";
+      const pC = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "mode-autonomous",
+      );
+      const terminalRevC = rev++;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdC,
+          revision: terminalRevC,
+          sysid: 1,
+          cmdId: 176,
+          action: "mode-autonomous",
+          phase: "rejected",
+          ackResult: 2,
+          detail: "Denied by vehicle",
+          issuedMs: clockMs,
+          updatedMs: clockMs + 2,
+        }),
+      );
+      flushSync();
+      expect(badge.dataset.phase).toBe("rejected");
+
+      // Slow HTTP(pending) resolves AFTER Graph(rejected) -> MUST NOT downgrade rejected to pending!
+      pendingDeferreds.shift()!({
+        ok: true,
+        result: {
+          command_id: cmdC,
+          sysid: 1,
+          cmd_id: 176,
+          action: "mode-autonomous",
+          phase: "pending",
+          ack_result: -1,
+          detail: "Dispatched",
+          issued_ms: clockMs,
+        },
+      });
+      await pC;
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdC);
+      expect(controller.latestCommand?.phase).toBe("rejected");
+      expect(controller.latestCommand?.kvRevision).toBe(terminalRevC);
+      expect(badge.dataset.phase).toBe("rejected");
+
+      // Order D: Wall-clock rollback (-10s) between C_old and C_rolledBack + lagging WS2 updates on C_old
+      // and stale Graph(C_rolledBack, pending): C_rolledBack stays authoritative and monotonic!
+      clockMs -= 10_000;
+      const cmdRollback =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn6999000n0202020202020202c1";
+      const pRoll = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "hold-position",
+      );
+      pendingDeferreds.shift()!({
+        ok: true,
+        result: {
+          command_id: cmdRollback,
+          sysid: 1,
+          cmd_id: 17,
+          action: "hold-position",
+          phase: "rejected",
+          ack_result: 4,
+          detail: "Execution failed on vehicle",
+          issued_ms: clockMs,
+        },
+      });
+      await pRoll;
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdRollback);
+      expect(controller.latestCommand?.phase).toBe("rejected");
+      expect(badge.dataset.phase).toBe("rejected");
+
+      // Stale Graph(cmdRollback, pending) arrives AND older higher-timestamp cmdC gets a late KV update:
+      // neither may overwrite cmdRollback's terminal rejected receipt!
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdRollback,
+          revision: rev++,
+          sysid: 1,
+          cmdId: 17,
+          action: "hold-position",
+          phase: "pending",
+          ackResult: -1,
+          detail: "Dispatched",
+          issuedMs: clockMs,
+          updatedMs: clockMs,
+        }),
+      );
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdC,
+          revision: rev++,
+          sysid: 1,
+          cmdId: 176,
+          action: "mode-autonomous",
+          phase: "rejected",
+          ackResult: 2,
+          detail: "Denied by vehicle",
+          issuedMs: baseMs + 200,
+          updatedMs: baseMs + 500,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdRollback);
+      expect(controller.latestCommand?.phase).toBe("rejected");
+      expect(controller.latestCommand?.kvRevision).toBe(0);
+      expect(badge.dataset.phase).toBe("rejected");
+
+      // Terminal Graph(cmdRollback, rejected) arrives -> takes over (kvRevision > 0) while keeping cmdC excluded!
+      const terminalRevRoll = rev++;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdRollback,
+          revision: terminalRevRoll,
+          sysid: 1,
+          cmdId: 17,
+          action: "hold-position",
+          phase: "rejected",
+          ackResult: 4,
+          detail: "Execution failed on vehicle",
+          issuedMs: clockMs,
+          updatedMs: clockMs + 3,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdRollback);
+      expect(controller.latestCommand?.phase).toBe("rejected");
+      expect(controller.latestCommand?.kvRevision).toBe(terminalRevRoll);
+
+      // Order E: Overlapping concurrent submissions (p1 submitted first with higher issued_ms, p2 submitted
+      // second after clock rollback and resolves FIRST): late-resolving p1 MUST NOT overwrite p2!
+      const pFirst = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "mode-teleop",
+      );
+      const pSecond = controller.sendDiscreteCommand(
+        skgStore.getVehicle(veh.id)!,
+        "hold-position",
+      );
+      expect(pendingDeferreds.length).toBe(2);
+      const resolveFirst = pendingDeferreds.shift()!;
+      const resolveSecond = pendingDeferreds.shift()!;
+
+      const cmdFirst =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn7000900n0202020202020202c2";
+      const cmdSecond =
+        "boxbotix.bbops.robotics.uxs.command.s1tdn6998000n0202020202020202c3";
+      resolveSecond({
+        ok: true,
+        result: {
+          command_id: cmdSecond,
+          sysid: 1,
+          cmd_id: 17,
+          action: "hold-position",
+          phase: "confirmed",
+          ack_result: 0,
+          detail: "Accepted by vehicle",
+          issued_ms: clockMs - 1000,
+        },
+      });
+      await pSecond;
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdSecond);
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+
+      resolveFirst({
+        ok: true,
+        result: {
+          command_id: cmdFirst,
+          sysid: 1,
+          cmd_id: 176,
+          action: "mode-teleop",
+          phase: "pending",
+          ack_result: -1,
+          detail: "Dispatched",
+          issued_ms: baseMs + 5000,
+        },
+      });
+      await pFirst;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdFirst,
+          revision: rev++,
+          sysid: 1,
+          cmdId: 176,
+          action: "mode-teleop",
+          phase: "confirmed",
+          ackResult: 0,
+          detail: "Accepted by vehicle",
+          issuedMs: baseMs + 5000,
+          updatedMs: baseMs + 5005,
+        }),
+      );
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(cmdSecond);
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+      expect(badge.dataset.phase).toBe("confirmed");
+    } finally {
+      unmount(panel);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import { untrack } from "svelte";
-import { SvelteMap } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { FleetFreshnessContext } from "../hud/view-model";
 import { evaluateVehicleFreshness } from "../hud/view-model";
 import type {
@@ -456,9 +456,123 @@ export function parseVehicleCommandEntity(
   };
 }
 
+function commandPhaseRank(phase: DiscreteCommandPhase): number {
+  switch (phase) {
+    case "pending":
+      return 0;
+    case "commit_unknown":
+      return 1;
+    case "confirmed":
+    case "rejected":
+    case "preempted":
+      return 2;
+  }
+}
+
+function parseBase36BigInt(raw: string): bigint | null {
+  if (raw.length === 0) {
+    return null;
+  }
+  let negative = false;
+  let idx = 0;
+  if (raw[0] === "-") {
+    negative = true;
+    idx = 1;
+    if (raw.length === 1) {
+      return null;
+    }
+  }
+  let acc = 0n;
+  for (; idx < raw.length; idx += 1) {
+    const code = raw.charCodeAt(idx);
+    let digit: number;
+    if (code >= 48 && code <= 57) {
+      digit = code - 48;
+    } else if (code >= 97 && code <= 122) {
+      digit = code - 87;
+    } else if (code >= 65 && code <= 90) {
+      digit = code - 55;
+    } else {
+      return null;
+    }
+    acc = acc * 36n + BigInt(digit);
+  }
+  return negative ? -acc : acc;
+}
+
+function parseCommandEntityInstance(
+  entityId: string,
+): { nano: bigint; nonce: string; seq: bigint } | null {
+  const dot = entityId.lastIndexOf(".");
+  const inst = dot >= 0 ? entityId.slice(dot + 1) : entityId;
+  if (inst.length < 7 || inst[0] !== "s") {
+    return null;
+  }
+  const tIdx = inst.indexOf("t");
+  const cIdx = inst.lastIndexOf("c");
+  if (tIdx <= 1 || cIdx <= tIdx + 2 || cIdx >= inst.length - 1) {
+    return null;
+  }
+  const nIdx = inst.slice(0, cIdx).lastIndexOf("n");
+  if (nIdx <= tIdx + 1 || nIdx >= cIdx - 1) {
+    return null;
+  }
+  const sysidStr = inst.slice(1, tIdx);
+  if (!/^\d+$/.test(sysidStr)) {
+    return null;
+  }
+  const sysidNum = Number(sysidStr);
+  if (sysidNum < 1 || sysidNum > 254) {
+    return null;
+  }
+  const nano = parseBase36BigInt(inst.slice(tIdx + 1, nIdx));
+  const seqStr = inst.slice(cIdx + 1);
+  if (nano === null || !/^\d+$/.test(seqStr)) {
+    return null;
+  }
+  return {
+    nano,
+    nonce: inst.slice(nIdx + 1, cIdx),
+    seq: BigInt(seqStr),
+  };
+}
+
+function compareVehicleCommandRecords(
+  a: VehicleCommandRecord,
+  b: VehicleCommandRecord,
+): number {
+  if (a.issuedMs !== b.issuedMs) {
+    return a.issuedMs < b.issuedMs ? -1 : 1;
+  }
+  const aInst = parseCommandEntityInstance(a.id);
+  const bInst = parseCommandEntityInstance(b.id);
+  if ((aInst !== null) !== (bInst !== null)) {
+    return aInst !== null ? 1 : -1;
+  }
+  if (aInst !== null && bInst !== null) {
+    if (aInst.nano !== bInst.nano) {
+      return aInst.nano < bInst.nano ? -1 : 1;
+    }
+    if (aInst.nonce !== bInst.nonce) {
+      return aInst.nonce < bInst.nonce ? -1 : 1;
+    }
+    if (aInst.seq !== bInst.seq) {
+      return aInst.seq < bInst.seq ? -1 : 1;
+    }
+  }
+  if (a.updatedMs !== b.updatedMs) {
+    return a.updatedMs < b.updatedMs ? -1 : 1;
+  }
+  if (a.kvRevision !== b.kvRevision) {
+    return a.kvRevision < b.kvRevision ? -1 : 1;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 export function extractLatestVehicleCommand(
   entities: Iterable<CopEntityState>,
   sysid: number | null | undefined,
+  excludeIds?: ReadonlySet<string>,
 ): VehicleCommandRecord | null {
   if (!isFiniteNumber(sysid) || sysid < 1 || sysid > 254) {
     return null;
@@ -466,32 +580,10 @@ export function extractLatestVehicleCommand(
   let best: VehicleCommandRecord | null = null;
   for (const entity of entities) {
     const parsed = parseVehicleCommandEntity(entity);
-    if (!parsed || parsed.sysid !== sysid) {
+    if (!parsed || parsed.sysid !== sysid || excludeIds?.has(parsed.id)) {
       continue;
     }
-    if (!best) {
-      best = parsed;
-      continue;
-    }
-    if (parsed.issuedMs !== best.issuedMs) {
-      if (parsed.issuedMs > best.issuedMs) {
-        best = parsed;
-      }
-      continue;
-    }
-    if (parsed.updatedMs !== best.updatedMs) {
-      if (parsed.updatedMs > best.updatedMs) {
-        best = parsed;
-      }
-      continue;
-    }
-    if (parsed.kvRevision !== best.kvRevision) {
-      if (parsed.kvRevision > best.kvRevision) {
-        best = parsed;
-      }
-      continue;
-    }
-    if (parsed.id > best.id) {
+    if (!best || compareVehicleCommandRecords(parsed, best) > 0) {
       best = parsed;
     }
   }
@@ -715,13 +807,24 @@ export function createActuationController(
   let padNormX = $state(0);
   let padNormY = $state(0);
   let pointerDragging = $state(false);
+  interface OptimisticCommandEntry {
+    record: VehicleCommandRecord;
+    priorGraphIds: SvelteSet<string>;
+    seq: number;
+  }
+
   let submittingAction = $state<DiscreteCommandAction | null>(null);
-  let optimisticCommand = $state<VehicleCommandRecord | null>(null);
   let lastError = $state<string | null>(null);
   let lastPreemptLatencyMs = $state<number | null>(null);
   let teleopPacketsSent = $state(0);
   let commandRequestsSent = $state(0);
+  let commandSubmitSeq = 0;
 
+  const optimisticBySysId = new SvelteMap<number, OptimisticCommandEntry>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const seenCommandIdsBySysId = new Map<number, Set<string>>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestResolvedSeqBySysId = new Map<number, number>();
   const preemptBySysId = new SvelteMap<number, PreemptionLatch>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const heldKeys = new Set<PadHoldKey>();
@@ -737,28 +840,61 @@ export function createActuationController(
   let teleopSeq = 0;
   let lastFreshnessContext: FleetFreshnessContext | undefined;
 
+  function rememberCommandId(sysid: number, id: string): void {
+    let seen = seenCommandIdsBySysId.get(sysid);
+    if (!seen) {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      seen = new Set<string>();
+      seenCommandIdsBySysId.set(sysid, seen);
+    }
+    if (!seen.has(id) && seen.size >= 128) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) {
+        seen.delete(oldest);
+      }
+    }
+    seen.add(id);
+  }
+
   const skgLatestCommand = $derived(
     extractLatestVehicleCommand(skgStore.entities.values(), activeSysId),
   );
 
   const latestCommand = $derived.by<VehicleCommandRecord | null>(() => {
-    const opt =
-      optimisticCommand && optimisticCommand.sysid === activeSysId
-        ? optimisticCommand
-        : null;
+    if (activeSysId === null) {
+      return null;
+    }
+    const opt = optimisticBySysId.get(activeSysId) ?? null;
     if (!opt) {
       return skgLatestCommand;
     }
-    if (!skgLatestCommand) {
-      return opt;
-    }
+    const nonPriorLatest = extractLatestVehicleCommand(
+      skgStore.entities.values(),
+      activeSysId,
+      opt.priorGraphIds,
+    );
+    const matchingEntity = skgStore.entities.get(opt.record.id);
+    const matchingGraphCmd = matchingEntity
+      ? parseVehicleCommandEntity(matchingEntity)
+      : null;
+
     if (
-      skgLatestCommand.id === opt.id ||
-      skgLatestCommand.issuedMs > opt.issuedMs
+      nonPriorLatest &&
+      nonPriorLatest.id !== opt.record.id &&
+      compareVehicleCommandRecords(nonPriorLatest, opt.record) > 0
     ) {
-      return skgLatestCommand;
+      return nonPriorLatest;
     }
-    return opt;
+
+    if (
+      matchingGraphCmd &&
+      commandPhaseRank(matchingGraphCmd.phase) >=
+        commandPhaseRank(opt.record.phase)
+    ) {
+      return matchingGraphCmd;
+    }
+
+    return opt.record;
   });
 
   const preemptionLatch = $derived(
@@ -1199,18 +1335,36 @@ export function createActuationController(
         mutated = true;
       }
     }
-    if (
-      optimisticCommand &&
-      optimisticCommand.sysid === sysid &&
-      optimisticCommand.phase === "pending"
-    ) {
-      optimisticCommand = {
-        ...optimisticCommand,
-        phase: "preempted",
-        detail: message,
-        updatedMs: now(),
-      };
-      mutated = true;
+    const existingOpt = optimisticBySysId.get(sysid);
+    if (existingOpt && existingOpt.record.phase === "pending") {
+      const matchingEntity = skgStore.entities.get(existingOpt.record.id);
+      const matchingGraphCmd = matchingEntity
+        ? parseVehicleCommandEntity(matchingEntity)
+        : null;
+      const nonPriorLatest = extractLatestVehicleCommand(
+        skgStore.entities.values(),
+        sysid,
+        existingOpt.priorGraphIds,
+      );
+      const supersededByNewer =
+        nonPriorLatest !== null &&
+        nonPriorLatest.id !== existingOpt.record.id &&
+        compareVehicleCommandRecords(nonPriorLatest, existingOpt.record) > 0;
+      if (
+        !supersededByNewer &&
+        (!matchingGraphCmd || matchingGraphCmd.phase === "pending")
+      ) {
+        optimisticBySysId.set(sysid, {
+          ...existingOpt,
+          record: {
+            ...existingOpt.record,
+            phase: "preempted",
+            detail: message,
+            updatedMs: now(),
+          },
+        });
+        mutated = true;
+      }
     }
     if (mutated || lastPreemptLatencyMs === null) {
       lastPreemptLatencyMs = Math.max(0, perfNow() - startPerf);
@@ -1622,14 +1776,35 @@ export function createActuationController(
       ...(params.param3 !== undefined ? { param3: params.param3 } : {}),
     };
 
+    commandSubmitSeq += 1;
+    const submitSeq = commandSubmitSeq;
+    const priorGraphIds = new SvelteSet<string>();
+    const previouslySeen = seenCommandIdsBySysId.get(vehicle.sysid);
+    if (previouslySeen) {
+      for (const prevId of previouslySeen) {
+        priorGraphIds.add(prevId);
+      }
+    }
+    for (const entity of skgStore.entities.values()) {
+      const parsed = parseVehicleCommandEntity(entity);
+      if (parsed && parsed.sysid === vehicle.sysid) {
+        priorGraphIds.add(parsed.id);
+      }
+    }
+
     try {
       const resp = await client.submitCommand(payload);
       if (resp.ok) {
-        const currentSk = extractLatestVehicleCommand(
-          skgStore.entities.values(),
-          vehicle.sysid,
-        );
-        if (!currentSk || currentSk.id !== resp.result.command_id) {
+        const resolvedSysid = resp.result.sysid;
+        const cmdId = resp.result.command_id;
+        rememberCommandId(resolvedSysid, cmdId);
+        priorGraphIds.delete(cmdId);
+        const prevResolvedSeq =
+          latestResolvedSeqBySysId.get(resolvedSysid) ?? 0;
+        if (submitSeq < prevResolvedSeq) {
+          optimisticBySysId.get(resolvedSysid)?.priorGraphIds.add(cmdId);
+        } else {
+          latestResolvedSeqBySysId.set(resolvedSysid, submitSeq);
           const wireAckResult =
             typeof resp.result.ack_result === "number" &&
             Number.isFinite(resp.result.ack_result)
@@ -1637,9 +1812,9 @@ export function createActuationController(
               : resp.result.phase === "confirmed"
                 ? 0
                 : -1;
-          optimisticCommand = {
-            id: resp.result.command_id,
-            sysid: resp.result.sysid,
+          const httpRecord: VehicleCommandRecord = {
+            id: cmdId,
+            sysid: resolvedSysid,
             cmdId: resp.result.cmd_id,
             action: resp.result.action,
             phase: resp.result.phase,
@@ -1649,6 +1824,11 @@ export function createActuationController(
             updatedMs: resp.result.issued_ms,
             kvRevision: 0,
           };
+          optimisticBySysId.set(resolvedSysid, {
+            record: httpRecord,
+            priorGraphIds,
+            seq: submitSeq,
+          });
         }
       } else {
         lastError = resp.error.message;
