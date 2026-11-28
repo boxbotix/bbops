@@ -65,21 +65,17 @@ type CommandStore interface {
 	Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
 }
 
-// RecoverableCommandStore extends CommandStore with authoritative reads, owner-neutral
-// consumed-ACK pool updates, and full-history enumeration for restart recovery and ambiguity preservation.
+// RecoverableCommandStore extends CommandStore with authoritative reads, atomic displacement
+// persistence, owner-neutral consumed-ACK pool updates, and full-history enumeration for
+// restart recovery and ambiguity preservation.
 type RecoverableCommandStore interface {
 	CommandStore
+	TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
 	RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error
+	RecordDisplaced(ctx context.Context, entityID string) error
 	Get(ctx context.Context, entityID string) (*CommandEntity, error)
 	ListCommands(ctx context.Context) ([]CommandEntity, error)
 	ListNonTerminal(ctx context.Context) ([]CommandEntity, error)
-}
-
-// DisplacedCommandStore is implemented by RecoverableCommandStore backends (including LifecycleStore)
-// that persist uxs.command.displaced atomically with phase transitions and operator updates.
-type DisplacedCommandStore interface {
-	TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
-	RecordDisplaced(ctx context.Context, entityID string) error
 }
 
 // LifecycleStore adapts semengine/pkg/lifecycle.Manager to RecoverableCommandStore (`OQ2 Option A`).
@@ -87,10 +83,7 @@ type LifecycleStore struct {
 	mgr *lifecycle.Manager
 }
 
-var (
-	_ RecoverableCommandStore = (*LifecycleStore)(nil)
-	_ DisplacedCommandStore   = (*LifecycleStore)(nil)
-)
+var _ RecoverableCommandStore = (*LifecycleStore)(nil)
 
 // NewLifecycleStore registers the uxs-command workflow on mgr and returns a CAS-backed LifecycleStore.
 func NewLifecycleStore(mgr *lifecycle.Manager) (*LifecycleStore, error) {
@@ -777,16 +770,65 @@ func NewService(opts Options) (*Service, error) {
 		leaseWake:               make(chan struct{}, 1),
 		persistWake:             make(chan struct{}, 1),
 	}
-	type listCommandsProbe interface {
-		ListCommands(ctx context.Context) ([]CommandEntity, error)
-	}
 	if _, ok := opts.Store.(RecoverableCommandStore); !ok {
-		if _, partial := opts.Store.(listCommandsProbe); partial {
-			return nil, fmt.Errorf("control: store %T implements ListCommands without full RecoverableCommandStore", opts.Store)
+		if missing := missingRecoverableStoreMethods(opts.Store); len(missing) > 0 {
+			return nil, fmt.Errorf(
+				"control: recoverable store %T cannot persist displacement safely (missing %s from RecoverableCommandStore)",
+				opts.Store,
+				strings.Join(missing, ", "),
+			)
 		}
 		svc.recovered.Store(true)
 	}
 	return svc, nil
+}
+
+func missingRecoverableStoreMethods(store CommandStore) []string {
+	if _, ok := store.(RecoverableCommandStore); ok {
+		return nil
+	}
+	_, hasTransitionDisplaced := store.(interface {
+		TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
+	})
+	_, hasRecordConsumedAck := store.(interface {
+		RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error
+	})
+	_, hasRecordDisplaced := store.(interface {
+		RecordDisplaced(ctx context.Context, entityID string) error
+	})
+	_, hasGet := store.(interface {
+		Get(ctx context.Context, entityID string) (*CommandEntity, error)
+	})
+	_, hasListCommands := store.(interface {
+		ListCommands(ctx context.Context) ([]CommandEntity, error)
+	})
+	_, hasListNonTerminal := store.(interface {
+		ListNonTerminal(ctx context.Context) ([]CommandEntity, error)
+	})
+	if !hasTransitionDisplaced && !hasRecordConsumedAck && !hasRecordDisplaced &&
+		!hasGet && !hasListCommands && !hasListNonTerminal {
+		return nil
+	}
+	var missing []string
+	if !hasTransitionDisplaced {
+		missing = append(missing, "TransitionDisplaced")
+	}
+	if !hasRecordConsumedAck {
+		missing = append(missing, "RecordConsumedAck")
+	}
+	if !hasRecordDisplaced {
+		missing = append(missing, "RecordDisplaced")
+	}
+	if !hasGet {
+		missing = append(missing, "Get")
+	}
+	if !hasListCommands {
+		missing = append(missing, "ListCommands")
+	}
+	if !hasListNonTerminal {
+		missing = append(missing, "ListNonTerminal")
+	}
+	return missing
 }
 
 // Start launches decoupled real-time lease-deadman scheduling and background command persistence loops.
@@ -1106,6 +1148,18 @@ func isNewerRecoveredEntity(candidate, incumbent CommandEntity) bool {
 	return candidate.ID > incumbent.ID
 }
 
+func isNewerPendingWriteID(candID, incID string) bool {
+	candNano, candNonce, candSeq, candOK := parseCommandInstance(candID)
+	incNano, incNonce, incSeq, incOK := parseCommandInstance(incID)
+	if candOK && incOK && candNonce == incNonce && candSeq != incSeq {
+		return candSeq > incSeq
+	}
+	if candOK && incOK && candNano != incNano {
+		return candNano > incNano
+	}
+	return candID > incID
+}
+
 func (s *Service) ensureRecovered(ctx context.Context) {
 	if s.recovered.Load() {
 		return
@@ -1173,8 +1227,46 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		}
 	}
 
+	type peerContinuityKey struct {
+		sysid uint8
+		peer  netip.AddrPort
+	}
+	inferredDisplaced := make([]bool, len(preRestartSent))
+	newerNonSITLDisplaced := make(map[peerContinuityKey]bool)
+	newerAnyDisplaced := make(map[peerContinuityKey]bool)
+	for i := len(preRestartSent) - 1; i >= 0; i-- {
+		ce := preRestartSent[i]
+		recPeer := parseEntityPeer(ce.Peer)
+		hasV2LegacyBit27 := (ce.AckPoolMask & (ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)) ==
+			(ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)
+		knownParent5ca := ce.AckResult < 0 &&
+			ce.AckAccounted == 0 &&
+			(ce.AckPoolMask&(ackPoolWrapHeldBit|ackPoolWrapSettledBit)) == 0 &&
+			hasV2LegacyBit27
+		indistinguishableV2Bit27 := ce.Displaced == 0 &&
+			ce.AckResult < 0 &&
+			!knownParent5ca &&
+			hasV2LegacyBit27
+		explicitDisp := ce.Displaced > 0 || knownParent5ca || indistinguishableV2Bit27
+		sitlOnly := isSITLOnlyAction(ce.Action)
+		if recPeer.IsValid() {
+			pk := peerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer}
+			if explicitDisp || newerNonSITLDisplaced[pk] || (sitlOnly && newerAnyDisplaced[pk]) {
+				inferredDisplaced[i] = true
+			}
+			if explicitDisp {
+				newerAnyDisplaced[pk] = true
+				if !sitlOnly {
+					newerNonSITLDisplaced[pk] = true
+				}
+			}
+		} else if explicitDisp {
+			inferredDisplaced[i] = true
+		}
+	}
+
 	s.mu.Lock()
-	for _, ce := range preRestartSent {
+	for idx, ce := range preRestartSent {
 		recPeer := parseEntityPeer(ce.Peer)
 		key := cmdKey{sysid: uint8(ce.SysID), cmdID: uint16(ce.CmdID), peer: recPeer}
 		priorConcreteMask := concreteResultMask[key]
@@ -1206,7 +1298,7 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 			s.preResetAckResultMask[key] |= mask
 		}
 		isCurrentFormat := (ce.AckPoolMask & (ackPoolFormatV2Bit | ackPoolWrapHeldBit | ackPoolWrapSettledBit)) != 0
-		wasDisplaced := ce.Displaced > 0 || knownParent5caDisplaced || indistinguishableLegacyV2Bit27
+		wasDisplaced := inferredDisplaced[idx] || ce.Displaced > 0 || knownParent5caDisplaced || indistinguishableLegacyV2Bit27
 		legacyWrapHeld := !isCurrentFormat &&
 			ce.AckResult < 0 &&
 			ce.AckAccounted > 0 &&
@@ -1474,7 +1566,6 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 	defer s.persistMu.Unlock()
 
 	recStore, hasReader := s.store.(RecoverableCommandStore)
-	dispStore, hasDisplacedStore := s.store.(DisplacedCommandStore)
 	for pass := 0; pass < 2; pass++ {
 		s.mu.Lock()
 		if len(s.pendingWrites) == 0 {
@@ -1485,6 +1576,15 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 		for _, w := range s.pendingWrites {
 			batch = append(batch, w)
 		}
+		slices.SortFunc(batch, func(a, b pendingCommandWrite) int {
+			if a.entityID == b.entityID {
+				return 0
+			}
+			if isNewerPendingWriteID(a.entityID, b.entityID) {
+				return -1
+			}
+			return 1
+		})
 		s.mu.Unlock()
 
 		needsFollowupPass := false
@@ -1507,33 +1607,27 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 				curMeta := s.persistedAckMeta[w.entityID]
 				s.mu.Unlock()
 
-				fallbackMaskDisplaced := false
 				if w.displaced && curMeta.displaced <= 0 {
-					if hasDisplacedStore {
-						dispErr := dispStore.RecordDisplaced(ctx, w.entityID)
-						dispVerified := dispErr == nil
-						if !dispVerified && ctx.Err() == nil {
-							if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil && got.Displaced > 0 {
-								dispVerified = true
-							}
+					dispErr := recStore.RecordDisplaced(ctx, w.entityID)
+					dispVerified := dispErr == nil
+					if !dispVerified && ctx.Err() == nil {
+						if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil && got.Displaced > 0 {
+							dispVerified = true
 						}
-						if !dispVerified {
-							s.logger.Warn("control: transient command displacement write failed; retaining for retry",
-								slog.String("command_id", w.entityID),
-								slog.Any("error", dispErr),
-							)
-							continue
-						}
-						s.mu.Lock()
-						meta := s.persistedAckMeta[w.entityID]
-						meta.displaced = DisplacedBroken
-						s.persistedAckMeta[w.entityID] = meta
-						curMeta = meta
-						s.mu.Unlock()
-					} else {
-						w.ackPoolMask |= ackPoolFormatV2Bit | legacyAckPoolDisplacedBit
-						fallbackMaskDisplaced = true
 					}
+					if !dispVerified {
+						s.logger.Warn("control: transient command displacement write failed; retaining for retry",
+							slog.String("command_id", w.entityID),
+							slog.Any("error", dispErr),
+						)
+						continue
+					}
+					s.mu.Lock()
+					meta := s.persistedAckMeta[w.entityID]
+					meta.displaced = DisplacedBroken
+					s.persistedAckMeta[w.entityID] = meta
+					curMeta = meta
+					s.mu.Unlock()
 				}
 
 				needAckPatch := w.ackAccounted > curMeta.ackAccounted || (w.ackPoolMask&^curMeta.ackPoolMask) != 0
@@ -1559,15 +1653,6 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 						meta.ackAccounted = w.ackAccounted
 					}
 					meta.ackPoolMask |= w.ackPoolMask
-					if fallbackMaskDisplaced {
-						meta.displaced = DisplacedBroken
-					}
-					s.persistedAckMeta[w.entityID] = meta
-					s.mu.Unlock()
-				} else if fallbackMaskDisplaced {
-					s.mu.Lock()
-					meta := s.persistedAckMeta[w.entityID]
-					meta.displaced = DisplacedBroken
 					s.persistedAckMeta[w.entityID] = meta
 					s.mu.Unlock()
 				}
@@ -1584,8 +1669,8 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 			}
 
 			var err error
-			if w.displaced && hasDisplacedStore {
-				err = dispStore.TransitionDisplaced(
+			if w.displaced && hasReader {
+				err = recStore.TransitionDisplaced(
 					ctx,
 					w.entityID,
 					w.phase,
@@ -1608,7 +1693,7 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 				)
 			}
 			verified := err == nil
-			displacedVerified := verified && w.displaced && hasDisplacedStore
+			displacedVerified := verified && w.displaced && hasReader
 			if !verified && hasReader && ctx.Err() == nil {
 				if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil {
 					if got.PhaseState == w.phase || commandTransitions.IsTerminal(got.PhaseState) {
@@ -3829,6 +3914,13 @@ func (s *Service) advanceCommands(ctx context.Context, now time.Time) {
 			continue
 		}
 		key := cmd.poolKey()
+		if cmd.phase == PhasePending && now.Before(cmd.ackDeadline) {
+			if target, ok := s.targets.ActuationTarget(cmd.sysid); ok {
+				_ = observeCommandTargetContinuity(cmd, target, true)
+				_ = s.persistDisplacedCommandLocked(cmd)
+			}
+			continue
+		}
 		if cmd.phase == PhasePending && !now.Before(cmd.ackDeadline) {
 			cmd.phase = PhaseCommitUnknown
 			cmd.detail = CommitUnknownDetail

@@ -12506,84 +12506,259 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 		})
 	})
 
-	// Store adapter compatibility: an unchanged 6-method RecoverableCommandStore adapter (lacking
-	// DisplacedCommandStore) preserves startup recovery (pending -> commit_unknown) and fallback
-	// displacement persistence instead of silently skipping recovery, while partial ListCommands
-	// adapters missing RecoverableCommandStore are rejected at NewService construction.
-	t.Run("six_method_recoverable_store_adapter_recovers_pending_and_partial_adapter_is_rejected", func(t *testing.T) {
+	// Store adapter safety & reviewer displacement histories:
+	// 1. Any CommandStore implementing partial RecoverableCommandStore methods without atomic
+	//    displacement support (6-method adapter, 7-method missing TransitionDisplaced or RecordDisplaced,
+	//    or ListCommands-only adapter) is rejected at NewService construction with a clear error,
+	//    while a minimal 2-method write-only CommandStore remains accepted.
+	// 2. Both reviewer histories (History 1: recovery with replacement Peer B already admitted on a
+	//    pending Peer A Disarm; History 2: accounted indeterminate Disarm with Displaced=-1 and
+	//    AckPoolMask=0x40000004 followed by recovery observing replacement Peer B) preserve displacement
+	//    across EVERY intermediate store snapshot and after all writes complete on both fakeCommandStore
+	//    and LifecycleStore (ENTITY_STATES KV).
+	t.Run("incomplete_recoverable_store_adapters_are_rejected_and_both_displacement_histories_hold_across_every_snapshot", func(t *testing.T) {
 		ctx := context.Background()
 		peerA := netip.MustParseAddrPort("127.0.0.1:20861")
 		peerB := netip.MustParseAddrPort("127.0.0.1:20862")
-
-		inner := newFakeCommandStore()
-		sixMethod := &parentSixMethodStore{inner: inner}
-		var storeAsInterface CommandStore = sixMethod
-		if _, hasDisp := storeAsInterface.(DisplacedCommandStore); hasDisp {
-			t.Fatal("parentSixMethodStore must NOT implement DisplacedCommandStore")
-		}
-
-		tBase := time.Date(2026, 11, 28, 12, 30, 0, 0, time.UTC)
-		pendingID := "boxbotix.bbops.robotics.uxs.command.s10000000000000nsixmethodpend01"
-		if err := sixMethod.Create(ctx, &CommandEntity{
-			ID:         pendingID,
-			PhaseState: PhasePending,
-			Target:     "boxbotix.bbops.robotics.uxs.vehicle.1",
-			SysID:      1,
-			CmdID:      int(mavcodec.MAVCmdComponentArmDisarm),
-			Action:     ActionDisarm,
-			Peer:       peerA.String(),
-			Domain:     uxsvocab.DomainQuadcopter,
-			LinkTier:   uxsvocab.LinkTierSITLLocal,
-			AckResult:  UnacknowledgedResult,
-			Detail:     "Awaiting COMMAND_ACK",
-			IssuedMs:   tBase.UnixMilli(),
-			UpdatedMs:  tBase.UnixMilli(),
-		}); err != nil {
-			t.Fatalf("Create pending on sixMethod: %v", err)
-		}
-
 		tr, _ := mavlink.NewTracker("boxbotix", "bbops")
-		now := tBase.Add(500 * time.Millisecond)
-		svc, err := NewService(Options{
-			Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: sixMethod,
-			Now: func() time.Time { return now },
+
+		rejectedStores := []struct {
+			name     string
+			store    CommandStore
+			wantSubs []string
+		}{
+			{
+				name:     "six_method_without_displacement",
+				store:    &parentSixMethodStore{inner: newFakeCommandStore()},
+				wantSubs: []string{"TransitionDisplaced", "RecordDisplaced"},
+			},
+			{
+				name:     "seven_method_missing_transition_displaced",
+				store:    &missingTransitionDisplacedStore{inner: newFakeCommandStore()},
+				wantSubs: []string{"TransitionDisplaced"},
+			},
+			{
+				name:     "seven_method_missing_record_displaced",
+				store:    &missingRecordDisplacedStore{inner: newFakeCommandStore()},
+				wantSubs: []string{"RecordDisplaced"},
+			},
+			{
+				name:     "partial_list_commands_only",
+				store:    &partialListOnlyStore{inner: newFakeCommandStore()},
+				wantSubs: []string{"TransitionDisplaced", "RecordConsumedAck", "RecordDisplaced", "Get", "ListNonTerminal"},
+			},
+		}
+		for _, tc := range rejectedStores {
+			_, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: tc.store,
+			})
+			if err == nil {
+				t.Fatalf("%s: expected NewService to reject incomplete recoverable store %T", tc.name, tc.store)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(err.Error(), sub) {
+					t.Fatalf("%s: NewService error %q missing %q", tc.name, err.Error(), sub)
+				}
+			}
+		}
+
+		// Minimal 2-method write-only CommandStore (zero recovery methods) remains valid for non-recoverable callers.
+		woStore := &writeOnlyCommandStore{inner: newFakeCommandStore()}
+		trWO, _ := mavlink.NewTracker("boxbotix", "bbops")
+		nowWO := time.Date(2026, 11, 28, 12, 25, 0, 0, time.UTC)
+		svcWO, err := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: trWO, Sender: &fakeFrameSender{}, Store: woStore,
+			Now: func() time.Time { return nowWO },
 		})
 		if err != nil {
-			t.Fatalf("NewService(sixMethod): %v", err)
+			t.Fatalf("NewService(writeOnlyCommandStore): %v", err)
 		}
-		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, now), now)
-		svc.Advance(ctx, now)
-
-		got := lookupStoredEntity(t, sixMethod, pendingID)
-		if got.PhaseState != PhaseCommitUnknown {
-			t.Fatalf("unchanged 6-method RecoverableCommandStore left row in %q, want %q", got.PhaseState, PhaseCommitUnknown)
+		deliverTrackerOutcome(svcWO, trWO.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowWO), nowWO)
+		nowWO = nowWO.Add(10 * time.Millisecond)
+		if _, err := svcWO.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
+			t.Fatalf("SubmitCommand(writeOnlyCommandStore): %v", err)
 		}
 
-		// Restarting on top of the 6-method store after Peer B displaced Peer A still refuses to confirm on Peer A!
-		tr2, _ := mavlink.NewTracker("boxbotix", "bbops")
-		now2 := now.Add(time.Second)
-		svc2, err := NewService(Options{
-			Org: "boxbotix", Platform: "bbops", Targets: tr2, Sender: &fakeFrameSender{}, Store: sixMethod,
-			Now: func() time.Time { return now2 },
+		runBothHistories := func(t *testing.T, newStore func(*testing.T) RecoverableCommandStore) {
+			seedFromSnapshot := func(t *testing.T, rows []CommandEntity) RecoverableCommandStore {
+				t.Helper()
+				dst := newStore(t)
+				for _, r := range rows {
+					cp := r
+					if err := dst.Create(ctx, &cp); err != nil {
+						t.Fatalf("seedFromSnapshot Create(%s): %v", cp.ID, err)
+					}
+				}
+				return dst
+			}
+			restartAndDeliverDisarmedPeerA := func(t *testing.T, label string, st RecoverableCommandStore, disarmID string, now time.Time) CommandEntity {
+				t.Helper()
+				trR, _ := mavlink.NewTracker("boxbotix", "bbops")
+				svcR, err := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: trR, Sender: &fakeFrameSender{}, Store: st,
+					Now: func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("%s: NewService restart: %v", label, err)
+				}
+				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 50, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				now = now.Add(50 * time.Millisecond)
+				svcR.Advance(ctx, now)
+				now = now.Add(time.Second)
+				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 51, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				svcR.Advance(ctx, now)
+				return lookupStoredEntity(t, st, disarmID)
+			}
+			assertPeerADisarmedStaysUnknown := func(t *testing.T, label string, st RecoverableCommandStore, disarmID string, now time.Time) {
+				t.Helper()
+				got := restartAndDeliverDisarmedPeerA(t, label, st, disarmID, now)
+				if got.PhaseState != PhaseCommitUnknown || got.AckResult != UnacknowledgedResult || got.Displaced != DisplacedBroken {
+					t.Fatalf("%s: Peer A Disarm falsely confirmed or lost Displaced=1 after restart: %+v", label, got)
+				}
+			}
+
+			// History 1: Peer A pending Disarm -> restart with Peer B already admitted -> inspect every intermediate snapshot.
+			baseH1 := newStore(t)
+			recH1 := newSnapshotRecordingStore(baseH1)
+			trH1A, _ := mavlink.NewTracker("boxbotix", "bbops")
+			nowH1 := time.Date(2026, 11, 28, 12, 30, 0, 0, time.UTC)
+			svcH1A, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trH1A, Sender: &fakeFrameSender{}, Store: recH1,
+				Now: func() time.Time { return nowH1 },
+			})
+			if err != nil {
+				t.Fatalf("History 1 NewService A: %v", err)
+			}
+			deliverTrackerOutcome(svcH1A, trH1A.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowH1), nowH1)
+			nowH1 = nowH1.Add(10 * time.Millisecond)
+			disarmH1, err := svcH1A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			if err != nil {
+				t.Fatalf("History 1 SubmitCommand Disarm: %v", err)
+			}
+			recH1.resetSnapshots()
+
+			trH1B, _ := mavlink.NewTracker("boxbotix", "bbops")
+			nowH1B := nowH1.Add(500 * time.Millisecond)
+			svcH1B, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trH1B, Sender: &fakeFrameSender{}, Store: recH1,
+				Now: func() time.Time { return nowH1B },
+			})
+			if err != nil {
+				t.Fatalf("History 1 NewService B: %v", err)
+			}
+			// Admit replacement Peer B BEFORE recovery runs so B is already admitted when pending Disarm transitions.
+			outB := trH1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowH1B)
+			deliverTrackerOutcome(svcH1B, outB, nowH1B)
+			svcH1B.Advance(ctx, nowH1B)
+
+			snapsH1 := recH1.snapshots()
+			if len(snapsH1) == 0 {
+				t.Fatal("History 1 recorded 0 store snapshots during recovery with Peer B admitted")
+			}
+			for i, snap := range snapsH1 {
+				if strings.HasPrefix(snap.op, "Transition:") {
+					t.Fatalf("History 1 snapshot[%d] used non-displaced plain %s instead of TransitionDisplaced", i, snap.op)
+				}
+				seeded := seedFromSnapshot(t, snap.entities)
+				assertPeerADisarmedStaysUnknown(t, fmt.Sprintf("History1/snap[%d](%s)", i, snap.op), seeded, disarmH1.CommandID, nowH1B.Add(2*time.Second))
+			}
+			assertPeerADisarmedStaysUnknown(t, "History1/final", baseH1, disarmH1.CommandID, nowH1B.Add(3*time.Second))
+
+			// History 2: Ordinary Arm/Disarm + sequenced denial receipts produce accounted indeterminate Disarm
+			// (PhaseCommitUnknown, AckAccounted=1, AckPoolMask=0x40000004, Displaced=-1) -> recovery observes
+			// replacement Peer B -> restart with Peer A returning disarmed across every snapshot and final state.
+			baseH2 := newStore(t)
+			recH2 := newSnapshotRecordingStore(baseH2)
+			trH2A, _ := mavlink.NewTracker("boxbotix", "bbops")
+			nowH2 := time.Date(2026, 11, 28, 12, 40, 0, 0, time.UTC)
+			svcH2A, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trH2A, Sender: &fakeFrameSender{}, Store: recH2,
+				Now: func() time.Time { return nowH2 },
+			})
+			if err != nil {
+				t.Fatalf("History 2 NewService A: %v", err)
+			}
+			deliverTrackerOutcome(svcH2A, trH2A.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowH2), nowH2)
+			nowH2 = nowH2.Add(10 * time.Millisecond)
+			if _, err := svcH2A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm}); err != nil {
+				t.Fatalf("History 2 SubmitCommand Arm: %v", err)
+			}
+			nowH2 = nowH2.Add(10 * time.Millisecond)
+			deliverTrackerOutcome(svcH2A, trH2A.IngestFrame(makeHBWithDomainAndTier(t, 1, 2, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowH2), nowH2)
+			nowH2 = nowH2.Add(10 * time.Millisecond)
+			disarmH2, err := svcH2A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			if err != nil {
+				t.Fatalf("History 2 SubmitCommand Disarm: %v", err)
+			}
+			for _, seq := range []uint8{3, 4} {
+				nowH2 = nowH2.Add(10 * time.Millisecond)
+				deliverTrackerOutcome(svcH2A, trH2A.IngestFrame(mavcodec.Frame{
+					Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+				}, peerA, nowH2), nowH2)
+			}
+			preH2 := lookupStoredEntity(t, baseH2, disarmH2.CommandID)
+			wantMaskH2 := ackPoolFormatV2Bit | (1 << int(mavcodec.MAVResultDenied))
+			if preH2.PhaseState != PhaseCommitUnknown || preH2.AckAccounted != 1 || preH2.AckPoolMask != wantMaskH2 || preH2.Displaced != DisplacedIntact {
+				t.Fatalf("History 2 pre-recovery Disarm = %+v, want commit_unknown AckAccounted=1 mask=0x%x Displaced=-1", preH2, wantMaskH2)
+			}
+			// Positive control: BEFORE Peer B displaces Peer A, the exact same restart helper DOES reconcile Disarm to PhaseConfirmed!
+			preH2Rows, err := baseH2.ListCommands(ctx)
+			if err != nil {
+				t.Fatalf("History 2 ListCommands pre-B: %v", err)
+			}
+			posCtrl := restartAndDeliverDisarmedPeerA(t, "History2/positive_control_pre_B", seedFromSnapshot(t, preH2Rows), disarmH2.CommandID, nowH2.Add(time.Second))
+			if posCtrl.PhaseState != PhaseConfirmed || posCtrl.Displaced != DisplacedIntact {
+				t.Fatalf("History 2 positive control before Peer B failed to confirm on Peer A: %+v", posCtrl)
+			}
+			recH2.resetSnapshots()
+
+			trH2B, _ := mavlink.NewTracker("boxbotix", "bbops")
+			nowH2B := nowH2.Add(time.Second)
+			svcH2B, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trH2B, Sender: &fakeFrameSender{}, Store: recH2,
+				Now: func() time.Time { return nowH2B },
+			})
+			if err != nil {
+				t.Fatalf("History 2 NewService B: %v", err)
+			}
+			deliverTrackerOutcome(svcH2B, trH2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowH2B), nowH2B)
+			svcH2B.Advance(ctx, nowH2B)
+
+			snapsH2 := recH2.snapshots()
+			if len(snapsH2) == 0 {
+				t.Fatal("History 2 recorded 0 store snapshots when replacement Peer B displaced accounted Disarm")
+			}
+			for i, snap := range snapsH2 {
+				seeded := seedFromSnapshot(t, snap.entities)
+				assertPeerADisarmedStaysUnknown(t, fmt.Sprintf("History2/snap[%d](%s)", i, snap.op), seeded, disarmH2.CommandID, nowH2B.Add(2*time.Second))
+			}
+			postH2 := lookupStoredEntity(t, baseH2, disarmH2.CommandID)
+			if postH2.AckAccounted != 1 || postH2.AckPoolMask != wantMaskH2 || postH2.Displaced != DisplacedBroken {
+				t.Fatalf("History 2 post-B Disarm = %+v, want AckAccounted=1 mask=0x%x Displaced=1", postH2, wantMaskH2)
+			}
+			assertPeerADisarmedStaysUnknown(t, "History2/final", baseH2, disarmH2.CommandID, nowH2B.Add(3*time.Second))
+		}
+
+		t.Run("fakeCommandStore", func(t *testing.T) {
+			runBothHistories(t, func(*testing.T) RecoverableCommandStore { return newFakeCommandStore() })
 		})
-		if err != nil {
-			t.Fatalf("NewService 2(sixMethod): %v", err)
-		}
-		deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
-		now2 = now2.Add(time.Second)
-		deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 21, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
-		svc2.Advance(ctx, now2)
-		if gotAfter := lookupStoredEntity(t, sixMethod, pendingID); gotAfter.PhaseState != PhaseCommitUnknown {
-			t.Fatalf("6-method store displaced row falsely confirmed after restart: %+v", gotAfter)
-		}
-
-		// Partial recovery adapter implementing ListCommands without full RecoverableCommandStore is rejected at construction.
-		if _, err := NewService(Options{
-			Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: &partialListOnlyStore{inner: newFakeCommandStore()},
-		}); err == nil {
-			t.Fatal("expected NewService to reject partial recovery store implementing ListCommands without RecoverableCommandStore")
-		}
+		t.Run("LifecycleStore_ENTITY_STATES_KV", func(t *testing.T) {
+			runBothHistories(t, func(t *testing.T) RecoverableCommandStore { return newRealLifecycleStore(t) })
+		})
 	})
+}
+
+type writeOnlyCommandStore struct {
+	inner CommandStore
+}
+
+func (s *writeOnlyCommandStore) Create(ctx context.Context, cmd *CommandEntity) error {
+	return s.inner.Create(ctx, cmd)
+}
+
+func (s *writeOnlyCommandStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
+	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
 }
 
 type parentSixMethodStore struct {
@@ -12614,6 +12789,70 @@ func (s *parentSixMethodStore) ListNonTerminal(ctx context.Context) ([]CommandEn
 	return s.inner.ListNonTerminal(ctx)
 }
 
+type missingTransitionDisplacedStore struct {
+	inner RecoverableCommandStore
+}
+
+func (s *missingTransitionDisplacedStore) Create(ctx context.Context, cmd *CommandEntity) error {
+	return s.inner.Create(ctx, cmd)
+}
+
+func (s *missingTransitionDisplacedStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
+	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
+}
+
+func (s *missingTransitionDisplacedStore) RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error {
+	return s.inner.RecordConsumedAck(ctx, entityID, ackAccounted, ackPoolMask)
+}
+
+func (s *missingTransitionDisplacedStore) RecordDisplaced(ctx context.Context, entityID string) error {
+	return s.inner.RecordDisplaced(ctx, entityID)
+}
+
+func (s *missingTransitionDisplacedStore) Get(ctx context.Context, entityID string) (*CommandEntity, error) {
+	return s.inner.Get(ctx, entityID)
+}
+
+func (s *missingTransitionDisplacedStore) ListCommands(ctx context.Context) ([]CommandEntity, error) {
+	return s.inner.ListCommands(ctx)
+}
+
+func (s *missingTransitionDisplacedStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
+	return s.inner.ListNonTerminal(ctx)
+}
+
+type missingRecordDisplacedStore struct {
+	inner RecoverableCommandStore
+}
+
+func (s *missingRecordDisplacedStore) Create(ctx context.Context, cmd *CommandEntity) error {
+	return s.inner.Create(ctx, cmd)
+}
+
+func (s *missingRecordDisplacedStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
+	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
+}
+
+func (s *missingRecordDisplacedStore) TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
+	return s.inner.TransitionDisplaced(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
+}
+
+func (s *missingRecordDisplacedStore) RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error {
+	return s.inner.RecordConsumedAck(ctx, entityID, ackAccounted, ackPoolMask)
+}
+
+func (s *missingRecordDisplacedStore) Get(ctx context.Context, entityID string) (*CommandEntity, error) {
+	return s.inner.Get(ctx, entityID)
+}
+
+func (s *missingRecordDisplacedStore) ListCommands(ctx context.Context) ([]CommandEntity, error) {
+	return s.inner.ListCommands(ctx)
+}
+
+func (s *missingRecordDisplacedStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
+	return s.inner.ListNonTerminal(ctx)
+}
+
 type partialListOnlyStore struct {
 	inner CommandStore
 }
@@ -12637,7 +12876,6 @@ type recordedStoreSnapshot struct {
 
 type snapshotRecordingStore struct {
 	inner                       RecoverableCommandStore
-	disp                        DisplacedCommandStore
 	mu                          sync.Mutex
 	failTransition              bool
 	failTransitionDisplaced     bool
@@ -12651,11 +12889,7 @@ type snapshotRecordingStore struct {
 }
 
 func newSnapshotRecordingStore(inner RecoverableCommandStore) *snapshotRecordingStore {
-	disp, ok := inner.(DisplacedCommandStore)
-	if !ok {
-		panic("snapshotRecordingStore inner must implement DisplacedCommandStore")
-	}
-	return &snapshotRecordingStore{inner: inner, disp: disp}
+	return &snapshotRecordingStore{inner: inner}
 }
 
 func (s *snapshotRecordingStore) setFailTransition(v bool) {
@@ -12767,7 +13001,7 @@ func (s *snapshotRecordingStore) TransitionDisplaced(ctx context.Context, entity
 		return errors.New("injected transient TransitionDisplaced failure")
 	}
 	s.mu.Unlock()
-	if err := s.disp.TransitionDisplaced(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs); err != nil {
+	if err := s.inner.TransitionDisplaced(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs); err != nil {
 		return err
 	}
 	s.record(ctx, "TransitionDisplaced:"+newPhase)
@@ -12782,7 +13016,7 @@ func (s *snapshotRecordingStore) RecordDisplaced(ctx context.Context, entityID s
 		return errors.New("injected transient RecordDisplaced failure")
 	}
 	s.mu.Unlock()
-	if err := s.disp.RecordDisplaced(ctx, entityID); err != nil {
+	if err := s.inner.RecordDisplaced(ctx, entityID); err != nil {
 		return err
 	}
 	s.record(ctx, "RecordDisplaced")
