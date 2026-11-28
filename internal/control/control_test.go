@@ -1276,8 +1276,28 @@ func TestServicePreemptionAndPeerChangeFenceBeforeTransmit(t *testing.T) {
 	if got := countMessages[mavcodec.CommandLong](sender.snapshot()); got != 0 {
 		t.Fatalf("peer-changed SubmitCommand transmitted %d COMMAND_LONG frames, want 0", got)
 	}
-	if ent, ok := store.get(capturedCmdID); !ok || ent.PhaseState != PhaseRejected {
-		t.Fatalf("stored command after Create-time peer change = %+v (ok=%v), want phase=%q", ent, ok, PhaseRejected)
+	if ent, ok := store.get(capturedCmdID); !ok || ent.PhaseState != PhasePreempted || ent.AckResult != UnsentAckResult {
+		t.Fatalf("stored command after Create-time peer change = %+v (ok=%v), want phase=%q ackResult=%d", ent, ok, PhasePreempted, UnsentAckResult)
+	}
+	// 1b2. #76 COMMAND_LONG: LinkTier switches off sitl-local while Create commits -> PhasePreempted + UnsentAckResult (never PhaseRejected).
+	sitlTarget := baseTarget
+	sitlTarget.LinkTier = uxsvocab.LinkTierSITLLocal
+	targets.set(sitlTarget)
+	store.afterCreate = func(cmd CommandEntity) {
+		capturedCmdID = cmd.ID
+		tg := sitlTarget
+		tg.LinkTier = uxsvocab.LinkTierDirectBench
+		targets.set(tg)
+	}
+	_, err = svc.SubmitCommand(context.Background(), CommandRequest{
+		SysID:  1,
+		Action: ActionSITLCompanionBlackout,
+	})
+	if !errors.As(err, &ce) || ce.Code != "sitl_only_action" {
+		t.Fatalf("SubmitCommand sitl_only_action during Create got err=%v, want sitl_only_action", err)
+	}
+	if ent, ok := store.get(capturedCmdID); !ok || ent.PhaseState != PhasePreempted || ent.AckResult != UnsentAckResult {
+		t.Fatalf("stored command after Create-time sitl_only_action refusal = %+v (ok=%v), want phase=%q ackResult=%d", ent, ok, PhasePreempted, UnsentAckResult)
 	}
 	store.afterCreate = nil
 
@@ -3070,11 +3090,29 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 			t.Fatalf("ModeAutonomous before restart = %+v, want confirmed", autoEnt)
 		}
 
-		// Also record an unsent HoldPosition failure (udp_send_failed -> UnsentAckResult) before restart.
+		// Also record an unsent HoldPosition failure (udp_send_failed -> PhasePreempted + UnsentAckResult) before restart.
+		var unsentHoldID string
+		sharedStore.mu.Lock()
+		prevAfterCreate := sharedStore.afterCreate
+		sharedStore.afterCreate = func(cmd CommandEntity) {
+			unsentHoldID = cmd.ID
+		}
+		sharedStore.mu.Unlock()
 		sender.mu.Lock()
 		sender.sendErr = errors.New("socket down")
 		sender.mu.Unlock()
-		_, _ = svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		_, sendFailErr := svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		var sendCE *ControlError
+		if !errors.As(sendFailErr, &sendCE) || sendCE.Code != "transport_unavailable" {
+			t.Fatalf("SubmitCommand on socket failure got err=%v, want transport_unavailable", sendFailErr)
+		}
+		sharedStore.mu.Lock()
+		sharedStore.afterCreate = prevAfterCreate
+		sharedStore.mu.Unlock()
+		if unsentEnt, ok := sharedStore.get(unsentHoldID); !ok || unsentEnt.PhaseState != PhasePreempted || unsentEnt.AckResult != UnsentAckResult || unsentEnt.Detail != "UDP command transmit failed" {
+			t.Fatalf("unsent HoldPosition after socket error = %+v (ok=%v), want phase=%q ackResult=%d detail=%q",
+				unsentEnt, ok, PhasePreempted, UnsentAckResult, "UDP command transmit failed")
+		}
 		sender.mu.Lock()
 		sender.sendErr = nil
 		sender.mu.Unlock()
@@ -13518,29 +13556,189 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			t.Fatalf("settled terminal command mutated by peer displacement: %+v", gotSettledAfter)
 		}
 
-		// Hand-seeded same-boot partial snapshot (older Hold Displaced=1, newer Disarm Displaced=-1)
-		// AND conservative V2 bit-27 (7d21c4b shape) open-sibling propagation:
-		partialRows := []CommandEntity{
-			{
-				ID: holdD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
-				SysID: 1, CmdID: int(mavcodec.MAVCmdNavLoiterUnlim), Action: ActionHoldPosition,
-				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
-				AckResult: UnacknowledgedResult, Displaced: DisplacedBroken, Detail: CommitUnknownDetail,
-				IssuedMs: nowD2.Add(-1700 * time.Millisecond).UnixMilli(), UpdatedMs: nowD2.Add(-100 * time.Millisecond).UnixMilli(),
-			},
-			{
-				ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
-				SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
-				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
-				AckResult: UnacknowledgedResult, Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
-				IssuedMs: nowD2.UnixMilli(), UpdatedMs: nowD2.UnixMilli(),
-			},
-		}
-		seededPartial := seedSnapshot(t, partialRows)
-		assertPeerADisarmedAndAckedStaysUnknown(t, "Defect2/hand_seeded_same_boot_partial", seededPartial, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(3*time.Second))
-		if gotProp := lookupStoredEntity(t, seededPartial, disarmD2.CommandID); gotProp.Displaced != DisplacedBroken {
-			t.Fatalf("same-boot partial snapshot failed to persist propagated Displaced=1 on newer Disarm: %+v", gotProp)
-		}
+		// Hand-seeded same-boot partial snapshot (older Hold Displaced=1, newer Disarm Displaced=-1):
+		// indistinguishable from return-then-dispatch in older history, so recovery keeps attribution
+		// conservative (detached / unconfirmable) WITHOUT recording an unobserved Displaced=1 break as fact!
+		t.Run("hand_seeded_same_boot_partial", func(t *testing.T) {
+			partialRows := []CommandEntity{
+				{
+					ID: holdD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+					SysID: 1, CmdID: int(mavcodec.MAVCmdNavLoiterUnlim), Action: ActionHoldPosition,
+					Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+					AckResult: UnacknowledgedResult, Displaced: DisplacedBroken, Detail: CommitUnknownDetail,
+					IssuedMs: nowD2.Add(-1700 * time.Millisecond).UnixMilli(), UpdatedMs: nowD2.Add(-100 * time.Millisecond).UnixMilli(),
+				},
+				{
+					ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+					SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+					Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+					AckResult: UnacknowledgedResult, Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+					IssuedMs: nowD2.UnixMilli(), UpdatedMs: nowD2.UnixMilli(),
+				},
+			}
+			seededPartial := seedSnapshot(t, partialRows)
+			assertPeerADisarmedAndAckedStaysUnknown(t, "Defect2/hand_seeded_same_boot_partial", seededPartial, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(3*time.Second))
+			if gotProp := lookupStoredEntity(t, seededPartial, disarmD2.CommandID); gotProp.Displaced != DisplacedIntact {
+				t.Fatalf("same-boot ambiguous history falsely persisted unobserved Displaced=1 on newer Disarm: %+v", gotProp)
+			}
+		})
+
+		// Return-then-dispatch history (#issuecomment-7241043052 Finding 1):
+		// Issue Hold to Peer A -> timeout -> switch to Peer B (Hold Displaced=1 persisted) ->
+		// switch back to Peer A -> issue fresh Disarm -> timeout -> Peer A stays target through restart.
+		// Restart MUST preserve Disarm's Displaced=-1 (no break occurred during Disarm) and PhaseCommitUnknown!
+		t.Run("return_then_dispatch", func(t *testing.T) {
+			returnStore := newStore(t)
+			retTargets := newFakeTargetSource()
+			nowRet := time.Date(2026, 11, 28, 13, 45, 0, 0, time.UTC)
+			tgPeerA := mavlink.ActuationTarget{
+				SysID:                   1,
+				EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+				Domain:                  uxsvocab.DomainQuadcopter,
+				Armed:                   true,
+				CompanionMode:           uxsvocab.ModeTeleopVelocity,
+				Authority:               uxsvocab.AuthorityCompanionTeleop,
+				LinkTier:                uxsvocab.LinkTierSITLLocal,
+				PeerAddr:                peerA,
+				HeartbeatObservedUnixNs: nowRet.UnixNano(),
+			}
+			retTargets.set(tgPeerA)
+			svcRet1, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: retTargets, Sender: &fakeFrameSender{}, Store: returnStore,
+				Now: func() time.Time { return nowRet },
+			})
+			if err != nil {
+				t.Fatalf("return-then-dispatch NewService 1: %v", err)
+			}
+			nowRet = nowRet.Add(10 * time.Millisecond)
+			holdRet, err := svcRet1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+			if err != nil {
+				t.Fatalf("return-then-dispatch SubmitCommand Hold: %v", err)
+			}
+			nowRet = nowRet.Add(1600 * time.Millisecond)
+			svcRet1.Advance(ctx, nowRet)
+
+			// Switch to Peer B -> Hold's Displaced=1 is persisted while PhaseState stays commit_unknown.
+			nowRet = nowRet.Add(100 * time.Millisecond)
+			tgPeerB := tgPeerA
+			tgPeerB.PeerAddr = peerB
+			tgPeerB.HeartbeatObservedUnixNs = nowRet.UnixNano()
+			retTargets.set(tgPeerB)
+			svcRet1.Advance(ctx, nowRet)
+			if gotHoldDisp := lookupStoredEntity(t, returnStore, holdRet.CommandID); gotHoldDisp.PhaseState != PhaseCommitUnknown || gotHoldDisp.Displaced != DisplacedBroken {
+				t.Fatalf("return-then-dispatch Hold after switch to B = %+v, want PhaseCommitUnknown Displaced=1", gotHoldDisp)
+			}
+
+			// Switch back to Peer A in the SAME boot -> issue fresh Disarm -> let it time out while A remains target.
+			nowRet = nowRet.Add(100 * time.Millisecond)
+			tgPeerA.HeartbeatObservedUnixNs = nowRet.UnixNano()
+			retTargets.set(tgPeerA)
+			svcRet1.Advance(ctx, nowRet)
+			nowRet = nowRet.Add(10 * time.Millisecond)
+			disarmRet, err := svcRet1.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			if err != nil {
+				t.Fatalf("return-then-dispatch SubmitCommand Disarm on returned Peer A: %v", err)
+			}
+			nowRet = nowRet.Add(1600 * time.Millisecond)
+			svcRet1.Advance(ctx, nowRet)
+			if preRestartDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); preRestartDisarm.PhaseState != PhaseCommitUnknown || preRestartDisarm.Displaced != DisplacedIntact {
+				t.Fatalf("return-then-dispatch Disarm before restart = %+v, want PhaseCommitUnknown Displaced=-1", preRestartDisarm)
+			}
+
+			// Restart while Peer A remains the live target: Disarm MUST keep Displaced=-1 and PhaseCommitUnknown!
+			nowRet2 := nowRet.Add(500 * time.Millisecond)
+			tgPeerA.HeartbeatObservedUnixNs = nowRet2.UnixNano()
+			retTargets.set(tgPeerA)
+			svcRet2, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: retTargets, Sender: &fakeFrameSender{}, Store: returnStore,
+				Now: func() time.Time { return nowRet2 },
+			})
+			if err != nil {
+				t.Fatalf("return-then-dispatch NewService 2: %v", err)
+			}
+			svcRet2.Advance(ctx, nowRet2)
+			postRestartDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID)
+			if postRestartDisarm.PhaseState != PhaseCommitUnknown || postRestartDisarm.Displaced != DisplacedIntact {
+				t.Fatalf("return-then-dispatch Disarm after restart = %+v, want PhaseCommitUnknown Displaced=-1 (unobserved break must not be recorded)", postRestartDisarm)
+			}
+			assertPeerADisarmedAndAckedStaysUnknown(t, "ReturnThenDispatch/post_restart_conservative", returnStore, disarmRet.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowRet2.Add(time.Second))
+			if postAckDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); postAckDisarm.Displaced != DisplacedIntact {
+				t.Fatalf("return-then-dispatch Disarm after Peer A heartbeat/ACK = %+v, want Displaced=-1", postAckDisarm)
+			}
+			// And if Peer B genuinely replaces Peer A AFTER restart on svcRet2, Disarm now records Displaced=1.
+			nowRet2 = nowRet2.Add(2 * time.Second)
+			tgPeerB.HeartbeatObservedUnixNs = nowRet2.UnixNano()
+			retTargets.set(tgPeerB)
+			svcRet2.Advance(ctx, nowRet2)
+			if postSwitchDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); postSwitchDisarm.Displaced != DisplacedBroken {
+				t.Fatalf("return-then-dispatch Disarm after post-restart switch to Peer B = %+v, want Displaced=1", postSwitchDisarm)
+			}
+		})
+
+		// Finding 2 & Finding 3 (#issuecomment-7241043052):
+		// - Local UDP socket failure and Create-time local refusals persist PhasePreempted + UnsentAckResult (-2), NEVER PhaseRejected.
+		// - Fast #77 ACCEPTED delivered inside SendFrame callback populates CommandResult{Phase: PhaseConfirmed, AckResult: 0}.
+		t.Run("local_abort_and_fast_ack", func(t *testing.T) {
+			localStore := newStore(t)
+			localTargets := newFakeTargetSource()
+			localSender := &fakeFrameSender{}
+			nowLoc := time.Date(2026, 11, 28, 13, 55, 0, 0, time.UTC)
+			baseLocTarget := mavlink.ActuationTarget{
+				SysID:                   1,
+				EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+				Domain:                  uxsvocab.DomainQuadcopter,
+				Armed:                   true,
+				CompanionMode:           uxsvocab.ModeTeleopVelocity,
+				Authority:               uxsvocab.AuthorityCompanionTeleop,
+				LinkTier:                uxsvocab.LinkTierSITLLocal,
+				PeerAddr:                peerA,
+				HeartbeatObservedUnixNs: nowLoc.UnixNano(),
+			}
+			localTargets.set(baseLocTarget)
+			svcLoc, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: localTargets, Sender: localSender, Store: localStore,
+				Now: func() time.Time { return nowLoc },
+			})
+			if err != nil {
+				t.Fatalf("localStore NewService: %v", err)
+			}
+
+			// 2a) Socket transmission error -> PhasePreempted, AckResult=-2, Detail="UDP command transmit failed".
+			localSender.sendErr = errors.New("simulated EHOSTUNREACH")
+			_, txErr := svcLoc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+			var txCE *ControlError
+			if !errors.As(txErr, &txCE) || txCE.Code != "transport_unavailable" {
+				t.Fatalf("socket failure err = %v, want transport_unavailable", txErr)
+			}
+			localSender.sendErr = nil
+			cmdsAfterTxFail, err := localStore.ListCommands(ctx)
+			if err != nil || len(cmdsAfterTxFail) != 1 {
+				t.Fatalf("ListCommands after socket failure = %d (err=%v), want 1", len(cmdsAfterTxFail), err)
+			}
+			if gotTx := cmdsAfterTxFail[0]; gotTx.PhaseState != PhasePreempted || gotTx.AckResult != UnsentAckResult || gotTx.Detail != "UDP command transmit failed" {
+				t.Fatalf("socket failure persisted %+v, want PhasePreempted AckResult=-2 Detail=%q", gotTx, "UDP command transmit failed")
+			}
+
+			// 3) Fast #77 ACCEPTED inside SendFrame callback -> CommandResult carries Phase=confirmed, AckResult=0, Detail="Accepted by vehicle".
+			nowLoc = nowLoc.Add(20 * time.Millisecond)
+			localSender.onSend = func(f mavcodec.Frame, _ netip.AddrPort) error {
+				if cl, ok := f.Message.(mavcodec.CommandLong); ok {
+					svcLoc.OnCommandAck(1, mavcodec.CommandAck{
+						Command: cl.Command,
+						Result:  mavcodec.MAVResultAccepted,
+					}, nowLoc.Add(2*time.Millisecond))
+				}
+				return nil
+			}
+			fastRes, err := svcLoc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionModeTeleop})
+			if err != nil {
+				t.Fatalf("fast ACK SubmitCommand: %v", err)
+			}
+			localSender.onSend = nil
+			if fastRes.Phase != PhaseConfirmed || fastRes.AckResult != int(mavcodec.MAVResultAccepted) || fastRes.Detail != "Accepted by vehicle" {
+				t.Fatalf("fast accepted CommandResult = %+v, want Phase=%q AckResult=0 Detail=%q", fastRes, PhaseConfirmed, "Accepted by vehicle")
+			}
+		})
 
 		// Conservative V2 bit-27 row (7d21c4b fallback output: Displaced=-1, AckPoolMask=0x48000004)
 		// detaches both itself and an open sibling on (sysid, peerA).

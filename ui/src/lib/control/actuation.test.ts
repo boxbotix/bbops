@@ -4265,7 +4265,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
   });
 
   // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
-  it("separates #77 COMMAND ACCEPTED from observed vehicle state under commit_unknown and preserves legacy CONFIRMED history rendering", () => {
+  it("separates #77 COMMAND ACCEPTED from observed vehicle state under commit_unknown and preserves legacy CONFIRMED history rendering", async () => {
     const nowMs = Date.parse("2026-11-28T14:00:00.000Z");
     let clockMs = nowMs;
     const ws1Rig = new MockWebSocketRig();
@@ -4318,8 +4318,20 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore,
       now: () => clockMs,
       client: {
-        async submitCommand() {
-          throw new Error("unused");
+        async submitCommand(req) {
+          return {
+            ok: true,
+            result: {
+              command_id: "boxbotix.local.robotics.uxs.command.s1c12",
+              sysid: req.sysid,
+              cmd_id: 176,
+              action: req.action,
+              phase: "confirmed",
+              ack_result: 0,
+              detail: "Accepted by vehicle",
+              issued_ms: nowMs + 2500,
+            },
+          };
         },
         async submitTeleop() {
           throw new Error("unused");
@@ -4453,6 +4465,52 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(statusBadge.textContent).toContain(
         "Reconciled via #0 HEARTBEAT (hold-position)",
       );
+
+      // 4) Fast accepted #77 receipt returned synchronously in POST /control/command response BEFORE
+      //    ENTITY_STATES graph delivery carries ack_result = 0 into optimisticCommand and renders COMMAND ACCEPTED!
+      clockMs = nowMs + 2520;
+      const vehHold = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "hold-position",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+        },
+        { observedAt: new Date(nowMs + 2500).toISOString() },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: vehHold.id,
+          revision: 6,
+          payload: vehHold,
+        }),
+      );
+      telemetryStore.ingestRawFrame(
+        buildTransitionFrame(1, {
+          seq: 3,
+          kind: "heartbeat_edge",
+          armed: true,
+          authority: "companion-teleop",
+          companionMode: "hold-position",
+          linkTier: "sitl-local",
+          timestamp: nowMs + 2500,
+        }),
+      );
+      flushSync();
+      const fastResp = await controller.sendDiscreteCommand(
+        skgStore.getVehicle(vehHold.id)!,
+        "mode-teleop",
+      );
+      expect(fastResp.ok).toBe(true);
+      flushSync();
+      expect(controller.latestCommand?.ackResult).toBe(0);
+      expect(statusBadge.dataset.phase).toBe("confirmed");
+      expect(statusBadge.textContent).toContain("COMMAND ACCEPTED");
+      expect(statusBadge.textContent).toContain("Accepted by vehicle");
     } finally {
       unmount(panel);
       host.remove();

@@ -249,6 +249,7 @@ type CommandResult struct {
 	CmdID     uint16 `json:"cmd_id"`
 	Action    string `json:"action"`
 	Phase     string `json:"phase"`
+	AckResult int    `json:"ack_result"`
 	Detail    string `json:"detail"`
 	IssuedMs  int64  `json:"issued_ms"`
 }
@@ -538,6 +539,7 @@ type inFlightCommand struct {
 	abortedNote       string
 	abortedDetail     string
 	phase             string
+	ackResult         int
 	detail            string
 	ackAccounted      bool
 	ackAmbiguous      bool
@@ -1192,36 +1194,8 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		sysid uint8
 		peer  netip.AddrPort
 	}
-	type bootPeerContinuityKey struct {
-		sysid uint8
-		peer  netip.AddrPort
-		nonce string
-	}
 	inferredHardDisplaced := make([]bool, len(preRestartSent))
 	inferredConservativeDetached := make([]bool, len(preRestartSent))
-	hardDisplacedInBootPeer := make(map[bootPeerContinuityKey]bool)
-	anyDisplacedInBootPeer := make(map[bootPeerContinuityKey]bool)
-	for _, ce := range preRestartSent {
-		recPeer := parseEntityPeer(ce.Peer)
-		if !recPeer.IsValid() {
-			continue
-		}
-		_, _, nonce, _, parsedOK := parseCommandInstanceWithSysID(ce.ID)
-		if !parsedOK || nonce == "" {
-			continue
-		}
-		knownParent5ca, ambiguousBit27 := classifyLegacyBit27(ce)
-		hardDisp := ce.Displaced > 0 || knownParent5ca || (ambiguousBit27 && ce.Displaced == 0)
-		anyDisp := hardDisp || ambiguousBit27
-		bpk := bootPeerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer, nonce: nonce}
-		if hardDisp {
-			hardDisplacedInBootPeer[bpk] = true
-		}
-		if anyDisp {
-			anyDisplacedInBootPeer[bpk] = true
-		}
-	}
-
 	newerHardDisplaced := make(map[peerContinuityKey]bool)
 	newerAnyDisplaced := make(map[peerContinuityKey]bool)
 	for i := len(preRestartSent) - 1; i >= 0; i-- {
@@ -1232,22 +1206,13 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		anyDisp := hardDisp || ambiguousBit27
 		isTerminal := commandTransitions.IsTerminal(ce.PhaseState)
 
-		var sameBootHard, sameBootAny bool
-		if recPeer.IsValid() {
-			if _, _, nonce, _, parsedOK := parseCommandInstanceWithSysID(ce.ID); parsedOK && nonce != "" {
-				bpk := bootPeerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer, nonce: nonce}
-				sameBootHard = hardDisplacedInBootPeer[bpk]
-				sameBootAny = anyDisplacedInBootPeer[bpk]
-			}
-		}
-
 		if recPeer.IsValid() {
 			pk := peerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer}
 			if !isTerminal {
-				if hardDisp || newerHardDisplaced[pk] || sameBootHard {
+				if hardDisp || newerHardDisplaced[pk] {
 					inferredHardDisplaced[i] = true
 					inferredConservativeDetached[i] = true
-				} else if anyDisp || newerAnyDisplaced[pk] || sameBootAny {
+				} else if anyDisp || newerAnyDisplaced[pk] {
 					inferredConservativeDetached[i] = true
 				}
 			}
@@ -1391,7 +1356,7 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 				entityID:     ce.ID,
 				sysid:        uint8(ce.SysID),
 				issuedMs:     ce.IssuedMs,
-				displaced:    hardDisplaced || wasDisplaced,
+				displaced:    hardDisplaced || ce.Displaced > 0,
 				phase:        PhaseCommitUnknown,
 				note:         "recovered_indeterminate_after_restart",
 				source:       lifecycle.TransitionSourceComponent,
@@ -2720,6 +2685,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		sitlOnly:          spec.sitlOnly,
 		dispatch:          dispatchReserved,
 		phase:             PhasePending,
+		ackResult:         UnacknowledgedResult,
 		detail:            "Awaiting COMMAND_ACK",
 	}
 	s.inFlight[entityID] = inflight
@@ -2802,7 +2768,6 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		retErr := targetErr
 		if retErr == nil {
 			if peerChanged {
-				abortPhase = PhaseRejected
 				abortNote = "peer_changed_before_send"
 				abortDetail = "Pinned vehicle peer changed prior to UDP command transmit"
 				retErr = &ControlError{
@@ -2828,7 +2793,6 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			if errors.As(retErr, &ce) {
 				switch ce.Code {
 				case "sitl_only_action", "command_in_flight":
-					abortPhase = PhaseRejected
 					abortNote = ce.Code + "_before_send"
 					abortDetail = ce.Message
 				case "vehicle_link_lost":
@@ -2876,7 +2840,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			entityID:  entityID,
 			sysid:     req.SysID,
 			issuedMs:  entity.IssuedMs,
-			phase:     PhaseRejected,
+			phase:     PhasePreempted,
 			note:      "udp_send_failed",
 			source:    lifecycle.TransitionSourceComponent,
 			ackResult: UnsentAckResult,
@@ -2935,6 +2899,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		}
 		if other.phase == PhasePending {
 			other.phase = PhaseCommitUnknown
+			other.ackResult = UnacknowledgedResult
 			other.detail = CommitUnknownDetail
 			s.enqueueWriteLocked(pendingCommandWrite{
 				entityID:     other.entityID,
@@ -2978,10 +2943,12 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	s.signalLeaseWake()
 
 	resPhase := PhasePending
+	resAckResult := UnacknowledgedResult
 	resDetail := entity.Detail
 	if len(earlyAcks) > 0 {
 		s.mu.Lock()
 		resPhase = inflight.phase
+		resAckResult = inflight.ackResult
 		resDetail = inflight.detail
 		s.mu.Unlock()
 	}
@@ -2992,6 +2959,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		CmdID:     spec.msg.Command,
 		Action:    actionSlug,
 		Phase:     resPhase,
+		AckResult: resAckResult,
 		Detail:    resDetail,
 		IssuedMs:  entity.IssuedMs,
 	}, nil
@@ -3369,6 +3337,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 			_ = s.persistDisplacedCommandLocked(cmd)
 			if cmd.phase == PhasePending {
 				cmd.phase = PhaseCommitUnknown
+				cmd.ackResult = UnacknowledgedResult
 				cmd.detail = CommitUnknownDetail
 				cmdMask := poolMaskForCmd(combinedSeenMask, cmd.ackAccounted, cmd.wrapReceiptHeld)
 				s.enqueueWriteLocked(pendingCommandWrite{
@@ -3426,6 +3395,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 		note = "command_ack_accepted"
 	}
 	matched.phase = nextPhase
+	matched.ackResult = int(ack.Result)
 	matched.detail = detail
 	delete(s.inFlight, matched.entityID)
 	s.enqueueWriteLocked(pendingCommandWrite{

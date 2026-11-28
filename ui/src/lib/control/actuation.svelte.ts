@@ -88,6 +88,7 @@ export interface ControlCommandWireResult {
   readonly cmd_id: number;
   readonly action: string;
   readonly phase: DiscreteCommandPhase;
+  readonly ack_result?: number;
   readonly detail: string;
   readonly issued_ms: number;
 }
@@ -1629,13 +1630,20 @@ export function createActuationController(
           vehicle.sysid,
         );
         if (!currentSk || currentSk.id !== resp.result.command_id) {
+          const wireAckResult =
+            typeof resp.result.ack_result === "number" &&
+            Number.isFinite(resp.result.ack_result)
+              ? Math.trunc(resp.result.ack_result)
+              : resp.result.phase === "confirmed"
+                ? 0
+                : -1;
           optimisticCommand = {
             id: resp.result.command_id,
             sysid: resp.result.sysid,
             cmdId: resp.result.cmd_id,
             action: resp.result.action,
             phase: resp.result.phase,
-            ackResult: -1,
+            ackResult: wireAckResult,
             detail: resp.result.detail,
             issuedMs: resp.result.issued_ms,
             updatedMs: resp.result.issued_ms,
