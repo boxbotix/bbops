@@ -4526,8 +4526,15 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     "edge-first",
     "graph-first",
     "edge-pending-graph-outcome",
-    "crossboot-rollback-abcd",
-    "crossboot-rollback-cabd",
+    ...["forward", "rollback"].flatMap((clock) =>
+      "abcd abdc acbd bacd badc bcad bcda bdac bdca cabd cbad cbda"
+        .split(" ")
+        .map((order) => `crossboot-${clock}-${order}`),
+    ),
+    "late-previous-boot",
+    ...["abc", "acb", "bac", "bca", "cab", "cba"].map(
+      (order) => `replay-${order}`,
+    ),
     "multiboot-extract-invariance",
     ...["forward", "rollback"].flatMap((clock) =>
       "abcd abdc acbd bacd badc bcad bcda bdac bdca cabd cbad cbda"
@@ -4620,6 +4627,97 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     let rev = 2;
     try {
       const vehicle = skgStore.getVehicle(veh.id)!;
+      if (scenario === "late-previous-boot" || scenario.startsWith("replay-")) {
+        const prefix = "boxbotix.bbops.robotics.uxs.command.s1t";
+        const makeId = (offset: number, nonce: string, seq: number) =>
+          `${prefix}${(BigInt(baseMs + offset) * 1_000_000n).toString(36)}n${nonce}c${seq}`;
+        const a = makeId(10_000, "a1b2c3d4e501", 1);
+        const b = makeId(-10_000, "a1b2c3d4e501", 2);
+        const c = makeId(-5_000, "f1e2d3c4b502", 1);
+        const publish = (
+          id: string,
+          offset: number,
+          phase: DiscreteCommandPhase,
+          action: string,
+          code: number,
+        ) =>
+          skgStore.ingestRawFrame(
+            buildCommandEntityFrame({
+              id,
+              revision: rev++,
+              sysid: 1,
+              cmdId: code,
+              action,
+              phase,
+              ackResult: phase === "confirmed" ? 0 : -1,
+              issuedMs: baseMs + offset,
+              updatedMs: baseMs + offset + 1,
+            }),
+          );
+        if (scenario === "late-previous-boot") {
+          publish(b, -10_000, "confirmed", "mode-teleop", 176);
+        }
+        flushSync();
+        const button = host.querySelector<HTMLButtonElement>(
+          '[data-testid="cmd-disarm"]',
+        )!;
+        expect(button.disabled).toBe(false);
+        button.click();
+        expect(pendingDeferreds).toHaveLength(1);
+        pendingDeferreds[0]!({
+          ok: true,
+          result: {
+            command_id: c,
+            sysid: 1,
+            cmd_id: 400,
+            action: "disarm",
+            phase: "confirmed",
+            ack_result: 0,
+            detail: "Accepted by vehicle",
+            issued_ms: baseMs - 5_000,
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+        expect(controller.latestCommand?.id).toBe(c);
+        if (scenario.startsWith("replay-")) {
+          for (const row of scenario.slice("replay-".length)) {
+            if (row === "a") {
+              publish(a, 10_000, "commit_unknown", "hold-position", 17);
+            }
+            if (row === "b") {
+              publish(b, -10_000, "confirmed", "mode-teleop", 176);
+            }
+            if (row === "c") {
+              publish(c, -5_000, "confirmed", "disarm", 400);
+            }
+          }
+        } else {
+          publish(c, -5_000, "confirmed", "disarm", 400);
+          flushSync();
+          expect(controller.latestCommand?.kvRevision).toBeGreaterThan(0);
+          publish(a, 10_000, "commit_unknown", "hold-position", 17);
+        }
+        flushSync();
+        expect(
+          extractLatestVehicleCommand(skgStore.entities.values(), 1)?.id,
+        ).toBe(c);
+        const badge = host.querySelector<HTMLElement>(
+          '[data-testid="control-command-status"]',
+        )!;
+        expect(badge.dataset.commandId).toBe(c);
+        expect(controller.latestCommand?.id).toBe(c);
+        expect(controller.latestCommand?.phase).toBe("confirmed");
+        // A genuinely newer command in the current boot still takes over even with an even lower rolled-back timestamp.
+        const next = makeId(-7_000, "f1e2d3c4b502", 2);
+        publish(next, -7_000, "confirmed", "hold-position", 17);
+        flushSync();
+        expect(controller.latestCommand?.id).toBe(next);
+        expect(badge.dataset.commandId).toBe(next);
+        return;
+      }
+
       if (scenario === "multiboot-extract-invariance") {
         // Boot 1 issues c1 at t=baseMs+10000, steps clock back to baseMs-10000 and issues c2,
         // then restarts as Boot 2 at baseMs-5000 and issues c1. Every permutation must select C.

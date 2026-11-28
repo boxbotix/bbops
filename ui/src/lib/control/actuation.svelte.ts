@@ -591,7 +591,7 @@ export function extractLatestVehicleCommand(
   const maxSeqByNonce = new Map<string, bigint>();
   for (const entity of entities) {
     const parsed = parseVehicleCommandEntity(entity);
-    if (!parsed || parsed.sysid !== sysid || isExcluded?.(parsed)) {
+    if (!parsed || parsed.sysid !== sysid) {
       continue;
     }
     const inst = parseCommandEntityInstance(parsed.id);
@@ -609,6 +609,9 @@ export function extractLatestVehicleCommand(
       cand.inst !== null &&
       cand.inst.seq !== maxSeqByNonce.get(cand.inst.nonce)
     ) {
+      continue;
+    }
+    if (isExcluded?.(cand.record)) {
       continue;
     }
     if (!best || compareVehicleCommandRecords(cand.record, best) > 0) {
@@ -848,8 +851,9 @@ export function createActuationController(
   let teleopPacketsSent = $state(0);
   let commandRequestsSent = $state(0);
   let commandSubmitSeq = 0;
-  let inFlightSubmits: Array<{ seq: number; action: DiscreteCommandAction }> =
-    [];
+  let inFlightSubmits = $state<
+    Array<{ seq: number; sysid: number; action: DiscreteCommandAction }>
+  >([]);
 
   const optimisticBySysId = new SvelteMap<number, OptimisticCommandEntry>();
   const submitSeqByCmdId = new SvelteMap<string, number>();
@@ -921,6 +925,13 @@ export function createActuationController(
     const candSubmitSeq = submitSeqByCmdId.get(candidate.id);
     if (candSubmitSeq !== undefined && candSubmitSeq !== opt.seq) {
       return candSubmitSeq < opt.seq ? -1 : 1;
+    }
+    if (
+      inFlightSubmits.some(
+        (entry) => entry.sysid === opt.record.sysid && entry.seq < opt.seq,
+      )
+    ) {
+      return -1;
     }
     return compareVehicleCommandRecords(candidate, opt.record);
   }
@@ -1839,7 +1850,10 @@ export function createActuationController(
     lastError = null;
     commandSubmitSeq += 1;
     const submitSeq = commandSubmitSeq;
-    inFlightSubmits.push({ seq: submitSeq, action });
+    inFlightSubmits = [
+      ...inFlightSubmits,
+      { seq: submitSeq, sysid: vehicle.sysid, action },
+    ];
     submittingAction = action;
     commandRequestsSent += 1;
 
