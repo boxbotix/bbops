@@ -702,7 +702,7 @@ func (s *Stack) SetVehicleLinkTier(sysid uint8, tier string) error {
 
 // SetDropCommandAck configures sysid to drop the next count outbound #77 COMMAND_ACK
 // replies (while still applying the command and delaying the next #0 HEARTBEAT past
-// 1.5s so ADR-111 commit_unknown and subsequent heartbeat reconciliation are exercised).
+// 1.5s so ADR-111 commit_unknown and separate vehicle-state observation are exercised).
 func (s *Stack) SetDropCommandAck(sysid uint8, count int) error {
 	if count < 0 {
 		return errors.New("e2eharness: drop count cannot be negative")

@@ -2775,7 +2775,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await page.unroute("**/control/teleop", spaceRenewalRoute);
     }
 
-    // 5. ADR-111 Decision 3: dropped #77 COMMAND_ACK transitions pending -> commit_unknown with zero retries, then reconciles to confirmed on next #0 HEARTBEAT.
+    // 5. pr58-control-simplification D2: dropped #77 COMMAND_ACK transitions pending -> commit_unknown with zero retries,
+    // stays commit_unknown across fresh #0 HEARTBEATs while observed vehicle state updates separately,
+    // and a subsequent acknowledged command renders COMMAND ACCEPTED.
     await copStack.setDropCommandAck(1, 1);
     const cmdCountBeforeDrop = commandPosts.length;
     await page.getByTestId("cmd-hold-position").click();
@@ -2785,14 +2787,20 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       timeout: 5_000,
     });
     await expect(cmdStatus).toContainText(
-      "Status unconfirmed — awaiting vehicle heartbeat",
+      "Command acceptance unknown. Vehicle state is shown separately.",
     );
     expect(commandPosts.length).toBe(cmdCountBeforeDrop + 1);
 
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 6_000,
-    });
+    await page.waitForTimeout(1_800);
+    await expect(cmdStatus).toHaveAttribute("data-phase", "commit_unknown");
     expect(commandPosts.length).toBe(cmdCountBeforeDrop + 1);
+
+    await page.getByTestId("cmd-mode-teleop").click();
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
+    expect(commandPosts.length).toBe(cmdCountBeforeDrop + 2);
 
     // 6. SITL Fault & Current Lab is omitted on mesh-high-rate/direct-bench and exposed strictly on sitl-local.
     await expect(panel).toHaveAttribute("data-link-tier", "mesh-high-rate");

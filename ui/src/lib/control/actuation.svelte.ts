@@ -34,7 +34,7 @@ export const DEFAULT_MAX_VERTICAL_MPS = 2.0;
 export const DEFAULT_MAX_YAW_RAD_S = 1.2;
 
 export const COMMIT_UNKNOWN_BANNER_TEXT =
-  "Status unconfirmed — awaiting vehicle heartbeat";
+  "Command acceptance unknown. Vehicle state is shown separately.";
 
 export const DISCRETE_COMMAND_PHASES = [
   "pending",

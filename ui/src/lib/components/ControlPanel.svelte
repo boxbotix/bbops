@@ -157,12 +157,15 @@
       controller.latestCommand?.phase === "pending",
   );
 
-  function formatPhaseLabel(phase: DiscreteCommandPhase): string {
+  function formatPhaseLabel(
+    phase: DiscreteCommandPhase,
+    ackResult: number,
+  ): string {
     switch (phase) {
       case "pending":
         return "PENDING";
       case "confirmed":
-        return "CONFIRMED";
+        return ackResult === 0 ? "COMMAND ACCEPTED" : "CONFIRMED";
       case "rejected":
         return "REJECTED";
       case "commit_unknown":
@@ -551,7 +554,12 @@
     >
       <div class="cmd-status-head">
         <span class="cmd-action">{controller.latestCommand.action}</span>
-        <strong>{formatPhaseLabel(controller.latestCommand.phase)}</strong>
+        <strong>
+          {formatPhaseLabel(
+            controller.latestCommand.phase,
+            controller.latestCommand.ackResult,
+          )}
+        </strong>
       </div>
       {#if controller.latestCommand.detail && controller.latestCommand.phase !== "commit_unknown"}
         <span class="cmd-detail">{controller.latestCommand.detail}</span>

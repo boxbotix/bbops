@@ -1,6 +1,7 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -59,17 +61,12 @@ type FrameSender interface {
 	SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error
 }
 
-// CommandStore persists discrete CommandEntity creations and revision-fenced CAS transitions.
-type CommandStore interface {
+// RecoverableCommandStore persists discrete CommandEntity creations, revision-fenced CAS transitions,
+// atomic displacement persistence, owner-neutral consumed-ACK pool updates, and authoritative
+// full-history reads for restart recovery and ambiguity preservation (`pr58-control-simplification D1`).
+type RecoverableCommandStore interface {
 	Create(ctx context.Context, cmd *CommandEntity) error
 	Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
-}
-
-// RecoverableCommandStore extends CommandStore with authoritative reads, atomic displacement
-// persistence, owner-neutral consumed-ACK pool updates, and full-history enumeration for
-// restart recovery and ambiguity preservation.
-type RecoverableCommandStore interface {
-	CommandStore
 	TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
 	RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error
 	RecordDisplaced(ctx context.Context, entityID string) error
@@ -287,7 +284,7 @@ type Options struct {
 	Platform              string
 	Targets               TargetSource
 	Sender                FrameSender
-	Store                 CommandStore
+	Store                 RecoverableCommandStore
 	Logger                *slog.Logger
 	Now                   func() time.Time
 	TeleopLeaseTTL        time.Duration
@@ -495,13 +492,6 @@ func (d *directSeqTracker) evaluate(seq uint8, msg mavcodec.CommandAck, baseOrde
 	return cand, !dup, dup, false
 }
 
-type commandInvokeSpec struct {
-	action     string
-	param1Bits uint32
-	param2Bits uint32
-	param3Bits uint32
-}
-
 const (
 	legacyAckPoolDisplacedBit = 1 << 27
 	legacyAckPoolResultMask   = (1 << 27) - 1
@@ -523,48 +513,37 @@ func poolMaskForCmd(mask uint64, accounted, wrapHeld bool) int {
 }
 
 type ackMetaState struct {
+	sysid        uint8
+	issuedMs     int64
 	ackAccounted int
 	ackPoolMask  int
 	displaced    int
 }
 
 type inFlightCommand struct {
-	entityID            string
-	orderSeq            uint64
-	sysid               uint8
-	cmdID               uint16
-	action              string
-	invokeSpec          commandInvokeSpec
-	issuedPeer          netip.AddrPort
-	issuedTargetID      string
-	issuedDomain        string
-	issuedIncarnation   string
-	issuedLinkTier      string
-	issuedAuthority     string
-	fromRecovery        bool
-	priorUnackedAtIssue bool
-	sitlOnly            bool
-	targetDisplaced     bool
-	dispatch            cmdDispatchState
-	abortedNote         string
-	abortedDetail       string
-	phase               string
-	detail              string
-	ackAccounted        bool
-	ackAmbiguous        bool
-	wrapReceiptHeld     bool
-	ackDeadline         time.Time
-	issuedHbObsNs       int64
-	issuedHbSeq         uint64
-	issuedHbReceiptRev  uint64
-	issuedLinkEpoch     uint64
-	issuedPacketOrder   uint64
-	unknownAtUnixNs     int64
-	unknownHbSeq        uint64
-	unknownHbReceiptRev uint64
-	unknownLinkEpoch    uint64
-	unknownPacketOrder  uint64
-	earlyAcks           []earlyCommandAck
+	entityID          string
+	orderSeq          uint64
+	sysid             uint8
+	cmdID             uint16
+	action            string
+	issuedPeer        netip.AddrPort
+	issuedTargetID    string
+	issuedDomain      string
+	issuedIncarnation string
+	issuedLinkTier    string
+	fromRecovery      bool
+	sitlOnly          bool
+	targetDisplaced   bool
+	dispatch          cmdDispatchState
+	abortedNote       string
+	abortedDetail     string
+	phase             string
+	detail            string
+	ackAccounted      bool
+	ackAmbiguous      bool
+	wrapReceiptHeld   bool
+	ackDeadline       time.Time
+	earlyAcks         []earlyCommandAck
 }
 
 func (c *inFlightCommand) poolKey() cmdKey {
@@ -577,6 +556,8 @@ func (c *inFlightCommand) poolKey() cmdKey {
 
 type pendingCommandWrite struct {
 	entityID     string
+	sysid        uint8
+	issuedMs     int64
 	ackOnly      bool
 	displaced    bool
 	phase        string
@@ -597,7 +578,7 @@ type Service struct {
 	bootNonce             string
 	targets               TargetSource
 	sender                FrameSender
-	store                 CommandStore
+	store                 RecoverableCommandStore
 	logger                *slog.Logger
 	nowFn                 func() time.Time
 	bootTime              time.Time
@@ -667,6 +648,19 @@ func newBootNonce() string {
 	return hex.EncodeToString(raw[:])
 }
 
+func isNilStore(store RecoverableCommandStore) bool {
+	if store == nil {
+		return true
+	}
+	v := reflect.ValueOf(store)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewService validates opts and constructs an unstarted control.Service.
 func NewService(opts Options) (*Service, error) {
 	if err := RegisterVocab(); err != nil {
@@ -689,7 +683,7 @@ func NewService(opts Options) (*Service, error) {
 	if opts.Sender == nil {
 		return nil, errors.New("control: Sender is required")
 	}
-	if opts.Store == nil {
+	if isNilStore(opts.Store) {
 		return nil, errors.New("control: Store is required")
 	}
 	nowFn := opts.Now
@@ -724,7 +718,7 @@ func NewService(opts Options) (*Service, error) {
 		supAckTimeout = DefaultSupervisoryAckTimeout
 	}
 
-	svc := &Service{
+	return &Service{
 		org:                     org,
 		platform:                platform,
 		bootNonce:               newBootNonce(),
@@ -769,66 +763,7 @@ func NewService(opts Options) (*Service, error) {
 		lastGCSHB:               make(map[uint8]time.Time),
 		leaseWake:               make(chan struct{}, 1),
 		persistWake:             make(chan struct{}, 1),
-	}
-	if _, ok := opts.Store.(RecoverableCommandStore); !ok {
-		if missing := missingRecoverableStoreMethods(opts.Store); len(missing) > 0 {
-			return nil, fmt.Errorf(
-				"control: recoverable store %T cannot persist displacement safely (missing %s from RecoverableCommandStore)",
-				opts.Store,
-				strings.Join(missing, ", "),
-			)
-		}
-		svc.recovered.Store(true)
-	}
-	return svc, nil
-}
-
-func missingRecoverableStoreMethods(store CommandStore) []string {
-	if _, ok := store.(RecoverableCommandStore); ok {
-		return nil
-	}
-	_, hasTransitionDisplaced := store.(interface {
-		TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error
-	})
-	_, hasRecordConsumedAck := store.(interface {
-		RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error
-	})
-	_, hasRecordDisplaced := store.(interface {
-		RecordDisplaced(ctx context.Context, entityID string) error
-	})
-	_, hasGet := store.(interface {
-		Get(ctx context.Context, entityID string) (*CommandEntity, error)
-	})
-	_, hasListCommands := store.(interface {
-		ListCommands(ctx context.Context) ([]CommandEntity, error)
-	})
-	_, hasListNonTerminal := store.(interface {
-		ListNonTerminal(ctx context.Context) ([]CommandEntity, error)
-	})
-	if !hasTransitionDisplaced && !hasRecordConsumedAck && !hasRecordDisplaced &&
-		!hasGet && !hasListCommands && !hasListNonTerminal {
-		return nil
-	}
-	var missing []string
-	if !hasTransitionDisplaced {
-		missing = append(missing, "TransitionDisplaced")
-	}
-	if !hasRecordConsumedAck {
-		missing = append(missing, "RecordConsumedAck")
-	}
-	if !hasRecordDisplaced {
-		missing = append(missing, "RecordDisplaced")
-	}
-	if !hasGet {
-		missing = append(missing, "Get")
-	}
-	if !hasListCommands {
-		missing = append(missing, "ListCommands")
-	}
-	if !hasListNonTerminal {
-		missing = append(missing, "ListNonTerminal")
-	}
-	return missing
+	}, nil
 }
 
 // Start launches decoupled real-time lease-deadman scheduling and background command persistence loops.
@@ -1099,74 +1034,113 @@ func (s *Service) isCurrentBootEntityID(entityID string) bool {
 	return s.bootNonce != "" && strings.Contains(entityID, "n"+s.bootNonce+"c")
 }
 
-func parseCommandInstance(entityID string) (nano int64, nonce string, seq uint64, ok bool) {
+func parseCommandInstanceWithSysID(entityID string) (sysid uint8, nano int64, nonce string, seq uint64, ok bool) {
 	inst := entityID
 	if dot := strings.LastIndexByte(entityID, '.'); dot >= 0 {
 		inst = entityID[dot+1:]
 	}
 	if len(inst) < 7 || inst[0] != 's' {
-		return 0, "", 0, false
+		return 0, 0, "", 0, false
 	}
 	tIdx := strings.IndexByte(inst, 't')
 	cIdx := strings.LastIndexByte(inst, 'c')
 	if tIdx <= 1 || cIdx <= tIdx+2 || cIdx >= len(inst)-1 {
-		return 0, "", 0, false
+		return 0, 0, "", 0, false
 	}
 	nIdx := strings.LastIndexByte(inst[:cIdx], 'n')
 	if nIdx <= tIdx+1 || nIdx >= cIdx-1 {
-		return 0, "", 0, false
+		return 0, 0, "", 0, false
 	}
-	if _, err := strconv.ParseUint(inst[1:tIdx], 10, 16); err != nil {
-		return 0, "", 0, false
+	parsedSysID, err := strconv.ParseUint(inst[1:tIdx], 10, 8)
+	if err != nil || parsedSysID < 1 || parsedSysID > 254 {
+		return 0, 0, "", 0, false
 	}
 	parsedNano, err := strconv.ParseInt(inst[tIdx+1:nIdx], 36, 64)
 	if err != nil {
-		return 0, "", 0, false
+		return 0, 0, "", 0, false
 	}
 	parsedSeq, err := strconv.ParseUint(inst[cIdx+1:], 10, 64)
 	if err != nil {
-		return 0, "", 0, false
+		return 0, 0, "", 0, false
 	}
-	return parsedNano, inst[nIdx+1 : cIdx], parsedSeq, true
+	return uint8(parsedSysID), parsedNano, inst[nIdx+1 : cIdx], parsedSeq, true
 }
 
-func isNewerRecoveredEntity(candidate, incumbent CommandEntity) bool {
-	candNano, candNonce, candSeq, candOK := parseCommandInstance(candidate.ID)
-	incNano, incNonce, incSeq, incOK := parseCommandInstance(incumbent.ID)
-	if candOK && incOK && candNonce == incNonce && candSeq != incSeq {
-		return candSeq > incSeq
+// compareRecoveredEntities defines a strict total order over CommandEntity records
+// (`(IssuedMs, hasParsed, nano, nonce, seq, UpdatedMs, ID)`), never mixing in-boot
+// sequence numbers ahead of timestamps across boots so slices.SortFunc cannot cycle
+// under wall-clock rollback (`pr58-control-simplification D3`).
+func compareRecoveredEntities(a, b CommandEntity) int {
+	if c := cmp.Compare(a.IssuedMs, b.IssuedMs); c != 0 {
+		return c
 	}
-	if candidate.IssuedMs != incumbent.IssuedMs {
-		return candidate.IssuedMs > incumbent.IssuedMs
+	_, aNano, aNonce, aSeq, aOK := parseCommandInstanceWithSysID(a.ID)
+	_, bNano, bNonce, bSeq, bOK := parseCommandInstanceWithSysID(b.ID)
+	if aOK != bOK {
+		if aOK {
+			return 1
+		}
+		return -1
 	}
-	if candOK && incOK && candNano != incNano {
-		return candNano > incNano
+	if aOK {
+		if c := cmp.Compare(aNano, bNano); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(aNonce, bNonce); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(aSeq, bSeq); c != 0 {
+			return c
+		}
 	}
-	if candidate.UpdatedMs != incumbent.UpdatedMs {
-		return candidate.UpdatedMs > incumbent.UpdatedMs
+	if c := cmp.Compare(a.UpdatedMs, b.UpdatedMs); c != 0 {
+		return c
 	}
-	return candidate.ID > incumbent.ID
+	return cmp.Compare(a.ID, b.ID)
 }
 
-func isNewerPendingWriteID(candID, incID string) bool {
-	candNano, candNonce, candSeq, candOK := parseCommandInstance(candID)
-	incNano, incNonce, incSeq, incOK := parseCommandInstance(incID)
-	if candOK && incOK && candNonce == incNonce && candSeq != incSeq {
-		return candSeq > incSeq
+func comparePendingWrites(a, b pendingCommandWrite) int {
+	if c := cmp.Compare(a.issuedMs, b.issuedMs); c != 0 {
+		return c
 	}
-	if candOK && incOK && candNano != incNano {
-		return candNano > incNano
+	_, aNano, aNonce, aSeq, aOK := parseCommandInstanceWithSysID(a.entityID)
+	_, bNano, bNonce, bSeq, bOK := parseCommandInstanceWithSysID(b.entityID)
+	if aOK != bOK {
+		if aOK {
+			return 1
+		}
+		return -1
 	}
-	return candID > incID
+	if aOK {
+		if c := cmp.Compare(aNano, bNano); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(aNonce, bNonce); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(aSeq, bSeq); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(a.entityID, b.entityID)
+}
+
+func classifyLegacyBit27(ce CommandEntity) (knownParent5ca, ambiguousLegacyV2Bit27 bool) {
+	hasV2LegacyBit27 := (ce.AckPoolMask & (ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)) ==
+		(ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)
+	knownParent5ca = ce.AckResult < 0 &&
+		ce.AckAccounted == 0 &&
+		(ce.AckPoolMask&(ackPoolWrapHeldBit|ackPoolWrapSettledBit)) == 0 &&
+		hasV2LegacyBit27
+	ambiguousLegacyV2Bit27 = ce.Displaced <= 0 &&
+		ce.AckResult < 0 &&
+		!knownParent5ca &&
+		hasV2LegacyBit27
+	return knownParent5ca, ambiguousLegacyV2Bit27
 }
 
 func (s *Service) ensureRecovered(ctx context.Context) {
 	if s.recovered.Load() {
-		return
-	}
-	recStore, ok := s.store.(RecoverableCommandStore)
-	if !ok {
-		s.recovered.Store(true)
 		return
 	}
 
@@ -1181,18 +1155,16 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		defer cancel()
 	}
 
-	allCmds, err := recStore.ListCommands(ctx)
+	allCmds, err := s.store.ListCommands(ctx)
 	if err != nil {
 		s.logger.Debug("control: deferred command history recovery", slog.Any("error", err))
 		return
 	}
 
 	now := s.nowFn().UTC()
-	bootNs := s.bootTime.UTC().UnixNano()
 	updatedMs := now.UnixMilli()
 
 	preRestartSent := make([]CommandEntity, 0, len(allCmds))
-	latestSentByKey := make(map[cmdKey]CommandEntity)
 	for _, ce := range allCmds {
 		if ce.ID == "" || ce.SysID < 1 || ce.SysID > 254 || s.isCurrentBootEntityID(ce.ID) {
 			continue
@@ -1201,28 +1173,17 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 			continue
 		}
 		preRestartSent = append(preRestartSent, ce)
-		cePeer := parseEntityPeer(ce.Peer)
-		key := cmdKey{sysid: uint8(ce.SysID), cmdID: uint16(ce.CmdID), peer: cePeer}
-		if cur, exists := latestSentByKey[key]; !exists || isNewerRecoveredEntity(ce, cur) {
-			latestSentByKey[key] = ce
-		}
 	}
-	slices.SortFunc(preRestartSent, func(a, b CommandEntity) int {
-		if a.ID == b.ID {
-			return 0
-		}
-		if isNewerRecoveredEntity(a, b) {
-			return 1
-		}
-		return -1
-	})
+	slices.SortFunc(preRestartSent, compareRecoveredEntities)
 
+	latestSentByKey := make(map[cmdKey]CommandEntity, len(preRestartSent))
 	concreteResultMask := make(map[cmdKey]uint64)
 	allConcreteMask := make(map[cmdKey]uint64)
 	for _, ce := range preRestartSent {
+		recPeer := parseEntityPeer(ce.Peer)
+		key := cmdKey{sysid: uint8(ce.SysID), cmdID: uint16(ce.CmdID), peer: recPeer}
+		latestSentByKey[key] = ce
 		if ce.AckResult >= 0 && ce.AckResult < 64 && commandTransitions.IsTerminal(ce.PhaseState) {
-			recPeer := parseEntityPeer(ce.Peer)
-			key := cmdKey{sysid: uint8(ce.SysID), cmdID: uint16(ce.CmdID), peer: recPeer}
 			allConcreteMask[key] |= uint64(1) << uint(ce.AckResult)
 		}
 	}
@@ -1231,37 +1192,109 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		sysid uint8
 		peer  netip.AddrPort
 	}
-	inferredDisplaced := make([]bool, len(preRestartSent))
-	newerNonSITLDisplaced := make(map[peerContinuityKey]bool)
+	type bootPeerContinuityKey struct {
+		sysid uint8
+		peer  netip.AddrPort
+		nonce string
+	}
+	inferredHardDisplaced := make([]bool, len(preRestartSent))
+	inferredConservativeDetached := make([]bool, len(preRestartSent))
+	hardDisplacedInBootPeer := make(map[bootPeerContinuityKey]bool)
+	anyDisplacedInBootPeer := make(map[bootPeerContinuityKey]bool)
+	for _, ce := range preRestartSent {
+		recPeer := parseEntityPeer(ce.Peer)
+		if !recPeer.IsValid() {
+			continue
+		}
+		_, _, nonce, _, parsedOK := parseCommandInstanceWithSysID(ce.ID)
+		if !parsedOK || nonce == "" {
+			continue
+		}
+		knownParent5ca, ambiguousBit27 := classifyLegacyBit27(ce)
+		hardDisp := ce.Displaced > 0 || knownParent5ca || (ambiguousBit27 && ce.Displaced == 0)
+		anyDisp := hardDisp || ambiguousBit27
+		bpk := bootPeerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer, nonce: nonce}
+		if hardDisp {
+			hardDisplacedInBootPeer[bpk] = true
+		}
+		if anyDisp {
+			anyDisplacedInBootPeer[bpk] = true
+		}
+	}
+
+	newerHardDisplaced := make(map[peerContinuityKey]bool)
 	newerAnyDisplaced := make(map[peerContinuityKey]bool)
 	for i := len(preRestartSent) - 1; i >= 0; i-- {
 		ce := preRestartSent[i]
 		recPeer := parseEntityPeer(ce.Peer)
-		hasV2LegacyBit27 := (ce.AckPoolMask & (ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)) ==
-			(ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)
-		knownParent5ca := ce.AckResult < 0 &&
-			ce.AckAccounted == 0 &&
-			(ce.AckPoolMask&(ackPoolWrapHeldBit|ackPoolWrapSettledBit)) == 0 &&
-			hasV2LegacyBit27
-		indistinguishableV2Bit27 := ce.Displaced == 0 &&
-			ce.AckResult < 0 &&
-			!knownParent5ca &&
-			hasV2LegacyBit27
-		explicitDisp := ce.Displaced > 0 || knownParent5ca || indistinguishableV2Bit27
-		sitlOnly := isSITLOnlyAction(ce.Action)
+		knownParent5ca, ambiguousBit27 := classifyLegacyBit27(ce)
+		hardDisp := ce.Displaced > 0 || knownParent5ca || (ambiguousBit27 && ce.Displaced == 0)
+		anyDisp := hardDisp || ambiguousBit27
+		isTerminal := commandTransitions.IsTerminal(ce.PhaseState)
+
+		var sameBootHard, sameBootAny bool
+		if recPeer.IsValid() {
+			if _, _, nonce, _, parsedOK := parseCommandInstanceWithSysID(ce.ID); parsedOK && nonce != "" {
+				bpk := bootPeerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer, nonce: nonce}
+				sameBootHard = hardDisplacedInBootPeer[bpk]
+				sameBootAny = anyDisplacedInBootPeer[bpk]
+			}
+		}
+
 		if recPeer.IsValid() {
 			pk := peerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer}
-			if explicitDisp || newerNonSITLDisplaced[pk] || (sitlOnly && newerAnyDisplaced[pk]) {
-				inferredDisplaced[i] = true
-			}
-			if explicitDisp {
-				newerAnyDisplaced[pk] = true
-				if !sitlOnly {
-					newerNonSITLDisplaced[pk] = true
+			if !isTerminal {
+				if hardDisp || newerHardDisplaced[pk] || sameBootHard {
+					inferredHardDisplaced[i] = true
+					inferredConservativeDetached[i] = true
+				} else if anyDisp || newerAnyDisplaced[pk] || sameBootAny {
+					inferredConservativeDetached[i] = true
 				}
 			}
-		} else if explicitDisp {
-			inferredDisplaced[i] = true
+			if hardDisp {
+				newerHardDisplaced[pk] = true
+				newerAnyDisplaced[pk] = true
+			} else if anyDisp {
+				newerAnyDisplaced[pk] = true
+			}
+		} else if !isTerminal {
+			if hardDisp {
+				inferredHardDisplaced[i] = true
+				inferredConservativeDetached[i] = true
+			} else if anyDisp {
+				inferredConservativeDetached[i] = true
+			}
+		}
+	}
+
+	// Also check live target continuity per (sysid, peer) so all open non-terminal commands
+	// on a replaced peer share displacement uniformly in this recovery batch.
+	livePeerDisplaced := make(map[peerContinuityKey]bool)
+	for _, ce := range preRestartSent {
+		if commandTransitions.IsTerminal(ce.PhaseState) {
+			continue
+		}
+		recPeer := parseEntityPeer(ce.Peer)
+		if !recPeer.IsValid() {
+			continue
+		}
+		recTarget, recOK := s.targets.ActuationTarget(uint8(ce.SysID))
+		if !recOK {
+			continue
+		}
+		probe := inFlightCommand{
+			issuedPeer:     recPeer,
+			issuedTargetID: ce.Target,
+			issuedDomain:   strings.TrimSpace(ce.Domain),
+			issuedLinkTier: strings.TrimSpace(ce.LinkTier),
+			fromRecovery:   true,
+			sitlOnly:       isSITLOnlyAction(ce.Action),
+		}
+		_ = observeCommandTargetContinuity(&probe, recTarget, true)
+		if probe.targetDisplaced && (!probe.sitlOnly || normalizeControlPeer(recTarget.PeerAddr) != recPeer ||
+			(ce.Target != "" && recTarget.EntityID != "" && recTarget.EntityID != ce.Target) ||
+			(probe.issuedDomain != "" && recTarget.Domain != "" && recTarget.Domain != probe.issuedDomain)) {
+			livePeerDisplaced[peerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer}] = true
 		}
 	}
 
@@ -1269,17 +1302,9 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 	for idx, ce := range preRestartSent {
 		recPeer := parseEntityPeer(ce.Peer)
 		key := cmdKey{sysid: uint8(ce.SysID), cmdID: uint16(ce.CmdID), peer: recPeer}
+		isTerminal := commandTransitions.IsTerminal(ce.PhaseState)
 		priorConcreteMask := concreteResultMask[key]
-		hasV2LegacyBit27 := (ce.AckPoolMask & (ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)) ==
-			(ackPoolFormatV2Bit | legacyAckPoolDisplacedBit)
-		knownParent5caDisplaced := ce.AckResult < 0 &&
-			ce.AckAccounted == 0 &&
-			(ce.AckPoolMask&(ackPoolWrapHeldBit|ackPoolWrapSettledBit)) == 0 &&
-			hasV2LegacyBit27
-		indistinguishableLegacyV2Bit27 := ce.Displaced == 0 &&
-			ce.AckResult < 0 &&
-			!knownParent5caDisplaced &&
-			hasV2LegacyBit27
+		knownParent5caDisplaced, ambiguousLegacyV2Bit27 := classifyLegacyBit27(ce)
 		rowResultMask := ackPoolResultMask
 		if knownParent5caDisplaced {
 			rowResultMask = legacyAckPoolResultMask
@@ -1298,7 +1323,9 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 			s.preResetAckResultMask[key] |= mask
 		}
 		isCurrentFormat := (ce.AckPoolMask & (ackPoolFormatV2Bit | ackPoolWrapHeldBit | ackPoolWrapSettledBit)) != 0
-		wasDisplaced := inferredDisplaced[idx] || ce.Displaced > 0 || knownParent5caDisplaced || indistinguishableLegacyV2Bit27
+		hardDisplaced := !isTerminal && (inferredHardDisplaced[idx] ||
+			(recPeer.IsValid() && livePeerDisplaced[peerContinuityKey{sysid: uint8(ce.SysID), peer: recPeer}]))
+		wasDisplaced := ce.Displaced > 0 || hardDisplaced || (!isTerminal && (inferredConservativeDetached[idx] || ambiguousLegacyV2Bit27))
 		legacyWrapHeld := !isCurrentFormat &&
 			ce.AckResult < 0 &&
 			ce.AckAccounted > 0 &&
@@ -1310,14 +1337,13 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		accounted := ce.AckAccounted > 0 || ce.AckResult >= 0
 		persistedMask := ce.AckPoolMask | (int(mask) & rowResultMask)
 		s.persistedAckMeta[ce.ID] = ackMetaState{
+			sysid:        uint8(ce.SysID),
+			issuedMs:     ce.IssuedMs,
 			ackAccounted: max(ce.AckAccounted, boolToInt(accounted)),
 			ackPoolMask:  persistedMask,
 			displaced:    ce.Displaced,
 		}
-		if wasDisplaced && ce.Displaced <= 0 && ce.PhaseState != PhasePending {
-			_ = s.enqueueDisplacedLocked(ce.ID)
-		}
-		if !recPeer.IsValid() && (ce.AckResult < 0 || !commandTransitions.IsTerminal(ce.PhaseState) || (mask&^allConcreteMask[key]) != 0) {
+		if !recPeer.IsValid() && (ce.AckResult < 0 || !isTerminal || (mask&^allConcreteMask[key]) != 0) {
 			s.surplusAckTainted[key] = true
 			for _, curCmd := range s.inFlight {
 				if curCmd.sysid == key.sysid && curCmd.cmdID == key.cmdID {
@@ -1342,7 +1368,7 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		recLinkTier := strings.TrimSpace(ce.LinkTier)
 		sitlOnly := isSITLOnlyAction(ce.Action)
 		recTarget, recOK := s.targets.ActuationTarget(uint8(ce.SysID))
-		if !wasDisplaced && recPeer.IsValid() && !commandTransitions.IsTerminal(ce.PhaseState) && recOK {
+		if !hardDisplaced && recPeer.IsValid() && !isTerminal && recOK {
 			probe := inFlightCommand{
 				issuedPeer:     recPeer,
 				issuedTargetID: ce.Target,
@@ -1353,16 +1379,19 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 			}
 			_ = observeCommandTargetContinuity(&probe, recTarget, true)
 			if probe.targetDisplaced {
+				hardDisplaced = true
 				wasDisplaced = true
-				if ce.PhaseState != PhasePending {
-					_ = s.enqueueDisplacedLocked(ce.ID)
-				}
 			}
+		}
+		if !isTerminal && hardDisplaced && ce.Displaced <= 0 && ce.PhaseState != PhasePending {
+			_ = s.enqueueDisplacedLocked(ce.ID)
 		}
 		if ce.PhaseState == PhasePending {
 			s.enqueueWriteLocked(pendingCommandWrite{
 				entityID:     ce.ID,
-				displaced:    wasDisplaced,
+				sysid:        uint8(ce.SysID),
+				issuedMs:     ce.IssuedMs,
+				displaced:    hardDisplaced || wasDisplaced,
 				phase:        PhaseCommitUnknown,
 				note:         "recovered_indeterminate_after_restart",
 				source:       lifecycle.TransitionSourceComponent,
@@ -1382,13 +1411,13 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 				}
 			}
 		}
-		if !recPeer.IsValid() || wasDisplaced || dispatchedForPool || latestSentByKey[key].ID != ce.ID || commandTransitions.IsTerminal(ce.PhaseState) {
+		if !recPeer.IsValid() || wasDisplaced || dispatchedForPool || latestSentByKey[key].ID != ce.ID || isTerminal {
 			if isUnacked {
-				s.unackedDetachedIDs[key] = append(s.unackedDetachedIDs[key], ce.ID)
+				s.unackedDetachedIDs[key] = appendBoundedIDs(s.unackedDetachedIDs[key], ce.ID)
 			}
 			if wrapHeld {
 				s.wrapAckCredit[key]++
-				s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], ce.ID)
+				s.wrapCreditIDs[key] = appendBoundedIDs(s.wrapCreditIDs[key], ce.ID)
 				for _, curCmd := range s.inFlight {
 					if curCmd.sysid == key.sysid && curCmd.cmdID == key.cmdID &&
 						(!key.peer.IsValid() || curCmd.issuedPeer == key.peer) {
@@ -1401,49 +1430,26 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		if _, exists := s.inFlight[ce.ID]; exists {
 			continue
 		}
-		unknownNs := bootNs
-		if ceUpdatedNs := ce.UpdatedMs * int64(time.Millisecond); ceUpdatedNs > unknownNs {
-			unknownNs = ceUpdatedNs
-		}
-		var unknownHbSeq, unknownHbReceiptRev, unknownLinkEpoch, unknownPacketOrder uint64
-		if recOK {
-			if recTarget.HeartbeatObservedUnixNs > unknownNs {
-				unknownNs = recTarget.HeartbeatObservedUnixNs
-			}
-			unknownHbSeq = recTarget.HeartbeatSeq
-			unknownHbReceiptRev = latestTargetHbReceiptRev(recTarget)
-			if normalizeControlPeer(recTarget.PeerAddr) == recPeer {
-				unknownLinkEpoch = recTarget.LinkEpoch
-				unknownPacketOrder = recTarget.PacketOrder
-			}
-		}
 		seq := s.cmdCounter.Add(1)
 		recCmd := &inFlightCommand{
-			entityID:            ce.ID,
-			orderSeq:            seq,
-			sysid:               uint8(ce.SysID),
-			cmdID:               uint16(ce.CmdID),
-			action:              ce.Action,
-			invokeSpec:          commandInvokeSpec{action: ce.Action},
-			issuedPeer:          recPeer,
-			issuedTargetID:      ce.Target,
-			issuedDomain:        recDomain,
-			issuedLinkTier:      recLinkTier,
-			fromRecovery:        true,
-			priorUnackedAtIssue: true,
-			sitlOnly:            sitlOnly,
-			dispatch:            dispatchSent,
-			phase:               PhaseCommitUnknown,
-			detail:              CommitUnknownDetail,
-			ackAccounted:        accounted,
-			ackAmbiguous:        true,
-			wrapReceiptHeld:     wrapHeld,
-			ackDeadline:         now,
-			unknownAtUnixNs:     unknownNs,
-			unknownHbSeq:        unknownHbSeq,
-			unknownHbReceiptRev: unknownHbReceiptRev,
-			unknownLinkEpoch:    unknownLinkEpoch,
-			unknownPacketOrder:  unknownPacketOrder,
+			entityID:        ce.ID,
+			orderSeq:        seq,
+			sysid:           uint8(ce.SysID),
+			cmdID:           uint16(ce.CmdID),
+			action:          ce.Action,
+			issuedPeer:      recPeer,
+			issuedTargetID:  ce.Target,
+			issuedDomain:    recDomain,
+			issuedLinkTier:  recLinkTier,
+			fromRecovery:    true,
+			sitlOnly:        sitlOnly,
+			dispatch:        dispatchSent,
+			phase:           PhaseCommitUnknown,
+			detail:          CommitUnknownDetail,
+			ackAccounted:    accounted,
+			ackAmbiguous:    true,
+			wrapReceiptHeld: wrapHeld,
+			ackDeadline:     now,
 		}
 		if recOK {
 			_ = observeCommandTargetContinuity(recCmd, recTarget, true)
@@ -1478,6 +1484,27 @@ func appendBoundedIDs(ids []string, id string) []string {
 		ids = ids[1:]
 	}
 	return append(ids, id)
+}
+
+func (s *Service) detachDisplacedCommitUnknownLocked(cmd *inFlightCommand) {
+	if cmd == nil || cmd.dispatch != dispatchSent || cmd.phase != PhaseCommitUnknown || !cmd.targetDisplaced {
+		return
+	}
+	if _, exists := s.inFlight[cmd.entityID]; !exists {
+		return
+	}
+	delete(s.inFlight, cmd.entityID)
+	key := cmd.poolKey()
+	if cmd.wrapReceiptHeld {
+		cmd.wrapReceiptHeld = false
+		s.wrapAckCredit[key]++
+		s.wrapCreditIDs[key] = appendBoundedIDs(s.wrapCreditIDs[key], cmd.entityID)
+	}
+	if !cmd.ackAccounted {
+		s.unackedDetachedIDs[key] = appendBoundedIDs(s.unackedDetachedIDs[key], cmd.entityID)
+	} else {
+		s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], cmd.entityID)
+	}
 }
 
 func (s *Service) persistDisplacedCommandLocked(cmd *inFlightCommand) bool {
@@ -1521,6 +1548,12 @@ func (s *Service) enqueueConsumedAckLocked(entityID string, ackAccounted, ackPoo
 
 func (s *Service) enqueueWriteLocked(w pendingCommandWrite) {
 	if curMeta, ok := s.persistedAckMeta[w.entityID]; ok {
+		if w.sysid == 0 && curMeta.sysid != 0 {
+			w.sysid = curMeta.sysid
+		}
+		if w.issuedMs == 0 && curMeta.issuedMs != 0 {
+			w.issuedMs = curMeta.issuedMs
+		}
 		if curMeta.ackAccounted > w.ackAccounted {
 			w.ackAccounted = curMeta.ackAccounted
 		}
@@ -1529,8 +1562,25 @@ func (s *Service) enqueueWriteLocked(w pendingCommandWrite) {
 			w.displaced = true
 		}
 	}
+	if w.sysid == 0 {
+		if parsedSysID, _, _, _, ok := parseCommandInstanceWithSysID(w.entityID); ok {
+			w.sysid = parsedSysID
+		}
+	}
 	if prev, exists := s.pendingWrites[w.entityID]; exists {
+		if prev.sysid != 0 && w.sysid == 0 {
+			w.sysid = prev.sysid
+		}
+		if prev.issuedMs != 0 && w.issuedMs == 0 {
+			w.issuedMs = prev.issuedMs
+		}
 		if w.ackOnly {
+			if prev.sysid == 0 && w.sysid != 0 {
+				prev.sysid = w.sysid
+			}
+			if prev.issuedMs == 0 && w.issuedMs != 0 {
+				prev.issuedMs = w.issuedMs
+			}
 			if w.ackAccounted > prev.ackAccounted {
 				prev.ackAccounted = w.ackAccounted
 			}
@@ -1565,7 +1615,6 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
-	recStore, hasReader := s.store.(RecoverableCommandStore)
 	for pass := 0; pass < 2; pass++ {
 		s.mu.Lock()
 		if len(s.pendingWrites) == 0 {
@@ -1576,46 +1625,39 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 		for _, w := range s.pendingWrites {
 			batch = append(batch, w)
 		}
+		// Newest-first under the strict total order so newer displaced commands persist
+		// before older open siblings on the same vehicle.
 		slices.SortFunc(batch, func(a, b pendingCommandWrite) int {
-			if a.entityID == b.entityID {
-				return 0
-			}
-			if isNewerPendingWriteID(a.entityID, b.entityID) {
-				return -1
-			}
-			return 1
+			return -comparePendingWrites(a, b)
 		})
 		s.mu.Unlock()
 
 		needsFollowupPass := false
+		failedDisplacedSysID := make(map[uint8]bool)
 		for _, w := range batch {
 			if ctx.Err() != nil {
 				return
 			}
+			if w.displaced && w.sysid != 0 && failedDisplacedSysID[w.sysid] {
+				continue
+			}
 			if w.ackOnly {
-				if !hasReader {
-					s.mu.Lock()
-					if cur, exists := s.pendingWrites[w.entityID]; exists && cur.ackOnly &&
-						cur.displaced == w.displaced &&
-						cur.ackAccounted == w.ackAccounted && cur.ackPoolMask == w.ackPoolMask {
-						delete(s.pendingWrites, w.entityID)
-					}
-					s.mu.Unlock()
-					continue
-				}
 				s.mu.Lock()
 				curMeta := s.persistedAckMeta[w.entityID]
 				s.mu.Unlock()
 
 				if w.displaced && curMeta.displaced <= 0 {
-					dispErr := recStore.RecordDisplaced(ctx, w.entityID)
+					dispErr := s.store.RecordDisplaced(ctx, w.entityID)
 					dispVerified := dispErr == nil
 					if !dispVerified && ctx.Err() == nil {
-						if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil && got.Displaced > 0 {
+						if got, getErr := s.store.Get(ctx, w.entityID); getErr == nil && got != nil && got.Displaced > 0 {
 							dispVerified = true
 						}
 					}
 					if !dispVerified {
+						if w.sysid != 0 {
+							failedDisplacedSysID[w.sysid] = true
+						}
 						s.logger.Warn("control: transient command displacement write failed; retaining for retry",
 							slog.String("command_id", w.entityID),
 							slog.Any("error", dispErr),
@@ -1632,10 +1674,10 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 
 				needAckPatch := w.ackAccounted > curMeta.ackAccounted || (w.ackPoolMask&^curMeta.ackPoolMask) != 0
 				if needAckPatch {
-					err := recStore.RecordConsumedAck(ctx, w.entityID, w.ackAccounted, w.ackPoolMask)
+					err := s.store.RecordConsumedAck(ctx, w.entityID, w.ackAccounted, w.ackPoolMask)
 					verified := err == nil
 					if !verified && ctx.Err() == nil {
-						if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil &&
+						if got, getErr := s.store.Get(ctx, w.entityID); getErr == nil && got != nil &&
 							got.AckAccounted >= w.ackAccounted && (got.AckPoolMask&w.ackPoolMask) == w.ackPoolMask {
 							verified = true
 						}
@@ -1669,8 +1711,8 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 			}
 
 			var err error
-			if w.displaced && hasReader {
-				err = recStore.TransitionDisplaced(
+			if w.displaced {
+				err = s.store.TransitionDisplaced(
 					ctx,
 					w.entityID,
 					w.phase,
@@ -1693,9 +1735,9 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 				)
 			}
 			verified := err == nil
-			displacedVerified := verified && w.displaced && hasReader
-			if !verified && hasReader && ctx.Err() == nil {
-				if got, getErr := recStore.Get(ctx, w.entityID); getErr == nil && got != nil {
+			displacedVerified := verified && w.displaced
+			if !verified && ctx.Err() == nil {
+				if got, getErr := s.store.Get(ctx, w.entityID); getErr == nil && got != nil {
 					if got.PhaseState == w.phase || commandTransitions.IsTerminal(got.PhaseState) {
 						verified = true
 						displacedVerified = got.Displaced > 0
@@ -1718,14 +1760,16 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 				s.persistedAckMeta[w.entityID] = meta
 				if cur, exists := s.pendingWrites[w.entityID]; exists && !cur.ackOnly && cur.phase == w.phase {
 					curMeta := s.persistedAckMeta[w.entityID]
-					needDisplacedPatch := hasReader && cur.displaced && curMeta.displaced <= 0
-					needPoolPatch := hasReader && cur.ackResult < 0 &&
+					needDisplacedPatch := cur.displaced && curMeta.displaced <= 0
+					needPoolPatch := cur.ackResult < 0 &&
 						(cur.ackAccounted > curMeta.ackAccounted || (cur.ackPoolMask&^curMeta.ackPoolMask) != 0)
 					if !needDisplacedPatch && !needPoolPatch {
 						delete(s.pendingWrites, w.entityID)
 					} else {
 						s.pendingWrites[w.entityID] = pendingCommandWrite{
 							entityID:     w.entityID,
+							sysid:        w.sysid,
+							issuedMs:     w.issuedMs,
 							ackOnly:      true,
 							displaced:    cur.displaced,
 							ackAccounted: cur.ackAccounted,
@@ -1736,6 +1780,9 @@ func (s *Service) flushPendingWrites(ctx context.Context) {
 				}
 				s.mu.Unlock()
 				continue
+			}
+			if w.displaced && w.sysid != 0 {
+				failedDisplacedSysID[w.sysid] = true
 			}
 			s.logger.Warn("control: transient command state write failed; retaining for retry",
 				slog.String("command_id", w.entityID),
@@ -2660,17 +2707,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	startEpoch := s.authEpoch[req.SysID]
 	pinnedPeer := curTarget.PeerAddr
 	inflight := &inFlightCommand{
-		entityID: entityID,
-		orderSeq: cmdSeq,
-		sysid:    req.SysID,
-		cmdID:    spec.msg.Command,
-		action:   actionSlug,
-		invokeSpec: commandInvokeSpec{
-			action:     actionSlug,
-			param1Bits: math.Float32bits(spec.msg.Param1),
-			param2Bits: math.Float32bits(spec.msg.Param2),
-			param3Bits: math.Float32bits(spec.msg.Param3),
-		},
+		entityID:          entityID,
+		orderSeq:          cmdSeq,
+		sysid:             req.SysID,
+		cmdID:             spec.msg.Command,
+		action:            actionSlug,
 		issuedPeer:        normPeer,
 		issuedTargetID:    curTarget.EntityID,
 		issuedDomain:      curTarget.Domain,
@@ -2715,10 +2756,13 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 
 	postCreateMs := s.nowFn().UTC().UnixMilli()
 	s.mu.Lock()
-	if curMeta, ok := s.persistedAckMeta[entityID]; !ok || curMeta.displaced == 0 {
+	curMeta := s.persistedAckMeta[entityID]
+	curMeta.sysid = req.SysID
+	curMeta.issuedMs = entity.IssuedMs
+	if curMeta.displaced == 0 {
 		curMeta.displaced = DisplacedIntact
-		s.persistedAckMeta[entityID] = curMeta
 	}
+	s.persistedAckMeta[entityID] = curMeta
 	sendTarget, sendOK := s.targets.ActuationTarget(req.SysID)
 	targetErr := validateCommandTarget(req.SysID, actionSlug, spec.sitlOnly, sendTarget, sendOK)
 	peerChanged := targetErr == nil && (normalizeControlPeer(sendTarget.PeerAddr) != normPeer ||
@@ -2795,6 +2839,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		}
 		s.enqueueWriteLocked(pendingCommandWrite{
 			entityID:  entityID,
+			sysid:     req.SysID,
+			issuedMs:  entity.IssuedMs,
 			phase:     abortPhase,
 			note:      abortNote,
 			source:    lifecycle.TransitionSourceComponent,
@@ -2808,13 +2854,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		s.signalPersistWake()
 		return CommandResult{}, retErr
 	}
-	preSendHbReceiptRev := latestTargetHbReceiptRev(sendTarget)
 	inflight.issuedPeer = normPeer
 	inflight.issuedTargetID = sendTarget.EntityID
 	inflight.issuedDomain = sendTarget.Domain
 	inflight.issuedIncarnation = sendTarget.AuthorityIncarnation
 	inflight.issuedLinkTier = sendTarget.LinkTier
-	inflight.issuedAuthority = sendTarget.Authority
 	inflight.dispatch = dispatchSending
 	s.mu.Unlock()
 
@@ -2830,6 +2874,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		delete(s.inFlight, entityID)
 		s.enqueueWriteLocked(pendingCommandWrite{
 			entityID:  entityID,
+			sysid:     req.SysID,
+			issuedMs:  entity.IssuedMs,
 			phase:     PhaseRejected,
 			note:      "udp_send_failed",
 			source:    lifecycle.TransitionSourceComponent,
@@ -2854,22 +2900,6 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	dispatchNow := s.nowFn().UTC()
 	hasSupersededWrite := false
 	s.mu.Lock()
-	hbBaselineNs := dispatchNow.UnixNano()
-	hbBaselineReceiptRev := preSendHbReceiptRev
-	linkEpochBaseline := sendTarget.LinkEpoch
-	packetOrderBaseline := sendTarget.PacketOrder
-	var hbBaselineSeq uint64
-	if curT, ok := s.targets.ActuationTarget(req.SysID); ok {
-		if curT.HeartbeatObservedUnixNs > hbBaselineNs {
-			hbBaselineNs = curT.HeartbeatObservedUnixNs
-		}
-		hbBaselineSeq = curT.HeartbeatSeq
-		if curRev := latestTargetHbReceiptRev(curT); curRev > hbBaselineReceiptRev {
-			hbBaselineReceiptRev = curRev
-		}
-		linkEpochBaseline = curT.LinkEpoch
-		packetOrderBaseline = curT.PacketOrder
-	}
 	key := cmdKey{sysid: req.SysID, cmdID: spec.msg.Command, peer: normPeer}
 	legacyKey := cmdKey{sysid: req.SysID, cmdID: spec.msg.Command}
 	supersededWrapHeld := false
@@ -2882,10 +2912,12 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			hasSupersededWrite = true
 		}
 		if other.cmdID != spec.msg.Command {
+			s.detachDisplacedCommitUnknownLocked(other)
 			continue
 		}
 		otherKey := other.poolKey()
 		if otherKey != key {
+			s.detachDisplacedCommitUnknownLocked(other)
 			continue
 		}
 		delete(s.inFlight, otherID)
@@ -2893,17 +2925,20 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		if wasWrapHeld {
 			other.wrapReceiptHeld = false
 			s.wrapAckCredit[otherKey]++
-			s.wrapCreditIDs[otherKey] = append(s.wrapCreditIDs[otherKey], other.entityID)
+			s.wrapCreditIDs[otherKey] = appendBoundedIDs(s.wrapCreditIDs[otherKey], other.entityID)
 			supersededWrapHeld = true
 		}
 		if !other.ackAccounted {
-			s.unackedDetachedIDs[otherKey] = append(s.unackedDetachedIDs[otherKey], other.entityID)
+			s.unackedDetachedIDs[otherKey] = appendBoundedIDs(s.unackedDetachedIDs[otherKey], other.entityID)
+		} else {
+			s.ambiguousSlotIDs[otherKey] = appendBoundedIDs(s.ambiguousSlotIDs[otherKey], other.entityID)
 		}
 		if other.phase == PhasePending {
 			other.phase = PhaseCommitUnknown
 			other.detail = CommitUnknownDetail
 			s.enqueueWriteLocked(pendingCommandWrite{
 				entityID:     other.entityID,
+				sysid:        other.sysid,
 				displaced:    other.targetDisplaced,
 				phase:        PhaseCommitUnknown,
 				note:         "superseded_by_emergency_disarm",
@@ -2923,19 +2958,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	s.dispatchedInBoot[key] = true
 	tainted := s.surplusAckTainted[key] || s.surplusAckTainted[legacyKey]
 	inflight.dispatch = dispatchSent
-	inflight.priorUnackedAtIssue = !s.recovered.Load() || priorUnacked || tainted
 	inflight.ackAmbiguous = !s.recovered.Load() || priorUnacked || tainted
 	inflight.ackDeadline = dispatchNow.Add(ackWait)
-	inflight.issuedHbObsNs = hbBaselineNs
-	inflight.issuedHbSeq = hbBaselineSeq
-	inflight.issuedHbReceiptRev = hbBaselineReceiptRev
-	inflight.issuedLinkEpoch = linkEpochBaseline
-	inflight.issuedPacketOrder = packetOrderBaseline
-	inflight.unknownAtUnixNs = hbBaselineNs
-	inflight.unknownHbSeq = hbBaselineSeq
-	inflight.unknownHbReceiptRev = hbBaselineReceiptRev
-	inflight.unknownLinkEpoch = linkEpochBaseline
-	inflight.unknownPacketOrder = packetOrderBaseline
 	earlyAcks := inflight.earlyAcks
 	inflight.earlyAcks = nil
 	if shouldSendGCSHB {
@@ -2990,53 +3014,10 @@ func (s *Service) snapshotPreResetAckHistoryLocked(sysid uint8) {
 	delete(s.lastSeenTrackerAckSeq, sysid)
 }
 
-func latestTargetHbReceiptRev(target mavlink.ActuationTarget) uint64 {
-	if target.LatestHeartbeatReceiptRev > target.HeartbeatReceiptRev {
-		return target.LatestHeartbeatReceiptRev
-	}
-	return target.HeartbeatReceiptRev
-}
-
-func hasFreshHeartbeatSince(
-	target mavlink.ActuationTarget,
-	baselineNs int64,
-	baselineHbSeq, baselineHbReceiptRev, baselineLinkEpoch, baselinePacketOrder uint64,
-) bool {
-	if target.CurrentLinkHbUnconfirmed {
-		return false
-	}
-	hasReceiptRev := target.HeartbeatReceiptRev > 0 || target.LatestHeartbeatReceiptRev > 0 || baselineHbReceiptRev > 0
-	if hasReceiptRev && target.HeartbeatReceiptRev <= baselineHbReceiptRev {
-		return false
-	}
-	if target.HeartbeatSeq > 0 {
-		if target.HeartbeatSeq <= baselineHbSeq {
-			return false
-		}
-		if !hasReceiptRev && baselineHbSeq == 0 && target.HeartbeatObservedUnixNs <= baselineNs {
-			return false
-		}
-		if target.HeartbeatOrder > 0 || baselinePacketOrder > 0 || target.PacketOrder > 0 {
-			if baselineLinkEpoch > 0 && target.LinkEpoch > baselineLinkEpoch {
-				return target.HeartbeatOrder > 0
-			}
-			return target.HeartbeatOrder > baselinePacketOrder
-		}
-		if hasReceiptRev {
-			return target.HeartbeatReceiptRev > baselineHbReceiptRev
-		}
-		return target.HeartbeatObservedUnixNs > baselineNs
-	}
-	if hasReceiptRev {
-		return target.HeartbeatReceiptRev > baselineHbReceiptRev
-	}
-	return target.HeartbeatObservedUnixNs > baselineNs
-}
-
 // OnCommandAck correlates a sequence-less inbound #77 COMMAND_ACK against any dispatched
 // discrete command for (sysid, ack.Command). When frame sequence identity is unavailable and
 // an earlier command on the same key already observed the same MAV_RESULT code, correlation
-// conservatively requires fresh #0 HEARTBEAT vehicle-state evidence.
+// conservatively leaves the command in commit_unknown (`pr58-control-simplification D2`).
 func (s *Service) OnCommandAck(sysid uint8, ack mavcodec.CommandAck, observedAt time.Time) {
 	s.handleCommandAck(sysid, 0, false, ack, observedAt)
 }
@@ -3139,7 +3120,6 @@ func (s *Service) handleCommandAck(sysid, seq uint8, hasSeq bool, ack mavcodec.C
 
 func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, seq uint8, hasSeq, ackOrderUncertain bool, ack mavcodec.CommandAck, obsUTC time.Time) {
 	updatedMs := obsUTC.UnixMilli()
-	obsNs := obsUTC.UnixNano()
 
 	s.mu.Lock()
 	target, targetOK := s.targets.ActuationTarget(sysid)
@@ -3166,6 +3146,18 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 		}
 	}
 
+	if targetOK && target.PeerAddr.IsValid() {
+		for _, cmd := range s.inFlight {
+			if cmd.dispatch == dispatchSent && cmd.sysid == sysid {
+				_ = observeCommandTargetContinuity(cmd, target, true)
+				_ = s.persistDisplacedCommandLocked(cmd)
+				if cmd.cmdID != ack.Command {
+					s.detachDisplacedCommitUnknownLocked(cmd)
+				}
+			}
+		}
+	}
+
 	var matches []*inFlightCommand
 	for _, cmd := range s.inFlight {
 		if cmd.dispatch != dispatchSent || cmd.sysid != sysid || cmd.cmdID != ack.Command {
@@ -3174,11 +3166,8 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 		if cmd.phase != PhasePending && cmd.phase != PhaseCommitUnknown {
 			continue
 		}
-		if targetOK && target.PeerAddr.IsValid() {
-			_ = observeCommandTargetContinuity(cmd, target, true)
-			_ = s.persistDisplacedCommandLocked(cmd)
-		}
 		if cmd.targetDisplaced {
+			s.detachDisplacedCommitUnknownLocked(cmd)
 			continue
 		}
 		if ackPeer.IsValid() && cmd.issuedPeer != ackPeer {
@@ -3188,13 +3177,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 	}
 	if len(matches) > 1 {
 		slices.SortFunc(matches, func(a, b *inFlightCommand) int {
-			if a.orderSeq < b.orderSeq {
-				return -1
-			}
-			if a.orderSeq > b.orderSeq {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.orderSeq, b.orderSeq)
 		})
 	}
 
@@ -3258,7 +3241,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 					detachedID := ids[0]
 					s.unackedDetachedIDs[key] = ids[1:]
 					if couldBeAccountedDuplicate {
-						s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], detachedID)
+						s.wrapCreditIDs[key] = appendBoundedIDs(s.wrapCreditIDs[key], detachedID)
 					}
 					s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], detachedID)
 				}
@@ -3299,26 +3282,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 			anyTargetDisplaced = true
 		}
 	}
-	wrapAmbiguous := false
-	if len(matches) == 1 && hasSeq {
-		hasPostDispatchMatchingHB := targetOK &&
-			!target.LinkLost &&
-			!ackOrderUncertain &&
-			canReconcileCommandOnTarget(matches[0], target, targetOK) &&
-			hasFreshHeartbeatSince(target, matches[0].issuedHbObsNs, matches[0].issuedHbSeq, matches[0].issuedHbReceiptRev, matches[0].issuedLinkEpoch, matches[0].issuedPacketOrder) &&
-			matchesExpectedCommandState(matches[0], target)
-		if ackOrderUncertain {
-			wrapAmbiguous = true
-		} else if seenSameSeqResultBefore {
-			if ack.Result == mavcodec.MAVResultAccepted {
-				if !hasPostDispatchMatchingHB {
-					wrapAmbiguous = true
-				}
-			} else {
-				wrapAmbiguous = true
-			}
-		}
-	}
+	wrapAmbiguous := len(matches) == 1 && hasSeq && (ackOrderUncertain || seenSameSeqResultBefore)
 
 	holdingWrapReceipt := len(matches) == 1 && matches[0].wrapReceiptHeld
 	nonWrapAmbiguous := !s.recovered.Load() ||
@@ -3372,7 +3336,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 				s.wrapAckCredit[key]++
 				detachedID := ids[0]
 				s.unackedDetachedIDs[key] = ids[1:]
-				s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], detachedID)
+				s.wrapCreditIDs[key] = appendBoundedIDs(s.wrapCreditIDs[key], detachedID)
 				s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], detachedID)
 				markAllAmbiguous = true
 			} else if !hasLegacyUncertainty && priorUnacked == 1 && len(matches) == 1 && !holdingWrapReceipt && !matches[0].ackAccounted {
@@ -3397,44 +3361,19 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 				markAllAmbiguous = true
 			}
 		}
-		hbFloor := obsNs
-		var hbFloorSeq, hbFloorReceiptRev, linkEpochFloor, packetOrderFloor uint64
-		if targetOK {
-			if target.HeartbeatObservedUnixNs > hbFloor {
-				hbFloor = target.HeartbeatObservedUnixNs
-			}
-			hbFloorSeq = target.HeartbeatSeq
-			hbFloorReceiptRev = latestTargetHbReceiptRev(target)
-			linkEpochFloor = target.LinkEpoch
-			packetOrderFloor = target.PacketOrder
-		}
 		for _, cmd := range matches {
 			if markAllAmbiguous {
 				cmd.ackAmbiguous = true
 			}
-			targetApplicable := observeCommandTargetContinuity(cmd, target, targetOK)
+			_ = observeCommandTargetContinuity(cmd, target, targetOK)
 			_ = s.persistDisplacedCommandLocked(cmd)
-			if hbFloor > cmd.unknownAtUnixNs {
-				cmd.unknownAtUnixNs = hbFloor
-			}
-			if hbFloorSeq > cmd.unknownHbSeq {
-				cmd.unknownHbSeq = hbFloorSeq
-			}
-			if hbFloorReceiptRev > cmd.unknownHbReceiptRev {
-				cmd.unknownHbReceiptRev = hbFloorReceiptRev
-			}
-			if targetApplicable && linkEpochFloor > cmd.unknownLinkEpoch {
-				cmd.unknownLinkEpoch = linkEpochFloor
-				cmd.unknownPacketOrder = packetOrderFloor
-			} else if linkEpochFloor == cmd.unknownLinkEpoch && packetOrderFloor > cmd.unknownPacketOrder {
-				cmd.unknownPacketOrder = packetOrderFloor
-			}
 			if cmd.phase == PhasePending {
 				cmd.phase = PhaseCommitUnknown
 				cmd.detail = CommitUnknownDetail
 				cmdMask := poolMaskForCmd(combinedSeenMask, cmd.ackAccounted, cmd.wrapReceiptHeld)
 				s.enqueueWriteLocked(pendingCommandWrite{
 					entityID:     cmd.entityID,
+					sysid:        cmd.sysid,
 					displaced:    cmd.targetDisplaced,
 					phase:        PhaseCommitUnknown,
 					note:         "command_ack_ambiguous",
@@ -3447,6 +3386,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 				})
 				wroteAny = true
 			}
+			s.detachDisplacedCommitUnknownLocked(cmd)
 		}
 		if s.recovered.Load() && ackPeer.IsValid() {
 			for _, accID := range s.ambiguousSlotIDs[key] {
@@ -3490,6 +3430,7 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 	delete(s.inFlight, matched.entityID)
 	s.enqueueWriteLocked(pendingCommandWrite{
 		entityID:     matched.entityID,
+		sysid:        matched.sysid,
 		displaced:    matched.targetDisplaced,
 		phase:        nextPhase,
 		note:         note,
@@ -3509,8 +3450,8 @@ func (s *Service) processDedupedCommandAck(sysid uint8, ackPeer netip.AddrPort, 
 }
 
 // OnTransitionEvent reacts synchronously to Lane 3 authority, LinkTier, and link-loss edges,
-// revoking #84 velocity leases, latching preemption, preempting pending discrete commands,
-// and reconciling commit_unknown commands only on fresh post-timeout #0 HEARTBEAT state evidence.
+// revoking #84 velocity leases, latching preemption, preempting open discrete commands,
+// and recording target-continuity displacement (`pr58-control-simplification D2`).
 func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 	isPreempt := ev.Kind == mavlink.EventKindLinkLost ||
 		ev.Authority == uxsvocab.AuthorityDirectCRSFOverride ||
@@ -3548,6 +3489,7 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 				if s.persistDisplacedCommandLocked(cmd) {
 					wroteAny = true
 				}
+				s.detachDisplacedCommitUnknownLocked(cmd)
 			}
 		}
 	}
@@ -3631,10 +3573,10 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 				if wasWrapHeld {
 					cmd.wrapReceiptHeld = false
 					s.wrapAckCredit[key]++
-					s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], cmd.entityID)
+					s.wrapCreditIDs[key] = appendBoundedIDs(s.wrapCreditIDs[key], cmd.entityID)
 				}
 				if cmd.dispatch == dispatchSent && !cmd.ackAccounted {
-					s.unackedDetachedIDs[key] = append(s.unackedDetachedIDs[key], cmd.entityID)
+					s.unackedDetachedIDs[key] = appendBoundedIDs(s.unackedDetachedIDs[key], cmd.entityID)
 				} else if cmd.dispatch == dispatchSent && cmd.ackAccounted {
 					s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], cmd.entityID)
 				}
@@ -3642,6 +3584,7 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 				cmd.detail = preemptDetail
 				s.enqueueWriteLocked(pendingCommandWrite{
 					entityID:     cmd.entityID,
+					sysid:        cmd.sysid,
 					displaced:    cmd.targetDisplaced,
 					phase:        PhasePreempted,
 					note:         preemptNote,
@@ -3718,50 +3661,6 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 			}
 		}
 	}
-	if isHeartbeatEvidence && targetForObsOK && !targetForObs.LinkLost {
-		for id, cmd := range s.inFlight {
-			if cmd.dispatch == dispatchSent &&
-				cmd.sysid == ev.SysID &&
-				cmd.phase == PhaseCommitUnknown {
-				targetApplicable := observeCommandTargetContinuity(cmd, targetForObs, targetForObsOK)
-				if s.persistDisplacedCommandLocked(cmd) {
-					wroteAny = true
-				}
-				if targetApplicable &&
-					hasFreshHeartbeatSince(targetForObs, cmd.unknownAtUnixNs, cmd.unknownHbSeq, cmd.unknownHbReceiptRev, cmd.unknownLinkEpoch, cmd.unknownPacketOrder) &&
-					matchesExpectedCommandState(cmd, targetForObs) {
-					cmd.phase = PhaseConfirmed
-					cmd.detail = "Confirmed via vehicle HEARTBEAT state reconciliation"
-					delete(s.inFlight, id)
-					key := cmd.poolKey()
-					wasWrapHeld := cmd.wrapReceiptHeld
-					if wasWrapHeld {
-						cmd.wrapReceiptHeld = false
-						s.wrapAckCredit[key]++
-						s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], cmd.entityID)
-					}
-					if !cmd.ackAccounted {
-						s.unackedDetachedIDs[key] = append(s.unackedDetachedIDs[key], cmd.entityID)
-					} else {
-						s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], cmd.entityID)
-					}
-					s.enqueueWriteLocked(pendingCommandWrite{
-						entityID:     cmd.entityID,
-						displaced:    cmd.targetDisplaced,
-						phase:        PhaseConfirmed,
-						note:         "reconciled_by_heartbeat",
-						source:       lifecycle.TransitionSourceComponent,
-						ackResult:    UnacknowledgedResult,
-						ackAccounted: boolToInt(cmd.ackAccounted),
-						ackPoolMask:  poolMaskForCmd(s.seenAckResultMask[key], cmd.ackAccounted, wasWrapHeld),
-						detail:       cmd.detail,
-						updatedMs:    updatedMs,
-					})
-					wroteAny = true
-				}
-			}
-		}
-	}
 	s.mu.Unlock()
 	if isValidVehicleSysID(ev.SysID) {
 		s.egressMu[ev.SysID].Unlock()
@@ -3812,9 +3711,9 @@ func (s *Service) expireVehicleLease(sysid uint8, now time.Time) {
 }
 
 // advanceRealtime evaluates < 250ms #84 lease deadman expiry and 1 Hz outbound GCS #0 HEARTBEAT
-// liveness without touching CommandStore persistence. When async is true (background real-time
-// scheduler), per-vehicle egress is isolated so a blocked writer on one vehicle cannot starve
-// another vehicle's deadman deadline.
+// liveness without touching RecoverableCommandStore persistence. When async is true (background
+// real-time scheduler), per-vehicle egress is isolated so a blocked writer on one vehicle cannot
+// starve another vehicle's deadman deadline.
 func (s *Service) advanceRealtime(now time.Time, async bool) {
 	var expiredSysIDs []uint8
 	activeSysIDs := make(map[uint8]struct{})
@@ -3904,12 +3803,10 @@ func (s *Service) advanceCommands(ctx context.Context, now time.Time) {
 	}
 	s.ensureRecovered(ctx)
 
-	nowUTC := now.UTC()
-	nowNs := nowUTC.UnixNano()
-	updatedMs := nowUTC.UnixMilli()
+	updatedMs := now.UTC().UnixMilli()
 
 	s.mu.Lock()
-	for id, cmd := range s.inFlight {
+	for _, cmd := range s.inFlight {
 		if cmd.dispatch != dispatchSent {
 			continue
 		}
@@ -3924,30 +3821,12 @@ func (s *Service) advanceCommands(ctx context.Context, now time.Time) {
 		if cmd.phase == PhasePending && !now.Before(cmd.ackDeadline) {
 			cmd.phase = PhaseCommitUnknown
 			cmd.detail = CommitUnknownDetail
-			hbFloor := nowNs
 			if target, ok := s.targets.ActuationTarget(cmd.sysid); ok {
-				targetApplicable := observeCommandTargetContinuity(cmd, target, true)
-				if target.HeartbeatObservedUnixNs > hbFloor {
-					hbFloor = target.HeartbeatObservedUnixNs
-				}
-				if target.HeartbeatSeq > cmd.unknownHbSeq {
-					cmd.unknownHbSeq = target.HeartbeatSeq
-				}
-				if curRev := latestTargetHbReceiptRev(target); curRev > cmd.unknownHbReceiptRev {
-					cmd.unknownHbReceiptRev = curRev
-				}
-				if targetApplicable && target.LinkEpoch > cmd.unknownLinkEpoch {
-					cmd.unknownLinkEpoch = target.LinkEpoch
-					cmd.unknownPacketOrder = target.PacketOrder
-				} else if target.LinkEpoch == cmd.unknownLinkEpoch && target.PacketOrder > cmd.unknownPacketOrder {
-					cmd.unknownPacketOrder = target.PacketOrder
-				}
-			}
-			if hbFloor > cmd.unknownAtUnixNs {
-				cmd.unknownAtUnixNs = hbFloor
+				_ = observeCommandTargetContinuity(cmd, target, true)
 			}
 			s.enqueueWriteLocked(pendingCommandWrite{
 				entityID:     cmd.entityID,
+				sysid:        cmd.sysid,
 				displaced:    cmd.targetDisplaced,
 				phase:        PhaseCommitUnknown,
 				note:         "command_ack_timeout",
@@ -3958,44 +3837,14 @@ func (s *Service) advanceCommands(ctx context.Context, now time.Time) {
 				detail:       CommitUnknownDetail,
 				updatedMs:    updatedMs,
 			})
+			s.detachDisplacedCommitUnknownLocked(cmd)
 			continue
 		}
 		if cmd.phase == PhaseCommitUnknown {
 			if target, ok := s.targets.ActuationTarget(cmd.sysid); ok {
-				targetApplicable := observeCommandTargetContinuity(cmd, target, true)
+				_ = observeCommandTargetContinuity(cmd, target, true)
 				_ = s.persistDisplacedCommandLocked(cmd)
-				if !target.LinkLost &&
-					targetApplicable &&
-					hasFreshHeartbeatSince(target, cmd.unknownAtUnixNs, cmd.unknownHbSeq, cmd.unknownHbReceiptRev, cmd.unknownLinkEpoch, cmd.unknownPacketOrder) &&
-					matchesExpectedCommandState(cmd, target) {
-					cmd.phase = PhaseConfirmed
-					cmd.detail = "Confirmed via vehicle HEARTBEAT state reconciliation"
-					delete(s.inFlight, id)
-					wasWrapHeld := cmd.wrapReceiptHeld
-					if wasWrapHeld {
-						cmd.wrapReceiptHeld = false
-						s.wrapAckCredit[key]++
-						s.wrapCreditIDs[key] = append(s.wrapCreditIDs[key], cmd.entityID)
-					}
-					if !cmd.ackAccounted {
-						s.unackedDetachedIDs[key] = append(s.unackedDetachedIDs[key], cmd.entityID)
-					} else {
-						s.ambiguousSlotIDs[key] = appendBoundedIDs(s.ambiguousSlotIDs[key], cmd.entityID)
-					}
-					s.enqueueWriteLocked(pendingCommandWrite{
-						entityID:     cmd.entityID,
-						displaced:    cmd.targetDisplaced,
-						phase:        PhaseConfirmed,
-						note:         "reconciled_by_heartbeat",
-						source:       lifecycle.TransitionSourceComponent,
-						ackResult:    UnacknowledgedResult,
-						ackAccounted: boolToInt(cmd.ackAccounted),
-						ackPoolMask:  poolMaskForCmd(s.seenAckResultMask[key], cmd.ackAccounted, wasWrapHeld),
-						detail:       cmd.detail,
-						updatedMs:    updatedMs,
-					})
-					continue
-				}
+				s.detachDisplacedCommitUnknownLocked(cmd)
 			}
 		}
 	}
@@ -4008,7 +3857,7 @@ func (s *Service) advanceCommands(ctx context.Context, now time.Time) {
 }
 
 // Advance evaluates #84 lease expiry (< 250ms deadman), 1 Hz outbound GCS #0 HEARTBEAT liveness,
-// non-retrying #76 -> commit_unknown timeouts, fresh-heartbeat reconciliation, and retained store writes.
+// non-retrying #76 -> commit_unknown timeouts, target-continuity displacement, and retained store writes.
 func (s *Service) Advance(ctx context.Context, now time.Time) {
 	s.advanceRealtime(now, false)
 	s.advanceCommands(ctx, now)
@@ -4136,54 +3985,6 @@ func canReconcileCommandOnTarget(cmd *inFlightCommand, target mavlink.ActuationT
 		return false
 	}
 	return isApplicableCommandLinkTier(cmd, target)
-}
-
-func matchesExpectedCommandState(cmd *inFlightCommand, target mavlink.ActuationTarget) bool {
-	if cmd == nil || !canReconcileCommandOnTarget(cmd, target, true) {
-		return false
-	}
-	if cmd.action == ActionSITLCRSFOverride {
-		if cmd.invokeSpec.param1Bits != math.Float32bits(2) {
-			return false
-		}
-		param2 := float64(math.Float32frombits(cmd.invokeSpec.param2Bits))
-		if math.IsNaN(param2) {
-			return false
-		}
-		if param2 >= 0.5 {
-			return target.Authority == uxsvocab.AuthorityDirectCRSFOverride
-		}
-		if param2 <= -0.5 {
-			return target.Authority == uxsvocab.AuthorityCompanionTeleop ||
-				target.Authority == uxsvocab.AuthorityCompanionAutonomous
-		}
-		if cmd.issuedAuthority == "" || cmd.priorUnackedAtIssue {
-			return false
-		}
-		if cmd.issuedAuthority == uxsvocab.AuthorityDirectCRSFOverride {
-			return target.Authority == uxsvocab.AuthorityCompanionTeleop ||
-				target.Authority == uxsvocab.AuthorityCompanionAutonomous
-		}
-		return target.Authority == uxsvocab.AuthorityDirectCRSFOverride
-	}
-	return matchesExpectedVehicleState(cmd.action, target.Armed, target.CompanionMode, target.Authority)
-}
-
-func matchesExpectedVehicleState(action string, armed bool, companionMode, authority string) bool {
-	switch action {
-	case ActionArm:
-		return armed
-	case ActionDisarm:
-		return !armed
-	case ActionHoldPosition:
-		return companionMode == uxsvocab.ModeHoldPosition
-	case ActionModeTeleop:
-		return companionMode == uxsvocab.ModeTeleopVelocity && authority == uxsvocab.AuthorityCompanionTeleop
-	case ActionModeAutonomous:
-		return companionMode == uxsvocab.ModeAutonomousVelocity
-	default:
-		return false
-	}
 }
 
 func formatAckResultDetail(result uint8) string {

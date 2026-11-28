@@ -4263,4 +4263,202 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       vi.useRealTimers();
     }
   });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("separates #77 COMMAND ACCEPTED from observed vehicle state under commit_unknown and preserves legacy CONFIRMED history rendering", () => {
+    const nowMs = Date.parse("2026-11-28T14:00:00.000Z");
+    let clockMs = nowMs;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const vehArmed = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      },
+      { observedAt: new Date(clockMs - 20).toISOString() },
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: vehArmed.id,
+        revision: 1,
+        payload: vehArmed,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+      client: {
+        async submitCommand() {
+          throw new Error("unused");
+        },
+        async submitTeleop() {
+          throw new Error("unused");
+        },
+      },
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const panel = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getVehicle(vehArmed.id)!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      // 1) Dropped-ACK disarm enters commit_unknown while observed vehicle state updates separately to disarmed:
+      //    command badge stays commit_unknown with D2 copy while panel reflects disarmed vehicle state separately.
+      const cmdId = "boxbotix.local.robotics.uxs.command.s1c10";
+      clockMs = nowMs + 1720;
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdId,
+          revision: 2,
+          sysid: 1,
+          cmdId: 400,
+          action: "disarm",
+          phase: "commit_unknown",
+          ackResult: -1,
+          issuedMs: nowMs,
+          updatedMs: nowMs + 1500,
+        }),
+      );
+      const vehDisarmed = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "disarmed",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": false,
+        },
+        { observedAt: new Date(nowMs + 1700).toISOString() },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: vehDisarmed.id,
+          revision: 3,
+          payload: vehDisarmed,
+        }),
+      );
+      telemetryStore.ingestRawFrame(
+        buildTransitionFrame(1, {
+          seq: 2,
+          kind: "heartbeat_edge",
+          armed: false,
+          authority: "companion-teleop",
+          companionMode: "disarmed",
+          linkTier: "sitl-local",
+          timestamp: nowMs + 1700,
+        }),
+      );
+      flushSync();
+
+      const statusBadge = host.querySelector(
+        '[data-testid="control-command-status"]',
+      ) as HTMLElement;
+      expect(statusBadge.dataset.phase).toBe("commit_unknown");
+      expect(statusBadge.textContent).toContain(
+        "COMMIT UNKNOWN — Command acceptance unknown. Vehicle state is shown separately.",
+      );
+      // Vehicle state is reflected separately on the panel (Arm enabled once disarmed).
+      const armBtn = host.querySelector(
+        '[data-testid="cmd-arm"]',
+      ) as HTMLButtonElement;
+      expect(armBtn.disabled).toBe(false);
+
+      // 2) Late unambiguous #77 COMMAND_ACK updates ENTITY_STATES projection to confirmed (ackResult = 0)
+      //    and renders COMMAND ACCEPTED!
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: cmdId,
+          revision: 4,
+          sysid: 1,
+          cmdId: 400,
+          action: "disarm",
+          phase: "confirmed",
+          ackResult: 0,
+          detail: "Accepted by vehicle (#77 COMMAND_ACK)",
+          issuedMs: nowMs,
+          updatedMs: nowMs + 1900,
+        }),
+      );
+      flushSync();
+      expect(statusBadge.dataset.phase).toBe("confirmed");
+      expect(statusBadge.textContent).toContain("COMMAND ACCEPTED");
+      expect(statusBadge.textContent).toContain(
+        "Accepted by vehicle (#77 COMMAND_ACK)",
+      );
+
+      // 3) Historical heartbeat-reconciled row (phase = "confirmed", ackResult = -1) renders CONFIRMED
+      //    (not COMMAND ACCEPTED) and preserves its stored detail string (D3).
+      skgStore.ingestRawFrame(
+        buildCommandEntityFrame({
+          id: "boxbotix.local.robotics.uxs.command.s1c11",
+          revision: 5,
+          sysid: 1,
+          cmdId: 17,
+          action: "hold-position",
+          phase: "confirmed",
+          ackResult: -1,
+          detail: "Reconciled via #0 HEARTBEAT (hold-position)",
+          issuedMs: nowMs + 2000,
+          updatedMs: nowMs + 2200,
+        }),
+      );
+      flushSync();
+      expect(statusBadge.dataset.phase).toBe("confirmed");
+      expect(statusBadge.textContent).toContain("CONFIRMED");
+      expect(statusBadge.textContent).not.toContain("COMMAND ACCEPTED");
+      expect(statusBadge.textContent).toContain(
+        "Reconciled via #0 HEARTBEAT (hold-position)",
+      );
+    } finally {
+      unmount(panel);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

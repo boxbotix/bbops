@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -682,13 +683,24 @@ func TestServiceDiscreteCommandsCommitUnknownAndPreemption(t *testing.T) {
 		t.Fatalf("command prematurely reconciled without post-timeout heartbeat: %+v", ent)
 	}
 
-	// Next #0 HEARTBEAT arrives after timeout: Advance reconciles commit_unknown -> confirmed.
+	// Next #0 HEARTBEAT arrives after timeout (pr58-control-simplification D2):
+	// observed vehicle state reflects ModeHoldPosition while command acceptance stays commit_unknown.
 	now = now.Add(500 * time.Millisecond)
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(holdRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("post-timeout heartbeat failed to reconcile commit_unknown -> confirmed: %+v", ent)
+	if ent, _ := store.get(holdRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("post-timeout heartbeat promoted commit_unknown without #77 COMMAND_ACK: %+v", ent)
+	}
+
+	// Unambiguous late #77 COMMAND_ACK resolves commit_unknown -> confirmed (AckResult = 0).
+	now = now.Add(25 * time.Millisecond)
+	svc.OnCommandAck(3, mavcodec.CommandAck{
+		Command: mavcodec.MAVCmdNavLoiterUnlim,
+		Result:  mavcodec.MAVResultAccepted,
+	}, now)
+	if ent, _ := store.get(holdRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+		t.Fatalf("unambiguous late #77 COMMAND_ACK after timeout = %+v, want PhaseConfirmed AckResult=0", ent)
 	}
 
 	// 3. Hardware preemption revokes active #84 lease, marks pending #76 preempted, and latches until Engage=true.
@@ -766,14 +778,15 @@ func TestServiceDiscreteCommandsCommitUnknownAndPreemption(t *testing.T) {
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 	var (
-		sawTeleopAccepted         int
-		sawLeaseExpiryZero        int
-		sawMeshSupervisoryRefusal int
-		sawCommitUnknown          int
-		sawHeartbeatReconcile     int
-		sawPreemptionLatch        int
-		sawExplicitReengage       int
-		sawDuplicateAckIgnored    int
+		sawTeleopAccepted                int
+		sawLeaseExpiryZero               int
+		sawMeshSupervisoryRefusal        int
+		sawCommitUnknown                 int
+		sawMatchingHeartbeatStaysUnknown int
+		sawLateAckResolvesUnknown        int
+		sawPreemptionLatch               int
+		sawExplicitReengage              int
+		sawDuplicateAckIgnored           int
 	)
 
 	tiers := []string{
@@ -838,7 +851,6 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 			refPreResetMask   uint64
 			refSurplusTainted bool
 			refCmdDeadline    time.Time
-			refCmdUnknownNs   int64
 			ackSeq            uint8
 			hasPrevAck        bool
 			prevAckSeq        uint8
@@ -909,11 +921,6 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 					refCmdPhase = PhasePending
 					refCmdAmbiguous = refUnackedCount > 0 || refSurplusTainted
 					refUnackedCount++
-					hbFloor := now.UTC().UnixNano()
-					if curTarget.HeartbeatObservedUnixNs > hbFloor {
-						hbFloor = curTarget.HeartbeatObservedUnixNs
-					}
-					refCmdUnknownNs = hbFloor
 					wait := 1500 * time.Millisecond
 					if curTarget.LinkTier == uxsvocab.LinkTierMeshSupervisory {
 						wait = 3500 * time.Millisecond
@@ -930,6 +937,7 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 					break
 				}
 				if refCmdID != "" && (refCmdPhase == PhasePending || refCmdPhase == PhaseCommitUnknown) {
+					wasCommitUnknown := refCmdPhase == PhaseCommitUnknown
 					accept := rng.Intn(2) == 0
 					ackRes := mavcodec.MAVResultDenied
 					if accept {
@@ -955,15 +963,11 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 					if wasAmbiguous {
 						refCmdAmbiguous = true
 						refCmdPhase = PhaseCommitUnknown
-						hbFloor := now.UTC().UnixNano()
-						if curTarget.HeartbeatObservedUnixNs > hbFloor {
-							hbFloor = curTarget.HeartbeatObservedUnixNs
-						}
-						if hbFloor > refCmdUnknownNs {
-							refCmdUnknownNs = hbFloor
-						}
 					} else {
 						refUnackedCount = 0
+						if wasCommitUnknown {
+							sawLateAckResolvesUnknown++
+						}
 						if accept {
 							refCmdPhase = PhaseConfirmed
 						} else {
@@ -1054,11 +1058,8 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 					if curTarget.LinkTier == uxsvocab.LinkTierMeshSupervisory || !curTarget.Armed || curTarget.Authority != uxsvocab.AuthorityCompanionTeleop {
 						refLeaseActive = false
 					}
-					if refCmdPhase == PhaseCommitUnknown &&
-						curTarget.HeartbeatObservedUnixNs > refCmdUnknownNs &&
-						curTarget.CompanionMode == uxsvocab.ModeHoldPosition {
-						refCmdPhase = PhaseConfirmed
-						sawHeartbeatReconcile++
+					if refCmdPhase == PhaseCommitUnknown && curTarget.CompanionMode == uxsvocab.ModeHoldPosition {
+						sawMatchingHeartbeatStaysUnknown++
 					}
 				}
 
@@ -1082,19 +1083,9 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 				}
 				if refCmdPhase == PhasePending && !now.Before(refCmdDeadline) {
 					refCmdPhase = PhaseCommitUnknown
-					hbFloor := now.UTC().UnixNano()
-					if curTarget.HeartbeatObservedUnixNs > hbFloor {
-						hbFloor = curTarget.HeartbeatObservedUnixNs
-					}
-					if hbFloor > refCmdUnknownNs {
-						refCmdUnknownNs = hbFloor
-					}
 					sawCommitUnknown++
-				} else if refCmdPhase == PhaseCommitUnknown && !curTarget.LinkLost &&
-					curTarget.HeartbeatObservedUnixNs > refCmdUnknownNs &&
-					curTarget.CompanionMode == uxsvocab.ModeHoldPosition {
-					refCmdPhase = PhaseConfirmed
-					sawHeartbeatReconcile++
+				} else if refCmdPhase == PhaseCommitUnknown && !curTarget.LinkLost && curTarget.CompanionMode == uxsvocab.ModeHoldPosition {
+					sawMatchingHeartbeatStaysUnknown++
 				}
 			}
 
@@ -1114,11 +1105,12 @@ func TestPropertyControlHistoryAgainstReferenceModel(t *testing.T) {
 	}
 
 	if sawTeleopAccepted == 0 || sawLeaseExpiryZero == 0 || sawMeshSupervisoryRefusal == 0 ||
-		sawCommitUnknown == 0 || sawHeartbeatReconcile == 0 || sawPreemptionLatch == 0 ||
-		sawExplicitReengage == 0 || sawDuplicateAckIgnored == 0 {
-		t.Fatalf("insufficient property boundary reach: teleop=%d expiryZero=%d meshRefusal=%d unknown=%d reconcile=%d latch=%d reengage=%d dupAck=%d",
+		sawCommitUnknown == 0 || sawMatchingHeartbeatStaysUnknown == 0 || sawLateAckResolvesUnknown == 0 ||
+		sawPreemptionLatch == 0 || sawExplicitReengage == 0 || sawDuplicateAckIgnored == 0 {
+		t.Fatalf("insufficient property boundary reach: teleop=%d expiryZero=%d meshRefusal=%d unknown=%d hbStaysUnknown=%d lateAck=%d latch=%d reengage=%d dupAck=%d",
 			sawTeleopAccepted, sawLeaseExpiryZero, sawMeshSupervisoryRefusal,
-			sawCommitUnknown, sawHeartbeatReconcile, sawPreemptionLatch, sawExplicitReengage, sawDuplicateAckIgnored)
+			sawCommitUnknown, sawMatchingHeartbeatStaysUnknown, sawLateAckResolvesUnknown,
+			sawPreemptionLatch, sawExplicitReengage, sawDuplicateAckIgnored)
 	}
 }
 
@@ -1445,15 +1437,16 @@ func TestServiceAmbiguousAckAndEmergencyDisarm(t *testing.T) {
 		t.Fatalf("Disarm confirmed while vehicle still Armed=true: %+v", ent)
 	}
 
-	// Fresh HEARTBEAT reporting Armed=false confirms Disarm while superseded Arm stays commit_unknown.
+	// Fresh HEARTBEAT reporting Armed=false updates observed vehicle state while both Arm and Disarm
+	// remain commit_unknown under pr58-control-simplification D2 (ambiguous #77 is never promoted by #0 HEARTBEAT).
 	now = now.Add(200 * time.Millisecond)
 	target.Armed = false
 	target.CompanionMode = uxsvocab.ModeDisarmed
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("fresh disarmed HEARTBEAT failed to confirm Disarm: %+v", ent)
+	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("fresh disarmed HEARTBEAT promoted ambiguous Disarm without unambiguous #77: %+v", ent)
 	}
 	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
 		t.Fatalf("superseded Arm phase = %q, want %q", ent.PhaseState, PhaseCommitUnknown)
@@ -1827,7 +1820,8 @@ func TestServiceStatustextDoesNotReconcileCommitUnknown(t *testing.T) {
 		t.Fatalf("stale-timestamp HeartbeatEdge confirmed Hold without post-timeout heartbeat: %+v", ent)
 	}
 
-	// Fresh post-timeout #0 HEARTBEAT updates HeartbeatObservedUnixNs -> confirms Hold!
+	// Fresh post-timeout #0 HEARTBEAT updates HeartbeatObservedUnixNs while keeping Hold in commit_unknown
+	// under pr58-control-simplification D2; only an unambiguous late #77 COMMAND_ACK confirms Hold!
 	now = now.Add(200 * time.Millisecond)
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
@@ -1842,8 +1836,17 @@ func TestServiceStatustextDoesNotReconcileCommitUnknown(t *testing.T) {
 		Armed:         true,
 		Timestamp:     now.UnixMilli(),
 	})
-	if ent, _ := store.get(res.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("fresh post-timeout HeartbeatEdge failed to confirm Hold: %+v", ent)
+	if ent, _ := store.get(res.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("fresh post-timeout HeartbeatEdge promoted Hold without #77 COMMAND_ACK: %+v", ent)
+	}
+
+	now = now.Add(20 * time.Millisecond)
+	svc.OnCommandAck(1, mavcodec.CommandAck{
+		Command: mavcodec.MAVCmdNavLoiterUnlim,
+		Result:  mavcodec.MAVResultAccepted,
+	}, now)
+	if ent, _ := store.get(res.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+		t.Fatalf("unambiguous late #77 COMMAND_ACK failed to confirm Hold: %+v", ent)
 	}
 }
 
@@ -2010,7 +2013,8 @@ func TestServiceRestartSafeIDsAndIndeterminateRecovery(t *testing.T) {
 	// Construct svc2 on the SAME store at the exact same clock instant:
 	// 1) pre-restart pending command recovers as commit_unknown with 0 retransmits,
 	// 2) first new command on svc2 uses a distinct restart-safe ID (never duplicate entity ID),
-	// 3) fresh post-restart HEARTBEAT reconciles the recovered command!
+	// 3) fresh post-restart HEARTBEAT updates vehicle state while keeping recovered command commit_unknown (pr58-control-simplification D2),
+	//    and the post-restart command confirms cleanly on #77 COMMAND_ACK!
 	svc2, err := NewService(Options{
 		Org:      "boxbotix",
 		Platform: "bbops",
@@ -2044,8 +2048,15 @@ func TestServiceRestartSafeIDsAndIndeterminateRecovery(t *testing.T) {
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc2.Advance(context.Background(), now)
-	if ent, _ := sharedStore.get(pendingBeforeRestart.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("post-restart fresh HEARTBEAT failed to reconcile recovered command: %+v", ent)
+	if ent, _ := sharedStore.get(pendingBeforeRestart.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("post-restart HEARTBEAT promoted recovered command without #77 COMMAND_ACK: %+v", ent)
+	}
+	svc2.OnCommandAck(1, mavcodec.CommandAck{
+		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Result:  mavcodec.MAVResultAccepted,
+	}, now.Add(10*time.Millisecond))
+	if ent, _ := sharedStore.get(postRestartCmd.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+		t.Fatalf("postRestartCmd after #77 COMMAND_ACK = %+v, want PhaseConfirmed AckResult=0", ent)
 	}
 }
 
@@ -2510,15 +2521,15 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 		t.Fatalf("Arm after timeout = %q, want commit_unknown", ent.PhaseState)
 	}
 
-	// Armed #0 HEARTBEAT reconciles Arm without any #77 COMMAND_ACK having arrived.
+	// Armed #0 HEARTBEAT updates observed vehicle state while Arm remains commit_unknown (pr58-control-simplification D2).
 	now = now.Add(100 * time.Millisecond)
 	target.Armed = true
 	target.CompanionMode = uxsvocab.ModeTeleopVelocity
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("Arm after armed HEARTBEAT = %q, want confirmed", ent.PhaseState)
+	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("Arm after armed HEARTBEAT = %+v, want commit_unknown AckResult=-1", ent)
 	}
 
 	// Submit Disarm while vehicle is armed; then deliver delayed Arm #77 ACCEPTED while still armed!
@@ -2536,7 +2547,7 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 		t.Fatalf("delayed Arm ACK falsely confirmed Disarm while armed: %+v", ent)
 	}
 
-	// Armed #0 HEARTBEAT keeps Disarm commit_unknown; disarmed #0 HEARTBEAT confirms Disarm.
+	// Both armed and disarmed #0 HEARTBEATs keep Disarm in commit_unknown under pr58-control-simplification D2.
 	now = now.Add(100 * time.Millisecond)
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
@@ -2551,12 +2562,12 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("disarmed HEARTBEAT failed to confirm Disarm: %+v", ent)
+	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("disarmed HEARTBEAT promoted ambiguous Disarm without unambiguous #77: %+v", ent)
 	}
 
 	// Part B: Restart with transient ListNonTerminal failure does NOT block Emergency Disarm,
-	// yet treats #77 COMMAND_ACK as ambiguous until recovery completes and vehicle disarms.
+	// yet treats #77 COMMAND_ACK as ambiguous across incomplete recovery and subsequent #0 HEARTBEATs.
 	sharedStore := newFakeCommandStore()
 	svc1, err := NewService(Options{
 		Org:      "boxbotix",
@@ -2612,7 +2623,7 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 	}
 
 	// Recovery now succeeds: pre-restart Arm moves to commit_unknown without overwriting current-boot Disarm,
-	// and a fresh disarmed #0 HEARTBEAT confirms postRestartDisarm.
+	// and a fresh disarmed #0 HEARTBEAT updates observed vehicle state while postRestartDisarm stays commit_unknown.
 	sharedStore.mu.Lock()
 	sharedStore.listErr = nil
 	sharedStore.mu.Unlock()
@@ -2628,8 +2639,8 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc2.Advance(context.Background(), now)
-	if ent, _ := sharedStore.get(postRestartDisarm.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("disarmed HEARTBEAT failed to confirm postRestartDisarm: %+v", ent)
+	if ent, _ := sharedStore.get(postRestartDisarm.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("disarmed HEARTBEAT promoted postRestartDisarm without unambiguous #77: %+v", ent)
 	}
 }
 
@@ -2851,7 +2862,8 @@ func TestServiceSupersededCommandStopsIdleGCSHeartbeats(t *testing.T) {
 		t.Fatalf("superseded Arm phase = %q, want commit_unknown", ent.PhaseState)
 	}
 
-	// Ambiguous #77 transitions Disarm to commit_unknown, then disarmed #0 HEARTBEAT confirms Disarm.
+	// Ambiguous #77 transitions Disarm to commit_unknown; disarmed #0 HEARTBEAT updates observed vehicle state
+	// while keeping Disarm in commit_unknown (pr58-control-simplification D2).
 	now = now.Add(20 * time.Millisecond)
 	svc.OnCommandAck(1, mavcodec.CommandAck{
 		Command: mavcodec.MAVCmdComponentArmDisarm,
@@ -2863,8 +2875,8 @@ func TestServiceSupersededCommandStopsIdleGCSHeartbeats(t *testing.T) {
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets.set(target)
 	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("Disarm phase = %q, want confirmed", ent.PhaseState)
+	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("Disarm after ambiguous #77 + disarmed HB = %+v, want commit_unknown AckResult=-1", ent)
 	}
 
 	// With no active teleop lease and no pending command awaiting ACK, 5s of idle ticks emit ZERO GCS heartbeats!
@@ -2883,10 +2895,10 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 	now := time.Date(2026, 11, 27, 9, 0, 0, 0, time.UTC)
 	peer := netip.MustParseAddrPort("127.0.0.1:19851")
 
-	// Part A: Arm times out -> armed #0 HEARTBEAT reconciles Arm (terminal PhaseConfirmed, AckResult=-1) ->
-	// service restarts on same store -> Disarm submitted -> delayed pre-restart Arm #77 ACCEPTED arrives
-	// while vehicle is still armed -> Disarm MUST stay commit_unknown until a disarmed #0 HEARTBEAT arrives!
-	{
+	// Part A: Both a live timed-out Arm (commit_unknown, AckResult=-1; pr58-control-simplification D2)
+	// AND a pre-simplification persisted historical row (PhaseConfirmed, AckResult=-1; pr58-control-simplification D3)
+	// preserve unacknowledged pool ambiguity across restart so a delayed Arm #77 ACCEPTED never confirms Disarm.
+	for _, seedLegacyConfirmed := range []bool{false, true} {
 		targets := newFakeTargetSource()
 		sender := &fakeFrameSender{}
 		sharedStore := newFakeCommandStore()
@@ -2930,8 +2942,16 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 		target.HeartbeatObservedUnixNs = now.UnixNano()
 		targets.set(target)
 		svc1.Advance(context.Background(), now)
-		if ent, _ := sharedStore.get(armRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != UnacknowledgedResult {
-			t.Fatalf("pre-restart Arm = %+v, want confirmed with UnacknowledgedResult (-1)", ent)
+		if ent, _ := sharedStore.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("pre-restart Arm after armed HB = %+v, want commit_unknown with UnacknowledgedResult (-1)", ent)
+		}
+		if seedLegacyConfirmed {
+			sharedStore.mu.Lock()
+			legacyEnt := sharedStore.entities[armRes.CommandID]
+			legacyEnt.PhaseState = PhaseConfirmed
+			legacyEnt.Detail = "Confirmed via vehicle HEARTBEAT state reconciliation"
+			sharedStore.entities[armRes.CommandID] = legacyEnt
+			sharedStore.mu.Unlock()
 		}
 
 		// Restart into svc2 on the same durable store!
@@ -2962,22 +2982,22 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 			Result:  mavcodec.MAVResultAccepted,
 		}, now)
 		if ent, _ := sharedStore.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
-			t.Fatalf("post-restart Disarm falsely confirmed by pre-restart Arm ACK: %+v", ent)
+			t.Fatalf("seedLegacy=%v: post-restart Disarm falsely confirmed by pre-restart Arm ACK: %+v", seedLegacyConfirmed, ent)
 		}
 
-		// Fresh disarmed #0 HEARTBEAT reconciles Disarm cleanly.
+		// Fresh disarmed #0 HEARTBEAT updates observed vehicle state while Disarm stays commit_unknown (pr58-control-simplification D2).
 		now = now.Add(100 * time.Millisecond)
 		target.Armed = false
 		target.CompanionMode = uxsvocab.ModeDisarmed
 		target.HeartbeatObservedUnixNs = now.UnixNano()
 		targets.set(target)
 		svc2.Advance(context.Background(), now)
-		if ent, _ := sharedStore.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("disarmed HEARTBEAT failed to confirm Disarm: %+v", ent)
+		if ent, _ := sharedStore.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("seedLegacy=%v: disarmed HEARTBEAT promoted Disarm without unambiguous #77: %+v", seedLegacyConfirmed, ent)
 		}
 	}
 
-	// Part B: Superseded Arm (commit_unknown) followed by confirmed Disarm (even within the same millisecond
+	// Part B: Superseded Arm (commit_unknown) followed by #77-confirmed ModeAutonomous (even within the same millisecond
 	// across c2 vs c10 sequence numbers) MUST NEVER be revived or confirmed after restart by a later armed HEARTBEAT,
 	// and pre-send aborted commands (UnsentAckResult) do not taint post-restart ACKs!
 	{
@@ -3013,39 +3033,41 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 			t.Fatalf("NewService svc1: %v", err)
 		}
 
-		// Advance cmdCounter so Arm gets c2 and Disarm gets c10 at identical IssuedMs/UpdatedMs
+		// Advance cmdCounter so Arm gets c2, times out to commit_unknown, and ModeAutonomous gets c10
 		// (where lexicographic ID comparison "c2" > "c10" would wrongly pick Arm as newer!).
 		svc1.cmdCounter.Store(1)
 		armRes, err := svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionArm})
 		if err != nil {
 			t.Fatalf("SubmitCommand Arm (c2): %v", err)
 		}
-		svc1.cmdCounter.Store(9)
-		disarmRes, err := svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm})
-		if err != nil {
-			t.Fatalf("SubmitCommand Disarm (c10): %v", err)
-		}
-		if ent, _ := sharedStore.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
-			t.Fatalf("superseded Arm = %+v, want commit_unknown", ent)
-		}
-
-		// Time out Disarm to commit_unknown, then confirm via post-timeout disarmed HEARTBEAT.
 		curNow = curNow.Add(1600 * time.Millisecond)
 		svc1.Advance(context.Background(), curNow)
-		curNow = curNow.Add(100 * time.Millisecond)
-		target.Armed = false
-		target.CompanionMode = uxsvocab.ModeDisarmed
-		target.HeartbeatObservedUnixNs = curNow.UnixNano()
-		targets.set(target)
-		svc1.Advance(context.Background(), curNow)
-		// Equalize UpdatedMs on sharedStore to force same-boot sequence comparison (c10 > c2).
+		if ent, _ := sharedStore.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
+			t.Fatalf("timed-out Arm = %+v, want commit_unknown", ent)
+		}
+
+		svc1.cmdCounter.Store(9)
+		autoRes, err := svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionModeAutonomous})
+		if err != nil {
+			t.Fatalf("SubmitCommand ModeAutonomous (c10): %v", err)
+		}
+		svc1.OnCommandAck(1, mavcodec.CommandAck{
+			Command: mavcodec.MAVCmdDoSetMode,
+			Result:  mavcodec.MAVResultAccepted,
+		}, curNow)
+		// Equalize IssuedMs and UpdatedMs on sharedStore to force same-boot sequence comparison (c10 > c2).
 		sharedStore.mu.Lock()
-		disEnt := sharedStore.entities[disarmRes.CommandID]
-		disEnt.UpdatedMs = fixedNow.UnixMilli()
-		sharedStore.entities[disarmRes.CommandID] = disEnt
+		armEnt := sharedStore.entities[armRes.CommandID]
+		armEnt.IssuedMs = fixedNow.UnixMilli()
+		armEnt.UpdatedMs = fixedNow.UnixMilli()
+		sharedStore.entities[armRes.CommandID] = armEnt
+		autoEnt := sharedStore.entities[autoRes.CommandID]
+		autoEnt.IssuedMs = fixedNow.UnixMilli()
+		autoEnt.UpdatedMs = fixedNow.UnixMilli()
+		sharedStore.entities[autoRes.CommandID] = autoEnt
 		sharedStore.mu.Unlock()
-		if disEnt.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm before restart = %+v, want confirmed", disEnt)
+		if autoEnt.PhaseState != PhaseConfirmed {
+			t.Fatalf("ModeAutonomous before restart = %+v, want confirmed", autoEnt)
 		}
 
 		// Also record an unsent HoldPosition failure (udp_send_failed -> UnsentAckResult) before restart.
@@ -3247,74 +3269,116 @@ func TestServiceSendFrameOrderingWithFastNegativeAckAndConcurrentDisarm(t *testi
 
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 func TestServiceIdleLateAckClearsUniqueOutstandingCountBeforeNextRejection(t *testing.T) {
-	targets := newFakeTargetSource()
-	sender := &fakeFrameSender{}
-	store := newFakeCommandStore()
-	now := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
+	for _, preemptBeforeLateAck := range []bool{false, true} {
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		now := time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC)
 
-	svc, err := NewService(Options{
-		Org:               "boxbotix",
-		Platform:          "bbops",
-		Targets:           targets,
-		Sender:            sender,
-		Store:             store,
-		Now:               func() time.Time { return now },
-		CommandAckTimeout: 1500 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
+		svc, err := NewService(Options{
+			Org:               "boxbotix",
+			Platform:          "bbops",
+			Targets:           targets,
+			Sender:            sender,
+			Store:             store,
+			Now:               func() time.Time { return now },
+			CommandAckTimeout: 1500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
 
-	target := mavlink.ActuationTarget{
-		SysID:                   1,
-		EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
-		Domain:                  uxsvocab.DomainQuadcopter,
-		Authority:               uxsvocab.AuthorityCompanionTeleop,
-		CompanionMode:           uxsvocab.ModeDisarmed,
-		LinkTier:                uxsvocab.LinkTierSITLLocal,
-		Armed:                   false,
-		PeerAddr:                netip.MustParseAddrPort("127.0.0.1:19871"),
-		HeartbeatObservedUnixNs: now.UnixNano(),
-	}
-	targets.set(target)
+		target := mavlink.ActuationTarget{
+			SysID:                   1,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+			Domain:                  uxsvocab.DomainQuadcopter,
+			Authority:               uxsvocab.AuthorityCompanionTeleop,
+			CompanionMode:           uxsvocab.ModeDisarmed,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   false,
+			PeerAddr:                netip.MustParseAddrPort("127.0.0.1:19871"),
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		}
+		targets.set(target)
 
-	// 1. Arm times out -> armed #0 HEARTBEAT reconciles Arm to PhaseConfirmed.
-	armRes, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionArm})
-	if err != nil {
-		t.Fatalf("SubmitCommand Arm: %v", err)
-	}
-	now = now.Add(1600 * time.Millisecond)
-	svc.Advance(context.Background(), now)
-	now = now.Add(100 * time.Millisecond)
-	target.Armed = true
-	target.CompanionMode = uxsvocab.ModeTeleopVelocity
-	target.HeartbeatObservedUnixNs = now.UnixNano()
-	targets.set(target)
-	svc.Advance(context.Background(), now)
-	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseConfirmed {
-		t.Fatalf("Arm after HEARTBEAT = %+v, want confirmed", ent)
-	}
+		// 1. Arm times out -> armed #0 HEARTBEAT updates observed vehicle state while Arm stays commit_unknown (pr58-control-simplification D2).
+		armRes, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionArm})
+		if err != nil {
+			t.Fatalf("SubmitCommand Arm: %v", err)
+		}
+		now = now.Add(1600 * time.Millisecond)
+		svc.Advance(context.Background(), now)
+		now = now.Add(100 * time.Millisecond)
+		target.Armed = true
+		target.CompanionMode = uxsvocab.ModeTeleopVelocity
+		target.HeartbeatObservedUnixNs = now.UnixNano()
+		targets.set(target)
+		svc.Advance(context.Background(), now)
+		if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
+			t.Fatalf("Arm after HEARTBEAT = %+v, want commit_unknown", ent)
+		}
 
-	// 2. Arm's single late #77 ACCEPTED arrives while idle (no inFlight commands).
-	now = now.Add(50 * time.Millisecond)
-	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
-		Result:  mavcodec.MAVResultAccepted,
-	}, now)
+		if preemptBeforeLateAck {
+			// Detach Arm into unackedDetachedIDs via CRSF override, then restore companion-teleop so s.inFlight is idle.
+			now = now.Add(20 * time.Millisecond)
+			target.Authority = uxsvocab.AuthorityDirectCRSFOverride
+			target.HeartbeatObservedUnixNs = now.UnixNano()
+			targets.set(target)
+			svc.OnTransitionEvent(mavlink.TransitionEvent{
+				Kind:      mavlink.EventKindHeartbeatEdge,
+				MsgID:     mavcodec.MsgIDHeartbeat,
+				SysID:     1,
+				EntityID:  target.EntityID,
+				Authority: uxsvocab.AuthorityDirectCRSFOverride,
+				LinkTier:  target.LinkTier,
+				Armed:     true,
+				Timestamp: now.UnixMilli(),
+			})
+			now = now.Add(20 * time.Millisecond)
+			target.Authority = uxsvocab.AuthorityCompanionTeleop
+			target.HeartbeatObservedUnixNs = now.UnixNano()
+			targets.set(target)
+			svc.OnTransitionEvent(mavlink.TransitionEvent{
+				Kind:      mavlink.EventKindHeartbeatEdge,
+				MsgID:     mavcodec.MsgIDHeartbeat,
+				SysID:     1,
+				EntityID:  target.EntityID,
+				Authority: uxsvocab.AuthorityCompanionTeleop,
+				LinkTier:  target.LinkTier,
+				Armed:     true,
+				Timestamp: now.UnixMilli(),
+			})
+		}
 
-	// 3. Subsequent Disarm receives an explicit #77 DENIED -> MUST become PhaseRejected (not commit_unknown)!
-	now = now.Add(50 * time.Millisecond)
-	disarmRes, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm})
-	if err != nil {
-		t.Fatalf("SubmitCommand Disarm: %v", err)
-	}
-	now = now.Add(20 * time.Millisecond)
-	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
-		Result:  mavcodec.MAVResultDenied,
-	}, now)
-	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseRejected || ent.AckResult != int(mavcodec.MAVResultDenied) {
-		t.Fatalf("Disarm explicit DENIED after idle late ACK = %+v, want rejected/%d", ent, mavcodec.MAVResultDenied)
+		// 2. Arm's single late #77 ACCEPTED arrives (resolving commit_unknown when active, or consuming detached slot when idle).
+		now = now.Add(50 * time.Millisecond)
+		svc.OnCommandAck(1, mavcodec.CommandAck{
+			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Result:  mavcodec.MAVResultAccepted,
+		}, now)
+		armAfterAck, _ := store.get(armRes.CommandID)
+		if preemptBeforeLateAck {
+			if armAfterAck.PhaseState != PhasePreempted || armAfterAck.AckAccounted != 1 {
+				t.Fatalf("preempted Arm after idle late ACK = %+v, want PhasePreempted AckAccounted=1", armAfterAck)
+			}
+		} else if armAfterAck.PhaseState != PhaseConfirmed || armAfterAck.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("commit_unknown Arm after unambiguous late ACK = %+v, want PhaseConfirmed AckResult=0", armAfterAck)
+		}
+
+		// 3. Subsequent Disarm receives an explicit #77 DENIED -> MUST become PhaseRejected (not commit_unknown)!
+		now = now.Add(50 * time.Millisecond)
+		disarmRes, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("SubmitCommand Disarm: %v", err)
+		}
+		now = now.Add(20 * time.Millisecond)
+		svc.OnCommandAck(1, mavcodec.CommandAck{
+			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Result:  mavcodec.MAVResultDenied,
+		}, now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseRejected || ent.AckResult != int(mavcodec.MAVResultDenied) {
+			t.Fatalf("preempt=%v: Disarm explicit DENIED after late ACK = %+v, want rejected/%d", preemptBeforeLateAck, ent, mavcodec.MAVResultDenied)
+		}
 	}
 }
 
@@ -3729,7 +3793,7 @@ func TestServiceDuplicateCommandAckBeforeAndAfterDisarmNeverConfirmsArmedVehicle
 				t.Fatalf("Disarm phase = %q, want commit_unknown", ent.PhaseState)
 			}
 
-			// Armed heartbeat MUST NOT confirm Disarm; only a fresh disarmed #0 HEARTBEAT reconciles it!
+			//Neither armed nor disarmed #0 HEARTBEAT confirms Disarm once #77 correlation is ambiguous; vehicle state updates separately.
 			now = now.Add(20 * time.Millisecond)
 			target.HeartbeatObservedUnixNs = now.UnixNano()
 			targets.set(target)
@@ -3752,8 +3816,8 @@ func TestServiceDuplicateCommandAckBeforeAndAfterDisarmNeverConfirmsArmedVehicle
 				Armed:     false,
 				Timestamp: now.UnixMilli(),
 			})
-			if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-				t.Fatalf("Disarm after fresh disarmed heartbeat = %+v, want confirmed", ent)
+			if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+				t.Fatalf("Disarm after fresh disarmed heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", ent)
 			}
 		})
 	}
@@ -3793,7 +3857,8 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 	}
 	targets1.set(target)
 
-	// 1) Submit Arm -> timeout to commit_unknown -> reconcile via armed #0 HEARTBEAT (AckResult == -1).
+	// 1) Submit Arm -> timeout to commit_unknown -> P0 CRSF override preempts Arm into detached unacked state (AckResult == -1),
+	// then restore CompanionTeleop (Armed=true) so s.inFlight is genuinely idle.
 	armRes, err := svc1.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionArm})
 	if err != nil {
 		t.Fatalf("SubmitCommand Arm: %v", err)
@@ -3806,6 +3871,7 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 
 	now = now.Add(50 * time.Millisecond)
 	target.Armed = true
+	target.Authority = uxsvocab.AuthorityDirectCRSFOverride
 	target.HeartbeatObservedUnixNs = now.UnixNano()
 	targets1.set(target)
 	svc1.OnTransitionEvent(mavlink.TransitionEvent{
@@ -3818,9 +3884,24 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 		Armed:     true,
 		Timestamp: now.UnixMilli(),
 	})
-	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != UnacknowledgedResult {
-		t.Fatalf("Arm after heartbeat reconcile = %+v, want PhaseConfirmed AckResult=-1", ent)
+	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhasePreempted || ent.AckResult != UnacknowledgedResult {
+		t.Fatalf("Arm after P0 preemption = %+v, want PhasePreempted AckResult=-1", ent)
 	}
+
+	now = now.Add(20 * time.Millisecond)
+	target.Authority = uxsvocab.AuthorityCompanionTeleop
+	target.HeartbeatObservedUnixNs = now.UnixNano()
+	targets1.set(target)
+	svc1.OnTransitionEvent(mavlink.TransitionEvent{
+		Kind:      mavlink.EventKindHeartbeatEdge,
+		MsgID:     mavcodec.MsgIDHeartbeat,
+		SysID:     1,
+		EntityID:  target.EntityID,
+		Authority: target.Authority,
+		LinkTier:  target.LinkTier,
+		Armed:     true,
+		Timestamp: now.UnixMilli(),
+	})
 
 	// 2) Deliver Arm's sole late #77 ACCEPTED while idle (no active command in flight).
 	now = now.Add(50 * time.Millisecond)
@@ -3829,8 +3910,8 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	wantAcceptedMask := (1 << int(mavcodec.MAVResultAccepted)) | ackPoolFormatV2Bit
-	if ent, _ := store.get(armRes.CommandID); ent.AckResult != UnacknowledgedResult || ent.AckAccounted != 1 || ent.AckPoolMask != wantAcceptedMask {
-		t.Fatalf("Arm after idle ACK consumption = %+v, want AckResult=-1 AckAccounted=1 AckPoolMask=%d", ent, wantAcceptedMask)
+	if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhasePreempted || ent.AckResult != UnacknowledgedResult || ent.AckAccounted != 1 || ent.AckPoolMask != wantAcceptedMask {
+		t.Fatalf("Arm after idle ACK consumption = %+v, want PhasePreempted AckResult=-1 AckAccounted=1 AckPoolMask=%d", ent, wantAcceptedMask)
 	}
 
 	// 3) Restart immediately on the same store (Boot 2), submit Disarm, and deliver explicit DENIED.
@@ -4221,11 +4302,14 @@ func TestServicePostLinkRestoreDelayedOldAckNeverConfirmsDisarmWhileArmed(t *tes
 			t.Fatalf("Disarm while vehicle remains ARMED = %+v, want PhaseCommitUnknown", ent)
 		}
 
-		// 5) Genuine DISARMED #0 HEARTBEAT reconciles Disarm to PhaseConfirmed.
+		// 5) Genuine DISARMED #0 HEARTBEAT updates observed Armed=false while keeping Disarm in PhaseCommitUnknown.
 		now = now.Add(50 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 75, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != UnacknowledgedResult {
-			t.Fatalf("Disarm after fresh disarmed HEARTBEAT = %+v, want PhaseConfirmed AckResult=-1", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after disarmed HEARTBEAT = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after fresh disarmed HEARTBEAT = %+v, want PhaseCommitUnknown AckResult=-1", ent)
 		}
 	})
 
@@ -5013,15 +5097,18 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			t.Fatalf("Disarm reconciled prematurely on armed heartbeat: %+v", ent)
 		}
 
-		// 5) Fresh disarmed #0 HEARTBEAT arrives -> Disarm reconciles to PhaseConfirmed!
+		// 5) Fresh disarmed #0 HEARTBEAT arrives -> updates observed Armed=false while keeping Disarm in PhaseCommitUnknown!
 		now = now.Add(200 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 44, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionAutonomous), peer, now), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after fresh disarmed heartbeat = %+v, want PhaseConfirmed", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after fresh disarmed heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after fresh disarmed heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", ent)
 		}
 	})
 
-	t.Run("genuine wrapped ACCEPTED confirms immediately when fresh post-dispatch heartbeat already reflects state", func(t *testing.T) {
+	t.Run("post_dispatch_disarmed_heartbeat_does_not_release_wrap_ambiguity_while_unseen_ack_confirms", func(t *testing.T) {
 		tracker, err := mavlink.NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
 		if err != nil {
 			t.Fatalf("NewTrackerWithTimeouts: %v", err)
@@ -5083,9 +5170,10 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 		if err != nil {
 			t.Fatalf("SubmitCommand Disarm: %v", err)
 		}
-		// Disarmed #0 HEARTBEAT arrives at seq=41 right before the wrapped ACCEPTED at seq=42!
+		// Disarmed #0 HEARTBEAT arrives at seq=41 right before the wrapped ACCEPTED at seq=42:
+		// under D2, heartbeat state never clears #77 sequence-wrap ambiguity, while Armed=false updates separately.
 		now = now.Add(5 * time.Millisecond)
-		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionAutonomous), peer, now), now)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 		now = now.Add(5 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
 			Sequence:    42,
@@ -5097,8 +5185,31 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			},
 		}, peer, now), now)
 
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
-			t.Fatalf("Disarm with post-dispatch disarmed heartbeat + wrapped ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after seq=41 disarmed heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult || ent.AckAccounted != 1 {
+			t.Fatalf("Disarm with post-dispatch disarmed heartbeat + wrapped ACCEPTED = %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", ent)
+		}
+
+		// Subsequent command with an unseen #77 command code confirms immediately with AckResult=0.
+		now = now.Add(10 * time.Millisecond)
+		holdRes, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		if err != nil {
+			t.Fatalf("SubmitCommand Hold: %v", err)
+		}
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    45,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdNavLoiterUnlim,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if entHold, _ := store.get(holdRes.CommandID); entHold.PhaseState != PhaseConfirmed || entHold.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Hold with unseen #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", entHold)
 		}
 	})
 }
@@ -6001,11 +6112,14 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			t.Fatalf("Disarm falsely confirmed while Armed=true: got %+v, want PhaseCommitUnknown AckResult=-1", entMid)
 		}
 
-		// Once vehicle actually disarms (Armed=false), fresh heartbeat reconciles Disarm to PhaseConfirmed.
+		// Once vehicle actually disarms (Armed=false), fresh heartbeat updates observed state while keeping wrap-ambiguous Disarm in PhaseCommitUnknown.
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 51, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after Armed=false heartbeat = %+v, want PhaseConfirmed", entFinal)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after Armed=false heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseCommitUnknown || entFinal.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after Armed=false heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", entFinal)
 		}
 	})
 
@@ -6079,11 +6193,28 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			t.Fatalf("Disarm falsely rejected by duplicated Arm DENIED: got %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", entMid)
 		}
 
-		// Disarmed heartbeat reconciles Disarm to PhaseConfirmed.
+		// Disarmed heartbeat updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// Disarm's own unseen #77 ACCEPTED (seq=62) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 61, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after disarmed heartbeat = %+v, want PhaseConfirmed", entFinal)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after disarmed heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if entHB, _ := store.get(disarmRes.CommandID); entHB.PhaseState != PhaseCommitUnknown || entHB.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after disarmed heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", entHB)
+		}
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    62,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseConfirmed || entFinal.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after own unseen #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", entFinal)
 		}
 	})
 
@@ -6434,16 +6565,16 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 				t.Fatalf("disarm2 after ambiguous wrapped DENIED = %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", entMid)
 			}
 
-			// 4) Disarm #2's own ACCEPTED reply (seq=43) + disarmed #0 HEARTBEAT (seq=44) arrive -> settles PhaseConfirmed!
+			// 4) Under D2, disarmed #0 HEARTBEAT never promotes commit_unknown; when hbFirst=true, disarm2 stays PhaseCommitUnknown
+			// and detaching it into disarm3 transfers wrapAckCredit so disarm3 also remains PhaseCommitUnknown while vehicle state updates.
 			if hbFirst {
 				now = now.Add(5 * time.Millisecond)
 				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 44, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-				if entHB, _ := store.get(disarm2.CommandID); entHB.PhaseState != PhaseConfirmed {
-					t.Fatalf("disarm2 after disarmed heartbeat = %+v, want PhaseConfirmed", entHB)
+				if entHB, _ := store.get(disarm2.CommandID); entHB.PhaseState != PhaseCommitUnknown || entHB.AckResult != UnacknowledgedResult {
+					t.Fatalf("disarm2 after disarmed heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", entHB)
 				}
 				// Re-arm and submit Disarm #3 BEFORE Disarm #2's delayed ACCEPTED (seq=43) arrives:
-				// wrapAckCredit ensures Disarm #2's late ACCEPTED CANNOT falsely confirm Disarm #3 while armed,
-				// holding Disarm #3 in PhaseCommitUnknown until its own disarmed #0 HEARTBEAT arrives!
+				// wrapAckCredit ensures neither Disarm #2's late ACCEPTED nor Disarm #3's subsequent ACCEPTED falsely confirms Disarm #3.
 				now = now.Add(5 * time.Millisecond)
 				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 45, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 				now = now.Add(5 * time.Millisecond)
@@ -6476,8 +6607,11 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 				}, peer, now), now)
 				now = now.Add(5 * time.Millisecond)
 				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 47, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-				if ent3Final, _ := store.get(disarm3.CommandID); ent3Final.PhaseState != PhaseConfirmed {
-					t.Fatalf("disarm3 after own ACCEPTED + disarmed HB = %+v, want PhaseConfirmed", ent3Final)
+				if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+					t.Fatalf("observed target after seq=47 disarmed HB = %+v (ok=%v), want Armed=false", tgt, ok)
+				}
+				if ent3Final, _ := store.get(disarm3.CommandID); ent3Final.PhaseState != PhaseCommitUnknown || ent3Final.AckResult != UnacknowledgedResult || ent3Final.AckAccounted != 1 {
+					t.Fatalf("disarm3 after credit-ambiguous ACCEPTED + disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", ent3Final)
 				}
 			} else {
 				now = now.Add(5 * time.Millisecond)
@@ -6677,12 +6811,15 @@ func TestServiceStaleOrDuplicateHeartbeatCannotConfirmDisarmWithWrappedArmAck(t 
 		t.Fatalf("Disarm falsely confirmed via stale/duplicate disarmed heartbeat + wrapped Arm ACK: got %+v, want PhaseCommitUnknown AckResult=-1", entMid)
 	}
 
-	// 6) Genuine fresh post-dispatch disarmed #0 HEARTBEAT (seq=61, newer monoNow) reconciles Disarm to PhaseConfirmed.
+	// 6) Genuine fresh post-dispatch disarmed #0 HEARTBEAT (seq=61, newer monoNow) updates observed Armed=false while keeping wrap-ambiguous Disarm in PhaseCommitUnknown.
 	now = now.Add(10 * time.Millisecond)
 	monoNow = monoNow.Add(10 * time.Millisecond)
 	deliverTrackerOutcome(svc, tracker.IngestFrameWithClock(makeTestVehicleHeartbeatFrame(t, 1, 61, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now, monoNow), now)
-	if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseConfirmed {
-		t.Fatalf("Disarm after genuine fresh disarmed heartbeat = %+v, want PhaseConfirmed", entFinal)
+	if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+		t.Fatalf("observed target after fresh disarmed heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+	}
+	if entFinal, _ := store.get(disarmRes.CommandID); entFinal.PhaseState != PhaseCommitUnknown || entFinal.AckResult != UnacknowledgedResult {
+		t.Fatalf("Disarm after genuine fresh disarmed heartbeat = %+v, want PhaseCommitUnknown AckResult=-1", entFinal)
 	}
 }
 
@@ -6803,12 +6940,33 @@ func TestServiceSITLCRSFOverrideZeroToggleReconcilesBothInitialAuthorities(t *te
 				t.Fatalf("%s: unchanged authority falsely confirmed toggle: got %+v, want PhaseCommitUnknown", tc.name, entUnchanged)
 			}
 
-			// 2) Fresh heartbeat reporting toggledAuthority reconciles toggle to PhaseConfirmed!
+			// 2) Fresh heartbeat reporting toggledAuthority updates observed vehicle state while keeping toggle in PhaseCommitUnknown;
+			// unambiguous #77 ACCEPTED (seq=13) resolves toggle to PhaseConfirmed (AckResult=0).
 			now = now.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 12, true, mavcodec.ModeHoldPosition, tc.toggledAuthority), peer, now), now)
+			wantToggledAuth := uxsvocab.AuthorityDirectCRSFOverride
+			if tc.toggledAuthority == mavcodec.AuthorityCompanionTeleop {
+				wantToggledAuth = uxsvocab.AuthorityCompanionTeleop
+			}
+			if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Authority != wantToggledAuth {
+				t.Fatalf("%s: observed target authority = %+v (ok=%v), want %q", tc.name, tgt, ok, wantToggledAuth)
+			}
+			if entHB, _ := store.get(togRes.CommandID); entHB.PhaseState != PhaseCommitUnknown || entHB.AckResult != UnacknowledgedResult {
+				t.Fatalf("%s: heartbeat must not confirm toggle: got %+v, want PhaseCommitUnknown AckResult=-1", tc.name, entHB)
+			}
+			now = now.Add(5 * time.Millisecond)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+				Sequence:    13,
+				SystemID:    1,
+				ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{
+					Command: mavcodec.MAVCmdUser1,
+					Result:  mavcodec.MAVResultAccepted,
+				},
+			}, peer, now), now)
 			entToggled, _ := store.get(togRes.CommandID)
-			if entToggled.PhaseState != PhaseConfirmed {
-				t.Fatalf("%s: toggled authority did not confirm toggle: got %+v, want PhaseConfirmed", tc.name, entToggled)
+			if entToggled.PhaseState != PhaseConfirmed || entToggled.AckResult != int(mavcodec.MAVResultAccepted) {
+				t.Fatalf("%s: unambiguous #77 ACCEPTED did not confirm toggle: got %+v, want PhaseConfirmed AckResult=0", tc.name, entToggled)
 			}
 		})
 	}
@@ -6951,11 +7109,11 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				},
 			}, peer, now), now)
 
-			// 3) Reconcile Disarm #2 to PhaseConfirmed via disarmed #0 HEARTBEAT at seq=44 BEFORE Disarm #2's own ACCEPTED arrives!
+			// 3) Disarmed #0 HEARTBEAT at seq=44 updates observed state while keeping Disarm #2 in PhaseCommitUnknown (AckAccounted=1) BEFORE Disarm #2's own ACCEPTED arrives!
 			now = now.Add(5 * time.Millisecond)
 			deliverTrackerOutcome(svc1, tracker1.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 44, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-			if ent2, _ := sharedStore.get(disarm2.CommandID); ent2.PhaseState != PhaseConfirmed || ent2.AckAccounted != 1 {
-				t.Fatalf("disarm2 after HB reconciliation = %+v, want PhaseConfirmed AckAccounted=1", ent2)
+			if ent2, _ := sharedStore.get(disarm2.CommandID); ent2.PhaseState != PhaseCommitUnknown || ent2.AckAccounted != 1 {
+				t.Fatalf("disarm2 after disarmed HB = %+v, want PhaseCommitUnknown AckAccounted=1", ent2)
 			}
 
 			// 4) Restart Service over sharedStore (with reused or fresh Tracker), re-arm vehicle, and submit Disarm #3.
@@ -7008,7 +7166,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				t.Fatalf("%s: disarm3 falsely confirmed on late Disarm #2 ACCEPTED after restart: %+v", name, ent3Mid)
 			}
 
-			// 6) Disarm #3's own ACCEPTED + fresh disarmed #0 HEARTBEAT reconcile Disarm #3 to PhaseConfirmed; settled credit does NOT taint svc3!
+			// 6) Disarm #3's own ACCEPTED accounts Disarm #3's slot while keeping credit-ambiguous Disarm #3 in PhaseCommitUnknown; settled credit does NOT taint svc3!
 			now = now.Add(5 * time.Millisecond)
 			deliverTrackerOutcome(svc2, activeTracker.IngestFrame(mavcodec.Frame{
 				Sequence:    47,
@@ -7021,8 +7179,8 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			}, peer, now), now)
 			now = now.Add(5 * time.Millisecond)
 			deliverTrackerOutcome(svc2, activeTracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 48, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-			if ent3Final, _ := sharedStore.get(disarm3.CommandID); ent3Final.PhaseState != PhaseConfirmed {
-				t.Fatalf("%s: disarm3 after own ACCEPTED + disarmed HB = %+v, want PhaseConfirmed", name, ent3Final)
+			if ent3Final, _ := sharedStore.get(disarm3.CommandID); ent3Final.PhaseState != PhaseCommitUnknown || ent3Final.AckResult != UnacknowledgedResult || ent3Final.AckAccounted != 1 {
+				t.Fatalf("%s: disarm3 after credit-ambiguous ACCEPTED + disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", name, ent3Final)
 			}
 
 			now = now.Add(10 * time.Millisecond)
@@ -7118,11 +7276,11 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 		}, peer, now), now)
 		now = now.Add(5 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 44, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent2, _ := store.get(disarm2.CommandID); ent2.PhaseState != PhaseConfirmed {
-			t.Fatalf("disarm2 after HB reconciliation = %+v, want PhaseConfirmed", ent2)
+		if ent2, _ := store.get(disarm2.CommandID); ent2.PhaseState != PhaseCommitUnknown || ent2.AckAccounted != 1 {
+			t.Fatalf("disarm2 after disarmed HB = %+v, want PhaseCommitUnknown AckAccounted=1", ent2)
 		}
 
-		// Link blip (>3s silence) + restore bumps LinkEpoch and runs snapshotPreResetAckHistoryLocked.
+		// Link blip (>3s silence) + restore preempts disarm2 into wrapAckCredit and bumps LinkEpoch.
 		now = now.Add(4 * time.Second)
 		for _, ev := range tracker.EvaluateSilence(now) {
 			svc.OnTransitionEvent(ev)
@@ -7161,8 +7319,11 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 		}, peer, now), now)
 		now = now.Add(5 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 48, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent3Final, _ := store.get(disarm3.CommandID); ent3Final.PhaseState != PhaseConfirmed {
-			t.Fatalf("disarm3 after own ACCEPTED + disarmed HB = %+v, want PhaseConfirmed", ent3Final)
+		if snap, _ := tracker.Snapshot(1); snap.Armed {
+			t.Fatal("expected Snapshot(1).Armed=false after seq=48 disarmed HB")
+		}
+		if ent3Final, _ := store.get(disarm3.CommandID); ent3Final.PhaseState != PhaseCommitUnknown || ent3Final.AckResult != UnacknowledgedResult || ent3Final.AckAccounted != 1 {
+			t.Fatalf("disarm3 after credit-ambiguous ACCEPTED + disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1 AckAccounted=1", ent3Final)
 		}
 	})
 }
@@ -7228,11 +7389,28 @@ func TestServiceDelayedWrappedOrUnconfirmedGapDisarmedHeartbeatCannotReconcileTi
 			t.Fatalf("Disarm falsely confirmed on delayed wrapped seq=1 disarmed HB: %+v", ent)
 		}
 
-		// Corroborated post-timeout disarmed HB at seq=2 confirms genuine disarm!
+		// Corroborated post-timeout disarmed HB at seq=2 updates Snapshot(1).Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=3) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 2, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after corroborated seq=2 disarmed HB = %+v, want PhaseConfirmed", ent)
+		if snap, _ := tracker.Snapshot(1); snap.Armed {
+			t.Fatal("Snapshot(1).Armed stayed true after corroborated seq=2 disarmed HB")
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after corroborated seq=2 disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    3,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -7280,7 +7458,7 @@ func TestServiceDelayedWrappedOrUnconfirmedGapDisarmedHeartbeatCannotReconcileTi
 			t.Fatalf("Disarm falsely confirmed on unconfirmed gap seq=80 disarmed HB: %+v", ent)
 		}
 
-		// Normal seq=11 telemetry cancels unconfirmed seq=80; then confirmed seq=90 + seq=91 reconciles Disarm!
+		// Normal seq=11 telemetry cancels unconfirmed seq=80; then confirmed seq=90 + seq=91 updates Armed=false while keeping Disarm in PhaseCommitUnknown until #77 ACCEPTED (seq=92).
 		now = now.Add(10 * time.Millisecond)
 		_ = tracker.IngestFrame(mavcodec.Frame{
 			Sequence:    11,
@@ -7303,8 +7481,21 @@ func TestServiceDelayedWrappedOrUnconfirmedGapDisarmedHeartbeatCannotReconcileTi
 		if snap, _ := tracker.Snapshot(1); snap.Armed {
 			t.Fatal("Snapshot(1).Armed stayed true after confirmed gap seq=90..91")
 		}
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after confirmed gap seq=90..91 = %+v, want PhaseConfirmed", ent)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after confirmed gap seq=90..91 = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    92,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 }
@@ -7381,8 +7572,8 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 		}, peer, now), now)
 		now = now.Add(5 * time.Millisecond)
 		deliverTrackerOutcome(svc1, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 11, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent2, _ := sharedStore.get(disarm2.CommandID); ent2.PhaseState != PhaseConfirmed {
-			t.Fatalf("disarm2 = %+v, want PhaseConfirmed", ent2)
+		if ent2, _ := sharedStore.get(disarm2.CommandID); ent2.PhaseState != PhaseCommitUnknown || ent2.AckAccounted != 1 {
+			t.Fatalf("disarm2 = %+v, want PhaseCommitUnknown AckAccounted=1", ent2)
 		}
 
 		// 3) Restart Service (svc2) on sharedStore, re-arm vehicle, wrap stream again, and deliver extra idle copy of Disarm #1 DENIED!
@@ -7445,11 +7636,14 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			t.Fatalf("disarm3 falsely confirmed while armed after extra old DENIED + late ACCEPTED: %+v", ent3)
 		}
 
-		// Fresh disarmed heartbeat reconciles Disarm #3 cleanly.
+		// Fresh disarmed heartbeat updates Snapshot(1).Armed=false while keeping credit-ambiguous Disarm #3 in PhaseCommitUnknown.
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc2, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 14, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent3Final, _ := sharedStore.get(disarm3.CommandID); ent3Final.PhaseState != PhaseConfirmed {
-			t.Fatalf("disarm3 after fresh disarmed HB = %+v, want PhaseConfirmed", ent3Final)
+		if snap, _ := tracker.Snapshot(1); snap.Armed {
+			t.Fatal("expected tracker to report Armed=false after seq=14 disarmed HB")
+		}
+		if ent3Final, _ := sharedStore.get(disarm3.CommandID); ent3Final.PhaseState != PhaseCommitUnknown || ent3Final.AckResult != UnacknowledgedResult {
+			t.Fatalf("disarm3 after fresh disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1", ent3Final)
 		}
 	})
 
@@ -7588,11 +7782,28 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			t.Fatalf("Disarm falsely confirmed on two-wrap old (seq=1, Disarmed): %+v", ent)
 		}
 
-		// Corroborated seq=2 disarmed HB reconciles Disarm!
+		// Corroborated seq=2 disarmed HB updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=3) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 2, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after corroborated seq=2 disarmed HB = %+v, want PhaseConfirmed", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after corroborated seq=2 disarmed HB = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after corroborated seq=2 disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    3,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -7750,7 +7961,8 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			t.Fatalf("ActionSITLCRSFOverride falsely confirmed on unconfirmed-gap seq=80 override: %+v", ent)
 		}
 
-		// Corroborating packet at seq=81 confirms gap order -> reconciles ActionSITLCRSFOverride to PhaseConfirmed!
+		// Corroborating packet at seq=81 confirms gap order on observed target while keeping ActionSITLCRSFOverride in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=82) resolves ActionSITLCRSFOverride to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
 			Sequence:    81,
@@ -7759,8 +7971,21 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			Message:     mavcodec.AttitudeQuaternion{Q1: 1},
 		}, peer, now), now)
 		svc.Advance(context.Background(), now)
-		if ent, _ := store.get(sitlToggle.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("ActionSITLCRSFOverride after corroborated seq=80..81 = %+v, want PhaseConfirmed", ent)
+		if ent, _ := store.get(sitlToggle.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("ActionSITLCRSFOverride after corroborated seq=80..81 = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    82,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdUser1,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(sitlToggle.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("ActionSITLCRSFOverride after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 
 		// Subcase B: baselinePacketOrder == 0 + packet-ordered target with uncertain HeartbeatOrder == 0 (PacketOrder > 0).
@@ -7819,7 +8044,7 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			t.Fatalf("Disarm falsely confirmed on uncertain HeartbeatOrder=0 with baselinePacketOrder=0 and PacketOrder=5: %+v", entSub)
 		}
 
-		// Once corroborated (HeartbeatOrder == 5 > 0), Advance reconciles disarmSub to PhaseConfirmed.
+		// Even once corroborated (HeartbeatOrder == 5 > 0), Advance keeps disarmSub in PhaseCommitUnknown until #77 ACCEPTED arrives.
 		tSub = tSub.Add(10 * time.Millisecond)
 		fakeTargets.set(mavlink.ActuationTarget{
 			SysID:                   1,
@@ -7835,8 +8060,16 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			PacketOrder:             6,
 		})
 		svcSub.Advance(context.Background(), tSub)
-		if entSub, _ := subStore.get(disarmSub.CommandID); entSub.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after HeartbeatOrder=5 corroboration = %+v, want PhaseConfirmed", entSub)
+		if entSub, _ := subStore.get(disarmSub.CommandID); entSub.PhaseState != PhaseCommitUnknown || entSub.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after HeartbeatOrder=5 corroboration = %+v, want PhaseCommitUnknown AckResult=-1", entSub)
+		}
+		tSub = tSub.Add(10 * time.Millisecond)
+		svcSub.OnCommandAck(1, mavcodec.CommandAck{
+			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Result:  mavcodec.MAVResultAccepted,
+		}, tSub)
+		if entSub, _ := subStore.get(disarmSub.CommandID); entSub.PhaseState != PhaseConfirmed || entSub.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", entSub)
 		}
 	})
 }
@@ -7948,11 +8181,28 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			t.Fatalf("Disarm falsely reconciled on uncorroborated post-wrap seq=1 disarmed: %+v", ent)
 		}
 
-		// Corroborating seq=2 Disarmed reconciles Disarm to PhaseConfirmed.
+		// Corroborating seq=2 Disarmed updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=3) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 2, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent, _ := store.get(disarmCmd.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after corroborating seq=2 disarmed = %+v, want PhaseConfirmed", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after corroborating seq=2 disarmed = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmCmd.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after corroborating seq=2 disarmed = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    3,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmCmd.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -8108,11 +8358,28 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			t.Fatalf("Disarm falsely confirmed by two historical disarmed copies (seq=1,2): %+v", ent)
 		}
 
-		// Genuine fresh Disarmed at seq=3 confirms Disarm!
+		// Genuine fresh Disarmed at seq=3 updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=4) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 3, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("Disarm after genuine seq=3 disarmed = %+v, want PhaseConfirmed", ent)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after genuine seq=3 disarmed = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after genuine seq=3 disarmed = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    4,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -8153,7 +8420,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 				t.Fatalf("Disarm A = %+v, want PhaseRejected", entA)
 			}
 
-			// 2) Disarm B times out and is heartbeat-confirmed at seq=3 while its ACCEPTED (seq=4) is delayed on UDP.
+			// 2) Disarm B times out and is P0-preempted into detached unacked state at seq=3 while its ACCEPTED (seq=4) is delayed on UDP.
 			now = now.Add(5 * time.Millisecond)
 			disarmB, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm})
 			if err != nil {
@@ -8162,9 +8429,9 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			now = now.Add(2 * time.Second)
 			svc.Advance(context.Background(), now)
 			now = now.Add(10 * time.Millisecond)
-			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 3, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
-			if entB, _ := store.get(disarmB.CommandID); entB.PhaseState != PhaseConfirmed {
-				t.Fatalf("Disarm B = %+v, want PhaseConfirmed", entB)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 3, false, mavcodec.ModeHoldPosition, mavcodec.AuthorityDirectCRSFOverride), peer, now), now)
+			if entB, _ := store.get(disarmB.CommandID); entB.PhaseState != PhasePreempted || entB.AckResult != UnacknowledgedResult {
+				t.Fatalf("Disarm B = %+v, want PhasePreempted AckResult=-1", entB)
 			}
 
 			// 3) Vehicle rearms at seq=5 and 8-bit MAVLink seq wraps cleanly.
@@ -8605,18 +8872,31 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 		}
 
 		// Deliver 64 consecutive genuine disarmed heartbeats + 31 kinematics/sec:
-		// delayed copy count 1..2 stays held (commit_unknown), and sustained stream reconciles well before 64s!
+		// vehicle state updates to Armed=false while Disarm stays PhaseCommitUnknown across all 64s until #77 ACCEPTED arrives.
 		for sec := 1; sec <= 64; sec++ {
 			emitSecond(false, mavcodec.ModeDisarmed)
-			ent, _ := store.get(disarmCmd.CommandID)
-			if sec <= 2 && ent.PhaseState != PhaseCommitUnknown {
-				t.Fatalf("Disarm confirmed too early on held heartbeat #%d: %+v", sec, ent)
+			if ent, _ := store.get(disarmCmd.CommandID); ent.PhaseState != PhaseCommitUnknown {
+				t.Fatalf("Disarm promoted on heartbeat #%d without #77 ACK: %+v", sec, ent)
 			}
 		}
 		snap, _ := tracker.Snapshot(1)
 		ent, _ := store.get(disarmCmd.CommandID)
-		if snap.Armed || ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("after 64s genuine disarmed cadence: Armed=%v cmd=%+v, want Armed=false PhaseConfirmed", snap.Armed, ent)
+		if snap.Armed || ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("after 64s genuine disarmed cadence: Armed=%v cmd=%+v, want Armed=false PhaseCommitUnknown AckResult=-1", snap.Armed, ent)
+		}
+		seq++
+		now = now.Add(31 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    seq,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if entAck, _ := store.get(disarmCmd.CommandID); entAck.PhaseState != PhaseConfirmed || entAck.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", entAck)
 		}
 	})
 
@@ -9064,12 +9344,29 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			}
 		}
 
-		// Comparison: genuinely fresh disarmed heartbeat at seq=6 (never disarmed in prior cycle) confirms Disarm!
+		// Comparison: genuinely fresh disarmed heartbeat at seq=6 updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=7) resolves Disarm to PhaseConfirmed (AckResult=0).
 		now = now.Add(10 * time.Millisecond)
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 6, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 		svc.Advance(context.Background(), now)
-		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("fresh unseen disarmed heartbeat seq=6 phase = %q, want %q", ent.PhaseState, PhaseConfirmed)
+		if tgt, ok := tracker.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("observed target after seq=6 disarmed heartbeat = %+v (ok=%v), want Armed=false", tgt, ok)
+		}
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("fresh unseen disarmed heartbeat seq=6 = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence:    7,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peer, now), now)
+		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -9547,12 +9844,29 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			t.Fatalf("Disarm after attitude-only frame = %+v, want PhaseCommitUnknown", ent)
 		}
 
-		// Branch C: Genuinely new disarmed heartbeat received AFTER timeout reconciles Disarm to PhaseConfirmed.
+		// Branch C: Genuinely new disarmed heartbeat received AFTER timeout updates observed Armed=false while keeping Disarm in PhaseCommitUnknown;
+		// unambiguous late #77 ACCEPTED (seq=83) resolves Disarm to PhaseConfirmed (AckResult=0).
 		*nowPre = nowPre.Add(20 * time.Millisecond)
 		deliverTrackerOutcome(svcPre, trPre.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 82, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peerPre, *nowPre), *nowPre)
 		svcPre.Advance(context.Background(), *nowPre)
-		if ent, _ := storePre.get(cmdPre); ent.PhaseState != PhaseConfirmed || ent.AckResult != UnacknowledgedResult {
-			t.Fatalf("Disarm after post-timeout disarmed HB = %+v, want PhaseConfirmed AckResult=-1", ent)
+		if tgtPre, ok := trPre.ActuationTarget(1); !ok || tgtPre.Armed {
+			t.Fatalf("observed target after post-timeout disarmed HB = %+v (ok=%v), want Armed=false", tgtPre, ok)
+		}
+		if ent, _ := storePre.get(cmdPre); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("Disarm after post-timeout disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		*nowPre = nowPre.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svcPre, trPre.IngestFrame(mavcodec.Frame{
+			Sequence:    83,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peerPre, *nowPre), *nowPre)
+		if ent, _ := storePre.get(cmdPre); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("Disarm after unambiguous late #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -10001,21 +10315,44 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 				t.Fatalf("skew=%v: recovered Disarm phase before heartbeats = %q, want %q", clockSkew, ent.PhaseState, PhaseCommitUnknown)
 			}
 
-			// Current boot receives 3 disarmed heartbeats while UTC clock is still behind t0 (when clockSkew < 0).
+			// Current boot receives 3 disarmed heartbeats while UTC clock is still behind t0 (when clockSkew < 0):
+			// observed target updates to Armed=false while recovered Disarm stays PhaseCommitUnknown, and a new
+			// post-restart command with an unseen #77 code confirms cleanly under backward clock skew.
 			for seq := uint8(1); seq <= 3; seq++ {
 				now2 = now2.Add(time.Second)
 				deliverTrackerOutcome(svc2, tr2.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now2), now2)
 			}
 			svc2.Advance(context.Background(), now2)
+			if tgt2, ok := tr2.ActuationTarget(1); !ok || tgt2.Armed {
+				t.Fatalf("skew=%v: observed target after 3 current-boot disarmed heartbeats = %+v (ok=%v), want Armed=false", clockSkew, tgt2, ok)
+			}
 			entAfter, ok := store.get(disarmRes.CommandID)
-			if !ok || entAfter.PhaseState != PhaseConfirmed || entAfter.AckResult != -1 {
-				t.Fatalf("skew=%v: Disarm after 3 current-boot disarmed heartbeats = %+v (ok=%v), want PhaseConfirmed AckResult=-1",
+			if !ok || entAfter.PhaseState != PhaseCommitUnknown || entAfter.AckResult != UnacknowledgedResult {
+				t.Fatalf("skew=%v: recovered Disarm after 3 current-boot disarmed heartbeats = %+v (ok=%v), want PhaseCommitUnknown AckResult=-1",
 					clockSkew, entAfter, ok)
+			}
+			now2 = now2.Add(10 * time.Millisecond)
+			holdRes, err := svc2.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition})
+			if err != nil {
+				t.Fatalf("skew=%v: SubmitCommand Hold after restart: %v", clockSkew, err)
+			}
+			now2 = now2.Add(10 * time.Millisecond)
+			deliverTrackerOutcome(svc2, tr2.IngestFrame(mavcodec.Frame{
+				Sequence:    4,
+				SystemID:    1,
+				ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{
+					Command: mavcodec.MAVCmdNavLoiterUnlim,
+					Result:  mavcodec.MAVResultAccepted,
+				},
+			}, peer, now2), now2)
+			if entHold, _ := store.get(holdRes.CommandID); entHold.PhaseState != PhaseConfirmed || entHold.AckResult != int(mavcodec.MAVResultAccepted) {
+				t.Fatalf("skew=%v: post-restart Hold after #77 ACCEPTED = %+v, want PhaseConfirmed AckResult=0", clockSkew, entHold)
 			}
 		}
 
 		// Branch C: TargetSource without receipt revisions (fakeTargetSource, HeartbeatReceiptRev == 0)
-		// preserves the HeartbeatObservedUnixNs > unknownAtUnixNs timestamp fallback!
+		// also keeps recovered Disarm in PhaseCommitUnknown across both stale and fresh disarmed heartbeats.
 		fake1 := newFakeTargetSource()
 		nowC1 := t0
 		fake1.set(mavlink.ActuationTarget{
@@ -10062,7 +10399,6 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 		}
 		svcC2.Advance(context.Background(), nowC2)
 
-		// Without receipt revisions, a disarmed snapshot whose HeartbeatObservedUnixNs <= nowC2 stays PhaseCommitUnknown.
 		fake2.set(mavlink.ActuationTarget{
 			SysID:                   1,
 			Domain:                  uxsvocab.DomainQuadcopter,
@@ -10079,7 +10415,6 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			t.Fatalf("provider without receipt revisions falsely confirmed on stale timestamp: %+v", entStale)
 		}
 
-		// Once HeartbeatObservedUnixNs > nowC2, timestamp fallback reconciles Disarm to PhaseConfirmed.
 		nowC2 = nowC2.Add(time.Second)
 		fake2.set(mavlink.ActuationTarget{
 			SysID:                   1,
@@ -10093,8 +10428,8 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			HeartbeatSeq:            2,
 		})
 		svcC2.Advance(context.Background(), nowC2)
-		if entFresh, _ := storeC.get(disarmC.CommandID); entFresh.PhaseState != PhaseConfirmed {
-			t.Fatalf("provider without receipt revisions after fresh timestamp = %+v, want PhaseConfirmed", entFresh)
+		if entFresh, _ := storeC.get(disarmC.CommandID); entFresh.PhaseState != PhaseCommitUnknown || entFresh.AckResult != UnacknowledgedResult {
+			t.Fatalf("provider without receipt revisions after fresh disarmed snapshot = %+v, want PhaseCommitUnknown AckResult=-1", entFresh)
 		}
 	})
 
@@ -10269,17 +10604,31 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			t.Fatalf("after link_lost A = %+v, want PhaseCommitUnknown", ent)
 		}
 
-		// Reconnect on LinkEpoch=2 with 5 confirmed direct-crsf-override heartbeats (PacketOrder=1..5 << 150).
+		// Reconnect on LinkEpoch=2 with 5 confirmed direct-crsf-override heartbeats (PacketOrder=1..5 << 150):
+		// observed target reflects AuthorityDirectCRSFOverride while cmdA stays PhaseCommitUnknown until #77 ACCEPTED arrives.
 		for seq := uint8(1); seq <= 5; seq++ {
 			nowA = nowA.Add(time.Second)
 			deliverTrackerOutcome(svcA, trackerA.IngestFrame(makeTestVehicleHeartbeatFrameWithTier(t, 1, seq, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityDirectCRSFOverride, mavcodec.LinkTierSITLLocal), peerA, nowA), nowA)
 			svcA.Advance(ctx, nowA)
 		}
-		if tgtPost, _ := trackerA.ActuationTarget(1); tgtPost.LinkEpoch <= 1 || tgtPost.PacketOrder != 5 || tgtPost.CurrentLinkHbUnconfirmed {
-			t.Fatalf("post-reconnect target A = %+v, want confirmed LinkEpoch>1 PacketOrder=5", tgtPost)
+		if tgtPost, _ := trackerA.ActuationTarget(1); tgtPost.LinkEpoch <= 1 || tgtPost.PacketOrder != 5 || tgtPost.CurrentLinkHbUnconfirmed || tgtPost.Authority != uxsvocab.AuthorityDirectCRSFOverride {
+			t.Fatalf("post-reconnect target A = %+v, want confirmed LinkEpoch>1 PacketOrder=5 Authority=direct-crsf-override", tgtPost)
 		}
-		if ent, _ := storeA.get(cmdA.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != UnacknowledgedResult {
-			t.Fatalf("after 5 confirmed direct-crsf-override heartbeats on LinkEpoch=2 (PacketOrder=5 << 150) = %+v, want PhaseConfirmed AckResult=-1", ent)
+		if ent, _ := storeA.get(cmdA.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("after 5 confirmed direct-crsf-override heartbeats on LinkEpoch=2 = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		nowA = nowA.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svcA, trackerA.IngestFrame(mavcodec.Frame{
+			Sequence:    6,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdUser1,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peerA, nowA), nowA)
+		if ent, _ := storeA.get(cmdA.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("after unambiguous #77 ACCEPTED on LinkEpoch=2 = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 
 		// Subcase B: Negative controls on new link epoch — neither a held pre-loss replay nor an uncorroborated gap
@@ -10351,12 +10700,29 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			t.Fatalf("uncorroborated gap HeartbeatOrder=0 falsely reconciled ActionSITLCRSFOverride: %+v", ent)
 		}
 
-		// Corroborating next packet (seq=101, PacketOrder << 150) promotes HeartbeatOrder > 0 and reconciles to PhaseConfirmed.
+		// Corroborating next packet (seq=101, PacketOrder << 150) promotes HeartbeatOrder > 0 on observed target,
+		// while under D2 cmdB stays PhaseCommitUnknown until unambiguous #77 ACCEPTED arrives.
 		nowB = nowB.Add(20 * time.Millisecond)
 		deliverTrackerOutcome(svcB, trackerB.IngestFrame(makeTestVehicleHeartbeatFrameWithTier(t, 1, 101, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityDirectCRSFOverride, mavcodec.LinkTierSITLLocal), peerB, nowB), nowB)
 		svcB.Advance(ctx, nowB)
-		if ent, _ := storeB.get(cmdB.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("after corroborating seq=101 on LinkEpoch=2 = %+v, want PhaseConfirmed", ent)
+		if tgtCorr, _ := trackerB.ActuationTarget(1); tgtCorr.HeartbeatOrder == 0 || tgtCorr.Authority != uxsvocab.AuthorityDirectCRSFOverride {
+			t.Fatalf("expected corroborated HeartbeatOrder>0 Authority=direct-crsf-override on LinkEpoch=2, got %+v", tgtCorr)
+		}
+		if ent, _ := storeB.get(cmdB.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("after corroborating seq=101 heartbeat without #77 on LinkEpoch=2 = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		nowB = nowB.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svcB, trackerB.IngestFrame(mavcodec.Frame{
+			Sequence:    102,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdUser1,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peerB, nowB), nowB)
+		if ent, _ := storeB.get(cmdB.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("after unambiguous #77 ACCEPTED on LinkEpoch=2 B = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 
 		// Subcase C: Link loss + reconnect onto LinkEpoch=2 (PacketOrder=2 << 150) BEFORE CommandAckTimeout expires.
@@ -10418,12 +10784,29 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			t.Fatalf("delayed pre-timeout seq=9 (HeartbeatOrder=9 <= 10) falsely reconciled ActionSITLCRSFOverride: %+v", ent)
 		}
 
-		// Fresh post-timeout confirmed heartbeat (seq=11, HeartbeatOrder=11 > 10, << 150) reconciles immediately.
+		// Fresh post-timeout confirmed heartbeat (seq=11, HeartbeatOrder=11 > 10, << 150) updates observed Authority
+		// while under D2 cmdC stays PhaseCommitUnknown until unambiguous #77 ACCEPTED arrives.
 		nowC = nowC.Add(time.Second)
 		deliverTrackerOutcome(svcC, trackerC.IngestFrame(makeTestVehicleHeartbeatFrameWithTier(t, 1, 11, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityDirectCRSFOverride, mavcodec.LinkTierSITLLocal), peerC, nowC), nowC)
 		svcC.Advance(ctx, nowC)
-		if ent, _ := storeC.get(cmdC.CommandID); ent.PhaseState != PhaseConfirmed {
-			t.Fatalf("after seq=11 direct-crsf-override at PacketOrder=11 on new link epoch = %+v, want PhaseConfirmed", ent)
+		if tgtC, _ := trackerC.ActuationTarget(1); tgtC.Authority != uxsvocab.AuthorityDirectCRSFOverride {
+			t.Fatalf("expected observed Authority=direct-crsf-override on LinkEpoch=2 C, got %+v", tgtC)
+		}
+		if ent, _ := storeC.get(cmdC.CommandID); ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+			t.Fatalf("after seq=11 direct-crsf-override heartbeat without #77 on new link epoch = %+v, want PhaseCommitUnknown AckResult=-1", ent)
+		}
+		nowC = nowC.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svcC, trackerC.IngestFrame(mavcodec.Frame{
+			Sequence:    12,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command: mavcodec.MAVCmdUser1,
+				Result:  mavcodec.MAVResultAccepted,
+			},
+		}, peerC, nowC), nowC)
+		if ent, _ := storeC.get(cmdC.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("after unambiguous #77 ACCEPTED on new link epoch C = %+v, want PhaseConfirmed AckResult=0", ent)
 		}
 	})
 
@@ -10754,144 +11137,141 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 	})
 }
 
+type testCommandStore = RecoverableCommandStore
+
+func makeHBWithDomainAndTier(t *testing.T, sysid, seq uint8, domain mavcodec.VehicleDomain, armed bool, mode mavcodec.CompanionMode, auth mavcodec.ControlAuthority, tier mavcodec.LinkTier) mavcodec.Frame {
+	t.Helper()
+	hb, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        armed,
+		SystemStatus: mavcodec.MAVStateActive,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         tier,
+			Domain:           domain,
+			CompanionMode:    mode,
+			ControlAuthority: auth,
+			HealthFlags: uxsvocab.HealthFlags{
+				ClockSyncLocked:       true,
+				CRSFLinkHealthy:       true,
+				CompanionTrunkHealthy: true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat: %v", err)
+	}
+	return mavcodec.Frame{
+		Sequence:    seq,
+		SystemID:    sysid,
+		ComponentID: mavcodec.CompIDAutopilot1,
+		Message:     hb,
+	}
+}
+
+func lookupStoredEntity(t *testing.T, store testCommandStore, id string) CommandEntity {
+	t.Helper()
+	all, err := store.ListCommands(context.Background())
+	if err != nil {
+		t.Fatalf("ListCommands: %v", err)
+	}
+	for _, ce := range all {
+		if ce.ID == id {
+			return ce
+		}
+	}
+	t.Fatalf("command entity %q not found in store", id)
+	return CommandEntity{}
+}
+
+func newRealLifecycleStore(t *testing.T) *LifecycleStore {
+	t.Helper()
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.Start()
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("embedded NATS server not ready")
+	}
+
+	nc, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithMaxReconnects(0))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := nc.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = nc.Close(context.Background()) })
+
+	if _, err := nc.CreateKeyValueBucket(context.Background(), jetstream.KeyValueConfig{
+		Bucket: "ENTITY_STATES",
+	}); err != nil {
+		t.Fatalf("CreateKeyValueBucket ENTITY_STATES: %v", err)
+	}
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatalf("JetStream: %v", err)
+	}
+	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{
+		Name:     "ENTITY",
+		Subjects: []string{"entity.>"},
+	}); err != nil {
+		t.Fatalf("CreateStream ENTITY: %v", err)
+	}
+
+	payloadReg := payloadregistry.New()
+	if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
+		t.Fatalf("RegisterPayloads: %v", err)
+	}
+	giDisc, err := graphingest.CreateGraphIngest(nil, component.Dependencies{
+		NATSClient:      nc,
+		PayloadRegistry: payloadReg,
+		Platform:        types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+	})
+	if err != nil {
+		t.Fatalf("CreateGraphIngest: %v", err)
+	}
+	giComp := giDisc.(*graphingest.Component)
+	if err := giComp.Initialize(); err != nil {
+		t.Fatalf("giComp.Initialize: %v", err)
+	}
+	giCtx, giCancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		giCancel()
+		_ = giComp.Stop(context.Background())
+	})
+	if err := giComp.Start(giCtx); err != nil {
+		t.Fatalf("giComp.Start: %v", err)
+	}
+
+	lcStore, err := NewLifecycleStore(lifecycle.NewManager(nc, slog.Default()))
+	if err != nil {
+		t.Fatalf("NewLifecycleStore: %v", err)
+	}
+	return lcStore
+}
+
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
 // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
 func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T) {
-	makeHBWithDomainAndTier := func(t *testing.T, sysid, seq uint8, domain mavcodec.VehicleDomain, armed bool, mode mavcodec.CompanionMode, auth mavcodec.ControlAuthority, tier mavcodec.LinkTier) mavcodec.Frame {
-		t.Helper()
-		hb, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
-			Armed:        armed,
-			SystemStatus: mavcodec.MAVStateActive,
-			Custom: mavcodec.CustomMode{
-				LinkTier:         tier,
-				Domain:           domain,
-				CompanionMode:    mode,
-				ControlAuthority: auth,
-				HealthFlags: uxsvocab.HealthFlags{
-					ClockSyncLocked:       true,
-					CRSFLinkHealthy:       true,
-					CompanionTrunkHealthy: true,
-				},
-			},
-		})
-		if err != nil {
-			t.Fatalf("EncodeVehicleHeartbeat: %v", err)
-		}
-		return mavcodec.Frame{
-			Sequence:    seq,
-			SystemID:    sysid,
-			ComponentID: mavcodec.CompIDAutopilot1,
-			Message:     hb,
-		}
-	}
-
-	type testCommandStore interface {
-		CommandStore
-		ListCommands(context.Context) ([]CommandEntity, error)
-	}
-
-	lookupStoredEntity := func(t *testing.T, store testCommandStore, id string) CommandEntity {
-		t.Helper()
-		all, err := store.ListCommands(context.Background())
-		if err != nil {
-			t.Fatalf("ListCommands: %v", err)
-		}
-		for _, ce := range all {
-			if ce.ID == id {
-				return ce
-			}
-		}
-		t.Fatalf("command entity %q not found in store", id)
-		return CommandEntity{}
-	}
-
-	newRealLifecycleStore := func(t *testing.T) *LifecycleStore {
-		t.Helper()
-		srv, err := natsserver.NewServer(&natsserver.Options{
-			Host:      "127.0.0.1",
-			Port:      -1,
-			JetStream: true,
-			StoreDir:  t.TempDir(),
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		srv.Start()
-		t.Cleanup(func() {
-			srv.Shutdown()
-			srv.WaitForShutdown()
-		})
-		if !srv.ReadyForConnections(5 * time.Second) {
-			t.Fatal("embedded NATS server not ready")
-		}
-
-		nc, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithMaxReconnects(0))
-		if err != nil {
-			t.Fatalf("NewClient: %v", err)
-		}
-		if err := nc.Connect(context.Background()); err != nil {
-			t.Fatalf("Connect: %v", err)
-		}
-		t.Cleanup(func() { _ = nc.Close(context.Background()) })
-
-		if _, err := nc.CreateKeyValueBucket(context.Background(), jetstream.KeyValueConfig{
-			Bucket: "ENTITY_STATES",
-		}); err != nil {
-			t.Fatalf("CreateKeyValueBucket ENTITY_STATES: %v", err)
-		}
-		js, err := nc.JetStream()
-		if err != nil {
-			t.Fatalf("JetStream: %v", err)
-		}
-		if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{
-			Name:     "ENTITY",
-			Subjects: []string{"entity.>"},
-		}); err != nil {
-			t.Fatalf("CreateStream ENTITY: %v", err)
-		}
-
-		payloadReg := payloadregistry.New()
-		if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
-			t.Fatalf("RegisterPayloads: %v", err)
-		}
-		giDisc, err := graphingest.CreateGraphIngest(nil, component.Dependencies{
-			NATSClient:      nc,
-			PayloadRegistry: payloadReg,
-			Platform:        types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
-		})
-		if err != nil {
-			t.Fatalf("CreateGraphIngest: %v", err)
-		}
-		giComp := giDisc.(*graphingest.Component)
-		if err := giComp.Initialize(); err != nil {
-			t.Fatalf("giComp.Initialize: %v", err)
-		}
-		giCtx, giCancel := context.WithCancel(context.Background())
-		t.Cleanup(func() {
-			giCancel()
-			_ = giComp.Stop(context.Background())
-		})
-		if err := giComp.Start(giCtx); err != nil {
-			t.Fatalf("giComp.Start: %v", err)
-		}
-
-		lcStore, err := NewLifecycleStore(lifecycle.NewManager(nc, slog.Default()))
-		if err != nil {
-			t.Fatalf("NewLifecycleStore: %v", err)
-		}
-		return lcStore
-	}
-
 	// Finding 1: Post-restart recovered command enforces persisted peer, domain, and LinkTier continuity
 	// in both before-recovery and after-recovery admission orders (and keeps unpeered legacy records indeterminate).
 	t.Run("post_restart_recovered_command_enforces_persisted_peer_domain_and_link_tier_continuity", func(t *testing.T) {
-		runWithStoreFactory := func(t *testing.T, newStore func(*testing.T) testCommandStore) {
+		runWithStoreFactory := func(t *testing.T, newStore func(*testing.T) RecoverableCommandStore) {
 			ctx := context.Background()
 			peerA := netip.MustParseAddrPort("127.0.0.1:20701")
 			peerB := netip.MustParseAddrPort("127.0.0.1:20702")
 
-			runRestartDisarmCase := func(t *testing.T, secondPeer netip.AddrPort, secondDomain mavcodec.VehicleDomain, admitBeforeRecovery bool, wantPhase string) {
+			runRestartDisarmCase := func(t *testing.T, secondPeer netip.AddrPort, secondDomain mavcodec.VehicleDomain, admitBeforeRecovery bool, wantDisplaced int) {
 				t.Helper()
 				store := newStore(t)
 				tr1, err := mavlink.NewTracker("boxbotix", "bbops")
@@ -10925,7 +11305,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					t.Fatalf("pre-restart persisted entity = %+v, want PhaseCommitUnknown Peer=%q Domain=%q", persistedPre, peerA.String(), uxsvocab.DomainQuadcopter)
 				}
 
-				// Restart process over the same durable CommandStore.
+				// Restart process over the same durable RecoverableCommandStore.
 				tr2, err := mavlink.NewTracker("boxbotix", "bbops")
 				if err != nil {
 					t.Fatalf("NewTracker 2: %v", err)
@@ -10962,19 +11342,14 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				}
 
 				gotAfter := lookupStoredEntity(t, store, disarmRes.CommandID)
-				if gotAfter.PhaseState != wantPhase {
-					t.Fatalf("secondPeer=%s domain=%v admitBeforeRecovery=%v: phase=%q, want %q (entity=%+v)",
-						secondPeer, secondDomain, admitBeforeRecovery, gotAfter.PhaseState, wantPhase, gotAfter)
+				if gotAfter.PhaseState != PhaseCommitUnknown || gotAfter.Displaced != wantDisplaced {
+					t.Fatalf("secondPeer=%s domain=%v admitBeforeRecovery=%v: got (%q, Displaced=%d), want (%q, Displaced=%d) (entity=%+v)",
+						secondPeer, secondDomain, admitBeforeRecovery, gotAfter.PhaseState, gotAfter.Displaced, PhaseCommitUnknown, wantDisplaced, gotAfter)
 				}
 
-				if wantPhase == PhaseCommitUnknown {
-					if gotAfter.Displaced != 1 {
-						t.Fatalf("secondPeer=%s domain=%v admitBeforeRecovery=%v: expected durable Displaced=1 on CommandEntity, got %+v",
-							secondPeer, secondDomain, admitBeforeRecovery, gotAfter)
-					}
-
+				if wantDisplaced == DisplacedBroken {
 					// Restart #2 (svc3 / tr3) over the SAME store AFTER displacement and BEFORE Peer A returns:
-					// returning Peer A reporting Armed=false MUST NEVER confirm the displaced command in either svc3 recovery order!
+					// returning Peer A reporting Armed=false MUST preserve Displaced=1 and PhaseCommitUnknown in either svc3 recovery order!
 					for _, svc3AdmitBeforeRec := range []bool{true, false} {
 						tr3, err := mavlink.NewTracker("boxbotix", "bbops")
 						if err != nil {
@@ -11008,8 +11383,8 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							svc3.Advance(ctx, now3)
 						}
 						gotSvc3 := lookupStoredEntity(t, store, disarmRes.CommandID)
-						if gotSvc3.PhaseState != PhaseCommitUnknown || gotSvc3.AckResult != UnacknowledgedResult {
-							t.Fatalf("secondPeer=%s domain=%v admitBeforeRec=%v svc3AdmitBeforeRec=%v: restart after displacement forgot displacement and confirmed Peer A command: %+v",
+						if gotSvc3.PhaseState != PhaseCommitUnknown || gotSvc3.AckResult != UnacknowledgedResult || gotSvc3.Displaced != DisplacedBroken {
+							t.Fatalf("secondPeer=%s domain=%v admitBeforeRec=%v svc3AdmitBeforeRec=%v: restart after displacement = %+v, want PhaseCommitUnknown Displaced=1",
 								secondPeer, secondDomain, admitBeforeRecovery, svc3AdmitBeforeRec, gotSvc3)
 						}
 					}
@@ -11026,27 +11401,27 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 25, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
 					svc2.Advance(ctx, now2)
 					gotReconnected := lookupStoredEntity(t, store, disarmRes.CommandID)
-					if gotReconnected.PhaseState != PhaseCommitUnknown {
-						t.Fatalf("admitBeforeRecovery=%v: re-admitted peerA after peerB displacement falsely confirmed command: %+v", admitBeforeRecovery, gotReconnected)
+					if gotReconnected.PhaseState != PhaseCommitUnknown || gotReconnected.Displaced != DisplacedBroken {
+						t.Fatalf("admitBeforeRecovery=%v: re-admitted peerA after peerB displacement = %+v, want PhaseCommitUnknown Displaced=1", admitBeforeRecovery, gotReconnected)
 					}
 				}
 			}
 
-			// Replacement Peer B (peerB != peerA) NEVER confirms Peer A's command in either admission order (nor after subsequent restarts).
-			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, true, PhaseCommitUnknown)
-			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, false, PhaseCommitUnknown)
+			// Replacement Peer B (peerB != peerA) stamps DisplacedBroken (1) and stays PhaseCommitUnknown in both admission orders.
+			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, true, DisplacedBroken)
+			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, false, DisplacedBroken)
 
-			// Same Peer A with matching domain DOES confirm Peer A's command in both admission orders.
-			runRestartDisarmCase(t, peerA, mavcodec.DomainQuadcopter, true, PhaseConfirmed)
-			runRestartDisarmCase(t, peerA, mavcodec.DomainQuadcopter, false, PhaseConfirmed)
+			// Same Peer A with matching domain preserves DisplacedIntact (-1) while staying PhaseCommitUnknown across heartbeats (D2).
+			runRestartDisarmCase(t, peerA, mavcodec.DomainQuadcopter, true, DisplacedIntact)
+			runRestartDisarmCase(t, peerA, mavcodec.DomainQuadcopter, false, DisplacedIntact)
 
-			// Same Peer A reporting a different domain (Rover != Quadcopter) NEVER confirms Peer A's command (nor after subsequent restarts).
-			runRestartDisarmCase(t, peerA, mavcodec.DomainRover, true, PhaseCommitUnknown)
-			runRestartDisarmCase(t, peerA, mavcodec.DomainRover, false, PhaseCommitUnknown)
+			// Same Peer A reporting a different domain (Rover != Quadcopter) stamps DisplacedBroken (1) and stays PhaseCommitUnknown.
+			runRestartDisarmCase(t, peerA, mavcodec.DomainRover, true, DisplacedBroken)
+			runRestartDisarmCase(t, peerA, mavcodec.DomainRover, false, DisplacedBroken)
 
-			// Positive control across multiple restarts with NO displacing peer in svc2:
+			// Positive continuity control across multiple restarts with NO displacing peer in svc2:
 			// Peer A issues Disarm in svc1 -> svc2 restarts and recovers while vehicle is still silent ->
-			// svc3 restarts and Peer A reconnects disarmed -> reconciles to PhaseConfirmed!
+			// svc3 restarts and Peer A reconnects disarmed -> preserves DisplacedIntact (-1) while staying PhaseCommitUnknown!
 			{
 				multiStore := newStore(t)
 				trM1, _ := mavlink.NewTracker("boxbotix", "bbops")
@@ -11084,8 +11459,11 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				nowM = nowM.Add(time.Second)
 				deliverTrackerOutcome(svcM3, trM3.IngestFrame(makeHBWithDomainAndTier(t, 1, 11, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowM), nowM)
 				svcM3.Advance(ctx, nowM)
-				if gotM := lookupStoredEntity(t, multiStore, disarmM.CommandID); gotM.PhaseState != PhaseConfirmed {
-					t.Fatalf("uninterrupted multi-restart same-peer control failed to confirm Disarm: %+v", gotM)
+				if tgtM, ok := trM3.ActuationTarget(1); !ok || tgtM.Armed {
+					t.Fatalf("observed target after Peer A reconnect = %+v (ok=%v), want Armed=false", tgtM, ok)
+				}
+				if gotM := lookupStoredEntity(t, multiStore, disarmM.CommandID); gotM.PhaseState != PhaseCommitUnknown || gotM.Displaced != DisplacedIntact {
+					t.Fatalf("uninterrupted multi-restart same-peer control = %+v, want PhaseCommitUnknown Displaced=-1", gotM)
 				}
 			}
 
@@ -11657,12 +12035,16 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 								legacyPhase, restartAfterPeerB, withFrameSeq, gotA)
 						}
 
-						// Fresh disarmed #0 HEARTBEAT on Peer A then reconciles Peer A's Disarm to PhaseConfirmed (AckResult=-1).
+						// Fresh disarmed #0 HEARTBEAT on Peer A updates observed Armed=false while keeping Peer A's Disarm in PhaseCommitUnknown (AckResult=-1).
 						now = now.Add(time.Second)
 						deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 12, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 						activeSvc.Advance(ctx, now)
-						if gotARec := lookupStoredEntity(t, store, disarmA.CommandID); gotARec.PhaseState != PhaseConfirmed || gotARec.AckResult != UnacknowledgedResult {
-							t.Fatalf("phase=%s restart=%v seq=%v Peer A Disarm after disarmed HB = %+v, want PhaseConfirmed AckResult=-1",
+						if tgt, ok := activeTr.ActuationTarget(1); !ok || tgt.Armed {
+							t.Fatalf("phase=%s restart=%v seq=%v observed Peer A target = %+v (ok=%v), want Armed=false",
+								legacyPhase, restartAfterPeerB, withFrameSeq, tgt, ok)
+						}
+						if gotARec := lookupStoredEntity(t, store, disarmA.CommandID); gotARec.PhaseState != PhaseCommitUnknown || gotARec.AckResult != UnacknowledgedResult {
+							t.Fatalf("phase=%s restart=%v seq=%v Peer A Disarm after disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1",
 								legacyPhase, restartAfterPeerB, withFrameSeq, gotARec)
 						}
 					}
@@ -12108,8 +12490,12 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						now = now.Add(time.Second)
 						deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 22, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 						svc.Advance(ctx, now)
-						if gotRec := lookupStoredEntity(t, store, disarmA.CommandID); gotRec.PhaseState != PhaseConfirmed || gotRec.AckResult != UnacknowledgedResult {
-							t.Fatalf("phase=%s mask=0x%x seq=%v: Peer A Disarm after disarmed HB = %+v, want PhaseConfirmed AckResult=-1",
+						if tgt, ok := tr.ActuationTarget(1); !ok || tgt.Armed {
+							t.Fatalf("phase=%s mask=0x%x seq=%v: observed Peer A target = %+v (ok=%v), want Armed=false",
+								legacyPhase, legacyMask, withFrameSeq, tgt, ok)
+						}
+						if gotRec := lookupStoredEntity(t, store, disarmA.CommandID); gotRec.PhaseState != PhaseCommitUnknown || gotRec.AckResult != UnacknowledgedResult {
+							t.Fatalf("phase=%s mask=0x%x seq=%v: Peer A Disarm after disarmed HB = %+v, want PhaseCommitUnknown AckResult=-1",
 								legacyPhase, legacyMask, withFrameSeq, gotRec)
 						}
 					}
@@ -12333,68 +12719,99 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				}
 			}
 
-			// 2. Provenance-resolved intact raw-result-27 rows MUST reconcile on same Peer A:
-			//    (a) Pre-v2 unformatted bit-27 row (AckPoolMask=0x08000000, FormatV2=0, Displaced=0).
-			//    (b) Current-writer intact bit-27 row (AckPoolMask=0x48000000, AckAccounted=1, Displaced=DisplacedIntact=-1).
-			intactFixtures := []struct {
-				name      string
-				mask      int
-				displaced int
-			}{
-				{name: "pre_v2_unformatted_bit27", mask: 1 << 27, displaced: 0},
-				{name: "current_writer_intact_v2_bit27", mask: ackPoolFormatV2Bit | (1 << 27), displaced: DisplacedIntact},
-			}
-			for _, fx := range intactFixtures {
-				for _, admitBeforeRec := range []bool{true, false} {
-					store := newStore(t)
-					tBase := time.Date(2026, 11, 28, 12, 5, 0, 0, time.UTC)
-					cmdID := "boxbotix.bbops.robotics.uxs.command.s10000000000000noldbit27disarm1"
-					if err := store.Create(ctx, &CommandEntity{
-						ID:           cmdID,
-						PhaseState:   PhaseCommitUnknown,
-						Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
-						SysID:        1,
-						CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
-						Action:       ActionDisarm,
-						Peer:         peerA.String(),
-						Domain:       uxsvocab.DomainQuadcopter,
-						LinkTier:     uxsvocab.LinkTierSITLLocal,
-						AckResult:    UnacknowledgedResult,
-						AckAccounted: 1,
-						AckPoolMask:  fx.mask,
-						Displaced:    fx.displaced,
-						Detail:       CommitUnknownDetail,
-						IssuedMs:     tBase.UnixMilli(),
-						UpdatedMs:    tBase.Add(1500 * time.Millisecond).UnixMilli(),
-					}); err != nil {
-						t.Fatalf("Create %s row: %v", fx.name, err)
-					}
+			// 2. Pre-v2 unformatted bit-27 row (AckPoolMask=0x08000000, FormatV2=0, Displaced=0) preserves Displaced=0
+			//    and stays PhaseCommitUnknown on heartbeat, whereas V2 unacked bit-27 rows with Displaced<=0 (including
+			//    7d21c4b fallback output Displaced=-1) conservatively migrate to Displaced=DisplacedBroken (1) and block late #77 too.
+			for _, admitBeforeRec := range []bool{true, false} {
+				store := newStore(t)
+				tBase := time.Date(2026, 11, 28, 12, 5, 0, 0, time.UTC)
+				preV2ID := "boxbotix.bbops.robotics.uxs.command.s10000000000000noldbit27disarm1"
+				if err := store.Create(ctx, &CommandEntity{
+					ID:           preV2ID,
+					PhaseState:   PhaseCommitUnknown,
+					Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
+					SysID:        1,
+					CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+					Action:       ActionDisarm,
+					Peer:         peerA.String(),
+					Domain:       uxsvocab.DomainQuadcopter,
+					LinkTier:     uxsvocab.LinkTierSITLLocal,
+					AckResult:    UnacknowledgedResult,
+					AckAccounted: 1,
+					AckPoolMask:  1 << 27,
+					Displaced:    0,
+					Detail:       CommitUnknownDetail,
+					IssuedMs:     tBase.UnixMilli(),
+					UpdatedMs:    tBase.Add(1500 * time.Millisecond).UnixMilli(),
+				}); err != nil {
+					t.Fatalf("Create pre_v2_unformatted_bit27 row: %v", err)
+				}
 
-					tr, _ := mavlink.NewTracker("boxbotix", "bbops")
-					now := tBase.Add(2 * time.Second)
-					svc, err := NewService(Options{
-						Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: store,
-						Now: func() time.Time { return now },
-					})
-					if err != nil {
-						t.Fatalf("NewService %s: %v", fx.name, err)
-					}
-					deliverDisarmedPeerA(t, svc, tr, now, admitBeforeRec)
+				tr, _ := mavlink.NewTracker("boxbotix", "bbops")
+				now := tBase.Add(2 * time.Second)
+				svc, err := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: store,
+					Now: func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService pre_v2_unformatted_bit27: %v", err)
+				}
+				deliverDisarmedPeerA(t, svc, tr, now, admitBeforeRec)
 
-					got := lookupStoredEntity(t, store, cmdID)
-					if got.PhaseState != PhaseConfirmed || got.AckResult != UnacknowledgedResult || got.Displaced != fx.displaced {
-						t.Fatalf("%s admitBeforeRec=%v: provenance-resolved bit-27 row failed to reconcile on same peerA: %+v",
-							fx.name, admitBeforeRec, got)
-					}
-					if (got.AckPoolMask & (1 << 27)) == 0 {
-						t.Fatalf("%s admitBeforeRec=%v: lost observed result 27 bit in AckPoolMask: %+v",
-							fx.name, admitBeforeRec, got)
-					}
+				got := lookupStoredEntity(t, store, preV2ID)
+				if got.PhaseState != PhaseCommitUnknown || got.AckResult != UnacknowledgedResult || got.Displaced != 0 {
+					t.Fatalf("pre_v2_unformatted_bit27 admitBeforeRec=%v = %+v, want PhaseCommitUnknown AckResult=-1 Displaced=0",
+						admitBeforeRec, got)
+				}
+				if (got.AckPoolMask & (1 << 27)) == 0 {
+					t.Fatalf("pre_v2_unformatted_bit27 admitBeforeRec=%v: lost observed result 27 bit in AckPoolMask: %+v",
+						admitBeforeRec, got)
+				}
+
+				v2FallbackStore := newStore(t)
+				v2FallbackID := "boxbotix.bbops.robotics.uxs.command.s10000000000000nv2fb7d21c4b0001"
+				if err := v2FallbackStore.Create(ctx, &CommandEntity{
+					ID:           v2FallbackID,
+					PhaseState:   PhaseCommitUnknown,
+					Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
+					SysID:        1,
+					CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+					Action:       ActionDisarm,
+					Peer:         peerA.String(),
+					Domain:       uxsvocab.DomainQuadcopter,
+					LinkTier:     uxsvocab.LinkTierSITLLocal,
+					AckResult:    UnacknowledgedResult,
+					AckAccounted: 1,
+					AckPoolMask:  ackPoolFormatV2Bit | (1 << 27),
+					Displaced:    DisplacedIntact,
+					Detail:       CommitUnknownDetail,
+					IssuedMs:     tBase.UnixMilli(),
+					UpdatedMs:    tBase.Add(1500 * time.Millisecond).UnixMilli(),
+				}); err != nil {
+					t.Fatalf("Create v2_fallback_7d21c4b_bit27 row: %v", err)
+				}
+				trFB, _ := mavlink.NewTracker("boxbotix", "bbops")
+				svcFB, err := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: trFB, Sender: &fakeFrameSender{}, Store: v2FallbackStore,
+					Now: func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService v2_fallback_7d21c4b_bit27: %v", err)
+				}
+				deliverDisarmedPeerA(t, svcFB, trFB, now, admitBeforeRec)
+				deliverTrackerOutcome(svcFB, trFB.IngestFrame(mavcodec.Frame{
+					Sequence: 12, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+				}, peerA, now.Add(1100*time.Millisecond)), now.Add(1100*time.Millisecond))
+				gotFB := lookupStoredEntity(t, v2FallbackStore, v2FallbackID)
+				if gotFB.PhaseState != PhaseCommitUnknown || gotFB.AckResult != UnacknowledgedResult || gotFB.Displaced != DisplacedIntact {
+					t.Fatalf("v2_fallback_7d21c4b_bit27 admitBeforeRec=%v = %+v, want conservative PhaseCommitUnknown AckResult=-1 Displaced=-1",
+						admitBeforeRec, gotFB)
 				}
 			}
 
-			// 3. Also verify live Result=27 #77 COMMAND_ACK sets bit 27 in AckPoolMask while preserving DisplacedIntact (-1),
-			//    and an explicit DisplacedBroken (1) negative control blocks reconciliation.
+			// 3. Verify live Result=27 #77 COMMAND_ACK sets bit 27 in AckPoolMask with AckResult=27 and DisplacedIntact (-1),
+			//    and preserves PhaseRejected/AckResult=27/Displaced=-1 across restart without triggering legacy bit-27 displacement.
 			liveStore := newStore(t)
 			trLive, _ := mavlink.NewTracker("boxbotix", "bbops")
 			nowLive := time.Date(2026, 11, 28, 12, 10, 0, 0, time.UTC)
@@ -12417,10 +12834,20 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			if got27.PhaseState != PhaseRejected || got27.AckResult != 27 || (got27.AckPoolMask&(1<<27)) == 0 || got27.Displaced != DisplacedIntact {
 				t.Fatalf("live Result=27 = %+v, want PhaseRejected AckResult=27 bit27=1 Displaced=-1", got27)
 			}
+			trLiveR, _ := mavlink.NewTracker("boxbotix", "bbops")
+			nowLiveR := nowLive.Add(time.Second)
+			svcLiveR, _ := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trLiveR, Sender: &fakeFrameSender{}, Store: liveStore,
+				Now: func() time.Time { return nowLiveR },
+			})
+			deliverDisarmedPeerA(t, svcLiveR, trLiveR, nowLiveR, true)
+			if got27R := lookupStoredEntity(t, liveStore, res27.CommandID); got27R.PhaseState != PhaseRejected || got27R.AckResult != 27 || got27R.Displaced != DisplacedIntact {
+				t.Fatalf("terminal Result=27 row mutated on restart: %+v, want PhaseRejected AckResult=27 Displaced=-1", got27R)
+			}
 
 			// End-to-end live writer -> restart flow: ambiguous raw Result=27 ACK on current writer stamps
-			// AckPoolMask=0x48000000 with Displaced=DisplacedIntact (-1) on ENTITY_STATES, and restarting
-			// reconciles intact Disarm to PhaseConfirmed on same Peer A!
+			// AckPoolMask=0x48000000 with Displaced=DisplacedIntact (-1) while live, and on restart conservative D3
+			// classification detaches unacked V2 bit-27 rows while preserving stored Displaced=-1 so they stay PhaseCommitUnknown.
 			e2eStore := newStore(t)
 			trE2EW, _ := mavlink.NewTracker("boxbotix", "bbops")
 			nowE2E := time.Date(2026, 11, 28, 12, 12, 0, 0, time.UTC)
@@ -12461,8 +12888,8 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				Now: func() time.Time { return nowE2ER },
 			})
 			deliverDisarmedPeerA(t, svcE2ER, trE2ER, nowE2ER, true)
-			if gotE2EAfter := lookupStoredEntity(t, e2eStore, e2eDisarm.CommandID); gotE2EAfter.PhaseState != PhaseConfirmed || gotE2EAfter.Displaced != DisplacedIntact {
-				t.Fatalf("e2e live writer intact bit-27 row failed to reconcile after restart: %+v", gotE2EAfter)
+			if gotE2EAfter := lookupStoredEntity(t, e2eStore, e2eDisarm.CommandID); gotE2EAfter.PhaseState != PhaseCommitUnknown || gotE2EAfter.Displaced != DisplacedIntact {
+				t.Fatalf("e2e unacked V2 bit-27 row after restart = %+v, want conservative PhaseCommitUnknown Displaced=-1", gotE2EAfter)
 			}
 
 			dispStore := newStore(t)
@@ -12506,77 +12933,38 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 		})
 	})
 
-	// Store adapter safety & reviewer displacement histories:
-	// 1. Any CommandStore implementing partial RecoverableCommandStore methods without atomic
-	//    displacement support (6-method adapter, 7-method missing TransitionDisplaced or RecordDisplaced,
-	//    or ListCommands-only adapter) is rejected at NewService construction with a clear error,
-	//    while a minimal 2-method write-only CommandStore remains accepted.
+	// Store contract & reviewer displacement histories (pr58-control-simplification D1, D2, D3):
+	// 1. Options.Store requires the complete RecoverableCommandStore contract at compile time, and
+	//    NewService rejects both untyped nil and typed-nil RecoverableCommandStore pointers.
 	// 2. Both reviewer histories (History 1: recovery with replacement Peer B already admitted on a
 	//    pending Peer A Disarm; History 2: accounted indeterminate Disarm with Displaced=-1 and
 	//    AckPoolMask=0x40000004 followed by recovery observing replacement Peer B) preserve displacement
 	//    across EVERY intermediate store snapshot and after all writes complete on both fakeCommandStore
-	//    and LifecycleStore (ENTITY_STATES KV).
-	t.Run("incomplete_recoverable_store_adapters_are_rejected_and_both_displacement_histories_hold_across_every_snapshot", func(t *testing.T) {
+	//    and LifecycleStore (ENTITY_STATES KV), blocking both #0 HEARTBEAT and late #77 COMMAND_ACK from Peer A.
+	t.Run("recoverable_store_rejects_nil_and_typed_nil_and_both_displacement_histories_hold_across_every_snapshot", func(t *testing.T) {
 		ctx := context.Background()
 		peerA := netip.MustParseAddrPort("127.0.0.1:20861")
 		peerB := netip.MustParseAddrPort("127.0.0.1:20862")
 		tr, _ := mavlink.NewTracker("boxbotix", "bbops")
 
 		rejectedStores := []struct {
-			name     string
-			store    CommandStore
-			wantSubs []string
+			name  string
+			store RecoverableCommandStore
 		}{
-			{
-				name:     "six_method_without_displacement",
-				store:    &parentSixMethodStore{inner: newFakeCommandStore()},
-				wantSubs: []string{"TransitionDisplaced", "RecordDisplaced"},
-			},
-			{
-				name:     "seven_method_missing_transition_displaced",
-				store:    &missingTransitionDisplacedStore{inner: newFakeCommandStore()},
-				wantSubs: []string{"TransitionDisplaced"},
-			},
-			{
-				name:     "seven_method_missing_record_displaced",
-				store:    &missingRecordDisplacedStore{inner: newFakeCommandStore()},
-				wantSubs: []string{"RecordDisplaced"},
-			},
-			{
-				name:     "partial_list_commands_only",
-				store:    &partialListOnlyStore{inner: newFakeCommandStore()},
-				wantSubs: []string{"TransitionDisplaced", "RecordConsumedAck", "RecordDisplaced", "Get", "ListNonTerminal"},
-			},
+			{name: "untyped_nil", store: nil},
+			{name: "typed_nil_lifecycle_store", store: (*LifecycleStore)(nil)},
+			{name: "typed_nil_fake_store", store: (*fakeCommandStore)(nil)},
 		}
 		for _, tc := range rejectedStores {
 			_, err := NewService(Options{
 				Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: tc.store,
 			})
 			if err == nil {
-				t.Fatalf("%s: expected NewService to reject incomplete recoverable store %T", tc.name, tc.store)
+				t.Fatalf("%s: expected NewService to reject nil RecoverableCommandStore (%#v)", tc.name, tc.store)
 			}
-			for _, sub := range tc.wantSubs {
-				if !strings.Contains(err.Error(), sub) {
-					t.Fatalf("%s: NewService error %q missing %q", tc.name, err.Error(), sub)
-				}
+			if !strings.Contains(err.Error(), "Store is required") {
+				t.Fatalf("%s: NewService error %q missing \"Store is required\"", tc.name, err.Error())
 			}
-		}
-
-		// Minimal 2-method write-only CommandStore (zero recovery methods) remains valid for non-recoverable callers.
-		woStore := &writeOnlyCommandStore{inner: newFakeCommandStore()}
-		trWO, _ := mavlink.NewTracker("boxbotix", "bbops")
-		nowWO := time.Date(2026, 11, 28, 12, 25, 0, 0, time.UTC)
-		svcWO, err := NewService(Options{
-			Org: "boxbotix", Platform: "bbops", Targets: trWO, Sender: &fakeFrameSender{}, Store: woStore,
-			Now: func() time.Time { return nowWO },
-		})
-		if err != nil {
-			t.Fatalf("NewService(writeOnlyCommandStore): %v", err)
-		}
-		deliverTrackerOutcome(svcWO, trWO.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowWO), nowWO)
-		nowWO = nowWO.Add(10 * time.Millisecond)
-		if _, err := svcWO.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
-			t.Fatalf("SubmitCommand(writeOnlyCommandStore): %v", err)
 		}
 
 		runBothHistories := func(t *testing.T, newStore func(*testing.T) RecoverableCommandStore) {
@@ -12591,7 +12979,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				}
 				return dst
 			}
-			restartAndDeliverDisarmedPeerA := func(t *testing.T, label string, st RecoverableCommandStore, disarmID string, now time.Time) CommandEntity {
+			restartAndDeliverPeerA := func(t *testing.T, label string, st RecoverableCommandStore, disarmID string, now time.Time) CommandEntity {
 				t.Helper()
 				trR, _ := mavlink.NewTracker("boxbotix", "bbops")
 				svcR, err := NewService(Options{
@@ -12604,14 +12992,19 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 50, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 				now = now.Add(50 * time.Millisecond)
 				svcR.Advance(ctx, now)
+				now = now.Add(50 * time.Millisecond)
+				deliverTrackerOutcome(svcR, trR.IngestFrame(mavcodec.Frame{
+					Sequence: 51, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+				}, peerA, now), now)
 				now = now.Add(time.Second)
-				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 51, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 52, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 				svcR.Advance(ctx, now)
 				return lookupStoredEntity(t, st, disarmID)
 			}
 			assertPeerADisarmedStaysUnknown := func(t *testing.T, label string, st RecoverableCommandStore, disarmID string, now time.Time) {
 				t.Helper()
-				got := restartAndDeliverDisarmedPeerA(t, label, st, disarmID, now)
+				got := restartAndDeliverPeerA(t, label, st, disarmID, now)
 				if got.PhaseState != PhaseCommitUnknown || got.AckResult != UnacknowledgedResult || got.Displaced != DisplacedBroken {
 					t.Fatalf("%s: Peer A Disarm falsely confirmed or lost Displaced=1 after restart: %+v", label, got)
 				}
@@ -12634,6 +13027,17 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			disarmH1, err := svcH1A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
 			if err != nil {
 				t.Fatalf("History 1 SubmitCommand Disarm: %v", err)
+			}
+			// Control before Peer B displaces Peer A: across a process restart without Peer B,
+			// Disarm recovers to PhaseCommitUnknown with DisplacedIntact (-1) (contrasted with
+			// DisplacedBroken (1) across every snapshot once Peer B displaces Peer A below).
+			preH1Rows, err := baseH1.ListCommands(ctx)
+			if err != nil {
+				t.Fatalf("History 1 ListCommands pre-B: %v", err)
+			}
+			posCtrlH1 := restartAndDeliverPeerA(t, "History1/control_pre_B", seedFromSnapshot(t, preH1Rows), disarmH1.CommandID, nowH1.Add(time.Second))
+			if posCtrlH1.PhaseState != PhaseCommitUnknown || posCtrlH1.AckResult != UnacknowledgedResult || posCtrlH1.Displaced != DisplacedIntact {
+				t.Fatalf("History 1 pre-B restart control mutated Displaced or confirmed across restart: %+v, want PhaseCommitUnknown AckResult=-1 Displaced=-1", posCtrlH1)
 			}
 			recH1.resetSnapshots()
 
@@ -12666,7 +13070,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 
 			// History 2: Ordinary Arm/Disarm + sequenced denial receipts produce accounted indeterminate Disarm
 			// (PhaseCommitUnknown, AckAccounted=1, AckPoolMask=0x40000004, Displaced=-1) -> recovery observes
-			// replacement Peer B -> restart with Peer A returning disarmed across every snapshot and final state.
+			// replacement Peer B -> restart with Peer A returning disarmed + #77 across every snapshot and final state.
 			baseH2 := newStore(t)
 			recH2 := newSnapshotRecordingStore(baseH2)
 			trH2A, _ := mavlink.NewTracker("boxbotix", "bbops")
@@ -12701,15 +13105,6 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			wantMaskH2 := ackPoolFormatV2Bit | (1 << int(mavcodec.MAVResultDenied))
 			if preH2.PhaseState != PhaseCommitUnknown || preH2.AckAccounted != 1 || preH2.AckPoolMask != wantMaskH2 || preH2.Displaced != DisplacedIntact {
 				t.Fatalf("History 2 pre-recovery Disarm = %+v, want commit_unknown AckAccounted=1 mask=0x%x Displaced=-1", preH2, wantMaskH2)
-			}
-			// Positive control: BEFORE Peer B displaces Peer A, the exact same restart helper DOES reconcile Disarm to PhaseConfirmed!
-			preH2Rows, err := baseH2.ListCommands(ctx)
-			if err != nil {
-				t.Fatalf("History 2 ListCommands pre-B: %v", err)
-			}
-			posCtrl := restartAndDeliverDisarmedPeerA(t, "History2/positive_control_pre_B", seedFromSnapshot(t, preH2Rows), disarmH2.CommandID, nowH2.Add(time.Second))
-			if posCtrl.PhaseState != PhaseConfirmed || posCtrl.Displaced != DisplacedIntact {
-				t.Fatalf("History 2 positive control before Peer B failed to confirm on Peer A: %+v", posCtrl)
 			}
 			recH2.resetSnapshots()
 
@@ -12749,124 +13144,434 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 	})
 }
 
-type writeOnlyCommandStore struct {
-	inner CommandStore
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServiceD2LateCommandAckResolvesUnambiguousCommitUnknownWhileHeartbeatNeverPromotes(t *testing.T) {
+	ctx := context.Background()
+	peerA := netip.MustParseAddrPort("127.0.0.1:20901")
+
+	runForStore := func(t *testing.T, newStore func(*testing.T) RecoverableCommandStore) {
+		store := newStore(t)
+		tr, _ := mavlink.NewTracker("boxbotix", "bbops")
+		now := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
+		svc, err := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: store,
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+
+		// 1) Disarm times out to commit_unknown; matching disarmed #0 HEARTBEAT NEVER promotes;
+		//    late unambiguous #77 ACCEPTED resolves commit_unknown -> confirmed (AckResult=0).
+		now = now.Add(10 * time.Millisecond)
+		disarmRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("SubmitCommand Disarm: %v", err)
+		}
+		now = now.Add(1600 * time.Millisecond)
+		svc.Advance(ctx, now)
+		gotUnknown := lookupStoredEntity(t, store, disarmRes.CommandID)
+		if gotUnknown.PhaseState != PhaseCommitUnknown || gotUnknown.AckResult != UnacknowledgedResult || gotUnknown.Detail != CommitUnknownDetail {
+			t.Fatalf("after timeout = %+v, want PhaseCommitUnknown AckResult=-1 Detail=%q", gotUnknown, CommitUnknownDetail)
+		}
+
+		// Deliver matching disarmed #0 HEARTBEAT: command MUST stay PhaseCommitUnknown while vehicle target updates separately.
+		now = now.Add(100 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 2, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+		svc.Advance(ctx, now)
+		if tgt, ok := tr.ActuationTarget(1); !ok || tgt.Armed {
+			t.Fatalf("vehicle target failed to observe disarmed state separately: ok=%v tgt=%+v", ok, tgt)
+		}
+		if gotAfterHB := lookupStoredEntity(t, store, disarmRes.CommandID); gotAfterHB.PhaseState != PhaseCommitUnknown || gotAfterHB.AckResult != UnacknowledgedResult {
+			t.Fatalf("matching #0 HEARTBEAT falsely promoted commit_unknown command: %+v", gotAfterHB)
+		}
+
+		// Late unambiguous #77 COMMAND_ACK (Accepted) resolves commit_unknown -> PhaseConfirmed (AckResult=0).
+		now = now.Add(100 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence: 3, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+		}, peerA, now), now)
+		gotConfirmed := lookupStoredEntity(t, store, disarmRes.CommandID)
+		if gotConfirmed.PhaseState != PhaseConfirmed || gotConfirmed.AckResult != int(mavcodec.MAVResultAccepted) {
+			t.Fatalf("late unambiguous #77 ACCEPTED failed to confirm commit_unknown command: %+v", gotConfirmed)
+		}
+
+		// 2) Arm times out to commit_unknown; matching armed #0 HEARTBEAT NEVER promotes;
+		//    late unambiguous #77 DENIED resolves commit_unknown -> rejected (AckResult=2).
+		now = now.Add(100 * time.Millisecond)
+		armRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+		if err != nil {
+			t.Fatalf("SubmitCommand Arm: %v", err)
+		}
+		now = now.Add(1600 * time.Millisecond)
+		svc.Advance(ctx, now)
+		now = now.Add(100 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 4, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+		svc.Advance(ctx, now)
+		if gotArmHB := lookupStoredEntity(t, store, armRes.CommandID); gotArmHB.PhaseState != PhaseCommitUnknown {
+			t.Fatalf("matching armed #0 HEARTBEAT falsely promoted Arm: %+v", gotArmHB)
+		}
+		now = now.Add(100 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence: 5, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+		}, peerA, now), now)
+		gotRejected := lookupStoredEntity(t, store, armRes.CommandID)
+		if gotRejected.PhaseState != PhaseRejected || gotRejected.AckResult != int(mavcodec.MAVResultDenied) {
+			t.Fatalf("late unambiguous #77 DENIED failed to reject commit_unknown command: %+v", gotRejected)
+		}
+
+		// 3) Ambiguity fence: two unacknowledged Hold-Position commands in the same cmdID pool
+		//    keep #77 ambiguous so neither command falsely resolves to confirmed.
+		now = now.Add(100 * time.Millisecond)
+		hold1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		if err != nil {
+			t.Fatalf("SubmitCommand hold1: %v", err)
+		}
+		now = now.Add(1600 * time.Millisecond)
+		svc.Advance(ctx, now)
+		now = now.Add(100 * time.Millisecond)
+		hold2, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		if err != nil {
+			t.Fatalf("SubmitCommand hold2: %v", err)
+		}
+		now = now.Add(50 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence: 6, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultAccepted},
+		}, peerA, now), now)
+		if g1, g2 := lookupStoredEntity(t, store, hold1.CommandID), lookupStoredEntity(t, store, hold2.CommandID); g1.PhaseState != PhaseCommitUnknown || g2.PhaseState != PhaseCommitUnknown {
+			t.Fatalf("ambiguous same-cmdID #77 falsely resolved hold1=%+v hold2=%+v", g1, g2)
+		}
+	}
+
+	t.Run("fakeCommandStore", func(t *testing.T) {
+		runForStore(t, func(*testing.T) RecoverableCommandStore { return newFakeCommandStore() })
+	})
+	t.Run("LifecycleStore_ENTITY_STATES_KV", func(t *testing.T) {
+		runForStore(t, func(t *testing.T) RecoverableCommandStore { return newRealLifecycleStore(t) })
+	})
 }
 
-func (s *writeOnlyCommandStore) Create(ctx context.Context, cmd *CommandEntity) error {
-	return s.inner.Create(ctx, cmd)
-}
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T) {
+	ctx := context.Background()
+	peerA := netip.MustParseAddrPort("127.0.0.1:20911")
+	peerB := netip.MustParseAddrPort("127.0.0.1:20912")
 
-func (s *writeOnlyCommandStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
+	// Defect 3 (#issuecomment-7239245010): wall-clock rollback comparator cycle & total-order laws.
+	// Generated permutation + exhaustive triple transitivity check across compareRecoveredEntities and comparePendingWrites.
+	t.Run("defect3_clock_rollback_total_order_laws_and_permutation_invariance", func(t *testing.T) {
+		a1ID, _ := CommandEntityID("boxbotix", "bbops", fmt.Sprintf("s1t%sn%sc1", strconv.FormatInt(1_000_000_300, 36), "0a0a0a0a0a0a0a0a"))
+		a2ID, _ := CommandEntityID("boxbotix", "bbops", fmt.Sprintf("s1t%sn%sc2", strconv.FormatInt(1_000_000_100, 36), "0a0a0a0a0a0a0a0a"))
+		b1ID, _ := CommandEntityID("boxbotix", "bbops", fmt.Sprintf("s1t%sn%sc1", strconv.FormatInt(1_000_000_200, 36), "0b0b0b0b0b0b0b0b"))
+		b2ID, _ := CommandEntityID("boxbotix", "bbops", fmt.Sprintf("s1t%sn%sc2", strconv.FormatInt(1_000_000_200, 36), "0b0b0b0b0b0b0b0b"))
+		legacyID1 := "boxbotix.bbops.robotics.uxs.command.legacy-alpha"
+		legacyID2 := "boxbotix.bbops.robotics.uxs.command.legacy-beta"
 
-type parentSixMethodStore struct {
-	inner RecoverableCommandStore
-}
+		corpus := []CommandEntity{
+			{ID: a1ID, IssuedMs: 1000, UpdatedMs: 1005},
+			{ID: a2ID, IssuedMs: 1000, UpdatedMs: 1006},
+			{ID: b1ID, IssuedMs: 1000, UpdatedMs: 1005},
+			{ID: b2ID, IssuedMs: 1000, UpdatedMs: 1005},
+			{ID: legacyID1, IssuedMs: 1000, UpdatedMs: 1001},
+			{ID: legacyID2, IssuedMs: 1000, UpdatedMs: 1002},
+			{ID: "boxbotix.bbops.robotics.uxs.command.legacy-early", IssuedMs: 999, UpdatedMs: 1010},
+			{ID: "boxbotix.bbops.robotics.uxs.command.legacy-late", IssuedMs: 1001, UpdatedMs: 900},
+		}
 
-func (s *parentSixMethodStore) Create(ctx context.Context, cmd *CommandEntity) error {
-	return s.inner.Create(ctx, cmd)
-}
+		writeCorpus := make([]pendingCommandWrite, len(corpus))
+		for i, ce := range corpus {
+			writeCorpus[i] = pendingCommandWrite{
+				entityID:  ce.ID,
+				issuedMs:  ce.IssuedMs,
+				updatedMs: ce.UpdatedMs,
+			}
+		}
 
-func (s *parentSixMethodStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
+		// Exhaustive strict total-order law verification over all pairs and triples.
+		for i, x := range corpus {
+			if c := compareRecoveredEntities(x, x); c != 0 {
+				t.Fatalf("irreflexivity violated on corpus[%d] (%s): %d", i, x.ID, c)
+			}
+			wx := writeCorpus[i]
+			if c := comparePendingWrites(wx, wx); c != 0 {
+				t.Fatalf("write irreflexivity violated on corpus[%d] (%s): %d", i, wx.entityID, c)
+			}
+			for j, y := range corpus {
+				cxy := compareRecoveredEntities(x, y)
+				cyx := compareRecoveredEntities(y, x)
+				if (i == j && cxy != 0) || (i != j && cxy == 0) {
+					t.Fatalf("totality violated on (%d,%d): cmp=%d", i, j, cxy)
+				}
+				if cxy != -cyx {
+					t.Fatalf("antisymmetry violated on (%d,%d): cmp(x,y)=%d cmp(y,x)=%d", i, j, cxy, cyx)
+				}
+				wxy := comparePendingWrites(wx, writeCorpus[j])
+				if wxy != cxy {
+					t.Fatalf("comparePendingWrites diverged from compareRecoveredEntities on (%d,%d): %d vs %d", i, j, wxy, cxy)
+				}
+				for k, z := range corpus {
+					cyz := compareRecoveredEntities(y, z)
+					cxz := compareRecoveredEntities(x, z)
+					if cxy < 0 && cyz < 0 && cxz >= 0 {
+						t.Fatalf("transitivity violated on (%d,%d,%d): cmp(x,y)=%d cmp(y,z)=%d cmp(x,z)=%d", i, j, k, cxy, cyz, cxz)
+					}
+				}
+			}
+		}
 
-func (s *parentSixMethodStore) RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error {
-	return s.inner.RecordConsumedAck(ctx, entityID, ackAccounted, ackPoolMask)
-}
+		// Exact 3-element clock-rollback counterexample [A1, A2, B1]: all 6 permutations MUST sort identically.
+		three := []CommandEntity{corpus[0], corpus[1], corpus[2]}
+		perms := [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+		var wantThreeIDs []string
+		for pIdx, p := range perms {
+			in := []CommandEntity{three[p[0]], three[p[1]], three[p[2]]}
+			slices.SortFunc(in, compareRecoveredEntities)
+			gotIDs := []string{in[0].ID, in[1].ID, in[2].ID}
+			if pIdx == 0 {
+				wantThreeIDs = gotIDs
+			} else if !slices.Equal(gotIDs, wantThreeIDs) {
+				t.Fatalf("clock-rollback 3-element sort depended on input permutation %v: got %v, want %v", p, gotIDs, wantThreeIDs)
+			}
+		}
 
-func (s *parentSixMethodStore) Get(ctx context.Context, entityID string) (*CommandEntity, error) {
-	return s.inner.Get(ctx, entityID)
-}
+		// 200 deterministic PRNG shuffles of the full corpus MUST produce identical sorted output.
+		canonical := slices.Clone(corpus)
+		slices.SortFunc(canonical, compareRecoveredEntities)
+		rng := rand.New(rand.NewSource(0x58d3c623))
+		for trial := range 200 {
+			shuffled := slices.Clone(corpus)
+			rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+			slices.SortFunc(shuffled, compareRecoveredEntities)
+			for idx := range canonical {
+				if shuffled[idx].ID != canonical[idx].ID {
+					t.Fatalf("shuffle trial %d diverged at index %d: got %s, want %s", trial, idx, shuffled[idx].ID, canonical[idx].ID)
+				}
+			}
+		}
+	})
 
-func (s *parentSixMethodStore) ListCommands(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListCommands(ctx)
-}
+	runStoreDefects := func(t *testing.T, newStore func(*testing.T) RecoverableCommandStore) {
+		seedSnapshot := func(t *testing.T, rows []CommandEntity) RecoverableCommandStore {
+			t.Helper()
+			dst := newStore(t)
+			for _, r := range rows {
+				cp := r
+				if err := dst.Create(ctx, &cp); err != nil {
+					t.Fatalf("seedSnapshot Create(%s): %v", cp.ID, err)
+				}
+			}
+			return dst
+		}
+		assertPeerADisarmedAndAckedStaysUnknown := func(t *testing.T, label string, st RecoverableCommandStore, cmdID string, ackCmd uint16, now time.Time) {
+			t.Helper()
+			trR, _ := mavlink.NewTracker("boxbotix", "bbops")
+			svcR, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: trR, Sender: &fakeFrameSender{}, Store: st,
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("%s: NewService: %v", label, err)
+			}
+			deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 70, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+			now = now.Add(40 * time.Millisecond)
+			svcR.Advance(ctx, now)
+			now = now.Add(40 * time.Millisecond)
+			deliverTrackerOutcome(svcR, trR.IngestFrame(mavcodec.Frame{
+				Sequence: 71, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: ackCmd, Result: mavcodec.MAVResultAccepted},
+			}, peerA, now), now)
+			svcR.Advance(ctx, now)
+			got := lookupStoredEntity(t, st, cmdID)
+			if got.PhaseState != PhaseCommitUnknown || got.AckResult != UnacknowledgedResult {
+				t.Fatalf("%s: falsely promoted after restart: %+v", label, got)
+			}
+		}
 
-func (s *parentSixMethodStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListNonTerminal(ctx)
-}
+		// Defect 1 (#issuecomment-7239245010): mixed ordinary Disarm (commit_unknown, Displaced=-1) +
+		// pending sitl-companion-blackout on Peer A -> Peer B observed on restart -> every snapshot
+		// and final state preserves Displaced=1 on Disarm.
+		baseD1 := newStore(t)
+		recD1 := newSnapshotRecordingStore(baseD1)
+		trD1A, _ := mavlink.NewTracker("boxbotix", "bbops")
+		nowD1 := time.Date(2026, 11, 28, 13, 20, 0, 0, time.UTC)
+		svcD1A, _ := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: trD1A, Sender: &fakeFrameSender{}, Store: recD1,
+			Now: func() time.Time { return nowD1 },
+		})
+		deliverTrackerOutcome(svcD1A, trD1A.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowD1), nowD1)
+		nowD1 = nowD1.Add(10 * time.Millisecond)
+		disarmD1, err := svcD1A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("Defect 1 SubmitCommand Disarm: %v", err)
+		}
+		nowD1 = nowD1.Add(1600 * time.Millisecond)
+		svcD1A.Advance(ctx, nowD1)
+		nowD1 = nowD1.Add(10 * time.Millisecond)
+		if _, err := svcD1A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout}); err != nil {
+			t.Fatalf("Defect 1 SubmitCommand SITL blackout: %v", err)
+		}
+		recD1.resetSnapshots()
 
-type missingTransitionDisplacedStore struct {
-	inner RecoverableCommandStore
-}
+		trD1B, _ := mavlink.NewTracker("boxbotix", "bbops")
+		nowD1B := nowD1.Add(500 * time.Millisecond)
+		svcD1B, _ := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: trD1B, Sender: &fakeFrameSender{}, Store: recD1,
+			Now: func() time.Time { return nowD1B },
+		})
+		deliverTrackerOutcome(svcD1B, trD1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowD1B), nowD1B)
+		svcD1B.Advance(ctx, nowD1B)
 
-func (s *missingTransitionDisplacedStore) Create(ctx context.Context, cmd *CommandEntity) error {
-	return s.inner.Create(ctx, cmd)
-}
+		snapsD1 := recD1.snapshots()
+		if len(snapsD1) == 0 {
+			t.Fatal("Defect 1 recorded 0 snapshots when Peer B displaced mixed Disarm + SITL blackout")
+		}
+		for i, snap := range snapsD1 {
+			seeded := seedSnapshot(t, snap.entities)
+			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect1/snap[%d](%s)", i, snap.op), seeded, disarmD1.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD1B.Add(2*time.Second))
+		}
+		if gotD1 := lookupStoredEntity(t, baseD1, disarmD1.CommandID); gotD1.Displaced != DisplacedBroken || gotD1.PhaseState != PhaseCommitUnknown {
+			t.Fatalf("Defect 1 final Disarm = %+v, want PhaseCommitUnknown Displaced=1", gotD1)
+		}
 
-func (s *missingTransitionDisplacedStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
+		// Defect 2 (#issuecomment-7239245010): two same-boot ordinary commands (older Hold + newer Disarm)
+		// on Peer A -> Peer B observed with transient RecordDisplaced error -> newest-first displacement fence
+		// ensures no snapshot ever writes older Hold Displaced=1 ahead of newer Disarm, and hand-seeded
+		// same-boot partial snapshot propagates peer displacement to open siblings. Also verifies settled
+		// terminal commands (PhaseConfirmed, AckResult=0, Displaced=-1) are never mutated by RecordDisplaced!
+		baseD2 := newStore(t)
+		recD2 := newSnapshotRecordingStore(baseD2)
+		trD2A, _ := mavlink.NewTracker("boxbotix", "bbops")
+		nowD2 := time.Date(2026, 11, 28, 13, 30, 0, 0, time.UTC)
+		svcD2A, _ := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: trD2A, Sender: &fakeFrameSender{}, Store: recD2,
+			Now: func() time.Time { return nowD2 },
+		})
+		deliverTrackerOutcome(svcD2A, trD2A.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowD2), nowD2)
+		nowD2 = nowD2.Add(10 * time.Millisecond)
+		settledArmD2, err := svcD2A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionModeTeleop})
+		if err != nil {
+			t.Fatalf("Defect 2 SubmitCommand settled mode-teleop: %v", err)
+		}
+		nowD2 = nowD2.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svcD2A, trD2A.IngestFrame(mavcodec.Frame{
+			Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdDoSetMode, Result: mavcodec.MAVResultAccepted},
+		}, peerA, nowD2), nowD2)
+		if gotSettled := lookupStoredEntity(t, baseD2, settledArmD2.CommandID); gotSettled.PhaseState != PhaseConfirmed || gotSettled.AckResult != 0 || gotSettled.Displaced != DisplacedIntact {
+			t.Fatalf("Defect 2 settled command pre-restart = %+v", gotSettled)
+		}
 
-func (s *missingTransitionDisplacedStore) RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error {
-	return s.inner.RecordConsumedAck(ctx, entityID, ackAccounted, ackPoolMask)
-}
+		nowD2 = nowD2.Add(10 * time.Millisecond)
+		holdD2, err := svcD2A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		if err != nil {
+			t.Fatalf("Defect 2 SubmitCommand Hold: %v", err)
+		}
+		nowD2 = nowD2.Add(1600 * time.Millisecond)
+		svcD2A.Advance(ctx, nowD2)
+		nowD2 = nowD2.Add(10 * time.Millisecond)
+		disarmD2, err := svcD2A.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("Defect 2 SubmitCommand Disarm: %v", err)
+		}
+		nowD2 = nowD2.Add(1600 * time.Millisecond)
+		svcD2A.Advance(ctx, nowD2)
+		recD2.resetSnapshots()
 
-func (s *missingTransitionDisplacedStore) RecordDisplaced(ctx context.Context, entityID string) error {
-	return s.inner.RecordDisplaced(ctx, entityID)
-}
+		// Inject transient RecordDisplaced failure on first Peer B observation, then allow retry to succeed.
+		recD2.setFailRecordDisplaced(true)
+		trD2B, _ := mavlink.NewTracker("boxbotix", "bbops")
+		nowD2B := nowD2.Add(500 * time.Millisecond)
+		svcD2B, _ := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: trD2B, Sender: &fakeFrameSender{}, Store: recD2,
+			Now: func() time.Time { return nowD2B },
+		})
+		deliverTrackerOutcome(svcD2B, trD2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowD2B), nowD2B)
+		svcD2B.Advance(ctx, nowD2B)
+		if recD2.recordDisplacedFailureCount() == 0 {
+			t.Fatal("Defect 2 expected transient RecordDisplaced failure to fire")
+		}
+		// Verify fence: while newer Disarm's RecordDisplaced failed, older Hold MUST NOT have been written Displaced=1 ahead of it!
+		if gHoldMid := lookupStoredEntity(t, baseD2, holdD2.CommandID); gHoldMid.Displaced == DisplacedBroken {
+			t.Fatalf("Defect 2 older Hold marked Displaced=1 while newer Disarm write was still pending: %+v", gHoldMid)
+		}
+		recD2.setFailRecordDisplaced(false)
+		nowD2B = nowD2B.Add(100 * time.Millisecond)
+		svcD2B.Advance(ctx, nowD2B)
 
-func (s *missingTransitionDisplacedStore) Get(ctx context.Context, entityID string) (*CommandEntity, error) {
-	return s.inner.Get(ctx, entityID)
-}
+		snapsD2 := recD2.snapshots()
+		if len(snapsD2) < 2 {
+			t.Fatalf("Defect 2 expected >=2 RecordDisplaced snapshots after retry, got %d", len(snapsD2))
+		}
+		for i, snap := range snapsD2 {
+			seeded := seedSnapshot(t, snap.entities)
+			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect2/snap[%d](%s)", i, snap.op), seeded, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(2*time.Second))
+		}
+		if gHold, gDisarm := lookupStoredEntity(t, baseD2, holdD2.CommandID), lookupStoredEntity(t, baseD2, disarmD2.CommandID); gHold.Displaced != DisplacedBroken || gDisarm.Displaced != DisplacedBroken {
+			t.Fatalf("Defect 2 final Hold=%+v Disarm=%+v, want both Displaced=1", gHold, gDisarm)
+		}
+		// Non-terminal-only displacement: settled terminal mode-teleop MUST remain untouched (PhaseConfirmed, AckResult=0, Displaced=-1).
+		if gotSettledAfter := lookupStoredEntity(t, baseD2, settledArmD2.CommandID); gotSettledAfter.PhaseState != PhaseConfirmed || gotSettledAfter.AckResult != 0 || gotSettledAfter.Displaced != DisplacedIntact {
+			t.Fatalf("settled terminal command mutated by peer displacement: %+v", gotSettledAfter)
+		}
 
-func (s *missingTransitionDisplacedStore) ListCommands(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListCommands(ctx)
-}
+		// Hand-seeded same-boot partial snapshot (older Hold Displaced=1, newer Disarm Displaced=-1)
+		// AND conservative V2 bit-27 (7d21c4b shape) open-sibling propagation:
+		partialRows := []CommandEntity{
+			{
+				ID: holdD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+				SysID: 1, CmdID: int(mavcodec.MAVCmdNavLoiterUnlim), Action: ActionHoldPosition,
+				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+				AckResult: UnacknowledgedResult, Displaced: DisplacedBroken, Detail: CommitUnknownDetail,
+				IssuedMs: nowD2.Add(-1700 * time.Millisecond).UnixMilli(), UpdatedMs: nowD2.Add(-100 * time.Millisecond).UnixMilli(),
+			},
+			{
+				ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+				SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+				AckResult: UnacknowledgedResult, Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+				IssuedMs: nowD2.UnixMilli(), UpdatedMs: nowD2.UnixMilli(),
+			},
+		}
+		seededPartial := seedSnapshot(t, partialRows)
+		assertPeerADisarmedAndAckedStaysUnknown(t, "Defect2/hand_seeded_same_boot_partial", seededPartial, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(3*time.Second))
+		if gotProp := lookupStoredEntity(t, seededPartial, disarmD2.CommandID); gotProp.Displaced != DisplacedBroken {
+			t.Fatalf("same-boot partial snapshot failed to persist propagated Displaced=1 on newer Disarm: %+v", gotProp)
+		}
 
-func (s *missingTransitionDisplacedStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListNonTerminal(ctx)
-}
+		// Conservative V2 bit-27 row (7d21c4b fallback output: Displaced=-1, AckPoolMask=0x48000004)
+		// detaches both itself and an open sibling on (sysid, peerA).
+		bit27Rows := []CommandEntity{
+			{
+				ID: holdD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+				SysID: 1, CmdID: int(mavcodec.MAVCmdNavLoiterUnlim), Action: ActionHoldPosition,
+				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+				AckResult: UnacknowledgedResult, Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+				IssuedMs: nowD2.Add(-1700 * time.Millisecond).UnixMilli(), UpdatedMs: nowD2.Add(-100 * time.Millisecond).UnixMilli(),
+			},
+			{
+				ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
+				SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
+				AckResult: UnacknowledgedResult, AckAccounted: 1, AckPoolMask: ackPoolFormatV2Bit | (1 << 27) | (1 << 2),
+				Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+				IssuedMs: nowD2.UnixMilli(), UpdatedMs: nowD2.UnixMilli(),
+			},
+		}
+		seededBit27 := seedSnapshot(t, bit27Rows)
+		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/sibling_hold", seededBit27, holdD2.CommandID, mavcodec.MAVCmdNavLoiterUnlim, nowD2B.Add(4*time.Second))
+		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/bit27_disarm", seededBit27, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(5*time.Second))
+	}
 
-type missingRecordDisplacedStore struct {
-	inner RecoverableCommandStore
-}
-
-func (s *missingRecordDisplacedStore) Create(ctx context.Context, cmd *CommandEntity) error {
-	return s.inner.Create(ctx, cmd)
-}
-
-func (s *missingRecordDisplacedStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
-
-func (s *missingRecordDisplacedStore) TransitionDisplaced(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.TransitionDisplaced(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
-
-func (s *missingRecordDisplacedStore) RecordConsumedAck(ctx context.Context, entityID string, ackAccounted, ackPoolMask int) error {
-	return s.inner.RecordConsumedAck(ctx, entityID, ackAccounted, ackPoolMask)
-}
-
-func (s *missingRecordDisplacedStore) Get(ctx context.Context, entityID string) (*CommandEntity, error) {
-	return s.inner.Get(ctx, entityID)
-}
-
-func (s *missingRecordDisplacedStore) ListCommands(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListCommands(ctx)
-}
-
-func (s *missingRecordDisplacedStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
-	return s.inner.ListNonTerminal(ctx)
-}
-
-type partialListOnlyStore struct {
-	inner CommandStore
-}
-
-func (s *partialListOnlyStore) Create(ctx context.Context, cmd *CommandEntity) error {
-	return s.inner.Create(ctx, cmd)
-}
-
-func (s *partialListOnlyStore) Transition(ctx context.Context, entityID, newPhase, note string, source lifecycle.TransitionSource, ackResult int, detail string, updatedMs int64) error {
-	return s.inner.Transition(ctx, entityID, newPhase, note, source, ackResult, detail, updatedMs)
-}
-
-func (s *partialListOnlyStore) ListCommands(_ context.Context) ([]CommandEntity, error) {
-	return nil, nil
+	t.Run("fakeCommandStore", func(t *testing.T) {
+		runStoreDefects(t, func(*testing.T) RecoverableCommandStore { return newFakeCommandStore() })
+	})
+	t.Run("LifecycleStore_ENTITY_STATES_KV", func(t *testing.T) {
+		runStoreDefects(t, func(t *testing.T) RecoverableCommandStore { return newRealLifecycleStore(t) })
+	})
 }
 
 type recordedStoreSnapshot struct {

@@ -422,7 +422,9 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 		t.Fatalf("SITL blackout edges: sawFailsafe=%v sawRecovered=%v", sawFailsafe, sawRecovered)
 	}
 
-	// 3. Dropped #77 COMMAND_ACK on disarm: verify commit_unknown followed by heartbeat reconciliation to confirmed on /ws/graph.
+	// 3. Dropped #77 COMMAND_ACK on disarm (pr58-control-simplification D2):
+	// verify command enters and stays commit_unknown while vehicle entity updates to disarmed separately,
+	// and a subsequent acknowledged arm reaches confirmed with ackresult=0.
 	if err := stack.SetDropCommandAck(1, 1); err != nil {
 		t.Fatalf("SetDropCommandAck: %v", err)
 	}
@@ -440,9 +442,10 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 	}
 
 	sawUnknown := false
-	sawConfirmed := false
+	unknownDetail := ""
+	sawVehicleDisarmed := false
 	graphDeadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(graphDeadline) && (!sawUnknown || !sawConfirmed) {
+	for time.Now().Before(graphDeadline) && (!sawUnknown || !sawVehicleDisarmed) {
 		_ = graphConn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		_, gRaw, readErr := graphConn.ReadMessage()
 		if readErr != nil {
@@ -458,21 +461,155 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 				} `json:"triples"`
 			} `json:"payload"`
 		}
-		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" || gEnv.Key != cmdOut.Result.CommandID {
+		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" {
 			continue
 		}
-		for _, tr := range gEnv.Payload.Triples {
-			if tr.Predicate == "uxs.command.phase" {
-				if tr.Object == "commit_unknown" {
-					sawUnknown = true
+		if gEnv.Key == cmdOut.Result.CommandID {
+			for _, tr := range gEnv.Payload.Triples {
+				switch tr.Predicate {
+				case "uxs.command.phase":
+					if tr.Object == "commit_unknown" {
+						sawUnknown = true
+					}
+					if tr.Object == "confirmed" {
+						t.Fatalf("dropped-ACK disarm falsely promoted to confirmed without #77 COMMAND_ACK")
+					}
+				case "uxs.command.detail":
+					if s, ok := tr.Object.(string); ok {
+						unknownDetail = s
+					}
 				}
-				if sawUnknown && tr.Object == "confirmed" {
-					sawConfirmed = true
+			}
+		} else if strings.HasSuffix(gEnv.Key, ".robotics.uxs.vehicle.1") {
+			for _, tr := range gEnv.Payload.Triples {
+				if tr.Predicate == "uxs.health.armed" && tr.Object == false {
+					sawVehicleDisarmed = true
 				}
 			}
 		}
 	}
-	if !sawUnknown || !sawConfirmed {
-		t.Fatalf("dropped-ACK lifecycle on /ws/graph: sawUnknown=%v sawConfirmed=%v", sawUnknown, sawConfirmed)
+	if !sawUnknown || !sawVehicleDisarmed {
+		t.Fatalf("dropped-ACK separation on /ws/graph: sawUnknown=%v sawVehicleDisarmed=%v", sawUnknown, sawVehicleDisarmed)
+	}
+	if unknownDetail != "Command acceptance unknown. Vehicle state is shown separately." {
+		t.Fatalf("commit_unknown detail = %q, want %q", unknownDetail, "Command acceptance unknown. Vehicle state is shown separately.")
+	}
+
+	// Re-arm vehicle 1 (same cmdID=400 pool as unacknowledged disarm -> enters commit_unknown due to #77 pool ambiguity while vehicle arms),
+	// then issue distinct-cmdID mode-teleop (cmdID=176) which reaches confirmed with ackresult == 0!
+	status, armRaw := postJSON("/control/command", `{"sysid":1,"action":"arm"}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST arm = %d %s", status, string(armRaw))
+	}
+	var armOut struct {
+		Result struct {
+			CommandID string `json:"command_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(armRaw, &armOut); err != nil || armOut.Result.CommandID == "" {
+		t.Fatalf("decode arm response: %s err=%v", string(armRaw), err)
+	}
+	sawArmUnknown := false
+	sawVehicleArmedAgain := false
+	graphDeadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(graphDeadline) && (!sawArmUnknown || !sawVehicleArmedAgain) {
+		_ = graphConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, gRaw, readErr := graphConn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read /ws/graph arm: %v", readErr)
+		}
+		var gEnv struct {
+			Type    string `json:"type"`
+			Key     string `json:"key"`
+			Payload struct {
+				Triples []struct {
+					Predicate string `json:"predicate"`
+					Object    any    `json:"object"`
+				} `json:"triples"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" {
+			continue
+		}
+		if gEnv.Key == cmdOut.Result.CommandID {
+			for _, tr := range gEnv.Payload.Triples {
+				if tr.Predicate == "uxs.command.phase" && tr.Object == "confirmed" {
+					t.Fatalf("dropped-ACK disarm promoted to confirmed during subsequent activity")
+				}
+			}
+		} else if gEnv.Key == armOut.Result.CommandID {
+			for _, tr := range gEnv.Payload.Triples {
+				if tr.Predicate == "uxs.command.phase" {
+					if tr.Object == "commit_unknown" {
+						sawArmUnknown = true
+					}
+					if tr.Object == "confirmed" {
+						t.Fatalf("same-cmdID arm after unacknowledged disarm falsely confirmed")
+					}
+				}
+			}
+		} else if strings.HasSuffix(gEnv.Key, ".robotics.uxs.vehicle.1") {
+			for _, tr := range gEnv.Payload.Triples {
+				if tr.Predicate == "uxs.health.armed" && tr.Object == true {
+					sawVehicleArmedAgain = true
+				}
+			}
+		}
+	}
+	if !sawArmUnknown || !sawVehicleArmedAgain {
+		t.Fatalf("same-cmdID arm ambiguity + vehicle re-arm: sawArmUnknown=%v sawVehicleArmedAgain=%v", sawArmUnknown, sawVehicleArmedAgain)
+	}
+
+	status, modeRaw := postJSON("/control/command", `{"sysid":1,"action":"mode-teleop"}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST mode-teleop = %d %s", status, string(modeRaw))
+	}
+	var modeOut struct {
+		Result struct {
+			CommandID string `json:"command_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(modeRaw, &modeOut); err != nil || modeOut.Result.CommandID == "" {
+		t.Fatalf("decode mode-teleop response: %s err=%v", string(modeRaw), err)
+	}
+	sawModeConfirmed := false
+	modeAckResult := -999
+	graphDeadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(graphDeadline) && !sawModeConfirmed {
+		_ = graphConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, gRaw, readErr := graphConn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read /ws/graph mode-teleop: %v", readErr)
+		}
+		var gEnv struct {
+			Type    string `json:"type"`
+			Key     string `json:"key"`
+			Payload struct {
+				Triples []struct {
+					Predicate string `json:"predicate"`
+					Object    any    `json:"object"`
+				} `json:"triples"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" {
+			continue
+		}
+		if gEnv.Key == modeOut.Result.CommandID {
+			for _, tr := range gEnv.Payload.Triples {
+				switch tr.Predicate {
+				case "uxs.command.phase":
+					if tr.Object == "confirmed" {
+						sawModeConfirmed = true
+					}
+				case "uxs.command.ackresult":
+					if v, ok := tr.Object.(float64); ok {
+						modeAckResult = int(v)
+					}
+				}
+			}
+		}
+	}
+	if !sawModeConfirmed || modeAckResult != 0 {
+		t.Fatalf("acknowledged mode-teleop on /ws/graph: sawConfirmed=%v ackresult=%d, want true, 0", sawModeConfirmed, modeAckResult)
 	}
 }

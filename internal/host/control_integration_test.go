@@ -505,7 +505,8 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 		}
 	}
 
-	// Admit vehicle on Boot #2 with fresh Hold-Position HEARTBEAT -> reconciles recovered command to confirmed,
+	// Admit vehicle on Boot #2 with fresh Hold-Position HEARTBEAT -> vehicle observation updates separately,
+	// recovered cmdIndeterminate STAYS commit_unknown (D2: #0 HEARTBEAT never promotes commit_unknown),
 	// and a new command on Boot #2 succeeds with a collision-free restart-safe ID!
 	udpDst2, err := net.ResolveUDPAddr("udp4", rt2.Endpoints().MAVLinkUDPAddr)
 	if err != nil {
@@ -538,12 +539,18 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 		t.Fatalf("WriteToUDP hb2: %v", err)
 	}
 
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) && readKVPhase(rt2, cmdIndeterminate.CommandID) != control.PhaseConfirmed {
-		time.Sleep(20 * time.Millisecond)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if target, ok := rt2.MAVLinkIngest().ActuationTarget(1); ok && target.CompanionMode == "hold-position" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	if got := readKVPhase(rt2, cmdIndeterminate.CommandID); got != control.PhaseConfirmed {
-		t.Fatalf("boot 2 post-restart HEARTBEAT failed to reconcile recovered command: phase=%q", got)
+	if target, ok := rt2.MAVLinkIngest().ActuationTarget(1); !ok || target.CompanionMode != "hold-position" {
+		t.Fatalf("boot 2 vehicle observation failed to update to hold-position: ok=%v target=%+v", ok, target)
+	}
+	if got := readKVPhase(rt2, cmdIndeterminate.CommandID); got != control.PhaseCommitUnknown {
+		t.Fatalf("boot 2 post-restart HEARTBEAT falsely promoted recovered command: phase=%q, want commit_unknown", got)
 	}
 
 	cmdBoot2 := postCommand(rt2.Endpoints().HTTPBaseURL, `{"sysid":1,"action":"mode-teleop"}`)
@@ -571,7 +578,7 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// Boot #3 on the SAME DataDir: cmdIndeterminate is now terminal (PhaseConfirmed via HEARTBEAT, AckResult=-1)
+	// Boot #3 on the SAME DataDir: cmdIndeterminate remains PhaseCommitUnknown (AckResult=-1)
 	// in JetStream ENTITY_STATES! Verify LifecycleStore.ListCommands recovers its unacked status so a new
 	// Hold-Position command on Boot #3 treats a delayed #77 ACCEPTED as ambiguous (commit_unknown)!
 	stopCtx2Explicit, stopCancel2Explicit := context.WithTimeout(ctx, 10*time.Second)
@@ -667,11 +674,11 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if got := readKVPhase(rt3, cmdBoot3.CommandID); got != control.PhaseCommitUnknown {
-		t.Fatalf("boot 3 failed to preserve terminal heartbeat-reconciled ACK ambiguity: phase=%q, want commit_unknown", got)
+		t.Fatalf("boot 3 failed to preserve recovered unacked ACK ambiguity: phase=%q, want commit_unknown", got)
 	}
 
-	// Reconcile cmdBoot3 via #0 HEARTBEAT (ModeHoldPosition), then deliver cmdBoot3's sole late #77 ACCEPTED
-	// while idle so LifecycleStore.RecordConsumedAck (UpdateFromOperator) persists AckResult != -1 in JetStream!
+	// Deliver #0 HEARTBEAT (ModeHoldPosition): vehicle state updates separately while cmdBoot3 stays commit_unknown,
+	// then deliver the second #77 ACCEPTED so LifecycleStore.RecordConsumedAck marks both prior Loiter slots accounted!
 	hbBoot3Loiter, err := mavcodec.EncodeFrame(mavcodec.Frame{
 		Sequence:    7,
 		SystemID:    1,
@@ -684,12 +691,15 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 	if _, err := peerConn.WriteToUDP(hbBoot3Loiter, udpDst3); err != nil {
 		t.Fatalf("WriteToUDP hbBoot3Loiter: %v", err)
 	}
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) && readKVPhase(rt3, cmdBoot3.CommandID) != control.PhaseConfirmed {
-		time.Sleep(20 * time.Millisecond)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if target, ok := rt3.MAVLinkIngest().ActuationTarget(1); ok && target.CompanionMode == "hold-position" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	if got := readKVPhase(rt3, cmdBoot3.CommandID); got != control.PhaseConfirmed {
-		t.Fatalf("boot 3 failed to reconcile cmdBoot3 via ModeHoldPosition heartbeat: phase=%q", got)
+	if got := readKVPhase(rt3, cmdBoot3.CommandID); got != control.PhaseCommitUnknown {
+		t.Fatalf("boot 3 ModeHoldPosition heartbeat falsely promoted cmdBoot3: phase=%q, want commit_unknown", got)
 	}
 
 	idleAckBoot3, err := mavcodec.EncodeFrame(mavcodec.Frame{
@@ -707,7 +717,43 @@ func TestRuntimeControlRestartRetainedDataDir(t *testing.T) {
 	if _, err := peerConn.WriteToUDP(idleAckBoot3, udpDst3); err != nil {
 		t.Fatalf("WriteToUDP idleAckBoot3: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
+	readKVAccounted := func(rt *Runtime, commandID string) int {
+		js, jsErr := rt.NATSClient().JetStream()
+		if jsErr != nil {
+			return 0
+		}
+		kv, kvErr := js.KeyValue(ctx, graph.BucketEntityStates)
+		if kvErr != nil {
+			return 0
+		}
+		entry, getErr := kv.Get(ctx, commandID)
+		if getErr != nil {
+			return 0
+		}
+		var es graph.EntityState
+		if jsonErr := json.Unmarshal(entry.Value(), &es); jsonErr != nil {
+			return 0
+		}
+		for _, tr := range es.Triples {
+			if tr.Predicate == control.PredicateCommandAckAccounted {
+				if v, ok := tr.Object.(float64); ok {
+					return int(v)
+				}
+			}
+		}
+		return 0
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && (readKVAccounted(rt3, cmdIndeterminate.CommandID) != 1 || readKVAccounted(rt3, cmdBoot3.CommandID) != 1) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if readKVAccounted(rt3, cmdIndeterminate.CommandID) != 1 || readKVAccounted(rt3, cmdBoot3.CommandID) != 1 {
+		t.Fatalf("boot 3 failed to persist AckAccounted=1 on both Loiter slots (%d, %d)",
+			readKVAccounted(rt3, cmdIndeterminate.CommandID), readKVAccounted(rt3, cmdBoot3.CommandID))
+	}
+	if got := readKVPhase(rt3, cmdBoot3.CommandID); got != control.PhaseCommitUnknown {
+		t.Fatalf("boot 3 ambiguous 2nd #77 promoted cmdBoot3: phase=%q, want commit_unknown", got)
+	}
 
 	// Boot #4 on the SAME retainedDataDir: both prior Loiter commands have now consumed their ACKs
 	// durably in JetStream ENTITY_STATES, so a new Hold-Position command receiving explicit DENIED

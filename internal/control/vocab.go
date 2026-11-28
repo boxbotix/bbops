@@ -84,8 +84,8 @@ const (
 	DisplacedBroken = 1
 
 	// CommitUnknownDetail is the canonical indeterminate status message surfaced when #77 COMMAND_ACK
-	// does not arrive within the command timeout (`ADR-111 Decision 3`, zero blind retries).
-	CommitUnknownDetail = "Status unconfirmed — awaiting vehicle heartbeat"
+	// attribution is missing or ambiguous (`ADR-111 Decision 3` + `pr58-control-simplification D2`, zero blind retries).
+	CommitUnknownDetail = "Command acceptance unknown. Vehicle state is shown separately."
 )
 
 // Canonical discrete operator actions accepted by POST /control/command.
