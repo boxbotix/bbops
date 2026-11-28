@@ -4521,7 +4521,20 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
   });
 
   // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
-  it("never lets an older pending update overwrite a terminal or commit_unknown receipt across HTTP/WS2 arrival orders, clock rollback, or out-of-order responses", async () => {
+  it.each([
+    "original",
+    "edge-first",
+    "graph-first",
+    "edge-pending-graph-outcome",
+    "crossboot-rollback-abcd",
+    "crossboot-rollback-cabd",
+    "multiboot-extract-invariance",
+    ...["forward", "rollback"].flatMap((clock) =>
+      "abcd abdc acbd bacd badc bcad bcda bdac bdca cabd cbad cbda"
+        .split(" ")
+        .map((order) => `${clock}-${order}`),
+    ),
+  ])("command receipt reconciliation (%s)", async (scenario) => {
     const baseMs = Date.parse("2026-11-28T15:00:00.000Z");
     let clockMs = baseMs;
     const ws1Rig = new MockWebSocketRig();
@@ -4606,6 +4619,250 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
 
     let rev = 2;
     try {
+      const vehicle = skgStore.getVehicle(veh.id)!;
+      if (scenario === "multiboot-extract-invariance") {
+        // Boot 1 issues c1 at t=baseMs+10000, steps clock back to baseMs-10000 and issues c2,
+        // then restarts as Boot 2 at baseMs-5000 and issues c1. Every permutation must select C.
+        const makeEntity = (id: string, issuedMs: number, revision: number) => {
+          skgStore.ingestRawFrame(
+            buildCommandEntityFrame({
+              id,
+              revision,
+              sysid: 1,
+              cmdId: 17,
+              action: "hold-position",
+              phase: "confirmed",
+              ackResult: 0,
+              issuedMs,
+              updatedMs: issuedMs,
+            }),
+          );
+          return skgStore.entities.get(id)!;
+        };
+        const entA = makeEntity(
+          "boxbotix.bbops.robotics.uxs.command.s1tdn7009999nboot111111111111c1",
+          baseMs + 10_000,
+          10,
+        );
+        const entB = makeEntity(
+          "boxbotix.bbops.robotics.uxs.command.s1tdn6990000nboot111111111111c2",
+          baseMs - 10_000,
+          11,
+        );
+        const entC = makeEntity(
+          "boxbotix.bbops.robotics.uxs.command.s1tdn6995000nboot222222222222c1",
+          baseMs - 5_000,
+          12,
+        );
+        const perms = [
+          [entA, entB, entC],
+          [entA, entC, entB],
+          [entB, entA, entC],
+          [entB, entC, entA],
+          [entC, entA, entB],
+          [entC, entB, entA],
+        ];
+        for (const perm of perms) {
+          expect(extractLatestVehicleCommand(perm, 1)?.id).toBe(entC.id);
+        }
+        return;
+      }
+
+      if (
+        scenario === "edge-first" ||
+        scenario === "graph-first" ||
+        scenario === "edge-pending-graph-outcome"
+      ) {
+        const action = "sitl-crsf-override";
+        const id = "boxbotix.bbops.robotics.uxs.command.s1t1234nfeed1234c1";
+        const request = controller.sendDiscreteCommand(vehicle, action);
+        pendingDeferreds[0]!({
+          ok: true,
+          result: {
+            command_id: id,
+            sysid: 1,
+            cmd_id: 31010,
+            action,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Awaiting COMMAND_ACK",
+            issued_ms: baseMs,
+          },
+        });
+        await request;
+        flushSync();
+
+        const schedule =
+          scenario === "edge-first"
+            ? (["edge", "graph-unknown"] as const)
+            : scenario === "graph-first"
+              ? (["graph-unknown", "edge"] as const)
+              : (["edge", "graph-pending", "graph-unknown"] as const);
+
+        for (const event of schedule) {
+          if (event === "edge") {
+            telemetryStore.ingestRawFrame(
+              buildTransitionFrame(1, {
+                seq: 5,
+                kind: "heartbeat_edge",
+                armed: true,
+                authority: "direct-crsf-override",
+                companionMode: "hold-position",
+                linkTier: "sitl-local",
+                timestamp: baseMs + 100,
+              }),
+            );
+            flushSync();
+            expect(controller.preemptionLatch).not.toBeNull();
+          } else if (event === "graph-pending") {
+            skgStore.ingestRawFrame(
+              buildCommandEntityFrame({
+                id,
+                revision: rev++,
+                sysid: 1,
+                cmdId: 31010,
+                action,
+                phase: "pending",
+                ackResult: -1,
+                issuedMs: baseMs,
+                updatedMs: baseMs + 50,
+              }),
+            );
+            flushSync();
+            // Delayed initial pending write must not regress the immediate local preemption feedback
+            expect(controller.latestCommand?.phase).toBe("preempted");
+          } else {
+            skgStore.ingestRawFrame(
+              buildCommandEntityFrame({
+                id,
+                revision: rev++,
+                sysid: 1,
+                cmdId: 31010,
+                action,
+                phase: "commit_unknown",
+                ackResult: -1,
+                issuedMs: baseMs,
+                updatedMs: baseMs + 1800,
+              }),
+            );
+            flushSync();
+          }
+        }
+
+        const badge = host.querySelector(
+          '[data-testid="control-command-status"]',
+        ) as HTMLElement;
+        expect(controller.latestCommand?.id).toBe(id);
+        expect(controller.latestCommand?.phase).toBe("commit_unknown");
+        expect(badge.dataset.phase).toBe("commit_unknown");
+        expect(controller.preemptionLatch).not.toBeNull();
+        return;
+      }
+
+      if (scenario !== "original") {
+        const isCrossBoot = scenario.startsWith("crossboot-");
+        const normalized = isCrossBoot
+          ? scenario.slice("crossboot-".length)
+          : scenario;
+        const [clock, order] = normalized.split("-") as [string, string];
+        const disarmMs = baseMs + (clock === "forward" ? 10_000 : -10_000);
+        const makeId = (ms: number, nonce: string, seq: number) =>
+          `boxbotix.bbops.robotics.uxs.command.s1t${(BigInt(ms) * 1_000_000n).toString(36)}n${nonce}c${seq}`;
+        const holdId = makeId(
+          baseMs,
+          isCrossBoot ? "boot111111111111" : "feed1234",
+          isCrossBoot ? 5 : 1,
+        );
+        const disarmId = makeId(
+          disarmMs,
+          isCrossBoot ? "boot222222222222" : "feed1234",
+          isCrossBoot ? 1 : 2,
+        );
+        const hold = controller.sendDiscreteCommand(vehicle, "hold-position");
+        const disarm = controller.sendDiscreteCommand(vehicle, "disarm");
+        expect(controller.submittingAction).toBe("disarm");
+        let acknowledged = false;
+        let disarmHttpDone = false;
+        // a = Hold HTTP, b = Hold graph, c = Disarm HTTP, d = Disarm graph.
+        for (const event of order) {
+          const second = event === "c" || event === "d";
+          const cmd = second ? disarmId : holdId;
+          const issued = second ? disarmMs : baseMs;
+          const action = second
+            ? ("disarm" as const)
+            : ("hold-position" as const);
+          const code = second ? 400 : 17;
+          if (event === "a" || event === "c") {
+            pendingDeferreds[second ? 1 : 0]!({
+              ok: true,
+              result: {
+                command_id: cmd,
+                sysid: 1,
+                cmd_id: code,
+                action,
+                phase: second ? "confirmed" : "pending",
+                ack_result: second ? 0 : -1,
+                detail: second ? "Accepted by vehicle" : "Awaiting COMMAND_ACK",
+                issued_ms: issued,
+              },
+            });
+            await (second ? disarm : hold);
+            acknowledged ||= second;
+            disarmHttpDone ||= second;
+            if (!disarmHttpDone) {
+              expect(controller.submittingAction).toBe("disarm");
+            }
+          } else {
+            skgStore.ingestRawFrame(
+              buildCommandEntityFrame({
+                id: cmd,
+                revision: rev++,
+                sysid: 1,
+                cmdId: code,
+                action,
+                phase: "pending",
+                issuedMs: issued,
+                updatedMs: issued,
+              }),
+            );
+          }
+          flushSync();
+          if (acknowledged) {
+            const badge = host.querySelector(
+              '[data-testid="control-command-status"]',
+            ) as HTMLElement;
+            expect(controller.latestCommand?.id).toBe(disarmId);
+            expect(controller.latestCommand?.phase).toBe("confirmed");
+            expect(badge.dataset.commandId).toBe(disarmId);
+            expect(badge.dataset.phase).toBe("confirmed");
+          }
+        }
+        skgStore.ingestRawFrame(
+          buildCommandEntityFrame({
+            id: disarmId,
+            revision: rev++,
+            sysid: 1,
+            cmdId: 400,
+            action: "disarm",
+            phase: "confirmed",
+            ackResult: 0,
+            issuedMs: disarmMs,
+            updatedMs: disarmMs + 10,
+          }),
+        );
+        flushSync();
+        const badge = host.querySelector(
+          '[data-testid="control-command-status"]',
+        ) as HTMLElement;
+        expect(controller.latestCommand?.id).toBe(disarmId);
+        expect(controller.latestCommand?.phase).toBe("confirmed");
+        expect(controller.latestCommand?.kvRevision).toBeGreaterThan(0);
+        expect(badge.dataset.commandId).toBe(disarmId);
+        expect(badge.dataset.phase).toBe("confirmed");
+        expect(controller.submittingAction).toBeNull();
+        return;
+      }
+
       // Order A on mounted ControlPanel: Graph(pending) arrives BEFORE HTTP(confirmed, ack_result: 0),
       // then Graph(confirmed) arrives later.
       const cmdA =

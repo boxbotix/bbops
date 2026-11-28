@@ -572,19 +572,47 @@ function compareVehicleCommandRecords(
 export function extractLatestVehicleCommand(
   entities: Iterable<CopEntityState>,
   sysid: number | null | undefined,
-  excludeIds?: ReadonlySet<string>,
+  exclude?: ReadonlySet<string> | ((record: VehicleCommandRecord) => boolean),
 ): VehicleCommandRecord | null {
   if (!isFiniteNumber(sysid) || sysid < 1 || sysid > 254) {
     return null;
   }
-  let best: VehicleCommandRecord | null = null;
+  const isExcluded =
+    typeof exclude === "function"
+      ? exclude
+      : exclude
+        ? (rec: VehicleCommandRecord) => exclude.has(rec.id)
+        : null;
+  const candidates: Array<{
+    record: VehicleCommandRecord;
+    inst: ReturnType<typeof parseCommandEntityInstance>;
+  }> = [];
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const maxSeqByNonce = new Map<string, bigint>();
   for (const entity of entities) {
     const parsed = parseVehicleCommandEntity(entity);
-    if (!parsed || parsed.sysid !== sysid || excludeIds?.has(parsed.id)) {
+    if (!parsed || parsed.sysid !== sysid || isExcluded?.(parsed)) {
       continue;
     }
-    if (!best || compareVehicleCommandRecords(parsed, best) > 0) {
-      best = parsed;
+    const inst = parseCommandEntityInstance(parsed.id);
+    if (inst !== null) {
+      const prevMax = maxSeqByNonce.get(inst.nonce);
+      if (prevMax === undefined || inst.seq > prevMax) {
+        maxSeqByNonce.set(inst.nonce, inst.seq);
+      }
+    }
+    candidates.push({ record: parsed, inst });
+  }
+  let best: VehicleCommandRecord | null = null;
+  for (const cand of candidates) {
+    if (
+      cand.inst !== null &&
+      cand.inst.seq !== maxSeqByNonce.get(cand.inst.nonce)
+    ) {
+      continue;
+    }
+    if (!best || compareVehicleCommandRecords(cand.record, best) > 0) {
+      best = cand.record;
     }
   }
   return best;
@@ -809,6 +837,7 @@ export function createActuationController(
   let pointerDragging = $state(false);
   interface OptimisticCommandEntry {
     record: VehicleCommandRecord;
+    inferredRecord: VehicleCommandRecord | null;
     priorGraphIds: SvelteSet<string>;
     seq: number;
   }
@@ -819,8 +848,11 @@ export function createActuationController(
   let teleopPacketsSent = $state(0);
   let commandRequestsSent = $state(0);
   let commandSubmitSeq = 0;
+  let inFlightSubmits: Array<{ seq: number; action: DiscreteCommandAction }> =
+    [];
 
   const optimisticBySysId = new SvelteMap<number, OptimisticCommandEntry>();
+  const submitSeqByCmdId = new SvelteMap<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const seenCommandIdsBySysId = new Map<number, Set<string>>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -856,6 +888,54 @@ export function createActuationController(
     seen.add(id);
   }
 
+  function recordCommandSubmitSeq(id: string, seq: number): void {
+    if (!submitSeqByCmdId.has(id) && submitSeqByCmdId.size >= 256) {
+      const oldest = submitSeqByCmdId.keys().next().value;
+      if (oldest !== undefined) {
+        submitSeqByCmdId.delete(oldest);
+      }
+    }
+    submitSeqByCmdId.set(id, seq);
+  }
+
+  function compareCandidateToOptimistic(
+    candidate: VehicleCommandRecord,
+    opt: OptimisticCommandEntry,
+  ): number {
+    if (candidate.id === opt.record.id) {
+      return 0;
+    }
+    const optInst = parseCommandEntityInstance(opt.record.id);
+    const candInst = parseCommandEntityInstance(candidate.id);
+    if (
+      optInst !== null &&
+      candInst !== null &&
+      candInst.nonce === optInst.nonce &&
+      candInst.seq !== optInst.seq
+    ) {
+      return candInst.seq < optInst.seq ? -1 : 1;
+    }
+    if (opt.priorGraphIds.has(candidate.id)) {
+      return -1;
+    }
+    const candSubmitSeq = submitSeqByCmdId.get(candidate.id);
+    if (candSubmitSeq !== undefined && candSubmitSeq !== opt.seq) {
+      return candSubmitSeq < opt.seq ? -1 : 1;
+    }
+    return compareVehicleCommandRecords(candidate, opt.record);
+  }
+
+  function findNewerGraphCommand(
+    sysid: number,
+    opt: OptimisticCommandEntry,
+  ): VehicleCommandRecord | null {
+    return extractLatestVehicleCommand(
+      skgStore.entities.values(),
+      sysid,
+      (rec) => compareCandidateToOptimistic(rec, opt) <= 0,
+    );
+  }
+
   const skgLatestCommand = $derived(
     extractLatestVehicleCommand(skgStore.entities.values(), activeSysId),
   );
@@ -868,33 +948,28 @@ export function createActuationController(
     if (!opt) {
       return skgLatestCommand;
     }
-    const nonPriorLatest = extractLatestVehicleCommand(
-      skgStore.entities.values(),
-      activeSysId,
-      opt.priorGraphIds,
-    );
+    const newerGraphCmd = findNewerGraphCommand(activeSysId, opt);
+    if (newerGraphCmd) {
+      return newerGraphCmd;
+    }
+
     const matchingEntity = skgStore.entities.get(opt.record.id);
     const matchingGraphCmd = matchingEntity
       ? parseVehicleCommandEntity(matchingEntity)
       : null;
-
-    if (
-      nonPriorLatest &&
-      nonPriorLatest.id !== opt.record.id &&
-      compareVehicleCommandRecords(nonPriorLatest, opt.record) > 0
-    ) {
-      return nonPriorLatest;
-    }
+    const minGraphRank =
+      opt.inferredRecord !== null
+        ? Math.max(1, commandPhaseRank(opt.record.phase))
+        : commandPhaseRank(opt.record.phase);
 
     if (
       matchingGraphCmd &&
-      commandPhaseRank(matchingGraphCmd.phase) >=
-        commandPhaseRank(opt.record.phase)
+      commandPhaseRank(matchingGraphCmd.phase) >= minGraphRank
     ) {
       return matchingGraphCmd;
     }
 
-    return opt.record;
+    return opt.inferredRecord ?? opt.record;
   });
 
   const preemptionLatch = $derived(
@@ -1336,27 +1411,24 @@ export function createActuationController(
       }
     }
     const existingOpt = optimisticBySysId.get(sysid);
-    if (existingOpt && existingOpt.record.phase === "pending") {
+    if (
+      existingOpt &&
+      existingOpt.record.phase === "pending" &&
+      existingOpt.inferredRecord === null
+    ) {
       const matchingEntity = skgStore.entities.get(existingOpt.record.id);
       const matchingGraphCmd = matchingEntity
         ? parseVehicleCommandEntity(matchingEntity)
         : null;
-      const nonPriorLatest = extractLatestVehicleCommand(
-        skgStore.entities.values(),
-        sysid,
-        existingOpt.priorGraphIds,
-      );
       const supersededByNewer =
-        nonPriorLatest !== null &&
-        nonPriorLatest.id !== existingOpt.record.id &&
-        compareVehicleCommandRecords(nonPriorLatest, existingOpt.record) > 0;
+        findNewerGraphCommand(sysid, existingOpt) !== null;
       if (
         !supersededByNewer &&
         (!matchingGraphCmd || matchingGraphCmd.phase === "pending")
       ) {
         optimisticBySysId.set(sysid, {
           ...existingOpt,
-          record: {
+          inferredRecord: {
             ...existingOpt.record,
             phase: "preempted",
             detail: message,
@@ -1765,6 +1837,9 @@ export function createActuationController(
     }
 
     lastError = null;
+    commandSubmitSeq += 1;
+    const submitSeq = commandSubmitSeq;
+    inFlightSubmits.push({ seq: submitSeq, action });
     submittingAction = action;
     commandRequestsSent += 1;
 
@@ -1776,8 +1851,6 @@ export function createActuationController(
       ...(params.param3 !== undefined ? { param3: params.param3 } : {}),
     };
 
-    commandSubmitSeq += 1;
-    const submitSeq = commandSubmitSeq;
     const priorGraphIds = new SvelteSet<string>();
     const previouslySeen = seenCommandIdsBySysId.get(vehicle.sysid);
     if (previouslySeen) {
@@ -1798,13 +1871,30 @@ export function createActuationController(
         const resolvedSysid = resp.result.sysid;
         const cmdId = resp.result.command_id;
         rememberCommandId(resolvedSysid, cmdId);
+        recordCommandSubmitSeq(cmdId, submitSeq);
         priorGraphIds.delete(cmdId);
+        const existingOpt = optimisticBySysId.get(resolvedSysid);
         const prevResolvedSeq =
           latestResolvedSeqBySysId.get(resolvedSysid) ?? 0;
-        if (submitSeq < prevResolvedSeq) {
-          optimisticBySysId.get(resolvedSysid)?.priorGraphIds.add(cmdId);
+        let isOlderResponse = submitSeq < prevResolvedSeq;
+        if (existingOpt && existingOpt.record.id !== cmdId) {
+          const curInst = parseCommandEntityInstance(existingOpt.record.id);
+          const newInst = parseCommandEntityInstance(cmdId);
+          if (
+            curInst !== null &&
+            newInst !== null &&
+            curInst.nonce === newInst.nonce &&
+            curInst.seq !== newInst.seq
+          ) {
+            isOlderResponse = newInst.seq < curInst.seq;
+          }
+        }
+        if (isOlderResponse) {
+          existingOpt?.priorGraphIds.add(cmdId);
         } else {
-          latestResolvedSeqBySysId.set(resolvedSysid, submitSeq);
+          if (submitSeq > prevResolvedSeq) {
+            latestResolvedSeqBySysId.set(resolvedSysid, submitSeq);
+          }
           const wireAckResult =
             typeof resp.result.ack_result === "number" &&
             Number.isFinite(resp.result.ack_result)
@@ -1826,6 +1916,7 @@ export function createActuationController(
           };
           optimisticBySysId.set(resolvedSysid, {
             record: httpRecord,
+            inferredRecord: null,
             priorGraphIds,
             seq: submitSeq,
           });
@@ -1835,7 +1926,10 @@ export function createActuationController(
       }
       return resp;
     } finally {
-      submittingAction = null;
+      inFlightSubmits = inFlightSubmits.filter(
+        (entry) => entry.seq !== submitSeq,
+      );
+      submittingAction = inFlightSubmits.at(-1)?.action ?? null;
     }
   }
 
