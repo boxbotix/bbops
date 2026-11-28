@@ -4529,7 +4529,12 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     ...["forward", "rollback"].flatMap((clock) =>
       "abcd abdc acbd bacd badc bcad bcda bdac bdca cabd cbad cbda"
         .split(" ")
-        .map((order) => `crossboot-${clock}-${order}`),
+        .flatMap((order) => [
+          `crossboot-${clock}-${order}`,
+          `seen-crossboot-${clock}-${order}`,
+          `lost-response-${clock}-${order}`,
+          `same-host-error-${clock}-${order}`,
+        ]),
     ),
     "late-previous-boot",
     ...["abc", "acb", "bac", "bca", "cab", "cba"].map(
@@ -4858,24 +4863,56 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       }
 
       if (scenario !== "original") {
-        const isCrossBoot = scenario.startsWith("crossboot-");
-        const normalized = isCrossBoot
-          ? scenario.slice("crossboot-".length)
-          : scenario;
+        const sameHostError = scenario.startsWith("same-host-error-");
+        const lostResponse =
+          sameHostError || scenario.startsWith("lost-response-");
+        const seenCrossBoot =
+          scenario.startsWith("seen-crossboot-") ||
+          scenario.startsWith("lost-response-");
+        const isCrossBoot =
+          !sameHostError &&
+          (seenCrossBoot || scenario.startsWith("crossboot-"));
+        const normalized = sameHostError
+          ? scenario.slice("same-host-error-".length)
+          : scenario.startsWith("seen-crossboot-")
+            ? scenario.slice("seen-crossboot-".length)
+            : scenario.startsWith("lost-response-")
+              ? scenario.slice("lost-response-".length)
+              : isCrossBoot
+                ? scenario.slice("crossboot-".length)
+                : scenario;
         const [clock, order] = normalized.split("-") as [string, string];
         const disarmMs = baseMs + (clock === "forward" ? 10_000 : -10_000);
         const makeId = (ms: number, nonce: string, seq: number) =>
           `boxbotix.bbops.robotics.uxs.command.s1t${(BigInt(ms) * 1_000_000n).toString(36)}n${nonce}c${seq}`;
         const holdId = makeId(
           baseMs,
-          isCrossBoot ? "boot111111111111" : "feed1234",
+          isCrossBoot ? "aaaabbbb1111" : "feed1234",
           isCrossBoot ? 5 : 1,
         );
         const disarmId = makeId(
           disarmMs,
-          isCrossBoot ? "boot222222222222" : "feed1234",
+          isCrossBoot ? "ccccdddd2222" : "feed1234",
           isCrossBoot ? 1 : 2,
         );
+        const priorBootSeedId = makeId(baseMs - 60_000, "aaaabbbb1111", 4);
+        if (seenCrossBoot) {
+          // Boot A was already observed before the new boot's Disarm receipt.
+          skgStore.ingestRawFrame(
+            buildCommandEntityFrame({
+              id: priorBootSeedId,
+              revision: rev++,
+              sysid: 1,
+              cmdId: 176,
+              action: "mode-teleop",
+              phase: "confirmed",
+              ackResult: 0,
+              issuedMs: baseMs - 60_000,
+              updatedMs: baseMs - 60_000,
+            }),
+          );
+          flushSync();
+        }
         const hold = controller.sendDiscreteCommand(vehicle, "hold-position");
         const disarm = controller.sendDiscreteCommand(vehicle, "disarm");
         expect(controller.submittingAction).toBe("disarm");
@@ -4891,19 +4928,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             : ("hold-position" as const);
           const code = second ? 400 : 17;
           if (event === "a" || event === "c") {
-            pendingDeferreds[second ? 1 : 0]!({
-              ok: true,
-              result: {
-                command_id: cmd,
-                sysid: 1,
-                cmd_id: code,
-                action,
-                phase: second ? "confirmed" : "pending",
-                ack_result: second ? 0 : -1,
-                detail: second ? "Accepted by vehicle" : "Awaiting COMMAND_ACK",
-                issued_ms: issued,
-              },
-            });
+            pendingDeferreds[second ? 1 : 0]!(
+              lostResponse && !second
+                ? {
+                    ok: false,
+                    error: {
+                      code: "network_error",
+                      message: "Connection closed before HTTP reply",
+                      status: 0,
+                    },
+                  }
+                : {
+                    ok: true,
+                    result: {
+                      command_id: cmd,
+                      sysid: 1,
+                      cmd_id: code,
+                      action,
+                      phase: second ? "confirmed" : "pending",
+                      ack_result: second ? 0 : -1,
+                      detail: second
+                        ? "Accepted by vehicle"
+                        : "Awaiting COMMAND_ACK",
+                      issued_ms: issued,
+                    },
+                  },
+            );
             await (second ? disarm : hold);
             acknowledged ||= second;
             disarmHttpDone ||= second;
@@ -4935,6 +4985,37 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             expect(badge.dataset.phase).toBe("confirmed");
           }
         }
+        if (isCrossBoot) {
+          // After restart the server recovered the previous boot's Hold (and any sibling row) as indeterminate.
+          skgStore.ingestRawFrame(
+            buildCommandEntityFrame({
+              id: holdId,
+              revision: rev++,
+              sysid: 1,
+              cmdId: 17,
+              action: "hold-position",
+              phase: "commit_unknown",
+              ackResult: -1,
+              issuedMs: baseMs,
+              updatedMs: disarmMs - 1,
+            }),
+          );
+          if (!lostResponse) {
+            skgStore.ingestRawFrame(
+              buildCommandEntityFrame({
+                id: makeId(baseMs + 50, "aaaabbbb1111", 6),
+                revision: rev++,
+                sysid: 1,
+                cmdId: 17,
+                action: "hold-position",
+                phase: "commit_unknown",
+                ackResult: -1,
+                issuedMs: baseMs + 50,
+                updatedMs: baseMs + 60,
+              }),
+            );
+          }
+        }
         skgStore.ingestRawFrame(
           buildCommandEntityFrame({
             id: disarmId,
@@ -4958,6 +5039,80 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         expect(badge.dataset.commandId).toBe(disarmId);
         expect(badge.dataset.phase).toBe("confirmed");
         expect(controller.submittingAction).toBeNull();
+        if (isCrossBoot) {
+          const nextId = makeId(disarmMs - 500, "ccccdddd2222", 2);
+          skgStore.ingestRawFrame(
+            buildCommandEntityFrame({
+              id: nextId,
+              revision: rev++,
+              sysid: 1,
+              cmdId: 176,
+              action: "mode-teleop",
+              phase: "confirmed",
+              ackResult: 0,
+              issuedMs: disarmMs - 500,
+              updatedMs: disarmMs - 490,
+            }),
+          );
+          flushSync();
+          expect(badge.dataset.commandId).toBe(nextId);
+
+          if (scenario === "lost-response-rollback-abcd") {
+            // Evict Boot A rows from skgStore, accept a Boot C receipt, then replay a late Boot A row:
+            // transitive priorBootNonces carry-forward still keeps Boot C authoritative.
+            skgStore.ingestRawFrame(
+              JSON.stringify({
+                type: "delete",
+                bucket: "ENTITY_STATES",
+                key: priorBootSeedId,
+                revision: rev++,
+              }),
+            );
+            skgStore.ingestRawFrame(
+              JSON.stringify({
+                type: "delete",
+                bucket: "ENTITY_STATES",
+                key: holdId,
+                revision: rev++,
+              }),
+            );
+            const bootCId = makeId(disarmMs - 1000, "dddd3333eeee", 1);
+            const bootCPromise = controller.sendDiscreteCommand(
+              vehicle,
+              "mode-autonomous",
+            );
+            pendingDeferreds[2]!({
+              ok: true,
+              result: {
+                command_id: bootCId,
+                sysid: 1,
+                cmd_id: 176,
+                action: "mode-autonomous",
+                phase: "confirmed",
+                ack_result: 0,
+                detail: "Accepted by vehicle",
+                issued_ms: disarmMs - 1000,
+              },
+            });
+            await bootCPromise;
+            skgStore.ingestRawFrame(
+              buildCommandEntityFrame({
+                id: makeId(baseMs + 20_000, "aaaabbbb1111", 8),
+                revision: rev++,
+                sysid: 1,
+                cmdId: 17,
+                action: "hold-position",
+                phase: "commit_unknown",
+                ackResult: -1,
+                issuedMs: baseMs + 20_000,
+                updatedMs: baseMs + 20_010,
+              }),
+            );
+            flushSync();
+            expect(controller.latestCommand?.id).toBe(bootCId);
+            expect(badge.dataset.commandId).toBe(bootCId);
+          }
+        }
         return;
       }
 

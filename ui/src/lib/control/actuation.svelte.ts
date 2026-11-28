@@ -842,6 +842,7 @@ export function createActuationController(
     record: VehicleCommandRecord;
     inferredRecord: VehicleCommandRecord | null;
     priorGraphIds: SvelteSet<string>;
+    priorBootNonces: SvelteSet<string>;
     seq: number;
   }
 
@@ -918,6 +919,13 @@ export function createActuationController(
       candInst.seq !== optInst.seq
     ) {
       return candInst.seq < optInst.seq ? -1 : 1;
+    }
+    if (
+      candInst !== null &&
+      (optInst === null || candInst.nonce !== optInst.nonce) &&
+      opt.priorBootNonces.has(candInst.nonce)
+    ) {
+      return -1;
     }
     if (opt.priorGraphIds.has(candidate.id)) {
       return -1;
@@ -1884,6 +1892,7 @@ export function createActuationController(
       if (resp.ok) {
         const resolvedSysid = resp.result.sysid;
         const cmdId = resp.result.command_id;
+        const newInst = parseCommandEntityInstance(cmdId);
         rememberCommandId(resolvedSysid, cmdId);
         recordCommandSubmitSeq(cmdId, submitSeq);
         priorGraphIds.delete(cmdId);
@@ -1893,7 +1902,6 @@ export function createActuationController(
         let isOlderResponse = submitSeq < prevResolvedSeq;
         if (existingOpt && existingOpt.record.id !== cmdId) {
           const curInst = parseCommandEntityInstance(existingOpt.record.id);
-          const newInst = parseCommandEntityInstance(cmdId);
           if (
             curInst !== null &&
             newInst !== null &&
@@ -1904,10 +1912,40 @@ export function createActuationController(
           }
         }
         if (isOlderResponse) {
-          existingOpt?.priorGraphIds.add(cmdId);
+          if (existingOpt) {
+            existingOpt.priorGraphIds.add(cmdId);
+            const curInst = parseCommandEntityInstance(existingOpt.record.id);
+            if (
+              newInst !== null &&
+              (curInst === null || newInst.nonce !== curInst.nonce)
+            ) {
+              existingOpt.priorBootNonces.add(newInst.nonce);
+            }
+          }
         } else {
           if (submitSeq > prevResolvedSeq) {
             latestResolvedSeqBySysId.set(resolvedSysid, submitSeq);
+          }
+          const priorBootNonces = new SvelteSet<string>();
+          const addPriorBootFromId = (prevId: string): void => {
+            const prevInst = parseCommandEntityInstance(prevId);
+            if (
+              prevInst !== null &&
+              (newInst === null || prevInst.nonce !== newInst.nonce)
+            ) {
+              priorBootNonces.add(prevInst.nonce);
+            }
+          };
+          if (existingOpt && existingOpt.seq < submitSeq) {
+            for (const prevBoot of existingOpt.priorBootNonces) {
+              if (newInst === null || prevBoot !== newInst.nonce) {
+                priorBootNonces.add(prevBoot);
+              }
+            }
+            addPriorBootFromId(existingOpt.record.id);
+          }
+          for (const prevId of priorGraphIds) {
+            addPriorBootFromId(prevId);
           }
           const wireAckResult =
             typeof resp.result.ack_result === "number" &&
@@ -1932,6 +1970,7 @@ export function createActuationController(
             record: httpRecord,
             inferredRecord: null,
             priorGraphIds,
+            priorBootNonces,
             seq: submitSeq,
           });
         }
