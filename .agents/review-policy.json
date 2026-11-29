@@ -59,5 +59,6 @@
     }
   },
   "cross_provider": true,
-  "review_launch": "agent"
+  "review_launch": "agent",
+  "hold_my_beer": true
 }

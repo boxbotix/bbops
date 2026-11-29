@@ -4,8 +4,8 @@
 
 1. **ATeam (`C360Studio/ateam`) — MIT License**
    Copyright (c) 2026 C360Studio
-   - Bootstrap harness templates (`ateam init` output under `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `openspec/config.yaml`) and static SvelteKit adapter config (`ui/svelte.config.js` adapted from `ui/svelte.config.js`):
-     `C360Studio/ateam` @ `031e68563bf278ea197368929d2e24cfde767eec` (`v0.4.4`)
+   - Bootstrap harness templates (`ateam init` output under `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `openspec/config.yaml`, synced to `v0.4.9` @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f`) and static SvelteKit adapter config (`ui/svelte.config.js` adapted from `ui/svelte.config.js` @ `031e68563bf278ea197368929d2e24cfde767eec`, `v0.4.4`):
+     `C360Studio/ateam` @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f` (`v0.4.9`)
    - Upstream host review manifests (`.agents/hosts/{enjoy,herdr,t3code}.toml`, adapted via `boxbotix/bbstack` below):
      `C360Studio/ateam` `.agents/hosts/{enjoy,herdr,t3code}.toml` @ `797759e5d44f84af3d4913ffa99c52c3ae8639bf` (`v0.4.3`; unchanged in `v0.4.4` @ `031e68563bf278ea197368929d2e24cfde767eec`)
 
