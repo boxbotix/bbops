@@ -3,7 +3,7 @@
 Track: `design` (modifies gate files `.agents/review-policy.json` and `.github/workflows/{ci,merge-check}.yml`, and adds capability `review-workflow`)
 Addresses: #61
 Author: `gemini` (`gemini-4-carbon`, `default`)
-Approved-by:
+Approved-by: coby (2026-11-29) sha256:d707ee81a363
 
 ## Decisions you are making by approving
 

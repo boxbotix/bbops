@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`). Hold: OPEN-Q proposal awaits owner approval. Premise: `.agents/protocol.md:19`, `.agents/review-policy.json:62`. Acceptance: `Approved-by:` carries the 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
+- [x] 1.1 Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`). Premise: `.agents/protocol.md:19`, `.agents/review-policy.json:62`. Acceptance: `Approved-by:` carries the 12-hex digest, this hold is cleared in the same commit, and `task spec:check` passes.
 
 ## Implementation and verification
 
