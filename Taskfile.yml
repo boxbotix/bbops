@@ -91,6 +91,11 @@ tasks:
     cmds:
       - ateam doctor --check
 
+  merge:check:
+    desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
+    cmds:
+      - "ATEAM_REQUIRED_CHECKS='Required,Merge check' ateam review gate {{.CLI_ARGS}}"
+
   verify:
     desc: Run every Definition of Done gate and fail if verify mutates the working tree
     cmds:
