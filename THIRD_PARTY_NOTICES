@@ -4,7 +4,7 @@
 
 1. **ATeam (`C360Studio/ateam`) — MIT License**
    Copyright (c) 2026 C360Studio
-   - Bootstrap harness templates (`ateam init` output under `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `openspec/config.yaml`, synced to `v0.4.9` @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f`) and static SvelteKit adapter config (`ui/svelte.config.js` adapted from `ui/svelte.config.js` @ `031e68563bf278ea197368929d2e24cfde767eec`, `v0.4.4`):
+   - Bootstrap harness templates (`ateam init` output under `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.mcp.json`, `CLAUDE.md`, `openspec/config.yaml`), Ponytail decision ladder (`AGENTS.md`), GitHub Actions CI & merge-gate workflow patterns (`.github/workflows/ci.yml`, `.github/workflows/merge-check.yml`), synced/adapted at `39a53023c01dd300c69bf5f29e64a8983d9d0b8f` (`v0.4.9`), and static SvelteKit adapter config (`ui/svelte.config.js` adapted from `ui/svelte.config.js` @ `031e68563bf278ea197368929d2e24cfde767eec`, `v0.4.4`):
      `C360Studio/ateam` @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f` (`v0.4.9`)
    - Upstream host review manifests (`.agents/hosts/{enjoy,herdr,t3code}.toml`, adapted via `boxbotix/bbstack` below):
      `C360Studio/ateam` `.agents/hosts/{enjoy,herdr,t3code}.toml` @ `797759e5d44f84af3d4913ffa99c52c3ae8639bf` (`v0.4.3`; unchanged in `v0.4.4` @ `031e68563bf278ea197368929d2e24cfde767eec`)
@@ -13,6 +13,8 @@
    Copyright (c) 2026 boxbotix
    - Cross-provider model review policy (`.agents/review-policy.json`) and host review manifests (`.agents/hosts/{enjoy,herdr,t3code}.toml`):
      `boxbotix/bbstack` `.agents/review-policy.json`, `.agents/hosts/enjoy.toml`, `.agents/hosts/herdr.toml`, `.agents/hosts/t3code.toml` @ `894ab3e94aee0cd0705bb8e46675bfeebcc57f3c`
+   - GitHub Actions `CI` (`Required`) and `Merge check` workflows, `Taskfile.yml` `merge:check` target, `.agents/protocol.md` / `.agents/contracts/developer.md` gate-file adaptation, and `review-workflow` capability specification:
+     `boxbotix/bbstack` `.github/workflows/ci.yml` @ `a2ca3ef6a953857dcb2fca5aff1fc278bad07e4d`, `.github/workflows/merge-check.yml` @ `e485d44993a2503a72e15b1b652c8f6e770e3ca4`, and `.agents/protocol.md`, `.agents/contracts/developer.md`, `Taskfile.yml`, `openspec/specs/review-workflow/spec.md` @ `4bdd0e4caf1ae78b9ac880c72a500dfe964359d0`
 
 3. **SemBoids (`C360Studio/semboids`) — MIT License**
    Copyright (c) 2026 Complete 360 Studio
