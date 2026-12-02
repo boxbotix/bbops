@@ -3,7 +3,7 @@
 Track: `design` (adds a `host-runtime` Requirement and touches embedded boot configuration `configs/bbops.json` and boot helper `internal/host/runtime.go`)
 Addresses: #64
 Author: `gemini` (`gemini-4-carbon`, `default`)
-Approved-by:
+Approved-by: coby (2026-12-02) sha256:c5b60a7043e9
 
 ## Decisions you are making by approving
 
