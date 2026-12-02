@@ -1,0 +1,12 @@
+## Approval
+
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (`proposal.md` + `design.md` digest from `task spec:queue`). Premise: `.agents/protocol.md:19`, `openspec/config.yaml:4-13`. Acceptance: `Approved-by:` carries `<name> (<YYYY-MM-DD>) sha256:<12 hex>`, this hold is cleared in the same commit, and `task spec:check` passes.
+
+## Implementation and verification
+
+- [ ] 2.1 Set `telemetry-websocket` and `graph-websocket` output `host` to `"127.0.0.1"` (`configs/bbops.json:277,308`), set `services.metrics.enabled` to `false` (`configs/bbops.json:48`), clarify `-metrics-port` CLI help text (`cmd/bbops/main.go:46`), and update `host.StartEphemeral` (`internal/host/runtime.go:360-372`) so `Overrides.MetricsPort == 0` preserves disabled metrics rather than force-enabling an ephemeral metrics port. Premise: `configs/bbops.json:47-53,272-281,303-312`, `internal/host/config.go:245-281`, `internal/host/runtime.go:354-389`, `cmd/bbops/main.go:46`. Acceptance: `LoadConfig("", PortOverrides{})` resolves `MetricsPort == 0` and `"127.0.0.1"` WebSocket output hosts while `PortOverrides{MetricsPort: 19090}` enables `metrics` on `19090` and `-bind-host 0.0.0.0` overrides WebSocket/UDP hosts.
+- [ ] 2.2 Sync `openspec/specs/host-runtime/spec.md`, update affected default-metrics test fixtures (`internal/host/config_test.go:67-69,145-186`, `internal/host/runtime_integration_test.go:828,1820`, `cmd/bbops/main_test.go:292-335`), and add spec-attributed Go tests verifying default `127.0.0.1`-only WebSocket listener `net.Listen` / non-wildcard bind addresses, default disabled `metrics`, `-metrics-port` opt-in, and `-bind-host` overrides, backed by `task mutate:check` evidence on `internal/host`. Premise: `internal/host/config_test.go:38-73,145-186`, `internal/host/runtime_integration_test.go:120-165,828-990,1778-1865`, `cmd/bbops/main_test.go:292-335`. Acceptance: `GOTOOLCHAIN=auto go test -race -count=1 ./cmd/... ./internal/host/...`, `task mutate:check`, and `task verify` exit 0 on a clean tree.
+
+## Close
+
+- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE` on the pull request, archive `openspec/changes/loopback-listener-hygiene/` to `openspec/changes/archive/<date>-loopback-listener-hygiene/` in one document-only commit, confirm `CI / Required` and `Merge check` pass, and arm squash auto-merge. Premise: `.agents/protocol.md:23,56`. Acceptance: `task merge:check -- <pr>` passes, squash merge lands on `main`, and the claimed worktree and remote branch are pruned.
