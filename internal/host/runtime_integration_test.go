@@ -11,8 +11,12 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -2389,7 +2393,11 @@ func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
 			t.Fatalf("StartEphemeral clobbered caller BindHost=localhost: TelemetryWS=%q GraphWS=%q", ep.TelemetryWS, ep.GraphWS)
 		}
 		metricsURL := fmt.Sprintf("http://127.0.0.1:%d/metrics", ep.MetricsPort)
-		resp, err := http.Get(metricsURL) //nolint:noctx
+		metricsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL, nil)
+		if err != nil {
+			t.Fatalf("build request %s: %v", metricsURL, err)
+		}
+		resp, err := http.DefaultClient.Do(metricsReq)
 		if err != nil {
 			t.Fatalf("GET %s: %v", metricsURL, err)
 		}
@@ -2413,6 +2421,320 @@ func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
 			_ = c.Close()
 			t.Fatalf("metrics listener 127.0.0.1:%d remained open after Stop", ep.MetricsPort)
 		}
+	})
+
+	t.Run("Caddyfile routes telemetry and graph WebSockets via front door by default and honors explicit WS host overrides", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		caddyBytes, err := os.ReadFile(filepath.Join("..", "..", "ui", "Caddyfile"))
+		if err != nil {
+			t.Fatalf("read ui/Caddyfile: %v", err)
+		}
+		routes, err := parseCaddyWebSocketRoutes(string(caddyBytes))
+		if err != nil {
+			t.Fatalf("parse ui/Caddyfile WebSocket routes: %v", err)
+		}
+
+		rt, err := host.StartEphemeral(ctx, host.Options{
+			DataDir: t.TempDir(),
+			UIDir:   t.TempDir(),
+			Version: "v0.1.0-caddy-proxy",
+		}, 3)
+		if err != nil {
+			t.Fatalf("StartEphemeral: %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stopCancel()
+			if stopErr := rt.Stop(stopCtx); stopErr != nil {
+				t.Errorf("Stop: %v", stopErr)
+			}
+		})
+
+		readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer readyCancel()
+		if err := rt.WaitReady(readyCtx); err != nil {
+			t.Fatalf("WaitReady: %v", err)
+		}
+
+		// Reserve and immediately close a loopback port to stand in for unreachable
+		// cross-namespace backend:8081 / backend:8082 loopback listeners.
+		closedPorts, err := host.AllocateLoopbackPorts(1)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackPorts: %v", err)
+		}
+		unreachableAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(closedPorts[0]))
+
+		ep := rt.Endpoints()
+		backendURL, err := url.Parse(ep.HTTPBaseURL)
+		if err != nil {
+			t.Fatalf("parse HTTPBaseURL: %v", err)
+		}
+
+		// Case 1: Default multi-service env (BACKEND_HOST -> :httpPort, TELEMETRY_WS_HOST & GRAPH_WS_HOST unset/empty;
+		// any fallback to backend:8081 or backend:8082 hits closed unreachableAddr).
+		for _, emptyOverride := range []map[string]string{
+			{"BACKEND_HOST": backendURL.Host},
+			{"BACKEND_HOST": backendURL.Host, "TELEMETRY_WS_HOST": "", "GRAPH_WS_HOST": "   "},
+		} {
+			proxySrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, emptyOverride, unreachableAddr))
+			proxyURL, parseErr := url.Parse(proxySrv.URL)
+			if parseErr != nil {
+				proxySrv.Close()
+				t.Fatalf("parse proxy URL: %v", parseErr)
+			}
+
+			sameOriginHeader := http.Header{"Origin": []string{proxySrv.URL}}
+			for _, wsPath := range []string{"/ws/telemetry", "/ws/graph"} {
+				wsURL := "ws://" + proxyURL.Host + wsPath
+				conn, wsResp, dialErr := websocket.DefaultDialer.DialContext(ctx, wsURL, sameOriginHeader) //nolint:bodyclose
+				if dialErr != nil {
+					proxySrv.Close()
+					t.Fatalf("default Caddy proxy %s upgrade failed: %v", wsURL, dialErr)
+				}
+				if wsResp.StatusCode != http.StatusSwitchingProtocols {
+					_ = conn.Close()
+					proxySrv.Close()
+					t.Fatalf("default Caddy proxy %s status = %d, want 101", wsURL, wsResp.StatusCode)
+				}
+				if wsPath == "/ws/graph" {
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					_, msg, readErr := conn.ReadMessage()
+					if readErr != nil || !strings.Contains(string(msg), `"type"`) {
+						_ = conn.Close()
+						proxySrv.Close()
+						t.Fatalf("default Caddy proxy /ws/graph initial frame = (%q, %v), want envelope JSON", string(msg), readErr)
+					}
+				}
+				_ = conn.Close()
+			}
+
+			// Cross-origin browser request through Caddy is still rejected with 403 by :8080 same-origin guard.
+			evilHeader := http.Header{"Origin": []string{"http://evil.example"}}
+			badConn, badResp, badErr := websocket.DefaultDialer.DialContext(ctx, "ws://"+proxyURL.Host+"/ws/telemetry", evilHeader) //nolint:bodyclose
+			if badErr == nil {
+				_ = badConn.Close()
+				proxySrv.Close()
+				t.Fatal("expected cross-origin /ws/telemetry upgrade through Caddy proxy to fail")
+			}
+			if badResp == nil || badResp.StatusCode != http.StatusForbidden {
+				proxySrv.Close()
+				t.Fatalf("cross-origin /ws/telemetry status = %v, want 403", badResp)
+			}
+			proxySrv.Close()
+		}
+
+		// Case 2: Explicit TELEMETRY_WS_HOST and GRAPH_WS_HOST overrides route directly to output/websocket (/ws)
+		// even when BACKEND_HOST is unreachable, preserving query parameters.
+		telWSURL, err := url.Parse(ep.TelemetryWS)
+		if err != nil {
+			t.Fatalf("parse TelemetryWS: %v", err)
+		}
+		graphWSURL, err := url.Parse(ep.GraphWS)
+		if err != nil {
+			t.Fatalf("parse GraphWS: %v", err)
+		}
+		directEnv := map[string]string{
+			"BACKEND_HOST":      unreachableAddr,
+			"TELEMETRY_WS_HOST": telWSURL.Host,
+			"GRAPH_WS_HOST":     graphWSURL.Host,
+		}
+		directSrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, directEnv, unreachableAddr))
+		defer directSrv.Close()
+		directProxyURL, err := url.Parse(directSrv.URL)
+		if err != nil {
+			t.Fatalf("parse direct proxy URL: %v", err)
+		}
+		directHeader := http.Header{"Origin": []string{directSrv.URL}}
+		for _, wsPath := range []string{"/ws/telemetry?probe=direct", "/ws/graph?probe=direct"} {
+			wsURL := "ws://" + directProxyURL.Host + wsPath
+			conn, wsResp, dialErr := websocket.DefaultDialer.DialContext(ctx, wsURL, directHeader) //nolint:bodyclose
+			if dialErr != nil {
+				t.Fatalf("explicit WS host override %s upgrade failed: %v", wsURL, dialErr)
+			}
+			if wsResp.StatusCode != http.StatusSwitchingProtocols {
+				_ = conn.Close()
+				t.Fatalf("explicit WS host override %s status = %d, want 101", wsURL, wsResp.StatusCode)
+			}
+			_ = conn.Close()
+		}
+	})
+}
+
+type caddyWSBranch struct {
+	uriReplaceFrom string
+	uriReplaceTo   string
+	upstreamExpr   string
+	hostHeaderExpr string
+}
+
+type caddyWSRoute struct {
+	matcherEnvVar  string
+	matcherRegex   *regexp.Regexp
+	directBranch   *caddyWSBranch
+	fallbackBranch caddyWSBranch
+}
+
+func parseCaddyWebSocketRoutes(caddyfile string) (map[string]caddyWSRoute, error) {
+	out := make(map[string]caddyWSRoute, 2)
+	for _, wsPath := range []string{"/ws/telemetry", "/ws/graph"} {
+		body, err := extractCaddyBlock(caddyfile, "handle "+wsPath)
+		if err != nil {
+			return nil, err
+		}
+		var route caddyWSRoute
+		matcherRe := regexp.MustCompile(`(?m)^\s*@(\S+)\s+vars_regexp\s+\{env\.([A-Za-z0-9_]+)\}\s+(\S+)\s*$`)
+		if m := matcherRe.FindStringSubmatch(body); m != nil {
+			re, compErr := regexp.Compile(m[3])
+			if compErr != nil {
+				return nil, fmt.Errorf("%s matcher regex %q: %w", wsPath, m[3], compErr)
+			}
+			directBody, blkErr := extractCaddyBlock(body, "handle @"+m[1])
+			if blkErr != nil {
+				return nil, fmt.Errorf("%s direct handle: %w", wsPath, blkErr)
+			}
+			directBranch, brErr := parseCaddyWSBranch(directBody)
+			if brErr != nil {
+				return nil, fmt.Errorf("%s direct branch: %w", wsPath, brErr)
+			}
+			fallbackBody, fbErr := extractCaddyBlock(body, "handle")
+			if fbErr != nil {
+				return nil, fmt.Errorf("%s fallback handle: %w", wsPath, fbErr)
+			}
+			fallbackBranch, fbBrErr := parseCaddyWSBranch(fallbackBody)
+			if fbBrErr != nil {
+				return nil, fmt.Errorf("%s fallback branch: %w", wsPath, fbBrErr)
+			}
+			route.matcherEnvVar = m[2]
+			route.matcherRegex = re
+			route.directBranch = &directBranch
+			route.fallbackBranch = fallbackBranch
+		} else {
+			fallbackBranch, brErr := parseCaddyWSBranch(body)
+			if brErr != nil {
+				return nil, fmt.Errorf("%s branch: %w", wsPath, brErr)
+			}
+			route.fallbackBranch = fallbackBranch
+		}
+		out[wsPath] = route
+	}
+	return out, nil
+}
+
+func extractCaddyBlock(src, header string) (string, error) {
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(header) + `\s*\{`)
+	loc := re.FindStringIndex(src)
+	if loc == nil {
+		return "", fmt.Errorf("missing %q block", header)
+	}
+	openIdx := strings.IndexByte(src[loc[0]:], '{') + loc[0]
+	depth := 0
+	for i := openIdx; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[openIdx+1 : i], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("unclosed %q block", header)
+}
+
+func parseCaddyWSBranch(body string) (caddyWSBranch, error) {
+	var b caddyWSBranch
+	if m := regexp.MustCompile(`(?m)^\s*uri\s+replace\s+(\S+)\s+(\S+)\s*$`).FindStringSubmatch(body); m != nil {
+		b.uriReplaceFrom = m[1]
+		b.uriReplaceTo = m[2]
+	}
+	rp := regexp.MustCompile(`(?m)^\s*reverse_proxy\s+(\S+)`).FindStringSubmatch(body)
+	if rp == nil {
+		return b, errors.New("missing reverse_proxy directive")
+	}
+	b.upstreamExpr = rp[1]
+	if m := regexp.MustCompile(`(?m)^\s*header_up\s+Host\s+(\S+)\s*$`).FindStringSubmatch(body); m != nil {
+		b.hostHeaderExpr = m[1]
+	}
+	return b, nil
+}
+
+func expandCaddyEnvExpr(expr string, env map[string]string, unreachableBackendAddr string) string {
+	re := regexp.MustCompile(`\{\$([A-Za-z0-9_]+):([^}]+)\}`)
+	expanded := re.ReplaceAllStringFunc(expr, func(tok string) string {
+		sub := re.FindStringSubmatch(tok)
+		if v, ok := env[sub[1]]; ok && v != "" {
+			return v
+		}
+		return sub[2]
+	})
+	if strings.HasPrefix(expanded, "backend:") {
+		return unreachableBackendAddr
+	}
+	return expanded
+}
+
+func resolveCaddyOutboundHost(hostHeaderExpr, upstreamExpr, incomingHost, upstreamHost string) string {
+	switch hostHeaderExpr {
+	case "{http.request.hostport}", "{hostport}":
+		return incomingHost
+	case "{http.request.host}", "{host}":
+		// Caddy's {http.request.host} strips :port, unlike {http.request.hostport}.
+		if h, _, err := net.SplitHostPort(incomingHost); err == nil {
+			return h
+		}
+		return incomingHost
+	case "":
+		if strings.HasPrefix(upstreamExpr, "https://") {
+			return upstreamHost
+		}
+		return incomingHost
+	default:
+		return upstreamHost
+	}
+}
+
+func newCaddyWebSocketProxyHandler(
+	t *testing.T,
+	routes map[string]caddyWSRoute,
+	env map[string]string,
+	unreachableBackendAddr string,
+) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		route, ok := routes[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		branch := route.fallbackBranch
+		if route.directBranch != nil && route.matcherRegex.MatchString(env[route.matcherEnvVar]) {
+			branch = *route.directBranch
+		}
+		upstreamHost := expandCaddyEnvExpr(branch.upstreamExpr, env, unreachableBackendAddr)
+		if !strings.Contains(upstreamHost, "://") {
+			upstreamHost = "http://" + upstreamHost
+		}
+		targetURL, err := url.Parse(upstreamHost)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		incomingHost := r.Host
+		outHost := resolveCaddyOutboundHost(branch.hostHeaderExpr, branch.upstreamExpr, incomingHost, targetURL.Host)
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(targetURL)
+				if branch.uriReplaceFrom != "" {
+					pr.Out.URL.Path = strings.ReplaceAll(pr.In.URL.Path, branch.uriReplaceFrom, branch.uriReplaceTo)
+					pr.Out.URL.RawPath = ""
+				}
+				pr.Out.Host = outHost
+			},
+		}
+		rp.ServeHTTP(w, r)
 	})
 }
 

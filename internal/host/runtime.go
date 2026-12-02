@@ -351,14 +351,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 // StartEphemeral allocates free loopback TCP and UDP ports in 1024..65535 and
 // starts Runtime, retrying up to maxAttempts when a concurrent process claims an
 // ephemeral port between probing and bind. When opts.Overrides.MetricsPort is 0,
-// services.metrics preserves the flow config's enabled state.
+// services.metrics preserves the flow config's enabled state; when > 0, that port
+// is excluded from the helper's ephemeral TCP port selection.
 func StartEphemeral(ctx context.Context, opts Options, maxAttempts int) (*Runtime, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
+	excluded := ephemeralExcludedTCPPorts(opts.Overrides)
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		ports, err := AllocateLoopbackPorts(3)
+		ports, err := allocateLoopbackPortsExcluding(3, excluded)
 		if err != nil {
 			return nil, err
 		}
@@ -388,30 +390,74 @@ func StartEphemeral(ctx context.Context, opts Options, maxAttempts int) (*Runtim
 	return nil, lastErr
 }
 
+func ephemeralExcludedTCPPorts(ov PortOverrides) map[int]struct{} {
+	if ov.MetricsPort <= 0 {
+		return nil
+	}
+	return map[int]struct{}{ov.MetricsPort: {}}
+}
+
 // AllocateLoopbackPorts reserves count distinct free loopback TCP ports in
 // 1024..65535 simultaneously before releasing them.
 func AllocateLoopbackPorts(count int) ([]int, error) {
+	return allocateLoopbackPortsExcluding(count, nil)
+}
+
+func allocateLoopbackPortsExcluding(count int, excluded map[int]struct{}) ([]int, error) {
+	return selectDistinctPorts(count, excluded, func() (func(), int, error) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, 0, fmt.Errorf("allocate loopback port: %w", err)
+		}
+		addr, ok := ln.Addr().(*net.TCPAddr)
+		if !ok {
+			_ = ln.Close()
+			return nil, 0, fmt.Errorf("allocated port has non-TCP address: %v", ln.Addr())
+		}
+		return func() { _ = ln.Close() }, addr.Port, nil
+	})
+}
+
+func selectDistinctPorts(count int, excluded map[int]struct{}, probe func() (func(), int, error)) ([]int, error) {
 	if count <= 0 {
 		return nil, errors.New("port count must be positive")
 	}
-	listeners := make([]net.Listener, 0, count)
+	maxProbes := count + len(excluded) + 8
+	closers := make([]func(), 0, count+len(excluded))
 	defer func() {
-		for _, ln := range listeners {
-			_ = ln.Close()
+		for _, closeFn := range closers {
+			if closeFn != nil {
+				closeFn()
+			}
 		}
 	}()
+	seen := make(map[int]struct{}, count)
 	ports := make([]int, 0, count)
-	for range count {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	for range maxProbes {
+		if len(ports) == count {
+			break
+		}
+		closeFn, port, err := probe()
 		if err != nil {
-			return nil, fmt.Errorf("allocate loopback port: %w", err)
+			return nil, err
 		}
-		listeners = append(listeners, ln)
-		addr, ok := ln.Addr().(*net.TCPAddr)
-		if !ok || addr.Port < minUserPort || addr.Port > maxUserPort {
-			return nil, fmt.Errorf("allocated port out of user range: %v", ln.Addr())
+		if closeFn != nil {
+			closers = append(closers, closeFn)
 		}
-		ports = append(ports, addr.Port)
+		if port < minUserPort || port > maxUserPort {
+			return nil, fmt.Errorf("allocated port out of user range: %d", port)
+		}
+		if _, skip := excluded[port]; skip {
+			continue
+		}
+		if _, dup := seen[port]; dup {
+			continue
+		}
+		seen[port] = struct{}{}
+		ports = append(ports, port)
+	}
+	if len(ports) < count {
+		return nil, fmt.Errorf("allocate loopback ports: got %d non-excluded ports after %d probes, want %d", len(ports), maxProbes, count)
 	}
 	return ports, nil
 }

@@ -12,16 +12,38 @@
 }
 
 :3000 {
-	# High-rate kinematic telemetry plane (output/websocket #1 on :8081, bbops.telemetry.>)
+	# High-rate kinematic telemetry plane (/ws/telemetry via HTTP front door :8080 by default;
+	# when TELEMETRY_WS_HOST is set, rewrites to /ws for a direct output/websocket listener)
 	handle /ws/telemetry {
-		uri replace /ws/telemetry /ws
-		reverse_proxy {$TELEMETRY_WS_HOST:backend:8081}
+		@direct_telemetry_ws vars_regexp {env.TELEMETRY_WS_HOST} \S
+		handle @direct_telemetry_ws {
+			uri replace /ws/telemetry /ws
+			reverse_proxy {$TELEMETRY_WS_HOST:backend:8081} {
+				header_up Host {http.request.hostport}
+			}
+		}
+		handle {
+			reverse_proxy {$BACKEND_HOST:backend:8080} {
+				header_up Host {http.request.hostport}
+			}
+		}
 	}
 
-	# SKG applied-state plane (output/websocket #2 on :8082, ENTITY_STATES kv-watch)
+	# SKG applied-state plane (/ws/graph via HTTP front door :8080 by default;
+	# when GRAPH_WS_HOST is set, rewrites to /ws for a direct output/websocket listener)
 	handle /ws/graph {
-		uri replace /ws/graph /ws
-		reverse_proxy {$GRAPH_WS_HOST:backend:8082}
+		@direct_graph_ws vars_regexp {env.GRAPH_WS_HOST} \S
+		handle @direct_graph_ws {
+			uri replace /ws/graph /ws
+			reverse_proxy {$GRAPH_WS_HOST:backend:8082} {
+				header_up Host {http.request.hostport}
+			}
+		}
+		handle {
+			reverse_proxy {$BACKEND_HOST:backend:8080} {
+				header_up Host {http.request.hostport}
+			}
+		}
 	}
 
 	# ADR-115 GraphQL front door & SemEngine diagnostics

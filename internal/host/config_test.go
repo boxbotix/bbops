@@ -1558,3 +1558,52 @@ func TestDefaultLoopbackListenerHygieneAndMetricsOptIn(t *testing.T) {
 		}
 	}
 }
+
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
+	if got := ephemeralExcludedTCPPorts(PortOverrides{}); len(got) != 0 {
+		t.Fatalf("ephemeralExcludedTCPPorts(default) = %v, want empty", got)
+	}
+	if got := ephemeralExcludedTCPPorts(PortOverrides{MetricsPort: -1}); len(got) != 0 {
+		t.Fatalf("ephemeralExcludedTCPPorts(MetricsPort=-1) = %v, want empty", got)
+	}
+	excluded := ephemeralExcludedTCPPorts(PortOverrides{MetricsPort: 19090})
+	if _, ok := excluded[19090]; !ok || len(excluded) != 1 {
+		t.Fatalf("ephemeralExcludedTCPPorts(MetricsPort=19090) = %v, want {19090}", excluded)
+	}
+
+	candidates := []int{19090, 18080, 19090, 18081, 18080, 18082}
+	closed := make([]bool, len(candidates))
+	idx := 0
+	ports, err := selectDistinctPorts(3, excluded, func() (func(), int, error) {
+		for prev := range idx {
+			if closed[prev] {
+				t.Fatalf("probe %d (port %d) closed prematurely before selection completed", prev, candidates[prev])
+			}
+		}
+		cur := idx
+		port := candidates[cur]
+		idx++
+		return func() { closed[cur] = true }, port, nil
+	})
+	if err != nil {
+		t.Fatalf("selectDistinctPorts: %v", err)
+	}
+	want := []int{18080, 18081, 18082}
+	if !slices.Equal(ports, want) {
+		t.Fatalf("selectDistinctPorts = %v, want %v", ports, want)
+	}
+	for i := range idx {
+		if !closed[i] {
+			t.Fatalf("probe %d (port %d) was not closed on return", i, candidates[i])
+		}
+	}
+
+	// Exhaustion when candidates repeatedly land on the excluded port returns an error.
+	_, err = selectDistinctPorts(2, excluded, func() (func(), int, error) {
+		return func() {}, 19090, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
+		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
+	}
+}

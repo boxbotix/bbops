@@ -680,7 +680,12 @@ func TestRunCLIEntrypoint(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 		}
 		cancel()
-		code := <-done
+		var code int
+		select {
+		case code = <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("CLI daemon did not exit within 15s after cancel; stderr=%s", stderr.String())
+		}
 		if !ready || code != 0 {
 			t.Fatalf("default daemon ready=%v exit=%d stderr=%s", ready, code, stderr.String())
 		}
