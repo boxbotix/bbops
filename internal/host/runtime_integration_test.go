@@ -2472,58 +2472,25 @@ func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
 			t.Fatalf("parse HTTPBaseURL: %v", err)
 		}
 
-		// Case 1: Default multi-service env (BACKEND_HOST -> :httpPort, TELEMETRY_WS_HOST & GRAPH_WS_HOST unset/empty;
-		// any fallback to backend:8081 or backend:8082 hits closed unreachableAddr).
-		for _, emptyOverride := range []map[string]string{
-			{"BACKEND_HOST": backendURL.Host},
-			{"BACKEND_HOST": backendURL.Host, "TELEMETRY_WS_HOST": "", "GRAPH_WS_HOST": "   "},
+		// Case 1a: All proxy env vars unset (and empty/whitespace WS overrides) exercise the literal
+		// backend:8080 default in {$BACKEND_HOST:backend:8080}; only backend:8080 maps to the live
+		// HTTP front door while backend:8081, backend:8082, and any other backend:* port hit unreachableAddr.
+		for _, defaultEnv := range []map[string]string{
+			{},
+			{"TELEMETRY_WS_HOST": "", "GRAPH_WS_HOST": "   "},
 		} {
-			proxySrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, emptyOverride, unreachableAddr))
-			proxyURL, parseErr := url.Parse(proxySrv.URL)
-			if parseErr != nil {
-				proxySrv.Close()
-				t.Fatalf("parse proxy URL: %v", parseErr)
-			}
-
-			sameOriginHeader := http.Header{"Origin": []string{proxySrv.URL}}
-			for _, wsPath := range []string{"/ws/telemetry", "/ws/graph"} {
-				wsURL := "ws://" + proxyURL.Host + wsPath
-				conn, wsResp, dialErr := websocket.DefaultDialer.DialContext(ctx, wsURL, sameOriginHeader) //nolint:bodyclose
-				if dialErr != nil {
-					proxySrv.Close()
-					t.Fatalf("default Caddy proxy %s upgrade failed: %v", wsURL, dialErr)
-				}
-				if wsResp.StatusCode != http.StatusSwitchingProtocols {
-					_ = conn.Close()
-					proxySrv.Close()
-					t.Fatalf("default Caddy proxy %s status = %d, want 101", wsURL, wsResp.StatusCode)
-				}
-				if wsPath == "/ws/graph" {
-					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-					_, msg, readErr := conn.ReadMessage()
-					if readErr != nil || !strings.Contains(string(msg), `"type"`) {
-						_ = conn.Close()
-						proxySrv.Close()
-						t.Fatalf("default Caddy proxy /ws/graph initial frame = (%q, %v), want envelope JSON", string(msg), readErr)
-					}
-				}
-				_ = conn.Close()
-			}
-
-			// Cross-origin browser request through Caddy is still rejected with 403 by :8080 same-origin guard.
-			evilHeader := http.Header{"Origin": []string{"http://evil.example"}}
-			badConn, badResp, badErr := websocket.DefaultDialer.DialContext(ctx, "ws://"+proxyURL.Host+"/ws/telemetry", evilHeader) //nolint:bodyclose
-			if badErr == nil {
-				_ = badConn.Close()
-				proxySrv.Close()
-				t.Fatal("expected cross-origin /ws/telemetry upgrade through Caddy proxy to fail")
-			}
-			if badResp == nil || badResp.StatusCode != http.StatusForbidden {
-				proxySrv.Close()
-				t.Fatalf("cross-origin /ws/telemetry status = %v, want 403", badResp)
-			}
-			proxySrv.Close()
+			assertCaddyProxyFrontDoorCase(ctx, t, routes, defaultEnv, backendURL.Host, unreachableAddr)
 		}
+
+		// Case 1b: Explicit BACKEND_HOST override routes both streams even when default backend:8080 is unreachable.
+		assertCaddyProxyFrontDoorCase(
+			ctx,
+			t,
+			routes,
+			map[string]string{"BACKEND_HOST": backendURL.Host},
+			unreachableAddr,
+			unreachableAddr,
+		)
 
 		// Case 2: Explicit TELEMETRY_WS_HOST and GRAPH_WS_HOST overrides route directly to output/websocket (/ws)
 		// even when BACKEND_HOST is unreachable, preserving query parameters.
@@ -2540,7 +2507,7 @@ func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
 			"TELEMETRY_WS_HOST": telWSURL.Host,
 			"GRAPH_WS_HOST":     graphWSURL.Host,
 		}
-		directSrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, directEnv, unreachableAddr))
+		directSrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, directEnv, unreachableAddr, unreachableAddr))
 		defer directSrv.Close()
 		directProxyURL, err := url.Parse(directSrv.URL)
 		if err != nil {
@@ -2560,6 +2527,57 @@ func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
 			_ = conn.Close()
 		}
 	})
+}
+
+func assertCaddyProxyFrontDoorCase(
+	ctx context.Context,
+	t *testing.T,
+	routes map[string]caddyWSRoute,
+	env map[string]string,
+	defaultBackend8080Addr string,
+	unreachableBackendAddr string,
+) {
+	t.Helper()
+	proxySrv := httptest.NewServer(newCaddyWebSocketProxyHandler(t, routes, env, defaultBackend8080Addr, unreachableBackendAddr))
+	defer proxySrv.Close()
+
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("parse proxy URL: %v", err)
+	}
+
+	sameOriginHeader := http.Header{"Origin": []string{proxySrv.URL}}
+	for _, wsPath := range []string{"/ws/telemetry", "/ws/graph"} {
+		wsURL := "ws://" + proxyURL.Host + wsPath
+		conn, wsResp, dialErr := websocket.DefaultDialer.DialContext(ctx, wsURL, sameOriginHeader) //nolint:bodyclose
+		if dialErr != nil {
+			t.Fatalf("Caddy proxy %s (env=%v) upgrade failed: %v", wsURL, env, dialErr)
+		}
+		if wsResp.StatusCode != http.StatusSwitchingProtocols {
+			_ = conn.Close()
+			t.Fatalf("Caddy proxy %s (env=%v) status = %d, want 101", wsURL, env, wsResp.StatusCode)
+		}
+		if wsPath == "/ws/graph" {
+			_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, msg, readErr := conn.ReadMessage()
+			if readErr != nil || !strings.Contains(string(msg), `"type"`) {
+				_ = conn.Close()
+				t.Fatalf("Caddy proxy /ws/graph (env=%v) initial frame = (%q, %v), want envelope JSON", env, string(msg), readErr)
+			}
+		}
+		_ = conn.Close()
+	}
+
+	// Cross-origin browser request through Caddy is still rejected with 403 by :8080 same-origin guard.
+	evilHeader := http.Header{"Origin": []string{"http://evil.example"}}
+	badConn, badResp, badErr := websocket.DefaultDialer.DialContext(ctx, "ws://"+proxyURL.Host+"/ws/telemetry", evilHeader) //nolint:bodyclose
+	if badErr == nil {
+		_ = badConn.Close()
+		t.Fatalf("expected cross-origin /ws/telemetry upgrade through Caddy proxy (env=%v) to fail", env)
+	}
+	if badResp == nil || badResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin /ws/telemetry (env=%v) status = %v, want 403", env, badResp)
+	}
 }
 
 type caddyWSBranch struct {
@@ -2661,7 +2679,7 @@ func parseCaddyWSBranch(body string) (caddyWSBranch, error) {
 	return b, nil
 }
 
-func expandCaddyEnvExpr(expr string, env map[string]string, unreachableBackendAddr string) string {
+func expandCaddyEnvExpr(expr string, env map[string]string, defaultBackend8080Addr, unreachableBackendAddr string) string {
 	re := regexp.MustCompile(`\{\$([A-Za-z0-9_]+):([^}]+)\}`)
 	expanded := re.ReplaceAllStringFunc(expr, func(tok string) string {
 		sub := re.FindStringSubmatch(tok)
@@ -2670,10 +2688,16 @@ func expandCaddyEnvExpr(expr string, env map[string]string, unreachableBackendAd
 		}
 		return sub[2]
 	})
-	if strings.HasPrefix(expanded, "backend:") {
+	switch {
+	case expanded == "backend:8080":
+		return defaultBackend8080Addr
+	case expanded == "http://backend:8080":
+		return "http://" + defaultBackend8080Addr
+	case strings.HasPrefix(expanded, "backend:"), strings.HasPrefix(expanded, "http://backend:"):
 		return unreachableBackendAddr
+	default:
+		return expanded
 	}
-	return expanded
 }
 
 func resolveCaddyOutboundHost(hostHeaderExpr, upstreamExpr, incomingHost, upstreamHost string) string {
@@ -2700,6 +2724,7 @@ func newCaddyWebSocketProxyHandler(
 	t *testing.T,
 	routes map[string]caddyWSRoute,
 	env map[string]string,
+	defaultBackend8080Addr string,
 	unreachableBackendAddr string,
 ) http.Handler {
 	t.Helper()
@@ -2713,7 +2738,7 @@ func newCaddyWebSocketProxyHandler(
 		if route.directBranch != nil && route.matcherRegex.MatchString(env[route.matcherEnvVar]) {
 			branch = *route.directBranch
 		}
-		upstreamHost := expandCaddyEnvExpr(branch.upstreamExpr, env, unreachableBackendAddr)
+		upstreamHost := expandCaddyEnvExpr(branch.upstreamExpr, env, defaultBackend8080Addr, unreachableBackendAddr)
 		if !strings.Contains(upstreamHost, "://") {
 			upstreamHost = "http://" + upstreamHost
 		}

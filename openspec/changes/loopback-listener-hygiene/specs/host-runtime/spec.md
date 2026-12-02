@@ -10,4 +10,3 @@ In the embedded default configuration (`configs/bbops.json`), `telemetry-websock
 #### Scenario: Explicit metrics-port and bind-host flags opt into metrics and custom WebSocket binds
 - **WHEN** `bbops` is configured or booted with `-metrics-port <port>` (`1024..65535`) and optional `-bind-host <host>`
 - **THEN** `ApplyPortOverrides` enables `services.metrics` on `<port>`, `StartEphemeral` excludes `<port>` when selecting ephemeral TCP ports, `GET http://127.0.0.1:<port>/metrics` serves Prometheus metrics until shutdown, and `telemetry-websocket`, `graph-websocket`, and `mavlink-ingest` apply `<host>`
-
