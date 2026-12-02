@@ -39,6 +39,7 @@ func (b *syncBuffer) String() string {
 // spec: host-runtime / Host CLI version and flag entrypoint
 // spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
 // spec: host-runtime / ADR-115 GraphQL front door and dual output/websocket streaming planes
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
 func TestRunCLIEntrypoint(t *testing.T) {
 	t.Run("version flag prints deterministic banner and exits zero", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -293,6 +294,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		maskedCollisionPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			services := doc["services"].(map[string]any)
 			metrics := services["metrics"].(map[string]any)
+			metrics["enabled"] = true
 			metricsCfg := metrics["config"].(map[string]any)
 			metricsCfg["port"] = 8080
 		})
@@ -632,6 +634,62 @@ func TestRunCLIEntrypoint(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("help documents opt-in metrics-port and default daemon boot keeps metrics disabled", func(t *testing.T) {
+		var helpOut, helpErr bytes.Buffer
+		if code := run([]string{"-h"}, &helpOut, &helpErr, "v0.1.0-dev", "abc1234"); code != 2 {
+			t.Fatalf("-h exit = %d, want 2", code)
+		}
+		if !strings.Contains(helpErr.String(), "enable and override Prometheus metrics port (1024..65535; <0 disables)") {
+			t.Fatalf("-h stderr missing updated -metrics-port usage:\n%s", helpErr.String())
+		}
+
+		ports, err := host.AllocateLoopbackPorts(3)
+		if err != nil {
+			t.Fatalf("allocate loopback ports: %v", err)
+		}
+		udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+		if err != nil {
+			t.Fatalf("allocate loopback UDP port: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stdout, stderr syncBuffer
+		done := make(chan int, 1)
+		go func() {
+			done <- runContext(ctx, []string{
+				"-data-dir", t.TempDir(),
+				"-ui-dir", t.TempDir(),
+				"-http-port", strconv.Itoa(ports[0]),
+				"-telemetry-ws-port", strconv.Itoa(ports[1]),
+				"-graph-ws-port", strconv.Itoa(ports[2]),
+				"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
+			}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+		}()
+
+		deadline := time.Now().Add(15 * time.Second)
+		ready := false
+		for time.Now().Before(deadline) {
+			if strings.Contains(stderr.String(), "bbops host ready") {
+				ready = true
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		cancel()
+		code := <-done
+		if !ready || code != 0 {
+			t.Fatalf("default daemon ready=%v exit=%d stderr=%s", ready, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "Metrics service started") {
+			t.Fatalf("default daemon unexpectedly started Metrics service when -metrics-port was omitted:\n%s", stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "telemetry_ws=ws://127.0.0.1:"+strconv.Itoa(ports[1])+"/ws") ||
+			!strings.Contains(stderr.String(), "graph_ws=ws://127.0.0.1:"+strconv.Itoa(ports[2])+"/ws") {
+			t.Fatalf("expected loopback telemetry_ws and graph_ws in ready stderr, got:\n%s", stderr.String())
 		}
 	})
 }

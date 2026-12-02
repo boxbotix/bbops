@@ -350,25 +350,25 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 // StartEphemeral allocates free loopback TCP and UDP ports in 1024..65535 and
 // starts Runtime, retrying up to maxAttempts when a concurrent process claims an
-// ephemeral port between probing and bind.
+// ephemeral port between probing and bind. When opts.Overrides.MetricsPort is 0,
+// services.metrics preserves the flow config's enabled state.
 func StartEphemeral(ctx context.Context, opts Options, maxAttempts int) (*Runtime, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		ports, err := AllocateLoopbackPorts(4)
+		ports, err := AllocateLoopbackPorts(3)
 		if err != nil {
 			return nil, err
 		}
 		tryOpts := opts
-		tryOpts.Overrides.BindHost = "127.0.0.1"
+		if tryOpts.Overrides.BindHost == "" {
+			tryOpts.Overrides.BindHost = "127.0.0.1"
+		}
 		tryOpts.Overrides.HTTPPort = ports[0]
 		tryOpts.Overrides.TelemetryWSPort = ports[1]
 		tryOpts.Overrides.GraphWSPort = ports[2]
-		if tryOpts.Overrides.MetricsPort == 0 {
-			tryOpts.Overrides.MetricsPort = ports[3]
-		}
 		if tryOpts.Overrides.MAVLinkUDPPort == 0 {
 			udpPorts, udpErr := AllocateLoopbackUDPPorts(1)
 			if udpErr != nil {

@@ -107,6 +107,7 @@ type wsEnvelope struct {
 
 // spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
 // spec: host-runtime / ADR-115 GraphQL front door and dual output/websocket streaming planes
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
 func TestRuntimeEndToEndSKGAndDualWebSockets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -143,6 +144,9 @@ func TestRuntimeEndToEndSKGAndDualWebSockets(t *testing.T) {
 	})
 
 	endpoints := rt.Endpoints()
+	if endpoints.MetricsPort != 0 {
+		t.Fatalf("StartEphemeral default MetricsPort = %d, want 0 (disabled by default)", endpoints.MetricsPort)
+	}
 
 	// 1. Verify /healthz liveness immediately, verify cold-start pre-ready gating on both /readyz and /,
 	// then wait with a bounded deadline for ADR-109 readiness and verify static UI + /services/health diagnostic JSON.
@@ -824,11 +828,17 @@ func TestHostIngestsUXSVehicleSnapshotWithSignalIndexingProfile(t *testing.T) {
 	defer cancel()
 
 	// Boot with zero custom RegisterPayloads to prove D3 Option A registers
-	// uxsvocab + uxs.vehicle.v1 automatically on host.Start.
+	// uxsvocab + uxs.vehicle.v1 automatically on host.Start; opt into metrics so
+	// /metrics counter verification below remains deterministic.
+	metricsPorts, err := host.AllocateLoopbackPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts: %v", err)
+	}
 	rt, err := host.StartEphemeral(ctx, host.Options{
-		DataDir: t.TempDir(),
-		UIDir:   t.TempDir(),
-		Version: "v0.1.0-m11-test",
+		DataDir:   t.TempDir(),
+		UIDir:     t.TempDir(),
+		Version:   "v0.1.0-m11-test",
+		Overrides: host.PortOverrides{MetricsPort: metricsPorts[0]},
 	}, 3)
 	if err != nil {
 		t.Fatalf("StartEphemeral: %v", err)
@@ -1786,6 +1796,7 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 	}
 	seedLegacyKV(t, dataDir, func(c *config.Config) {
 		metricsSvc := c.Services["metrics"]
+		metricsSvc.Enabled = true
 		metricsSvc.Config = json.RawMessage(`{"port":9090,"path":"/operator-custom-metrics"}`)
 		c.Services["metrics"] = metricsSvc
 
@@ -1817,10 +1828,15 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 	})
 
 	// 2. Boot the upgraded M1.2 runtime against the pre-M1.2 dataDir using the default embedded flow.
+	metricsPorts, err := host.AllocateLoopbackPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts: %v", err)
+	}
 	rt, err := host.StartEphemeral(ctx, host.Options{
-		DataDir: dataDir,
-		UIDir:   uiDir,
-		Version: "v0.3.0-m1.2",
+		DataDir:   dataDir,
+		UIDir:     uiDir,
+		Version:   "v0.3.0-m1.2",
+		Overrides: host.PortOverrides{MetricsPort: metricsPorts[0]},
 	}, 3)
 	if err != nil {
 		t.Fatalf("upgrade StartEphemeral failed: %v", err)
@@ -2227,4 +2243,202 @@ func postGraphSearch(t *testing.T, searchURL, body string) (host.GraphSearchResp
 		return host.GraphSearchResponse{}, false
 	}
 	return parsed, true
+}
+
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestRuntimeDefaultLoopbackWebSocketBindsAndOptInMetrics(t *testing.T) {
+	t.Run("default Start binds WebSockets on loopback only, proxies same-origin WS routes, and leaves metrics off", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		var (
+			rt       *host.Runtime
+			tcpPorts []int
+			startErr error
+		)
+		for range 3 {
+			var err error
+			tcpPorts, err = host.AllocateLoopbackPorts(3)
+			if err != nil {
+				t.Fatalf("AllocateLoopbackPorts: %v", err)
+			}
+			udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+			if err != nil {
+				t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
+			}
+			rt, startErr = host.Start(ctx, host.Options{
+				DataDir: t.TempDir(),
+				UIDir:   t.TempDir(),
+				Version: "v0.1.0-loopback-default",
+				Overrides: host.PortOverrides{
+					HTTPPort:        tcpPorts[0],
+					TelemetryWSPort: tcpPorts[1],
+					GraphWSPort:     tcpPorts[2],
+					MAVLinkUDPPort:  udpPorts[0],
+					// BindHost intentionally "" and MetricsPort intentionally 0 so
+					// configs/bbops.json's default "127.0.0.1" and enabled:false are exercised live.
+				},
+			})
+			if startErr == nil {
+				break
+			}
+		}
+		if startErr != nil {
+			t.Fatalf("host.Start with default BindHost/MetricsPort: %v", startErr)
+		}
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stopCancel()
+			if stopErr := rt.Stop(stopCtx); stopErr != nil {
+				t.Errorf("Stop: %v", stopErr)
+			}
+		})
+
+		readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer readyCancel()
+		if err := rt.WaitReady(readyCtx); err != nil {
+			t.Fatalf("WaitReady: %v", err)
+		}
+
+		ep := rt.Endpoints()
+		if ep.MetricsPort != 0 {
+			t.Fatalf("default MetricsPort = %d, want 0", ep.MetricsPort)
+		}
+
+		// Same-origin /ws/telemetry and /ws/graph upgrades on :httpPort remain functional.
+		wsHeader := http.Header{"Origin": []string{ep.HTTPBaseURL}}
+		telProxyURL := "ws" + strings.TrimPrefix(ep.HTTPBaseURL, "http") + "/ws/telemetry"
+		graphProxyURL := "ws" + strings.TrimPrefix(ep.HTTPBaseURL, "http") + "/ws/graph"
+		telConn, _, err := websocket.DefaultDialer.DialContext(ctx, telProxyURL, wsHeader) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("dial %s: %v", telProxyURL, err)
+		}
+		defer func() { _ = telConn.Close() }()
+		graphConn, _, err := websocket.DefaultDialer.DialContext(ctx, graphProxyURL, wsHeader) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("dial %s: %v", graphProxyURL, err)
+		}
+		defer func() { _ = graphConn.Close() }()
+
+		lanIP := firstNonLoopbackIPv4()
+		for _, wsPort := range []int{tcpPorts[1], tcpPorts[2]} {
+			loopConn, dialErr := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(wsPort)), time.Second)
+			if dialErr != nil {
+				t.Fatalf("expected 127.0.0.1:%d loopback WS listener to accept TCP, got %v", wsPort, dialErr)
+			}
+			_ = loopConn.Close()
+
+			if lanIP != "" {
+				lanAddr := net.JoinHostPort(lanIP, strconv.Itoa(wsPort))
+				if c, err := net.DialTimeout("tcp4", lanAddr, 200*time.Millisecond); err == nil {
+					_ = c.Close()
+					t.Fatalf("non-loopback %s unexpectedly accepted TCP connection (wildcard bind leak)", lanAddr)
+				}
+				ln, listenErr := net.Listen("tcp4", lanAddr)
+				if listenErr != nil {
+					t.Fatalf("expected non-loopback %s to remain unallocated when WS binds 127.0.0.1, got %v", lanAddr, listenErr)
+				}
+				_ = ln.Close()
+			}
+		}
+	})
+
+	t.Run("explicit MetricsPort opts into /metrics until shutdown and StartEphemeral preserves caller BindHost", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+
+		mPorts, err := host.AllocateLoopbackPorts(1)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackPorts: %v", err)
+		}
+		rt, err := host.StartEphemeral(ctx, host.Options{
+			DataDir: t.TempDir(),
+			UIDir:   t.TempDir(),
+			Version: "v0.1.0-metrics-optin",
+			Overrides: host.PortOverrides{
+				MetricsPort: mPorts[0],
+				BindHost:    "localhost",
+			},
+		}, 3)
+		if err != nil {
+			t.Fatalf("StartEphemeral with MetricsPort: %v", err)
+		}
+		stopped := false
+		t.Cleanup(func() {
+			if stopped {
+				return
+			}
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stopCancel()
+			if stopErr := rt.Stop(stopCtx); stopErr != nil {
+				t.Errorf("Stop: %v", stopErr)
+			}
+		})
+
+		readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer readyCancel()
+		if err := rt.WaitReady(readyCtx); err != nil {
+			t.Fatalf("WaitReady: %v", err)
+		}
+
+		ep := rt.Endpoints()
+		if ep.MetricsPort != mPorts[0] {
+			t.Fatalf("MetricsPort = %d, want %d", ep.MetricsPort, mPorts[0])
+		}
+		if !strings.HasPrefix(ep.TelemetryWS, "ws://localhost:") || !strings.HasPrefix(ep.GraphWS, "ws://localhost:") {
+			t.Fatalf("StartEphemeral clobbered caller BindHost=localhost: TelemetryWS=%q GraphWS=%q", ep.TelemetryWS, ep.GraphWS)
+		}
+		metricsURL := fmt.Sprintf("http://127.0.0.1:%d/metrics", ep.MetricsPort)
+		resp, err := http.Get(metricsURL) //nolint:noctx
+		if err != nil {
+			t.Fatalf("GET %s: %v", metricsURL, err)
+		}
+		metricsBody, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", metricsURL, err)
+		}
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(metricsBody), "# HELP") {
+			t.Fatalf("GET %s = (%d, %q), want 200 containing # HELP", metricsURL, resp.StatusCode, string(metricsBody))
+		}
+
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if err := rt.Stop(stopCtx); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		stopped = true
+
+		if c, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(ep.MetricsPort)), 200*time.Millisecond); err == nil {
+			_ = c.Close()
+			t.Fatalf("metrics listener 127.0.0.1:%d remained open after Stop", ep.MetricsPort)
+		}
+	})
+}
+
+func firstNonLoopbackIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() && !ip4.IsLinkLocalUnicast() {
+				return ip4.String()
+			}
+		}
+	}
+	return ""
 }

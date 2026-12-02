@@ -68,8 +68,8 @@ type PortOverrides struct {
 	HTTPPort        int
 	TelemetryWSPort int
 	GraphWSPort     int
-	// MetricsPort overrides the Prometheus metrics listener when > 0, keeps the
-	// flow config value when 0, and disables the metrics service when < 0.
+	// MetricsPort enables and overrides the Prometheus metrics listener when > 0,
+	// keeps the flow config value when 0, and disables the metrics service when < 0.
 	MetricsPort int
 	// MAVLinkUDPPort overrides the mavlink-ingest UDP listener when > 0, keeps
 	// the flow config value when 0, and disables mavlink-ingest when < 0.

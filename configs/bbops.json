@@ -45,7 +45,7 @@
       "config": {}
     },
     "metrics": {
-      "enabled": true,
+      "enabled": false,
       "config": {
         "port": 9090,
         "path": "/metrics"
@@ -274,7 +274,7 @@
               "config": {
                 "kind": "network",
                 "protocol": "http",
-                "host": "0.0.0.0",
+                "host": "127.0.0.1",
                 "port": 8081
               }
             }
@@ -305,7 +305,7 @@
               "config": {
                 "kind": "network",
                 "protocol": "http",
-                "host": "0.0.0.0",
+                "host": "127.0.0.1",
                 "port": 8082
               }
             }
