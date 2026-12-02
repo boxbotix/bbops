@@ -43,7 +43,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		httpPort        = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
 		telemetryWSPort = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
 		graphWSPort     = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
-		metricsPort     = fs.Int("metrics-port", 0, "override Prometheus metrics port (1024..65535; <0 disables)")
+		metricsPort     = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
 		mavlinkUDPPort  = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
 		bindHost        = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
 		shutdownTimeout = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")

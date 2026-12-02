@@ -33,6 +33,7 @@ import (
 // spec: host-runtime / Host CLI version and flag entrypoint
 // spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
 // spec: host-runtime / ADR-115 GraphQL front door and dual output/websocket streaming planes
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
 // spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
 func TestValidateOfflineAndPortOverrides(t *testing.T) {
 	t.Run("embedded default flow validates all eight components, flow paths, and endpoints", func(t *testing.T) {
@@ -64,8 +65,8 @@ func TestValidateOfflineAndPortOverrides(t *testing.T) {
 		if endpoints.GraphWS != "ws://127.0.0.1:8082/ws" {
 			t.Fatalf("GraphWS = %q, want ws://127.0.0.1:8082/ws", endpoints.GraphWS)
 		}
-		if endpoints.MetricsPort != 9090 {
-			t.Fatalf("MetricsPort = %d, want 9090", endpoints.MetricsPort)
+		if endpoints.MetricsPort != 0 {
+			t.Fatalf("MetricsPort = %d, want 0 (disabled by default)", endpoints.MetricsPort)
 		}
 		if endpoints.MAVLinkUDPPort != 14550 || endpoints.MAVLinkUDPAddr != "127.0.0.1:14550" {
 			t.Fatalf("MAVLinkUDP = (%d, %q), want (14550, 127.0.0.1:14550)", endpoints.MAVLinkUDPPort, endpoints.MAVLinkUDPAddr)
@@ -149,6 +150,7 @@ func TestValidateOfflineAndPortOverrides(t *testing.T) {
 		}
 		services := doc["services"].(map[string]any)
 		metrics := services["metrics"].(map[string]any)
+		metrics["enabled"] = true
 		metricsCfg := metrics["config"].(map[string]any)
 		metricsCfg["port"] = 8080
 		encoded, err := json.Marshal(doc)
@@ -177,7 +179,7 @@ func TestValidateOfflineAndPortOverrides(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveEndpoints(Effective): %v", err)
 		}
-		if baseEP.HTTPPort != 8080 || baseEP.MetricsPort != 9090 {
+		if baseEP.HTTPPort != 8080 || baseEP.MetricsPort != 0 {
 			t.Fatalf("Base endpoints mutated by overrides: %+v", baseEP)
 		}
 		if effEP.HTTPPort != 18080 || effEP.MetricsPort != 19090 {
@@ -1463,5 +1465,145 @@ func TestUIMiddlewareWebSocketProxyRouting(t *testing.T) {
 	defaultPortHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "UPSTREAM-TELEMETRY:/ws" {
 		t.Fatalf("default :80 same-origin check = (%d, %q), want (200, UPSTREAM-TELEMETRY:/ws)", rec.Code, rec.Body.String())
+	}
+}
+
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestDefaultLoopbackListenerHygieneAndMetricsOptIn(t *testing.T) {
+	extractOutputPortHost := func(t *testing.T, cfg *config.Config, compName string) string {
+		t.Helper()
+		var parsed struct {
+			Ports struct {
+				Outputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"outputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[compName].Config, &parsed); err != nil {
+			t.Fatalf("decode %s: %v", compName, err)
+		}
+		if len(parsed.Ports.Outputs) != 1 {
+			t.Fatalf("%s outputs len = %d, want 1", compName, len(parsed.Ports.Outputs))
+		}
+		return parsed.Ports.Outputs[0].Config.Host
+	}
+
+	extractInputPortHost := func(t *testing.T, cfg *config.Config, compName string) string {
+		t.Helper()
+		var parsed struct {
+			Ports struct {
+				Inputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"inputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[compName].Config, &parsed); err != nil {
+			t.Fatalf("decode %s: %v", compName, err)
+		}
+		if len(parsed.Ports.Inputs) != 1 {
+			t.Fatalf("%s inputs len = %d, want 1", compName, len(parsed.Ports.Inputs))
+		}
+		return parsed.Ports.Inputs[0].Config.Host
+	}
+
+	cfg, err := LoadConfig("", PortOverrides{})
+	if err != nil {
+		t.Fatalf("LoadConfig default: %v", err)
+	}
+	if cfg.Services["metrics"].Enabled {
+		t.Fatal("default services.metrics.enabled = true, want false")
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractOutputPortHost(t, cfg, wsComp); got != "127.0.0.1" {
+			t.Fatalf("default %s raw output host = %q, want 127.0.0.1", wsComp, got)
+		}
+	}
+	if got := extractInputPortHost(t, cfg, MAVLinkIngestComponent); got != "127.0.0.1" {
+		t.Fatalf("default %s raw input host = %q, want 127.0.0.1", MAVLinkIngestComponent, got)
+	}
+
+	optIn, err := LoadConfig("", PortOverrides{
+		MetricsPort: 19090,
+		BindHost:    "0.0.0.0",
+	})
+	if err != nil {
+		t.Fatalf("LoadConfig opt-in: %v", err)
+	}
+	if !optIn.Services["metrics"].Enabled {
+		t.Fatal("MetricsPort > 0 did not enable services.metrics")
+	}
+	ep, err := ResolveEndpoints(optIn)
+	if err != nil {
+		t.Fatalf("ResolveEndpoints opt-in: %v", err)
+	}
+	if ep.MetricsPort != 19090 {
+		t.Fatalf("opt-in MetricsPort = %d, want 19090", ep.MetricsPort)
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractOutputPortHost(t, optIn, wsComp); got != "0.0.0.0" {
+			t.Fatalf("overridden %s raw output host = %q, want 0.0.0.0", wsComp, got)
+		}
+	}
+	if got := extractInputPortHost(t, optIn, MAVLinkIngestComponent); got != "0.0.0.0" {
+		t.Fatalf("overridden %s raw input host = %q, want 0.0.0.0", MAVLinkIngestComponent, got)
+	}
+
+	for _, badPort := range []int{1023, 65536} {
+		if _, err := LoadConfig("", PortOverrides{MetricsPort: badPort}); err == nil {
+			t.Fatalf("expected range error for MetricsPort=%d", badPort)
+		}
+	}
+}
+
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
+	if got := ephemeralExcludedTCPPorts(PortOverrides{}); len(got) != 0 {
+		t.Fatalf("ephemeralExcludedTCPPorts(default) = %v, want empty", got)
+	}
+	if got := ephemeralExcludedTCPPorts(PortOverrides{MetricsPort: -1}); len(got) != 0 {
+		t.Fatalf("ephemeralExcludedTCPPorts(MetricsPort=-1) = %v, want empty", got)
+	}
+	excluded := ephemeralExcludedTCPPorts(PortOverrides{MetricsPort: 19090})
+	if _, ok := excluded[19090]; !ok || len(excluded) != 1 {
+		t.Fatalf("ephemeralExcludedTCPPorts(MetricsPort=19090) = %v, want {19090}", excluded)
+	}
+
+	candidates := []int{19090, 18080, 19090, 18081, 18080, 18082}
+	closed := make([]bool, len(candidates))
+	idx := 0
+	ports, err := selectDistinctPorts(3, excluded, func() (func(), int, error) {
+		for prev := range idx {
+			if closed[prev] {
+				t.Fatalf("probe %d (port %d) closed prematurely before selection completed", prev, candidates[prev])
+			}
+		}
+		cur := idx
+		port := candidates[cur]
+		idx++
+		return func() { closed[cur] = true }, port, nil
+	})
+	if err != nil {
+		t.Fatalf("selectDistinctPorts: %v", err)
+	}
+	want := []int{18080, 18081, 18082}
+	if !slices.Equal(ports, want) {
+		t.Fatalf("selectDistinctPorts = %v, want %v", ports, want)
+	}
+	for i := range idx {
+		if !closed[i] {
+			t.Fatalf("probe %d (port %d) was not closed on return", i, candidates[i])
+		}
+	}
+
+	// Exhaustion when candidates repeatedly land on the excluded port returns an error.
+	_, err = selectDistinctPorts(2, excluded, func() (func(), int, error) {
+		return func() {}, 19090, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
+		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
 	}
 }
