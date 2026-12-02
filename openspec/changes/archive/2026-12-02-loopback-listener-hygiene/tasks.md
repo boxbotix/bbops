@@ -11,4 +11,4 @@
 
 ## Close
 
-- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE` on the pull request, archive `openspec/changes/loopback-listener-hygiene/` to `openspec/changes/archive/<date>-loopback-listener-hygiene/` (syncing `openspec/specs/host-runtime/spec.md`) in one document-only commit, confirm `CI / Required` and `Merge check` pass, and arm squash auto-merge. Premise: `.agents/protocol.md:23,56`. Acceptance: `task merge:check -- <pr>` passes, squash merge lands on `main`, and the claimed worktree and remote branch are pruned.
+- [x] 3.1 Obtain cross-provider `Verdict: APPROVE` on the pull request, archive `openspec/changes/loopback-listener-hygiene/` to `openspec/changes/archive/<date>-loopback-listener-hygiene/` (syncing `openspec/specs/host-runtime/spec.md`) in one document-only commit, confirm `CI / Required` and `Merge check` pass, and arm squash auto-merge. Premise: `.agents/protocol.md:23,56`. Acceptance: `task merge:check -- <pr>` passes, squash merge lands on `main`, and the claimed worktree and remote branch are pruned.
