@@ -5,13 +5,17 @@ description: >-
   Reconciles live git/test/hold state and emits the 5-field pickup prompt.
 ---
 
+<!-- SPDX-License-Identifier: MIT
+Copyright (c) 2026 C360Studio
+Adapted from C360Studio/ateam .agents/skills/handoff/SKILL.md @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b. -->
+
 # Checkpoint and Hand Off Work
 
 From [the shared protocol](../../protocol.md), read § 1 and § 2 step 5 (Close). If your protocol has no such numbered sections, read all of it. A handoff records current truth in shared homes (GitHub/Gitea PR/issue comments and the structured `.ateam/state.json` snapshot) without creating competing prose handoff files in the repo tree.
 
 ## 1. Reconcile the Checkpoint
 
-Call the `ateam_state` MCP tool (`{"action": "handoff", ...}`) or run `ateam state handoff` with the 5 semantic fields:
+Call the `ateam_state` MCP tool (`{"action": "handoff", "dir": "<worktree root>", ...}`) or run `ateam state handoff` in your checkout with the 5 semantic fields:
 
 - `goal`: PR/issue and the authorized outcome
 - `addresses`: PR, worktree, branch, checkpoint SHA, and evidence locations
@@ -19,7 +23,7 @@ Call the `ateam_state` MCP tool (`{"action": "handoff", ...}`) or run `ateam sta
 - `done_when`: Acceptance criteria and remaining verification gates
 - `checks_to_run`: Cheap reconciliation commands and remaining unrun validation
 
-Pass `post` explicitly over MCP: `post:false` saves a local-only checkpoint, and `post:true` posts it as a PR comment when posting is authorized. An omitted `post` posts. The CLI posts unless given `--no-post`.
+Pass `post` explicitly over MCP: `post:false` saves a local-only checkpoint, and `post:true` posts it as a PR comment when posting is authorized. An omitted `post` posts. The CLI posts unless given `--no-post`. To correct a handoff, run it again: the new comment supersedes the last one, and the newest comment and the local record are what pickup and a coordinator read. `--no-post` (`post:false`) is for a local-only checkpoint, never a correction, since the pull request would keep the wrong text.
 
 ## 2. Return the 5-Field Pickup Prompt
 

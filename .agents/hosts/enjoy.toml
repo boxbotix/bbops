@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: MIT
-# Copyright (c) 2026 boxbotix
 # Copyright (c) 2026 C360Studio
-#
-# Provenance: Adapted from boxbotix/bbstack .agents/hosts/enjoy.toml
-# @ 894ab3e94aee0cd0705bb8e46675bfeebcc57f3c (Apache-2.0 OR MIT, elected under MIT),
-# which adapted C360Studio/ateam .agents/hosts/enjoy.toml
-# @ 797759e5d44f84af3d4913ffa99c52c3ae8639bf (MIT; unchanged in v0.4.4
-# @ 031e68563bf278ea197368929d2e24cfde767eec).
-# Changes here alter review_launch: agent behavior and require owner review before merging to main.
-#
+# Adapted from C360Studio/ateam .agents/hosts/enjoy.toml @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b.
+# Copyright (c) 2026 boxbotix
+# Local launch constraints from boxbotix/bbstack .agents/hosts/enjoy.toml
+# @ 894ab3e94aee0cd0705bb8e46675bfeebcc57f3c (MIT election).
+# Changes require direct owner confirmation of the final PR head under protocol § 4.
+
 # Enjoy is MCP-only: it starts and messages conversations through its MCP
 # tools, never a command, so both actions are tool text the agent follows.
 # Enjoy puts no conversation id in the environment: pass your conversation id
@@ -23,7 +20,7 @@
 # {effort} resolves to a low/mid band value (none, minimal, low, medium, default).
 
 [launch]
-tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Finish with ATEAM_HOST=enjoy ateam review notify --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
+tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Finish with {notify} --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
 
 [notify]
 tool = "call the Enjoy MCP tool queue_message with conversationId '{return_to}' and text set to the message below (message_project_conversation only when that conversation is in another project)"

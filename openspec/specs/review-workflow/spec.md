@@ -4,6 +4,7 @@
 Define when GitHub evaluates the required merge check as a pull request moves through review and how judge delegation preserves owner-only gate approvals.
 
 ## Requirements
+
 ### Requirement: Awaiting a review keeps the required merge check pending
 The GitHub workflow SHALL reserve the exact required check name for a full review-gate evaluation. On a non-draft PR it SHALL use the base-pinned ateam awaiting probe and run the full gate unless the probe explicitly reports that review is pending.
 
@@ -26,3 +27,14 @@ When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec
 - **WHEN** a pull request modifies `.agents/review-policy.json`, `.github/workflows/`, or `.agents/hosts/` while `"hold_my_beer": true` is active
 - **THEN** neither a coordinator nor a judge approves the gate-file change and merge waits for cross-provider review plus the owner's head-bound approval
 
+### Requirement: Review host selection and result delivery
+
+The harness SHALL select the herdr app launcher for `herdr` and the legacy terminal launcher for `herdr-cli`. Each supported host manifest SHALL use the host-bound notification command to return the review result to the requesting session.
+
+#### Scenario: A reviewer starts on a herdr host
+- **WHEN** the requester selects the herdr app or legacy CLI
+- **THEN** the selected manifest starts the review using the corresponding client and identifies the reviewer and the return destination for notification
+
+#### Scenario: A reviewer completes on a supported host
+- **WHEN** the reviewer on herdr, herdr-cli, Enjoy or T3 Code submits its review record
+- **THEN** its launch instructions route the completion notification through that host to the original requester
