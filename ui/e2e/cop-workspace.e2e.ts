@@ -2570,41 +2570,51 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(teleopPosts).toHaveLength(0);
 
     // An engage whose ACK is handled after its 240 ms lease fails closed (actuation.svelte.ts
-    // expireConfirmedLeaseLocal: one engage POST, "teleop lease expired" banner, data-engaged="false").
+    // expireConfirmedLeaseLocal: one engage POST, "UXS #<sysid> teleop lease expired" banner, data-engaged="false").
     // CI SwiftShader load can delay that handling with no regression (#71), so re-activate as the banner
-    // tells the operator to, only on that banner and at most 3 times; every activation sends exactly one engage.
-    const engagedPanel = page.locator(
-      '[data-testid="control-panel"][data-engaged="true"]',
-    );
-    const leaseExpiredBanner = page
-      .getByTestId("control-error-banner")
-      .filter({ hasText: "teleop lease expired" });
+    // tells the operator to: only once the target's expiry banner shows (a pending renewal is waited out, never
+    // re-activated), at most 3 times, with the target's cumulative engage count rising by exactly one per activation.
+    const countEngages = (sysid: number): number =>
+      teleopPosts.filter((p) => p.sysid === sysid && p.engage === true).length;
     const engageTeleop = async (
       sysid: number,
       activate: () => Promise<void>,
+      engagesBefore = countEngages(sysid),
     ): Promise<void> => {
+      const expiredBanner = page
+        .getByTestId("control-error-banner")
+        .filter({ hasText: `UXS #${sysid} teleop lease expired` });
+      const dismissExpiredBanner = async (): Promise<void> => {
+        await expiredBanner.getByRole("button", { name: "Dismiss" }).click();
+        await expect(expiredBanner).toHaveCount(0);
+      };
+      if (await expiredBanner.isVisible()) {
+        await dismissExpiredBanner();
+      }
       for (let attempt = 1; ; attempt++) {
-        if (await leaseExpiredBanner.isVisible()) {
-          await leaseExpiredBanner
-            .getByRole("button", { name: "Dismiss" })
-            .click();
-          await expect(leaseExpiredBanner).toHaveCount(0);
-        }
-        const engagesBefore = teleopPosts.filter(
-          (p) => p.sysid === sysid && p.engage === true,
-        ).length;
         await activate();
-        await expect(engagedPanel.or(leaseExpiredBanner).first()).toBeVisible();
-        expect(
-          teleopPosts.filter((p) => p.sysid === sysid && p.engage === true),
-        ).toHaveLength(engagesBefore + 1);
-        if ((await panel.getAttribute("data-engaged")) === "true") {
+        let outcome = "pending";
+        await expect
+          .poll(async () => {
+            if (await expiredBanner.isVisible()) {
+              outcome = "expired";
+            } else if ((await panel.getAttribute("data-engaged")) === "true") {
+              outcome = "engaged";
+            } else {
+              outcome = "pending";
+            }
+            return outcome;
+          })
+          .not.toBe("pending");
+        expect(countEngages(sysid)).toBe(engagesBefore + attempt);
+        if (outcome === "engaged") {
           return;
         }
         expect(
           attempt,
           "engage kept failing closed on late lease ACK",
         ).toBeLessThan(3);
+        await dismissExpiredBanner();
       }
     };
 
@@ -2633,10 +2643,15 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(teleopPosts.filter((p) => p.engage === true)).toHaveLength(0);
 
     await settlePilotPaint();
-    await engageTeleop(3, async () => {
-      await page.getByTestId("teleop-engage-btn").focus();
-      await page.keyboard.press(" ");
-    });
+    // Cumulative from the zero asserted above, so a stray #3 Engage during the paint settle fails the count.
+    await engageTeleop(
+      3,
+      async () => {
+        await page.getByTestId("teleop-engage-btn").focus();
+        await page.keyboard.press(" ");
+      },
+      0,
+    );
     expect(
       teleopPosts.filter((p) => p.sysid === 1 && p.engage === true),
     ).toHaveLength(0);
