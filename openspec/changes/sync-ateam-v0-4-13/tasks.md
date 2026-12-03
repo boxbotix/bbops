@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Owner approved the proposal and design at the current digest.
   Premise: `.agents/protocol.md:19`. Acceptance: the owner's approval names the current proposal/design digest, and the approval line and hold are updated together.
 
 ## Implementation and verification

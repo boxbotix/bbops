@@ -10,7 +10,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (host manifests control reviewer launch).
 Issue: #67
 Author: codex (gpt-6.2-astra, high)
-Approved-by:
+Approved-by: coby (2026-12-03) sha256:cf8b3fa98e91
 
 ## Why
 
