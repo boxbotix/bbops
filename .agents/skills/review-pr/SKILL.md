@@ -5,6 +5,10 @@ description: >-
   merge-check reads. The manual trigger for a cross-agent review.
 ---
 
+<!-- SPDX-License-Identifier: MIT
+Copyright (c) 2026 C360Studio
+Adapted from C360Studio/ateam .agents/skills/review-pr/SKILL.md @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b. -->
+
 # Review a Pull Request
 
 Read [the reviewer contract](../../contracts/reviewer.md) first; it names the protocol sections a review needs. Review in a separate run that wrote none of the change. The deliverable stays read-only; the author makes corrections.
@@ -23,7 +27,7 @@ Check out the PR head detached at `.worktrees/<agent>-review-pr-<n>` (`git workt
 
 ## 4. Post the Record
 
-Post one PR comment in the contract grammar (`gh pr comment <n> --body-file <file>`):
+Post one PR comment in the contract grammar with the forge CLI, never a connector or MCP tool, which an unattended run cannot approve (`gh pr comment <n> --body-file <file>`; on Gitea, `tea` or the API):
 
 ```text
 reviewed-by: <agent> (<model>, <effort>)
@@ -32,7 +36,7 @@ Verdict: APPROVE | REQUEST CHANGES
 <findings, checks run, unavailable evidence, limitations>
 ```
 
-Name your provider, model as `.agents/review-policy.json` lists it (for example `opus`), and reasoning effort. Remove the review checkout (`git worktree remove .worktrees/<agent>-review-pr-<n>`) once the comment is posted. No sync of yours delivers the record: each checkout keeps its own `.ateam/state.json`, and the record reaches the developer when their checkout runs `ateam state sync`. When the launch spec gave you a `return_to`, run `ateam review notify --record <file> --return-to <id> <n>`, adding `--from <your conversation id>` on Enjoy (T3 Code and herdr read yours from the environment): it sends only `review record for PR #<n> landed at <sha>; run ateam state sync, then ateam state pickup`, plus the `ateam review request --reviewer-session <your id> --return-to <id> <n>` line the author runs to send the next round back to you, or prints the host tool to call, never your findings. A re-review message names the commit you reviewed and the new head: check out the new head as above, confirm each finding of your record is closed and review the commits since yours (`<record-sha>..<head>`), widening to the full base-to-head diff only as the reviewer contract's later-round rule says, rerun `task verify`, and post a new record. If your context is past your host's handoff threshold, run `ateam review notify --decline --return-to <id> <n>` instead, and the author launches a fresh reviewer. End your conclusion with 1–2 lines naming what you skipped or did not check and any residual risk.
+Name your provider, model as `.agents/review-policy.json` lists it (for example `opus`), and reasoning effort. Remove the review checkout (`git worktree remove .worktrees/<agent>-review-pr-<n>`) once the comment is posted. No sync of yours delivers the record: each checkout keeps its own `.ateam/state.json`, and the record reaches the developer when their checkout runs `ateam state sync`. When the launch spec gave you a `return_to`, run `ateam review notify --record <file> --return-to <id> <n>`, adding `--from <your conversation id>` on Enjoy (herdr's launch prompts name your terminal or pane as `--from`; T3 Code reads yours from the environment): it sends only `review record for PR #<n> landed at <sha>; run ateam state sync, then ateam state pickup`, plus the `ateam review request --reviewer-session <your id> --return-to <id> <n>` line the author runs to send the next round back to you, or prints the host tool to call, never your findings. A re-review message names the commit you reviewed and the new head: check out the new head as above, confirm each finding of your record is closed and review the commits since yours (`<record-sha>..<head>`), widening to the full base-to-head diff only as the reviewer contract's later-round rule says, rerun `task verify`, and post a new record. If your context is past your host's handoff threshold, run `ateam review notify --decline --return-to <id> <n>` instead, and the author launches a fresh reviewer. End your conclusion with 1–2 lines naming what you skipped or did not check and any residual risk.
 
 ## 5. Clear the Merge Check
 

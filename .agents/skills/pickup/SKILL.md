@@ -5,17 +5,23 @@ description: >-
   GitHub/Gitea issues/PRs, Hold: items, and the last structured handoff checkpoint.
 ---
 
+<!-- SPDX-License-Identifier: MIT
+Copyright (c) 2026 C360Studio
+Adapted from C360Studio/ateam .agents/skills/pickup/SKILL.md @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b. -->
+
 # Pick Up Repository Work
 
 From [the shared protocol](../../protocol.md), read § 1 and § 2 steps 1–2 (Clarify, Claim). If your protocol has no such numbered sections, read all of it. Treat any handoff block or cached `.ateam/state.json` snapshot as an address to reconcile against live git and forge state, never as unverified truth.
 
 ## 1. Locate and Measure
 
-Prefer calling the `ateam_state` MCP tool (`{"action": "pickup"}`) or running `ateam state pickup` to inspect current branch, `HEAD` SHA, dirty status, worktrees, active `Hold:` items, `// shortcut:` debt, and any drift since the last handoff checkpoint SHA.
+Prefer calling the `ateam_state` MCP tool (`{"action": "pickup", "dir": "<worktree root>"}`) or running `ateam state pickup` in your checkout to inspect current branch, `HEAD` SHA, dirty status, worktrees, active `Hold:` items, `// shortcut:` debt, and any drift since the last handoff checkpoint SHA.
 
 ## 2. Verify Write Ownership
 
 Confirm the previous writer has handed off or stopped before mutating files in an existing worktree. For unclaimed work, follow the Claim gate in [protocol.md](../../protocol.md).
+
+Inside the herdr app (`HC_TERMINAL_ID` set), the writer lease and the different-writer warning name the hc terminal (`hc terminal <id>`); check that terminal (`hc get <id>`) before assuming the writer stopped. Inside a herdr CLI pane (`HERDR_ENV=1`) they name the pane (`herdr pane <id>`); check it with `herdr pane get <id>`. Claim new work with `git worktree add --no-track` into `.worktrees/<agent>-<topic>` (protocol § 2 Claim); `git worktree list` stays the source of truth.
 
 ## 3. Reconcile and Continue
 
