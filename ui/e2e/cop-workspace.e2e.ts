@@ -2569,6 +2569,45 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.keyboard.press("w");
     expect(teleopPosts).toHaveLength(0);
 
+    // An engage whose ACK is handled after its 240 ms lease fails closed (actuation.svelte.ts
+    // expireConfirmedLeaseLocal: one engage POST, "teleop lease expired" banner, data-engaged="false").
+    // CI SwiftShader load can delay that handling with no regression (#71), so re-activate as the banner
+    // tells the operator to, only on that banner and at most 3 times; every activation sends exactly one engage.
+    const engagedPanel = page.locator(
+      '[data-testid="control-panel"][data-engaged="true"]',
+    );
+    const leaseExpiredBanner = page
+      .getByTestId("control-error-banner")
+      .filter({ hasText: "teleop lease expired" });
+    const engageTeleop = async (
+      sysid: number,
+      activate: () => Promise<void>,
+    ): Promise<void> => {
+      for (let attempt = 1; ; attempt++) {
+        if (await leaseExpiredBanner.isVisible()) {
+          await leaseExpiredBanner
+            .getByRole("button", { name: "Dismiss" })
+            .click();
+          await expect(leaseExpiredBanner).toHaveCount(0);
+        }
+        const engagesBefore = teleopPosts.filter(
+          (p) => p.sysid === sysid && p.engage === true,
+        ).length;
+        await activate();
+        await expect(engagedPanel.or(leaseExpiredBanner).first()).toBeVisible();
+        expect(
+          teleopPosts.filter((p) => p.sysid === sysid && p.engage === true),
+        ).toHaveLength(engagesBefore + 1);
+        if ((await panel.getAttribute("data-engaged")) === "true") {
+          return;
+        }
+        expect(
+          attempt,
+          "engage kept failing closed on late lease ACK",
+        ).toBeLessThan(3);
+      }
+    };
+
     const settlePilotPaint = async (): Promise<void> => {
       await page.waitForTimeout(250);
       await page.evaluate(
@@ -2594,12 +2633,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(teleopPosts.filter((p) => p.engage === true)).toHaveLength(0);
 
     await settlePilotPaint();
-    await page.getByTestId("teleop-engage-btn").focus();
-    await page.keyboard.press(" ");
-    await expect(panel).toHaveAttribute("data-engaged", "true");
-    expect(
-      teleopPosts.filter((p) => p.sysid === 3 && p.engage === true),
-    ).toHaveLength(1);
+    await engageTeleop(3, async () => {
+      await page.getByTestId("teleop-engage-btn").focus();
+      await page.keyboard.press(" ");
+    });
     expect(
       teleopPosts.filter((p) => p.sysid === 1 && p.engage === true),
     ).toHaveLength(0);
@@ -2610,8 +2647,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await settlePilotPaint();
 
     // 3. Explicit Engage Teleop focuses velocity pad, streams 20 Hz #84 nudges on hold "w", updates live vehicle groundspeed, and zeroes on release.
-    await page.getByTestId("teleop-engage-btn").click();
-    await expect(panel).toHaveAttribute("data-engaged", "true");
+    await engageTeleop(1, () => page.getByTestId("teleop-engage-btn").click());
     await expect(page.getByTestId("teleop-velocity-pad")).toBeFocused();
 
     await page.keyboard.down("w");
@@ -2647,8 +2683,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     }
 
     // 4. Hardware P1 CRSF override while holding "w" zeroes sticks on the frame edge, latches PREEMPTED, and does NOT auto-resume when P2 returns.
-    await page.getByTestId("teleop-engage-btn").click();
-    await expect(panel).toHaveAttribute("data-engaged", "true");
+    await engageTeleop(1, () => page.getByTestId("teleop-engage-btn").click());
     await expect(page.getByTestId("teleop-velocity-pad")).toBeFocused();
     await page.keyboard.down("w");
     await expect(page.getByTestId("teleop-axes-readout")).toContainText(
@@ -2681,8 +2716,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     // Explicit re-engagement clears preemption latch; holding Enter across auto-repeats on Disengage Teleop sends one stop and zero re-engages.
     const engageBtn = page.getByTestId("teleop-engage-btn");
-    await engageBtn.click();
-    await expect(panel).toHaveAttribute("data-engaged", "true");
+    await engageTeleop(1, () => engageBtn.click());
     await expect(preemptBanner).toHaveCount(0);
     await engageBtn.focus();
     const engagesBeforeHoldEnter = teleopPosts.filter(
@@ -2708,8 +2742,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     // Holding Space on Disengage Teleop until the confirmed lease expires locally (with no successful renewal)
     // and then releasing Space in Chromium MUST send a scoped Stop for the captured session and zero new Engages.
-    await engageBtn.click();
-    await expect(panel).toHaveAttribute("data-engaged", "true");
+    await engageTeleop(1, () => engageBtn.click());
     const spaceEngagedSession = teleopPosts
       .filter((p) => p.sysid === 1 && p.engage === true)
       .at(-1)?.session;
@@ -2854,8 +2887,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
       timeout: 5_000,
     });
-    await page.getByTestId("teleop-engage-btn").click();
-    await expect(panel).toHaveAttribute("data-engaged", "true");
+    await engageTeleop(2, () => page.getByTestId("teleop-engage-btn").click());
 
     await copStack.setLinkTier(2, "mesh-supervisory");
     await expect(panel).toHaveAttribute("data-link-tier", "mesh-supervisory", {
