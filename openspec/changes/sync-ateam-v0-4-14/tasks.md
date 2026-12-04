@@ -1,7 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Owner approves the proposal and design at the current digest.
-  Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Owner approves the proposal and design at the current digest.
   Premise: `.agents/protocol.md:19`. Acceptance: `Approved-by:` names the digest `task spec:queue` prints and the hold is removed in the same edit. Gate files this change will modify: `.agents/hosts/enjoy.toml`, `.github/workflows/merge-check.yml`.
 
 ## Implementation and verification

@@ -11,7 +11,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (touches gate files `.agents/hosts/enjoy.toml` and `.github/workflows/merge-check.yml`, and updates `openspec/specs/review-workflow/spec.md`).
 Issue: #73
 Author: claude (opus, high)
-Approved-by:
+Approved-by: coby (2026-12-04) sha256:63e32a33d5d2
 
 ## Why
 
