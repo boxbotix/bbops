@@ -2,7 +2,8 @@
 # Copyright (c) 2026 C360Studio
 # Copyright (c) 2026 boxbotix
 # Adapted from C360Studio/ateam .github/workflows/merge-check.yml @ 39a53023c01dd300c69bf5f29e64a8983d9d0b8f
-# and boxbotix/bbstack .github/workflows/merge-check.yml @ e485d44993a2503a72e15b1b652c8f6e770e3ca4.
+# and boxbotix/bbstack .github/workflows/merge-check.yml @ e485d44993a2503a72e15b1b652c8f6e770e3ca4;
+# the `branches: [main]` trigger filter from C360Studio/ateam @ 4816b3ad5ac97c32ca1bf6f5f4c265d41587952e.
 #
 # The workflow and job name `Merge check` are read by `ateam review gate`; renaming
 # either breaks the gate. Runs on `edited` so the reviewer's `reviewed-by:` line in the
@@ -18,6 +19,9 @@ name: Merge check
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
+    # The default branch only (#604): a pass earned on another base would
+    # stand at the head after a retarget to main until the edited rerun ends.
+    branches: [main]
 
 permissions:
   contents: read
