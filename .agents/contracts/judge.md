@@ -19,3 +19,5 @@ After a third `Verdict: REQUEST CHANGES` on one pull request, rule for each open
 When your comment is posted, send the coordinator the wake-up line your prompt names, to the session it names, with the `[notify]` in `.agents/hosts/<host>.toml`, then stop.
 
 Record your provider, exact model and reasoning effort in your comment. Model routing for this role is not configured: `.agents/review-policy.json` routes only the developer and reviewer. ateam's ADR 0003 sets this role's default at `frontier` tier, `high` effort band.
+
+**bbops adaptation.** `bbops` omits `scripts/gate-files.sh` (`.agents/protocol.md` § 4 *Gate files*). Where this contract says a path `scripts/gate-files.sh` matches, compare each path the change's `tasks.md` names against the `:(top,literal)` gate paths in the § 4 pathspec command (`Taskfile.yml` included): a named path equal to one of those files or inside one of those directories is a gate file. The proposal-only diff cannot show a planned gate-file edit, so read `tasks.md`, not the diff.
