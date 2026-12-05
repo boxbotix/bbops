@@ -4,9 +4,9 @@
 
 1. **ATeam (`C360Studio/ateam`) — MIT License**
    Copyright (c) 2026 C360Studio
-   - Harness pin (`.agents/ateam.json`), role contracts, skills, adapters, shared protocol and rule tables use the corresponding paths in `C360Studio/ateam` and its `internal/bootstrap/` adopter templates @ `17fb68ed176cc5ea757fc9a86134ca69e7db0b6b` (`v0.4.13`). The prepare adapters come from the bootstrap templates at that revision.
-   - Review host manifests: `C360Studio/ateam` `.agents/hosts/{enjoy,herdr,herdr-cli,t3code}.toml` @ `17fb68ed176cc5ea757fc9a86134ca69e7db0b6b` (`v0.4.13`). The legacy herdr CLI and Enjoy/T3 Code launch constraints also incorporate the BoxBotix Stack adaptation below.
-   - Other bootstrap files and GitHub Actions CI and merge-gate workflow patterns retain their `v0.4.9` provenance @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f`. The static SvelteKit adapter config draws from `ui/svelte.config.js` @ `031e68563bf278ea197368929d2e24cfde767eec` (`v0.4.4`).
+   - Harness pin (`.agents/ateam.json`), the coordinator, developer and judge contracts, shared protocol and rule tables (`AGENTS.md`, `.agents/rules-index.md`) use the corresponding paths in `C360Studio/ateam` and its `internal/bootstrap/` adopter templates @ `4816b3ad5ac97c32ca1bf6f5f4c265d41587952e` (`v0.4.14`). The remaining contracts, skills and adapters, unchanged in `v0.4.14`, retain `17fb68ed176cc5ea757fc9a86134ca69e7db0b6b` (`v0.4.13`); the prepare adapters come from the bootstrap templates at that revision.
+   - Review host manifests: `C360Studio/ateam` `.agents/hosts/enjoy.toml` @ `4816b3ad5ac97c32ca1bf6f5f4c265d41587952e` (`v0.4.14`) and `.agents/hosts/{herdr,herdr-cli,t3code}.toml` @ `17fb68ed176cc5ea757fc9a86134ca69e7db0b6b` (`v0.4.13`). The legacy herdr CLI and Enjoy/T3 Code launch constraints also incorporate the BoxBotix Stack adaptation below.
+   - Other bootstrap files and GitHub Actions CI and merge-gate workflow patterns retain their `v0.4.9` provenance @ `39a53023c01dd300c69bf5f29e64a8983d9d0b8f`, except the merge-check `branches: [main]` trigger filter @ `4816b3ad5ac97c32ca1bf6f5f4c265d41587952e` (`v0.4.14`). The static SvelteKit adapter config draws from `ui/svelte.config.js` @ `031e68563bf278ea197368929d2e24cfde767eec` (`v0.4.4`).
 
 2. **BoxBotix Stack (`boxbotix/bbstack`) — Apache-2.0 OR MIT (elected under MIT)**
    Copyright (c) 2026 boxbotix
