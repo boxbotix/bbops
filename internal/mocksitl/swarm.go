@@ -684,24 +684,41 @@ func (s *Swarm) checkDeadlinesLocked(now time.Time) {
 	}
 }
 
+// checkVehicleDeadlinesLocked processes all due transitions for vs up to now
+// strictly in chronological timestamp order (integrating motion to each transition's
+// own timestamp before applying its state change) and advances motion once to now
+// after all due transitions complete.
 func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool {
 	fired := false
-	if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
-		advanceVehicleMotionLocked(vs, vs.blackoutUntil)
-		vs.blackoutUntil = time.Time{}
-		vs.flags.CompanionTrunkHealthy = true
-		if vs.authority == mavcodec.AuthorityMCUFailsafe {
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.mode = mavcodec.ModeHoldPosition
+	for {
+		var (
+			nextKind uint8 // 1 = blackout expiry, 2 = teleop deadman expiry
+			nextAt   time.Time
+		)
+		if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
+			nextKind = 1
+			nextAt = vs.blackoutUntil
 		}
-		advanceVehicleMotionLocked(vs, now)
-		_ = s.sendVehicleHeartbeatLocked(vs)
-		fired = true
-	}
-	if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
-		deadmanAt := vs.lastTeleopAt.Add(s.cfg.deadmanTimeout)
-		if !now.Before(deadmanAt) {
-			advanceVehicleMotionLocked(vs, deadmanAt)
+		if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
+			deadmanAt := vs.lastTeleopAt.Add(s.cfg.deadmanTimeout)
+			if !now.Before(deadmanAt) && (nextKind == 0 || deadmanAt.Before(nextAt)) {
+				nextKind = 2
+				nextAt = deadmanAt
+			}
+		}
+		if nextKind == 0 {
+			break
+		}
+		advanceVehicleMotionLocked(vs, nextAt)
+		switch nextKind {
+		case 1:
+			vs.blackoutUntil = time.Time{}
+			vs.flags.CompanionTrunkHealthy = true
+			if vs.authority == mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionTeleop
+				vs.mode = mavcodec.ModeHoldPosition
+			}
+		case 2:
 			vs.teleopActive = false
 			vs.hasTeleopRx = false
 			vs.lastTeleopAt = time.Time{}
@@ -709,10 +726,12 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 			vs.yawRateDegS = 0
 			vs.flags.TeleopDeadmanClamped = true
 			recomputeEffectiveVelLocked(vs)
-			advanceVehicleMotionLocked(vs, now)
-			_ = s.sendVehicleHeartbeatLocked(vs)
-			fired = true
 		}
+		_ = s.sendVehicleHeartbeatLocked(vs)
+		fired = true
+	}
+	if fired {
+		advanceVehicleMotionLocked(vs, now)
 	}
 	return fired
 }

@@ -1031,7 +1031,6 @@ func TestSITLBridgeLoopbackBoundaryAndContextCancellation(t *testing.T) {
 		if n, _, err := bbopsSink.ReadFromUDP(buf); err != nil || string(buf[:n]) != "before-cancel" {
 			t.Fatalf("bbopsSink before cancel = %q err=%v", string(buf[:n]), err)
 		}
-		forwardedBefore := bridge.Stats().SITLToBBops
 
 		// Cancel parent context WITHOUT calling Stop().
 		cancelParent()
@@ -1048,17 +1047,180 @@ func TestSITLBridgeLoopbackBoundaryAndContextCancellation(t *testing.T) {
 		}
 		_ = rebound.Close()
 
-		// Confirm forwarding stopped and subsequent Stop() is safe and idempotent.
+		// Confirm forwarding stopped, worker-synchronized counter equals the single pre-cancel delivery,
+		// and subsequent Stop() is safe and idempotent.
 		_, _ = sitlSink.WriteToUDP([]byte("after-cancel"), net.UDPAddrFromAddrPort(localAddr))
 		_ = bbopsSink.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
 		if n, _, rErr := bbopsSink.ReadFromUDP(buf); rErr == nil && n > 0 {
 			t.Fatalf("bridge forwarded %q after parent cancellation", string(buf[:n]))
 		}
-		if got := bridge.Stats().SITLToBBops; got != forwardedBefore {
-			t.Fatalf("SITLToBBops advanced after cancel: %d -> %d", forwardedBefore, got)
+		if got := bridge.Stats().SITLToBBops; got != 1 {
+			t.Fatalf("SITLToBBops after cancel and worker exit = %d, want 1", got)
 		}
 		if err := bridge.Stop(context.Background()); err != nil {
 			t.Fatalf("Stop after parent cancellation returned error: %v", err)
 		}
 	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestDualTimerChronologicalOrderingPunctualVsBatched(t *testing.T) {
+	// Reachable rover history with both blackout expiry and teleop deadman expiry pending:
+	//   t=0ms:  MAV_CMD_USER_1(param1=blackoutMs, param2=1 [CRSF override], param5=-1)
+	//   t=5ms:  MAV_CMD_USER_1(param1=0, param2=0 [release CRSF override], param5=-1)
+	//   t=10ms: #84 LOCAL_NED vx=1.0 m/s, yawRate=pi/2 rad/s (90 deg/s) -> deadmanAt = 310ms
+	// Independent hand-derived oracle at t=320ms:
+	//   active commanded interval = [10ms, 310ms] = 0.300s -> ned[0] = 0.300 m, yaw = 27.0 deg.
+	base := time.Unix(1_700_000_000, 0)
+	const (
+		deadmanMs = 300
+		pulseAtMs = 10
+		deadmanAt = pulseAtMs + deadmanMs // 310ms
+		serviceAt = 320                   // 320ms
+		wantDistM = 0.300
+		wantYawD  = 27.0
+	)
+
+	buildScenario := func(t *testing.T, blackoutMs float32) (*Swarm, *simVehicle) {
+		t.Helper()
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		txConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP tx: %v", err)
+		}
+		t.Cleanup(func() { _ = txConn.Close() })
+
+		vs := seedVehicle(1, 2, mavcodec.LinkTierSITLLocal) // Rover: zero cross-current
+		vs.conn = txConn
+		vs.ned = [3]float64{0, 0, 0}
+		vs.yawDeg = 0
+		vs.teleopControlled = true
+		vs.vel = [3]float64{}
+		vs.lastMotionAt = base
+		s := &Swarm{
+			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
+				deadmanTimeout: deadmanMs * time.Millisecond,
+			},
+			sysids:    []uint8{2},
+			vehicles:  map[uint8]*simVehicle{2: vs},
+			startedAt: base,
+		}
+
+		// t=0ms: inject blackout + CRSF override
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  blackoutMs, Param2: 1.0, Param5: -1.0,
+			},
+		}, base)
+
+		// t=5ms: release CRSF override while blackout timer remains pending
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: 0.0, Param5: -1.0,
+			},
+		}, base.Add(5*time.Millisecond))
+
+		// t=10ms: 1.0 m/s North + 90 deg/s turn pulse (expires at 310ms)
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              1.0,
+				YawRate:         float32(math.Pi / 2.0),
+			},
+		}, base.Add(pulseAtMs*time.Millisecond))
+
+		return s, vs
+	}
+
+	gcsHB := mavcodec.Frame{
+		SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.Heartbeat{
+			Type:           mavcodec.MAVTypeGCS,
+			Autopilot:      mavcodec.AutopilotGeneric,
+			SystemStatus:   mavcodec.MAVStateActive,
+			MAVLinkVersion: mavcodec.MAVLinkVersionV2,
+		},
+	}
+
+	orders := []struct {
+		name       string
+		blackoutMs int
+	}{
+		{"blackout_before_deadman (305ms < 310ms)", 305},
+		{"blackout_equal_deadman (310ms == 310ms)", 310},
+		{"blackout_after_deadman (315ms > 310ms)", 315},
+	}
+
+	callers := []struct {
+		name     string
+		dispatch func(s *Swarm, vs *simVehicle, at time.Time)
+	}{
+		{
+			name: "timer_loop (checkDeadlinesLocked)",
+			dispatch: func(s *Swarm, _ *simVehicle, at time.Time) {
+				s.checkDeadlinesLocked(at)
+			},
+		},
+		{
+			name: "inbound_path (handleInboundFrameLocked heartbeat)",
+			dispatch: func(s *Swarm, vs *simVehicle, at time.Time) {
+				s.handleInboundFrameLocked(vs, gcsHB, at)
+			},
+		},
+	}
+
+	for _, ord := range orders {
+		for _, caller := range callers {
+			t.Run(ord.name+"/"+caller.name, func(t *testing.T) {
+				// 1. Punctual servicing at each expiry timestamp in chronological order, then at 320ms.
+				sPunc, vsPunc := buildScenario(t, float32(ord.blackoutMs))
+				firstMs, secondMs := ord.blackoutMs, deadmanAt
+				if secondMs < firstMs {
+					firstMs, secondMs = secondMs, firstMs
+				}
+				caller.dispatch(sPunc, vsPunc, base.Add(time.Duration(firstMs)*time.Millisecond))
+				if secondMs != firstMs {
+					caller.dispatch(sPunc, vsPunc, base.Add(time.Duration(secondMs)*time.Millisecond))
+				}
+				caller.dispatch(sPunc, vsPunc, base.Add(serviceAt*time.Millisecond))
+
+				// 2. Batched servicing: single dispatch at 320ms when both timers are already due.
+				sBatch, vsBatch := buildScenario(t, float32(ord.blackoutMs))
+				caller.dispatch(sBatch, vsBatch, base.Add(serviceAt*time.Millisecond))
+
+				// Verify both punctual and batched match the independent 0.300 m / 27.0 deg oracle and each other.
+				for label, vs := range map[string]*simVehicle{"punctual": vsPunc, "batched": vsBatch} {
+					if math.Abs(vs.ned[0]-wantDistM) > 1e-6 {
+						t.Fatalf("%s displacement = %.6f m, want %.6f m", label, vs.ned[0], wantDistM)
+					}
+					if math.Abs(vs.yawDeg-wantYawD) > 1e-4 {
+						t.Fatalf("%s yaw = %.6f deg, want %.6f deg", label, vs.yawDeg, wantYawD)
+					}
+					if !vs.flags.CompanionTrunkHealthy || !vs.flags.TeleopDeadmanClamped {
+						t.Fatalf("%s flags = %+v, want CompanionTrunkHealthy=true TeleopDeadmanClamped=true", label, vs.flags)
+					}
+					if !vs.blackoutUntil.IsZero() || vs.vel != [3]float64{} {
+						t.Fatalf("%s post-expiry state: blackoutUntil=%v vel=%v, want zero", label, vs.blackoutUntil, vs.vel)
+					}
+				}
+				if math.Abs(vsPunc.ned[0]-vsBatch.ned[0]) > 1e-9 || math.Abs(vsPunc.yawDeg-vsBatch.yawDeg) > 1e-9 {
+					t.Fatalf("punctual (%v, %v) != batched (%v, %v)", vsPunc.ned[0], vsPunc.yawDeg, vsBatch.ned[0], vsBatch.yawDeg)
+				}
+			})
+		}
+	}
 }
