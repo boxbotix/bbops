@@ -963,8 +963,47 @@ func resolveCoordinateFrame(frame string) (uint8, error) {
 }
 
 type resolvedCommandSpec struct {
-	msg      mavcodec.CommandLong
-	sitlOnly bool
+	msg        mavcodec.CommandLong
+	sitlOnly   bool
+	doSetMode  bool
+	targetMode mavcodec.CompanionMode
+}
+
+func parseVehicleDomain(domain string) (mavcodec.VehicleDomain, bool) {
+	switch domain {
+	case uxsvocab.DomainQuadcopter:
+		return mavcodec.DomainQuadcopter, true
+	case uxsvocab.DomainRover:
+		return mavcodec.DomainRover, true
+	case uxsvocab.DomainSurfaceBoat:
+		return mavcodec.DomainSurfaceBoat, true
+	default:
+		return 0, false
+	}
+}
+
+func customModeWordToFloat32(word uint32) (float32, error) {
+	f32 := float32(word)
+	if uint32(f32) != word {
+		return 0, &ControlError{
+			Status:  http.StatusInternalServerError,
+			Code:    "lossy_custom_mode",
+			Message: fmt.Sprintf("0xB1 custom_mode word 0x%08X does not round-trip exactly through float32 (got 0x%08X)", word, uint32(f32)),
+		}
+	}
+	return f32, nil
+}
+
+func encodeDoSetModeParam2(cm mavcodec.CustomMode) (float32, error) {
+	word, err := mavcodec.EncodeCustomMode(cm)
+	if err != nil {
+		return 0, &ControlError{
+			Status:  http.StatusInternalServerError,
+			Code:    "invalid_custom_mode",
+			Message: fmt.Sprintf("encode 0xB1 DO_SET_MODE custom_mode: %v", err),
+		}
+	}
+	return customModeWordToFloat32(word)
 }
 
 func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
@@ -999,13 +1038,19 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 	case ActionModeTeleop:
 		base.Command = mavcodec.MAVCmdDoSetMode
 		base.Param1 = float32(mavcodec.ModeFlagCustomModeEnabled)
-		base.Param2 = float32(mavcodec.ModeTeleopVelocity)
-		return resolvedCommandSpec{msg: base}, nil
+		return resolvedCommandSpec{
+			msg:        base,
+			doSetMode:  true,
+			targetMode: mavcodec.ModeTeleopVelocity,
+		}, nil
 	case ActionModeAutonomous:
 		base.Command = mavcodec.MAVCmdDoSetMode
 		base.Param1 = float32(mavcodec.ModeFlagCustomModeEnabled)
-		base.Param2 = float32(mavcodec.ModeAutonomousVelocity)
-		return resolvedCommandSpec{msg: base}, nil
+		return resolvedCommandSpec{
+			msg:        base,
+			doSetMode:  true,
+			targetMode: mavcodec.ModeAutonomousVelocity,
+		}, nil
 	case ActionSITLCompanionBlackout:
 		durMs := p1
 		if durMs <= 0 {
@@ -2622,6 +2667,26 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			Code:    "vehicle_peer_changed",
 			Message: fmt.Sprintf("vehicle sysid %d pinned peer changed prior to command registration", req.SysID),
 		}
+	}
+	if spec.doSetMode {
+		domain, domainOK := parseVehicleDomain(curTarget.Domain)
+		if !domainOK {
+			s.mu.Unlock()
+			return CommandResult{}, &ControlError{
+				Status:  http.StatusConflict,
+				Code:    "unknown_vehicle_domain",
+				Message: fmt.Sprintf("vehicle sysid %d has unknown domain %q for DO_SET_MODE", req.SysID, curTarget.Domain),
+			}
+		}
+		param2, encodeErr := encodeDoSetModeParam2(mavcodec.CustomMode{
+			Domain:        domain,
+			CompanionMode: spec.targetMode,
+		})
+		if encodeErr != nil {
+			s.mu.Unlock()
+			return CommandResult{}, encodeErr
+		}
+		spec.msg.Param2 = param2
 	}
 	normPeer := normalizeControlPeer(curTarget.PeerAddr)
 
