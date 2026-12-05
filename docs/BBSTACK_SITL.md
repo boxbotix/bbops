@@ -20,10 +20,11 @@ This runbook connects `bbops` (standalone Go SKG host + Svelte 5 COP/GCS UI) to 
 
 ## 2. Demonstrated Loopback Socket Topology & Cold-Start Discovery
 
-Both `bbops` and `bbnav sitl` bind their own MAVLink v2 UDP sockets, and `bbnav sitl` waits to learn its GCS peer address from the first decoded inbound MAVLink v2 frame before emitting telemetry (`crates/bbnav/src/sitl.rs:698-731`). To avoid port collisions and establish cold-start discovery regardless of startup order, use **distinct loopback ports** with `-mavlink-peer`:
+Both `bbops` and `bbnav sitl` bind their own MAVLink v2 UDP sockets, and `bbnav sitl` waits to learn its GCS peer address from the first decoded inbound MAVLink v2 frame before emitting telemetry (`crates/bbnav/src/sitl.rs:698-731`). Keeping the production `bbops` host binary and its idle-heartbeat contract untouched, cold-start discovery runs in **`bbops-mock-sitl -bridge-sitl`** across three distinct loopback sockets:
 
-- **`bbops`** binds **`127.0.0.1:14550`** (`-mavlink-udp-port 14550`) and passes **`-mavlink-peer 127.0.0.1:14551`**, which sends standard GCS `#0 HEARTBEAT` frames (`sysid = 255`, `MAV_TYPE_GCS = 6`) from `127.0.0.1:14550` until `bbnav sitl` replies and at least one vehicle is admitted (halting discovery probes automatically once live).
-- **`bbnav sitl`** binds **`127.0.0.1:14551`** (`--mavlink-udp 127.0.0.1:14551`), learns `last_peer = 127.0.0.1:14550` on the first GCS `#0 HEARTBEAT`, and immediately streams `quad` (`sysid 1`), `rover` (`sysid 2`), and `boat` (`sysid 3`) telemetry back to `127.0.0.1:14550`.
+- **`bbops` (unmodified)** binds **`127.0.0.1:14550`** (`-mavlink-udp-port 14550`) and remains passive until vehicle telemetry arrives.
+- **`bbnav sitl`** binds **`127.0.0.1:14551`** (`--mavlink-udp 127.0.0.1:14551`).
+- **`bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550`** binds an ephemeral loopback UDP port, probes `127.0.0.1:14551` with standard GCS `#0 HEARTBEAT` frames (`sysid = 255`, `MAV_TYPE_GCS = 6`) until `bbnav sitl` responds (pausing discovery probes automatically once telemetry flows), and forwards MAVLink v2 datagrams bidirectionally between `bbnav sitl` (`:14551`) and `bbops` (`:14550`).
 
 ### Option A — Single-Command Live Launch (`task demo:sitl`)
 
@@ -31,9 +32,9 @@ Both `bbops` and `bbnav sitl` bind their own MAVLink v2 UDP sockets, and `bbnav 
 BBSTACK_DIR=/path/to/bbstack task demo:sitl
 ```
 
-`task demo:sitl` builds `ui/build` and `./bin/bbops` if needed, starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` in the background (with cleanup trap on exit), and launches `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550 -mavlink-peer 127.0.0.1:14551`.
+`task demo:sitl` delegates to POSIX `scripts/demo-sitl.sh`, which builds `ui/build`, `./bin/bbops`, `./bin/bbops-mock-sitl`, and `bbnav` (or uses `BBNAV_BIN` if set), starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` and `./bin/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550` in the background (with `EXIT`/`INT`/`TERM` cleanup), and launches unmodified `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550`.
 
-### Option B — Manual Two-Terminal Bring-Up
+### Option B — Manual Three-Terminal Bring-Up
 
 1. **Terminal 1 — Start `bbnav sitl` (all three domains on `:14551`):**
    ```sh
@@ -42,9 +43,14 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
    ```
    *(Single-domain bench runs accept `--vehicles quad`, `--vehicles rover`, or `--vehicles boat`.)*
 
-2. **Terminal 2 — Start `bbops` on `:14550` probing `:14551`:**
+2. **Terminal 2 — Start the discovery/forwarding bridge (`:14551` ↔ `:14550`):**
    ```sh
-   ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550 -mavlink-peer 127.0.0.1:14551
+   GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550
+   ```
+
+3. **Terminal 3 — Start unmodified `bbops` on `:14550`:**
+   ```sh
+   ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550
    ```
    Wait for `bbops host ready` (`http://127.0.0.1:8080`), then open `http://127.0.0.1:8080` and confirm `Quadcopter` (`#1`), `Rover` (`#2`), and `SurfaceBoat` (`#3`) appear from a cold start.
 
@@ -74,13 +80,13 @@ Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly tow
 | Scenario | Trigger | Expected Observation |
 | :--- | :--- | :--- |
 | **Cold-start 3-domain telemetry** | `BBSTACK_DIR=... task demo:sitl` (or `task demo:mock-sitl`) | `Quadcopter (#1)`, `Rover (#2)`, and `SurfaceBoat (#3)` appear in COP canvas, `/ws/telemetry`, `/ws/graph`, and `POST /graph-gateway/graphql` with `23` `signal`-profile predicates. |
-| **Velocity teleop + deadman (`#84`)** | Engage teleop (`POST /control/teleop`, `LOCAL_NED` or `BODY_NED`, `type_mask = 0x07C7`), then stop nudges | Vehicle tracks velocity while nudges stream (`sitl-local`); `bbops` expires lease `< 250 ms` ahead of `bbnav`'s `300 ms` deadman and velocity clamps to `0`. |
+| **Velocity teleop + deadman (`#84`)** | Engage teleop (`POST /control/teleop`, `LOCAL_NED` or `BODY_NED`, `type_mask = 0x07C7`), then stop nudges *(on live `bbnav sitl`, arm the vehicle first — see arming prerequisite below)* | Once armed, vehicle tracks velocity while nudges stream (`sitl-local`); `bbops` expires lease `< 250 ms` ahead of `bbnav`'s `300 ms` deadman and velocity clamps to `0` (`bbops-mock-sitl` boots armed for out-of-the-box teleop). |
 | **Mode switch (`#76 DO_SET_MODE`)** | `POST /control/command` `action: "mode-autonomous"` or `"mode-teleop"` | `bbops` sends `Param1 = 1` (`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`) + f32-exact `0xB1` custom-mode word (`0xB1001200` Rover auto, etc.); receives `MAV_RESULT_ACCEPTED`, clears stale teleop velocity, and transitions command entity to `confirmed`. |
 | **Hold position (`#76 NAV_LOITER_UNLIM`)** | `POST /control/command` `action: "hold-position"` | Receives `MAV_RESULT_ACCEPTED`, clears teleop motion, and stages `hold-position`. |
 
 ### Known Pre-Existing Interoperability Gaps (Pinned to `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`)
 
-1. **`MAV_CMD_COMPONENT_ARM_DISARM (400)`:** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2793-2796`) intentionally returns `MAV_RESULT_DENIED` for both arm and disarm over MAVLink until `boxbotix/bbstack#90` lands; SITL arming is controlled via the synthetic CRSF arm switch (`MAV_CMD_USER_1` `param5`). `bbops-mock-sitl` mirrors this denial faithfully.
+1. **`MAV_CMD_COMPONENT_ARM_DISARM (400)` & Cold-Start Arming Prerequisite:** At `327a2f15`, live `bbnav sitl` boots all three vehicles **disarmed** and `bbnav` (`crates/bbnav/src/mavlink.rs:2793-2796`) intentionally returns `MAV_RESULT_DENIED` for both arm and disarm over MAVLink until `boxbotix/bbstack#90` lands; therefore live `bbnav sitl` rejects or ignores motion teleop from a cold start until the vehicle is armed via the synthetic CRSF arm switch (`MAV_CMD_USER_1` `param5 = 1.0`). `bbops-mock-sitl` mirrors `ARM_DISARM` denial faithfully while booting armed so standalone `task demo:mock-sitl` teleop works without a separate CRSF arm step.
 2. **`MAV_CMD_USER_1 (31010)` SITL Fault Injection Encoding:** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2822-2863`) expects **positional** parameters:
    - `param1 = trunk_blackout_ms` (exact integer `0..=16_777_216`, `0` unchanged),
    - `param2 = crsf_override_active` (`< 0` unchanged, `0.0` off, `1.0` on),

@@ -14,6 +14,8 @@
      `boxbotix/bbstack` `.agents/review-policy.json`, `.agents/hosts/enjoy.toml`, `.agents/hosts/herdr.toml`, `.agents/hosts/t3code.toml` @ `894ab3e94aee0cd0705bb8e46675bfeebcc57f3c`
    - GitHub Actions `CI` (`Required`) and `Merge check` workflows, `Taskfile.yml` `merge:check` target, `.agents/protocol.md` / `.agents/contracts/developer.md` gate-file adaptation, and `review-workflow` capability specification:
      `boxbotix/bbstack` `.github/workflows/ci.yml` @ `a2ca3ef6a953857dcb2fca5aff1fc278bad07e4d`, `.github/workflows/merge-check.yml` @ `e485d44993a2503a72e15b1b652c8f6e770e3ca4`, and `.agents/protocol.md`, `.agents/contracts/developer.md`, `Taskfile.yml`, `openspec/specs/review-workflow/spec.md` @ `4bdd0e4caf1ae78b9ac880c72a500dfe964359d0`
+   - Synthetic `0xB1` MAVLink v2 command, target/parameter validation, teleop deadman expiry, and positional SITL fault-directive semantics (`internal/mocksitl/swarm.go`):
+     `boxbotix/bbstack` `crates/bbnav/src/mavlink.rs` and `crates/bbnav/src/sitl.rs` @ `327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`
 
 3. **SemBoids (`C360Studio/semboids`) — MIT License**
    Copyright (c) 2026 Complete 360 Studio

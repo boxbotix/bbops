@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/netip"
 	"reflect"
-	"strconv"
 	"strings"
 	"time"
 
@@ -62,7 +60,6 @@ type Config struct {
 	LinkTimeoutMs        int                  `json:"link_timeout_ms,omitempty" schema:"type:int,description:Per-sysid silence timeout in ms for bench and high-rate links (200..300000),default:3000,min:200,max:300000"`
 	SupervisoryTimeoutMs int                  `json:"supervisory_timeout_ms,omitempty" schema:"type:int,description:Per-sysid silence timeout in ms for mesh-supervisory links (>= link_timeout_ms),default:10000,min:200,max:300000"`
 	AllowedPeers         []string             `json:"allowed_peers,omitempty" schema:"type:array,description:Allowed peer IP or CIDR prefixes for MAVLink UDP admission and actuation"`
-	BootstrapPeer        string               `json:"bootstrap_peer,omitempty" schema:"type:string,description:Optional passive MAVLink v2 UDP peer (ip:port) to probe with GCS HEARTBEAT until admitted"`
 	Ports                component.PortConfig `json:"ports" schema:"type:ports,description:External MAVLink UDP input and NATS/JetStream outputs"`
 }
 
@@ -76,7 +73,6 @@ type resolvedSettings struct {
 	linkTimeout        time.Duration
 	supervisoryTimeout time.Duration
 	allowedPeers       []netip.Prefix
-	bootstrapPeer      netip.AddrPort
 	telemetryPrefix    string
 	entitySubject      string
 	inputPort          component.Port
@@ -89,7 +85,6 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 		LinkTimeoutMs        *int                  `json:"link_timeout_ms"`
 		SupervisoryTimeoutMs *int                  `json:"supervisory_timeout_ms"`
 		AllowedPeers         []string              `json:"allowed_peers"`
-		BootstrapPeer        string                `json:"bootstrap_peer"`
 		Ports                *component.PortConfig `json:"ports"`
 	}
 	trimmed := bytes.TrimSpace(rawConfig)
@@ -224,10 +219,6 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	if err != nil {
 		return resolvedSettings{}, err
 	}
-	bootstrapPeer, err := resolveBootstrapPeer(wire.BootstrapPeer, allowedPeers)
-	if err != nil {
-		return resolvedSettings{}, err
-	}
 
 	intervalNs := math.Round(float64(time.Second) / skgHz)
 	return resolvedSettings{
@@ -238,7 +229,6 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 		linkTimeout:        time.Duration(linkTimeoutMs) * time.Millisecond,
 		supervisoryTimeout: time.Duration(supervisoryTimeoutMs) * time.Millisecond,
 		allowedPeers:       allowedPeers,
-		bootstrapPeer:      bootstrapPeer,
 		telemetryPrefix:    telemetryPrefix,
 		entitySubject:      entitySubject,
 		inputPort:          inPort,
@@ -290,42 +280,6 @@ func resolveAllowedPeers(udpHost string, rawPeers []string) ([]netip.Prefix, err
 		prefixes = append(prefixes, netip.PrefixFrom(unmapped, unmapped.BitLen()))
 	}
 	return prefixes, nil
-}
-
-func resolveBootstrapPeer(raw string, allowedPeers []netip.Prefix) (netip.AddrPort, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return netip.AddrPort{}, nil
-	}
-	hostStr, portStr, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("mavlink: invalid bootstrap_peer %q: %w", raw, err)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > maxUserPort {
-		return netip.AddrPort{}, fmt.Errorf("mavlink: bootstrap_peer %q port out of range 1..%d", raw, maxUserPort)
-	}
-	if strings.EqualFold(hostStr, "localhost") {
-		hostStr = "127.0.0.1"
-	}
-	addr, err := netip.ParseAddr(hostStr)
-	if err != nil {
-		return netip.AddrPort{}, fmt.Errorf("mavlink: bootstrap_peer %q host must be an IP or localhost: %w", raw, err)
-	}
-	ap := netip.AddrPortFrom(addr.Unmap(), uint16(port))
-	if len(allowedPeers) > 0 {
-		allowed := false
-		for _, pfx := range allowedPeers {
-			if pfx.Contains(ap.Addr()) {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return netip.AddrPort{}, fmt.Errorf("mavlink: bootstrap_peer %q is outside allowed_peers", raw)
-		}
-	}
-	return ap, nil
 }
 
 func deriveTelemetryPrefix(subject string) (string, error) {

@@ -432,3 +432,249 @@ func TestIndependentHeartbeatDeadlinesAndNonDivisibleRates(t *testing.T) {
 		}
 	})
 }
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestZeroVelocityAndTeleopModeDeadmanExpiryAndSubTickMotion(t *testing.T) {
+	t.Run("all-zero #84 setpoint and DO_SET_MODE(TeleopVelocity) both expire TeleopDeadmanClamped after silence", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		swarm, err := Start(ctx, Config{
+			TargetAddr:     sink.LocalAddr().String(),
+			Vehicles:       1,
+			KinematicsHz:   1.0,
+			HeartbeatHz:    1.0,
+			DeadmanTimeout: 150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = swarm.Stop(context.Background()) }()
+
+		buf := make([]byte, 512)
+		var peerAddr *net.UDPAddr
+		_ = sink.SetReadDeadline(time.Now().Add(time.Second))
+		for peerAddr == nil {
+			n, addr, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				t.Fatalf("ReadFromUDP: %v", rErr)
+			}
+			if _, dErr := mavcodec.DecodeFrame(buf[:n]); dErr == nil {
+				peerAddr = addr
+			}
+		}
+
+		send := func(msg mavcodec.Message) {
+			t.Helper()
+			raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+				Sequence: 1, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner, Message: msg,
+			})
+			if encErr != nil {
+				t.Fatalf("EncodeFrame: %v", encErr)
+			}
+			if _, wErr := sink.WriteToUDP(raw, peerAddr); wErr != nil {
+				t.Fatalf("WriteToUDP: %v", wErr)
+			}
+		}
+
+		awaitHeartbeatClamped := func(want bool, label string) {
+			t.Helper()
+			deadline := time.Now().Add(900 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				_ = sink.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				n, _, rErr := sink.ReadFromUDP(buf)
+				if rErr != nil {
+					continue
+				}
+				f, dErr := mavcodec.DecodeFrame(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				if hb, ok := f.Message.(mavcodec.Heartbeat); ok {
+					vh, hErr := mavcodec.DecodeHeartbeat(hb)
+					if hErr == nil && vh.Custom.HealthFlags.TeleopDeadmanClamped == want {
+						return
+					}
+				}
+			}
+			t.Fatalf("%s: timed out waiting for HEARTBEAT TeleopDeadmanClamped=%v", label, want)
+		}
+
+		// 1. All-zero #84 velocity setpoint clears TeleopDeadmanClamped, then clamps after 150ms silence.
+		send(mavcodec.SetPositionTargetLocalNED{
+			TargetSystem: 1, TargetComponent: 1,
+			CoordinateFrame: mavcodec.MAVFrameLocalNED,
+			TypeMask:        0x07C7,
+			Vx:              0, Vy: 0, Vz: 0, YawRate: 0,
+		})
+		awaitHeartbeatClamped(true, "all-zero #84 setpoint")
+
+		// 2. DO_SET_MODE(TeleopVelocity, 0xB1000100) clears TeleopDeadmanClamped, then clamps after 150ms silence.
+		const quadTeleopWord uint32 = 0xB1000100
+		send(mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1,
+			Command: mavcodec.MAVCmdDoSetMode,
+			Param1:  1, Param2: float32(quadTeleopWord),
+		})
+		awaitHeartbeatClamped(false, "DO_SET_MODE(TeleopVelocity) immediate clear")
+		awaitHeartbeatClamped(true, "DO_SET_MODE(TeleopVelocity) deadman expiry")
+	})
+
+	t.Run("sub-tick pulse wholly between ticks and pulse straddling a tick integrate exact displacement", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+		peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP peer: %v", err)
+		}
+		defer func() { _ = peer.Close() }()
+
+		s := &Swarm{
+			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
+				deadmanTimeout: 300 * time.Millisecond,
+				originLLA:      [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM},
+			},
+			sysids:    []uint8{1},
+			vehicles:  make(map[uint8]*simVehicle, 1),
+			startedAt: t0,
+		}
+		vs := seedVehicle(0, 1, mavcodec.LinkTierSITLLocal)
+		vs.conn = peer
+		vs.teleopControlled = true
+		vs.cmdVel = [3]float64{}
+		vs.vel = [3]float64{}
+		vs.ned = [3]float64{0, 0, -30}
+		vs.lastMotionAt = t0
+		s.vehicles[1] = vs
+
+		// Case A: 1.0 m/s North pulse wholly between t=0s and t=1s ticks (t=0.1s..0.4s -> +0.30m).
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 1, TargetComponent: 1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        0x07C7,
+				Vx:              1.0,
+			},
+		}, t0.Add(100*time.Millisecond))
+		s.checkDeadlinesLocked(t0.Add(400 * time.Millisecond))
+		s.advanceAllMotionLocked(t0.Add(1000 * time.Millisecond))
+		if math.Abs(vs.ned[0]-0.30) > 1e-6 {
+			t.Fatalf("between-tick 300ms pulse displacement = %.6f m, want 0.30 m", vs.ned[0])
+		}
+
+		// Case B: 1.0 m/s North pulse straddling the t=2.0s tick (t=1.85s..2.15s -> +0.30m more, total 0.60m).
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 1, TargetComponent: 1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        0x07C7,
+				Vx:              1.0,
+			},
+		}, t0.Add(1850*time.Millisecond))
+		// Tick at t=2.0s integrates 150ms (+0.15m -> 0.45m).
+		s.checkDeadlinesLocked(t0.Add(2000 * time.Millisecond))
+		s.advanceAllMotionLocked(t0.Add(2000 * time.Millisecond))
+		if math.Abs(vs.ned[0]-0.45) > 1e-6 {
+			t.Fatalf("mid-pulse tick displacement = %.6f m, want 0.45 m", vs.ned[0])
+		}
+		// Deadman expires at t=2.15s (+0.15m -> 0.60m), then tick at t=3.0s adds 0.0m.
+		s.checkDeadlinesLocked(t0.Add(2150 * time.Millisecond))
+		s.advanceAllMotionLocked(t0.Add(3000 * time.Millisecond))
+		if math.Abs(vs.ned[0]-0.60) > 1e-6 {
+			t.Fatalf("straddling-tick 300ms pulse total displacement = %.6f m, want 0.60 m", vs.ned[0])
+		}
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestSITLBridgeDiscoveryAndBidirectionalForwarding(t *testing.T) {
+	bbopsSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP bbopsSink: %v", err)
+	}
+	defer func() { _ = bbopsSink.Close() }()
+
+	sitlSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP sitlSink: %v", err)
+	}
+	defer func() { _ = sitlSink.Close() }()
+
+	// Reject equal endpoints.
+	if _, err := StartBridge(context.Background(), BridgeConfig{
+		BBopsAddr: bbopsSink.LocalAddr().String(),
+		SITLAddr:  bbopsSink.LocalAddr().String(),
+	}); err == nil {
+		t.Fatal("expected error when bbops and sitl addresses are identical")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	bridge, err := StartBridge(ctx, BridgeConfig{
+		BBopsAddr:      bbopsSink.LocalAddr().String(),
+		SITLAddr:       sitlSink.LocalAddr().String(),
+		ProbeInterval:  50 * time.Millisecond,
+		SilenceTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartBridge: %v", err)
+	}
+	defer func() { _ = bridge.Stop(context.Background()) }()
+
+	// 1. Passive SITL socket receives GCS #0 HEARTBEAT probe from Bridge's ephemeral socket.
+	buf := make([]byte, 512)
+	_ = sitlSink.SetReadDeadline(time.Now().Add(time.Second))
+	n, bridgeAddr, err := sitlSink.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("sitlSink did not receive discovery probe: %v", err)
+	}
+	frame, err := mavcodec.DecodeFrame(buf[:n])
+	if err != nil {
+		t.Fatalf("DecodeFrame probe: %v", err)
+	}
+	if hb, ok := frame.Message.(mavcodec.Heartbeat); !ok || frame.SystemID != mavcodec.GCSSystemID || hb.Type != mavcodec.MAVTypeGCS {
+		t.Fatalf("probe = %+v, want GCS #0 HEARTBEAT", frame)
+	}
+
+	// 2. SITL sends telemetry -> forwarded to bbopsSink from bridgeAddr; probes pause.
+	payload := []byte("sitl-to-bbops-frame")
+	if _, err := sitlSink.WriteToUDP(payload, bridgeAddr); err != nil {
+		t.Fatalf("WriteToUDP sitl->bridge: %v", err)
+	}
+	_ = bbopsSink.SetReadDeadline(time.Now().Add(time.Second))
+	rn, fromBridge, err := bbopsSink.ReadFromUDP(buf)
+	if err != nil || string(buf[:rn]) != string(payload) {
+		t.Fatalf("bbopsSink read = %q err=%v, want %q", string(buf[:rn]), err, string(payload))
+	}
+
+	// 3. bbops sends actuation -> forwarded to sitlSink.
+	cmdBytes := []byte("bbops-to-sitl-cmd")
+	if _, err := bbopsSink.WriteToUDP(cmdBytes, fromBridge); err != nil {
+		t.Fatalf("WriteToUDP bbops->bridge: %v", err)
+	}
+	_ = sitlSink.SetReadDeadline(time.Now().Add(time.Second))
+	cn, _, err := sitlSink.ReadFromUDP(buf)
+	if err != nil || string(buf[:cn]) != string(cmdBytes) {
+		t.Fatalf("sitlSink cmd read = %q err=%v, want %q", string(buf[:cn]), err, string(cmdBytes))
+	}
+
+	// 4. Discovery probes stay paused across multiple ProbeInterval ticks once SITL telemetry arrived.
+	probesAfterLive := bridge.Stats().ProbesSent
+	time.Sleep(130 * time.Millisecond)
+	if got := bridge.Stats().ProbesSent; got != probesAfterLive {
+		t.Fatalf("bridge emitted unexpected probes while SITL live: probes %d -> %d", probesAfterLive, got)
+	}
+}

@@ -44,7 +44,6 @@ type Component struct {
 
 	skgIntervalNs  atomic.Int64
 	skgRateChanged chan struct{}
-	bootstrapSeq   atomic.Uint32
 
 	udpDatagramsRead          atomic.Uint64
 	acceptedFrames            atomic.Uint64
@@ -384,7 +383,6 @@ func (c *Component) start(ctx context.Context) error {
 		defer c.wg.Done()
 		c.readLoop(runCtx, conn)
 	}()
-	c.sendBootstrapHeartbeatIfIdle()
 	go func() {
 		defer c.wg.Done()
 		c.tickLoop(runCtx)
@@ -514,26 +512,6 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 	}
 }
 
-func (c *Component) sendBootstrapHeartbeatIfIdle() {
-	if !c.settings.bootstrapPeer.IsValid() || c.tracker.hasLivePeer(c.settings.bootstrapPeer) {
-		return
-	}
-	seq := uint8(c.bootstrapSeq.Add(1))
-	_ = c.SendFrame(mavcodec.Frame{
-		Sequence:    seq,
-		SystemID:    mavcodec.GCSSystemID,
-		ComponentID: mavcodec.CompIDMissionPlanner,
-		Message: mavcodec.Heartbeat{
-			Type:           mavcodec.MAVTypeGCS,
-			Autopilot:      mavcodec.AutopilotGeneric,
-			BaseMode:       0,
-			CustomMode:     0,
-			SystemStatus:   mavcodec.MAVStateActive,
-			MAVLinkVersion: mavcodec.MAVLinkVersionV2,
-		},
-	}, c.settings.bootstrapPeer)
-}
-
 func (c *Component) tickLoop(ctx context.Context) {
 	interval := time.Duration(c.skgIntervalNs.Load())
 	if interval <= 0 {
@@ -556,7 +534,6 @@ func (c *Component) tickLoop(ctx context.Context) {
 			elapsed := time.Since(lastTick)
 			if elapsed >= interval {
 				c.evaluateSilenceTick(ctx)
-				c.sendBootstrapHeartbeatIfIdle()
 				lastTick = time.Now()
 				ticker.Reset(interval)
 				shortened = false
@@ -570,7 +547,6 @@ func (c *Component) tickLoop(ctx context.Context) {
 			}
 		case <-ticker.C:
 			c.evaluateSilenceTick(ctx)
-			c.sendBootstrapHeartbeatIfIdle()
 			lastTick = time.Now()
 			if shortened {
 				ticker.Reset(interval)

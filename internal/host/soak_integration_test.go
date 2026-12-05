@@ -33,10 +33,12 @@ import (
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
 // spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 	// Models boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/sitl.rs:698-731):
 	// one shared UDP socket bound on its own port that emits zero packets until a decoded inbound
-	// MAVLink v2 frame reveals the GCS peer address, then streams Quad (#1), Rover (#2), and Boat (#3).
+	// MAVLink v2 frame reveals the peer address, then streams Quad (#1), Rover (#2), and Boat (#3)
+	// and ACKs #76 NAV_LOITER_UNLIM through the mocksitl loopback discovery bridge to unmodified bbops.
 	passiveConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatalf("ListenUDP passive SITL peer: %v", err)
@@ -56,6 +58,7 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 	go func() {
 		defer passiveWg.Done()
 		buf := make([]byte, 1024)
+		var ackSeq uint8
 		for {
 			_ = passiveConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 			n, src, rErr := passiveConn.ReadFromUDP(buf)
@@ -67,10 +70,26 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 					continue
 				}
 			}
-			if _, decErr := mavcodec.DecodeFrame(buf[:n]); decErr == nil {
-				peerMu.Lock()
-				lastPeer = src
-				peerMu.Unlock()
+			frame, decErr := mavcodec.DecodeFrame(buf[:n])
+			if decErr != nil {
+				continue
+			}
+			peerMu.Lock()
+			lastPeer = src
+			peerMu.Unlock()
+			if cmd, ok := frame.Message.(mavcodec.CommandLong); ok && cmd.Command == mavcodec.MAVCmdNavLoiterUnlim {
+				ackSeq++
+				if raw, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+					Sequence: ackSeq, SystemID: cmd.TargetSystem, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{
+						Command:         cmd.Command,
+						Result:          mavcodec.MAVResultAccepted,
+						TargetSystem:    frame.SystemID,
+						TargetComponent: frame.ComponentID,
+					},
+				}); eErr == nil {
+					_, _ = passiveConn.WriteToUDP(raw, src)
+				}
 			}
 		}
 	}()
@@ -134,8 +153,7 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 		UIDir:   t.TempDir(),
 		Logger:  slog.New(slog.DiscardHandler),
 		Overrides: host.PortOverrides{
-			MetricsPort:          -1,
-			MAVLinkBootstrapPeer: passiveConn.LocalAddr().String(),
+			MetricsPort: -1,
 		},
 		Version: "test-m3.2-passive-discovery",
 	}, 4)
@@ -151,8 +169,21 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 		t.Fatalf("WaitReady: %v", err)
 	}
 
-	if rt.Endpoints().MAVLinkUDPAddr == passiveConn.LocalAddr().String() {
-		t.Fatalf("expected distinct socket ports for bbops and passive peer, both used %s", rt.Endpoints().MAVLinkUDPAddr)
+	bridge, err := mocksitl.StartBridge(ctx, mocksitl.BridgeConfig{
+		SITLAddr:      passiveConn.LocalAddr().String(),
+		BBopsAddr:     rt.Endpoints().MAVLinkUDPAddr,
+		ProbeInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.StartBridge: %v", err)
+	}
+	defer func() { _ = bridge.Stop(context.Background()) }()
+
+	passiveAddr := passiveConn.LocalAddr().String()
+	bbopsAddr := rt.Endpoints().MAVLinkUDPAddr
+	bridgeAddr := bridge.LocalAddr().String()
+	if bbopsAddr == passiveAddr || bbopsAddr == bridgeAddr || passiveAddr == bridgeAddr {
+		t.Fatalf("expected three distinct loopback UDP ports (bbops=%s bridge=%s passive=%s)", bbopsAddr, bridgeAddr, passiveAddr)
 	}
 
 	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
@@ -162,7 +193,7 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 		2: uxsvocab.DomainRover,
 		3: uxsvocab.DomainSurfaceBoat,
 	}
-	waitForCondition(t, 10*time.Second, "all three domains discovered from cold start via bootstrap peer", func() bool {
+	waitForCondition(t, 10*time.Second, "all three domains discovered from cold start via SITL bridge", func() bool {
 		for sysid, wantDomain := range wantDomains {
 			id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, sysid)
 			if idErr != nil {
@@ -174,6 +205,32 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 			}
 		}
 		return true
+	})
+
+	// Confirm bidirectional forwarding: unmodified bbops sends #76 -> bridge -> passive peer -> #77 ACK -> bridge -> bbops.
+	rawReq, _ := json.Marshal(control.CommandRequest{SysID: 1, Action: control.ActionHoldPosition})
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.CommandFrontDoorPath, bytes.NewReader(rawReq))
+	if err != nil {
+		t.Fatalf("NewRequest hold-position: %v", err)
+	}
+	httpReq.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST /control/command hold-position: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("hold-position status=%d body=%s", resp.StatusCode, string(respBody))
+	}
+	var env control.Envelope[control.CommandResult]
+	if err := json.Unmarshal(respBody, &env); err != nil || !env.OK || env.Result == nil {
+		t.Fatalf("decode hold-position envelope: err=%v body=%s", err, string(respBody))
+	}
+	waitForCondition(t, 5*time.Second, "hold-position confirmed round-trip through SITL bridge", func() bool {
+		triples, ok := queryEntityTriples(ctx, gqlURL, env.Result.CommandID)
+		return ok && triples[control.PredicateCommandPhase] == control.PhaseConfirmed
 	})
 }
 
@@ -477,8 +534,62 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 	})
 }
 
+type drainedUDPAccounting struct {
+	TotalSent           uint64
+	TotalRead           uint64
+	DrainComplete       bool
+	DropsDrained        *int64
+	OutstandingEstimate int64
+}
+
 func computeDrainedUDPDrops(totalSent, totalRead uint64) int64 {
 	return int64(totalSent) - int64(totalRead)
+}
+
+// waitForDrainedUDPAccounting polls readCount until it catches up to totalSent or maxWait expires.
+// When maxWait expires with read < totalSent, DrainComplete is false and DropsDrained is nil so
+// slow-to-drain datagrams are reported as an outstanding estimate rather than confirmed drops.
+func waitForDrainedUDPAccounting(
+	totalSent uint64,
+	readCount func() uint64,
+	maxWait time.Duration,
+	pollInterval time.Duration,
+) drainedUDPAccounting {
+	if pollInterval <= 0 {
+		pollInterval = 10 * time.Millisecond
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		read := readCount()
+		if read >= totalSent {
+			drops := computeDrainedUDPDrops(totalSent, read)
+			return drainedUDPAccounting{
+				TotalSent:           totalSent,
+				TotalRead:           read,
+				DrainComplete:       true,
+				DropsDrained:        &drops,
+				OutstandingEstimate: 0,
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return drainedUDPAccounting{
+				TotalSent:           totalSent,
+				TotalRead:           read,
+				DrainComplete:       false,
+				DropsDrained:        nil,
+				OutstandingEstimate: computeDrainedUDPDrops(totalSent, read),
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			continue
+		}
+		if remaining < pollInterval {
+			time.Sleep(remaining)
+		} else {
+			time.Sleep(pollInterval)
+		}
+	}
 }
 
 func computeKernelUDPDropsDelta(before uint64, beforeOK bool, after uint64, afterOK bool) (*uint64, bool) {
@@ -502,6 +613,49 @@ func TestSoakAccountingBoundaryAndAvailabilityHelpers(t *testing.T) {
 		t.Fatalf("computeDrainedUDPDrops(100, 100) = %d, want 0", got)
 	}
 
+	// Drained accounting completes with exact signed drops when read catches up before maxWait.
+	var caughtUp atomic.Uint64
+	caughtUp.Store(95)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		caughtUp.Store(100)
+	}()
+	doneAcc := waitForDrainedUDPAccounting(100, caughtUp.Load, 200*time.Millisecond, 5*time.Millisecond)
+	if !doneAcc.DrainComplete || doneAcc.DropsDrained == nil || *doneAcc.DropsDrained != 0 || doneAcc.OutstandingEstimate != 0 {
+		t.Fatalf("caught-up drain = %+v, want DrainComplete=true DropsDrained=0 OutstandingEstimate=0", doneAcc)
+	}
+
+	// Negative signed delta is preserved when read > totalSent at a complete boundary.
+	overAcc := waitForDrainedUDPAccounting(100, func() uint64 { return 105 }, 50*time.Millisecond, 5*time.Millisecond)
+	if !overAcc.DrainComplete || overAcc.DropsDrained == nil || *overAcc.DropsDrained != -5 || overAcc.OutstandingEstimate != 0 {
+		t.Fatalf("over-read drain = %+v, want DrainComplete=true DropsDrained=-5 OutstandingEstimate=0", overAcc)
+	}
+
+	// Delayed reader that finishes AFTER maxWait expires MUST report DrainComplete=false and
+	// DropsDrained=nil (unavailable), exposing the un-drained remainder only as OutstandingEstimate.
+	var delayed atomic.Uint64
+	delayed.Store(97)
+	delayedDone := make(chan struct{})
+	go func() {
+		defer close(delayedDone)
+		time.Sleep(120 * time.Millisecond)
+		delayed.Store(100)
+	}()
+	incompleteAcc := waitForDrainedUDPAccounting(100, delayed.Load, 40*time.Millisecond, 5*time.Millisecond)
+	if incompleteAcc.DrainComplete {
+		t.Fatalf("incomplete drain reported DrainComplete=true: %+v", incompleteAcc)
+	}
+	if incompleteAcc.DropsDrained != nil {
+		t.Fatalf("incomplete drain reported non-nil DropsDrained=%d (must not mislabel slow drain as drop)", *incompleteAcc.DropsDrained)
+	}
+	if incompleteAcc.OutstandingEstimate != 3 {
+		t.Fatalf("incomplete drain OutstandingEstimate = %d, want 3", incompleteAcc.OutstandingEstimate)
+	}
+	<-delayedDone
+	if delayed.Load() != 100 {
+		t.Fatalf("delayed reader sanity check = %d, want 100", delayed.Load())
+	}
+
 	// Unavailable kernel UDP drop samples MUST return (nil, false), never 0.
 	if d, ok := computeKernelUDPDropsDelta(0, false, 0, true); ok || d != nil {
 		t.Fatalf("before unavailable: got (%v, %v), want (nil, false)", d, ok)
@@ -515,50 +669,52 @@ func TestSoakAccountingBoundaryAndAvailabilityHelpers(t *testing.T) {
 }
 
 type soakReport struct {
-	RecordedAtUTC              string   `json:"recorded_at_utc"`
-	GOOS                       string   `json:"goos"`
-	GOARCH                     string   `json:"goarch"`
-	NumCPU                     int      `json:"num_cpu"`
-	Vehicles                   int      `json:"vehicles"`
-	KinematicsHz               float64  `json:"kinematics_hz"`
-	SoakDurationSec            float64  `json:"soak_duration_sec"`
-	Phase1DurationSec          float64  `json:"phase1_1hz_sec"`
-	Phase2DurationSec          float64  `json:"phase2_5hz_sec"`
-	TotalSentDatagramsDrained  uint64   `json:"total_sent_datagrams_drained"`
-	TotalReadDatagramsDrained  uint64   `json:"total_read_datagrams_drained"`
-	LoopbackUDPDropsDrained    int64    `json:"loopback_udp_drops_drained"`
-	WindowAcceptedFrames       uint64   `json:"window_accepted_frames"`
-	WindowDecodeErrors         uint64   `json:"window_decode_errors"`
-	KernelUDPDropsAvailable    bool     `json:"kernel_udp_drops_available"`
-	KernelUDPDropsDelta        *uint64  `json:"kernel_udp_drops_delta"`
-	KernelUDPDropsSource       string   `json:"kernel_udp_drops_source"`
-	Lane1PublishedTotal        uint64   `json:"lane1_published_total"`
-	Lane1PublishErrors         uint64   `json:"lane1_publish_errors"`
-	Lane1MsgsPerSecTotal       float64  `json:"lane1_msgs_per_sec_total"`
-	Lane1MsgsPerSecPerVehAvg   float64  `json:"lane1_msgs_per_sec_per_vehicle_avg"`
-	Lane1MsgsPerSecPerVehMin   float64  `json:"lane1_msgs_per_sec_per_vehicle_min"`
-	Lane1MsgsPerSecPerVehMax   float64  `json:"lane1_msgs_per_sec_per_vehicle_max"`
-	ReadLoopBusyMs             float64  `json:"read_loop_busy_ms"`
-	ReadLoopOccupancyPct       float64  `json:"read_loop_occupancy_pct"`
-	ProcessCPUAvailable        bool     `json:"process_cpu_available"`
-	ProcessCPUPct              *float64 `json:"process_cpu_pct"`
-	WS1FramesTotal             uint64   `json:"ws1_frames_total"`
-	WS1BytesTotal              uint64   `json:"ws1_bytes_total"`
-	WS1BytesPerSec             float64  `json:"ws1_bytes_per_sec"`
-	WS1Disconnects             uint64   `json:"ws1_disconnects"`
-	WS2FramesTotal             uint64   `json:"ws2_frames_total"`
-	WS2BytesTotal              uint64   `json:"ws2_bytes_total"`
-	WS2BytesPerSec             float64  `json:"ws2_bytes_per_sec"`
-	WS2Disconnects             uint64   `json:"ws2_disconnects"`
-	EntityStatesKeys           int      `json:"entity_states_keys"`
-	EntityStatesValues         uint64   `json:"entity_states_values"`
-	EntityStatesBytes          uint64   `json:"entity_states_bytes"`
-	EntityStatesHistory        int64    `json:"entity_states_history"`
-	PredicateIndexKeys         int      `json:"predicate_index_keys"`
-	PredicateIndexRewrites     int      `json:"predicate_index_rewrites"`
-	GraphIndexPredicatePutsPre uint64   `json:"graph_index_predicate_puts_pre"`
-	GraphIndexPredicatePutsEnd uint64   `json:"graph_index_predicate_puts_end"`
-	GraphIndexUnchangedEnd     uint64   `json:"graph_index_unchanged_end"`
+	RecordedAtUTC                  string   `json:"recorded_at_utc"`
+	GOOS                           string   `json:"goos"`
+	GOARCH                         string   `json:"goarch"`
+	NumCPU                         int      `json:"num_cpu"`
+	Vehicles                       int      `json:"vehicles"`
+	KinematicsHz                   float64  `json:"kinematics_hz"`
+	SoakDurationSec                float64  `json:"soak_duration_sec"`
+	Phase1DurationSec              float64  `json:"phase1_1hz_sec"`
+	Phase2DurationSec              float64  `json:"phase2_5hz_sec"`
+	TotalSentDatagramsDrained      uint64   `json:"total_sent_datagrams_drained"`
+	TotalReadDatagramsDrained      uint64   `json:"total_read_datagrams_drained"`
+	DrainComplete                  bool     `json:"drain_complete"`
+	LoopbackUDPDropsDrained        *int64   `json:"loopback_udp_drops_drained"`
+	LoopbackUDPOutstandingEstimate int64    `json:"loopback_udp_outstanding_estimate"`
+	WindowAcceptedFrames           uint64   `json:"window_accepted_frames"`
+	WindowDecodeErrors             uint64   `json:"window_decode_errors"`
+	KernelUDPDropsAvailable        bool     `json:"kernel_udp_drops_available"`
+	KernelUDPDropsDelta            *uint64  `json:"kernel_udp_drops_delta"`
+	KernelUDPDropsSource           string   `json:"kernel_udp_drops_source"`
+	Lane1PublishedTotal            uint64   `json:"lane1_published_total"`
+	Lane1PublishErrors             uint64   `json:"lane1_publish_errors"`
+	Lane1MsgsPerSecTotal           float64  `json:"lane1_msgs_per_sec_total"`
+	Lane1MsgsPerSecPerVehAvg       float64  `json:"lane1_msgs_per_sec_per_vehicle_avg"`
+	Lane1MsgsPerSecPerVehMin       float64  `json:"lane1_msgs_per_sec_per_vehicle_min"`
+	Lane1MsgsPerSecPerVehMax       float64  `json:"lane1_msgs_per_sec_per_vehicle_max"`
+	ReadLoopBusyMs                 float64  `json:"read_loop_busy_ms"`
+	ReadLoopOccupancyPct           float64  `json:"read_loop_occupancy_pct"`
+	ProcessCPUAvailable            bool     `json:"process_cpu_available"`
+	ProcessCPUPct                  *float64 `json:"process_cpu_pct"`
+	WS1FramesTotal                 uint64   `json:"ws1_frames_total"`
+	WS1BytesTotal                  uint64   `json:"ws1_bytes_total"`
+	WS1BytesPerSec                 float64  `json:"ws1_bytes_per_sec"`
+	WS1Disconnects                 uint64   `json:"ws1_disconnects"`
+	WS2FramesTotal                 uint64   `json:"ws2_frames_total"`
+	WS2BytesTotal                  uint64   `json:"ws2_bytes_total"`
+	WS2BytesPerSec                 float64  `json:"ws2_bytes_per_sec"`
+	WS2Disconnects                 uint64   `json:"ws2_disconnects"`
+	EntityStatesKeys               int      `json:"entity_states_keys"`
+	EntityStatesValues             uint64   `json:"entity_states_values"`
+	EntityStatesBytes              uint64   `json:"entity_states_bytes"`
+	EntityStatesHistory            int64    `json:"entity_states_history"`
+	PredicateIndexKeys             int      `json:"predicate_index_keys"`
+	PredicateIndexRewrites         int      `json:"predicate_index_rewrites"`
+	GraphIndexPredicatePutsPre     uint64   `json:"graph_index_predicate_puts_pre"`
+	GraphIndexPredicatePutsEnd     uint64   `json:"graph_index_predicate_puts_end"`
+	GraphIndexUnchangedEnd         uint64   `json:"graph_index_unchanged_end"`
 }
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
@@ -818,15 +974,12 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 	if err := swarm.Stop(ctx); err != nil {
 		t.Fatalf("swarm.Stop: %v", err)
 	}
-	totalSentDrained := swarm.Stats().SentDatagrams
-	drainDeadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(drainDeadline) {
-		if rt.MAVLinkIngest().Stats().UDPDatagramsRead >= totalSentDrained {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	totalReadDrained := rt.MAVLinkIngest().Stats().UDPDatagramsRead
+	drainAcc := waitForDrainedUDPAccounting(
+		swarm.Stats().SentDatagrams,
+		func() uint64 { return rt.MAVLinkIngest().Stats().UDPDatagramsRead },
+		500*time.Millisecond,
+		10*time.Millisecond,
+	)
 	afterKernelDrops, afterKernelOK, afterKernelSrc := readKernelUDPRcvbufErrors()
 	if !beforeKernelOK {
 		afterKernelSrc = kernelDropSrc
@@ -883,50 +1036,52 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 	}
 
 	report := soakReport{
-		RecordedAtUTC:              time.Now().UTC().Format(time.RFC3339),
-		GOOS:                       runtime.GOOS,
-		GOARCH:                     runtime.GOARCH,
-		NumCPU:                     runtime.NumCPU(),
-		Vehicles:                   vehicleCount,
-		KinematicsHz:               kinematicsHz,
-		SoakDurationSec:            elapsedSec,
-		Phase1DurationSec:          actualPhase1.Seconds(),
-		Phase2DurationSec:          actualPhase2.Seconds(),
-		TotalSentDatagramsDrained:  totalSentDrained,
-		TotalReadDatagramsDrained:  totalReadDrained,
-		LoopbackUDPDropsDrained:    computeDrainedUDPDrops(totalSentDrained, totalReadDrained),
-		WindowAcceptedFrames:       afterIngest.AcceptedFrames - beforeIngest.AcceptedFrames,
-		WindowDecodeErrors:         afterIngest.DecodeErrors - beforeIngest.DecodeErrors,
-		KernelUDPDropsAvailable:    kernelAvail,
-		KernelUDPDropsDelta:        kernelDelta,
-		KernelUDPDropsSource:       afterKernelSrc,
-		Lane1PublishedTotal:        lane1Delta,
-		Lane1PublishErrors:         afterIngest.Lane1PublishErrors - beforeIngest.Lane1PublishErrors,
-		Lane1MsgsPerSecTotal:       float64(lane1Delta) / elapsedSec,
-		Lane1MsgsPerSecPerVehAvg:   float64(lane1Delta) / elapsedSec / float64(vehicleCount),
-		Lane1MsgsPerSecPerVehMin:   minPerVeh,
-		Lane1MsgsPerSecPerVehMax:   maxPerVeh,
-		ReadLoopBusyMs:             float64(readLoopBusyNs) / 1e6,
-		ReadLoopOccupancyPct:       readLoopOccPct,
-		ProcessCPUAvailable:        procCPUAvail,
-		ProcessCPUPct:              procCPUPct,
-		WS1FramesTotal:             ws1FramesDelta,
-		WS1BytesTotal:              ws1BytesDelta,
-		WS1BytesPerSec:             float64(ws1BytesDelta) / elapsedSec,
-		WS1Disconnects:             ws1Disc,
-		WS2FramesTotal:             ws2FramesDelta,
-		WS2BytesTotal:              ws2BytesDelta,
-		WS2BytesPerSec:             float64(ws2BytesDelta) / elapsedSec,
-		WS2Disconnects:             ws2Disc,
-		EntityStatesKeys:           len(finalKeys),
-		EntityStatesValues:         finalStatus.Values(),
-		EntityStatesBytes:          finalStatus.Bytes(),
-		EntityStatesHistory:        finalStatus.History(),
-		PredicateIndexKeys:         len(initialPredRevs),
-		PredicateIndexRewrites:     rewrites,
-		GraphIndexPredicatePutsPre: predPutsPre,
-		GraphIndexPredicatePutsEnd: predPutsEnd,
-		GraphIndexUnchangedEnd:     unchangedEnd,
+		RecordedAtUTC:                  time.Now().UTC().Format(time.RFC3339),
+		GOOS:                           runtime.GOOS,
+		GOARCH:                         runtime.GOARCH,
+		NumCPU:                         runtime.NumCPU(),
+		Vehicles:                       vehicleCount,
+		KinematicsHz:                   kinematicsHz,
+		SoakDurationSec:                elapsedSec,
+		Phase1DurationSec:              actualPhase1.Seconds(),
+		Phase2DurationSec:              actualPhase2.Seconds(),
+		TotalSentDatagramsDrained:      drainAcc.TotalSent,
+		TotalReadDatagramsDrained:      drainAcc.TotalRead,
+		DrainComplete:                  drainAcc.DrainComplete,
+		LoopbackUDPDropsDrained:        drainAcc.DropsDrained,
+		LoopbackUDPOutstandingEstimate: drainAcc.OutstandingEstimate,
+		WindowAcceptedFrames:           afterIngest.AcceptedFrames - beforeIngest.AcceptedFrames,
+		WindowDecodeErrors:             afterIngest.DecodeErrors - beforeIngest.DecodeErrors,
+		KernelUDPDropsAvailable:        kernelAvail,
+		KernelUDPDropsDelta:            kernelDelta,
+		KernelUDPDropsSource:           afterKernelSrc,
+		Lane1PublishedTotal:            lane1Delta,
+		Lane1PublishErrors:             afterIngest.Lane1PublishErrors - beforeIngest.Lane1PublishErrors,
+		Lane1MsgsPerSecTotal:           float64(lane1Delta) / elapsedSec,
+		Lane1MsgsPerSecPerVehAvg:       float64(lane1Delta) / elapsedSec / float64(vehicleCount),
+		Lane1MsgsPerSecPerVehMin:       minPerVeh,
+		Lane1MsgsPerSecPerVehMax:       maxPerVeh,
+		ReadLoopBusyMs:                 float64(readLoopBusyNs) / 1e6,
+		ReadLoopOccupancyPct:           readLoopOccPct,
+		ProcessCPUAvailable:            procCPUAvail,
+		ProcessCPUPct:                  procCPUPct,
+		WS1FramesTotal:                 ws1FramesDelta,
+		WS1BytesTotal:                  ws1BytesDelta,
+		WS1BytesPerSec:                 float64(ws1BytesDelta) / elapsedSec,
+		WS1Disconnects:                 ws1Disc,
+		WS2FramesTotal:                 ws2FramesDelta,
+		WS2BytesTotal:                  ws2BytesDelta,
+		WS2BytesPerSec:                 float64(ws2BytesDelta) / elapsedSec,
+		WS2Disconnects:                 ws2Disc,
+		EntityStatesKeys:               len(finalKeys),
+		EntityStatesValues:             finalStatus.Values(),
+		EntityStatesBytes:              finalStatus.Bytes(),
+		EntityStatesHistory:            finalStatus.History(),
+		PredicateIndexKeys:             len(initialPredRevs),
+		PredicateIndexRewrites:         rewrites,
+		GraphIndexPredicatePutsPre:     predPutsPre,
+		GraphIndexPredicatePutsEnd:     predPutsEnd,
+		GraphIndexUnchangedEnd:         unchangedEnd,
 	}
 
 	reportJSON, _ := json.MarshalIndent(report, "", "  ")

@@ -92,4 +92,38 @@ func TestMockSITLCLIEntrypoint(t *testing.T) {
 			t.Fatalf("stderr missing default vehicles=3 / stop log: %q", errBuf.String())
 		}
 	})
+
+	t.Run("bridge-sitl validates distinct endpoints and runs cleanly for bounded duration", func(t *testing.T) {
+		sitlSock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sitl: %v", err)
+		}
+		defer func() { _ = sitlSock.Close() }()
+		targetSock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP target: %v", err)
+		}
+		defer func() { _ = targetSock.Close() }()
+
+		var out, errBuf bytes.Buffer
+		if code := runContext(context.Background(), []string{
+			"-bridge-sitl", sitlSock.LocalAddr().String(),
+			"-target", sitlSock.LocalAddr().String(),
+		}, &out, &errBuf, "v0", "sha"); code != 1 {
+			t.Fatalf("identical endpoints code = %d, want 1 (stderr=%q)", code, errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		if code := runContext(context.Background(), []string{
+			"-bridge-sitl", sitlSock.LocalAddr().String(),
+			"-target", targetSock.LocalAddr().String(),
+			"-duration", "80ms",
+		}, &out, &errBuf, "v0", "sha"); code != 0 {
+			t.Fatalf("valid bridge run code = %d, want 0 (stderr=%q)", code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "bbops-mock-sitl bridge stopped") {
+			t.Fatalf("stderr missing bridge stop log: %q", errBuf.String())
+		}
+	})
 }
