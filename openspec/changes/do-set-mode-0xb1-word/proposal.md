@@ -4,8 +4,8 @@
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- When an operator switches a vehicle to teleop or autonomous mode, send the vehicle's own domain inside the encoded mode word instead of a bare mode index, and refuse locally without transmitting if the vehicle's domain is unknown or the encoded word would round when packed into a 32-bit float.
-- When the simulated test vehicle receives a mode-switch command, accept only a valid encoded mode word matching its own domain and a non-disarmed mode, and deny bare mode indices, wrong-domain words, and disarmed words so the simulator matches the live vehicle edge.
+- When an operator switches a vehicle to teleop or autonomous mode, send the vehicle's own domain inside the encoded mode word instead of a bare mode index, and refuse locally before creating or transmitting that mode command if the vehicle's domain is unknown or the encoded word would round when packed into a 32-bit float.
+- When the simulated test vehicle receives a mode-switch command, keep its existing hardware override and failsafe rejection gate, accept a valid encoded mode word matching its own domain and a non-disarmed mode when that gate permits a mode change, and deny bare mode indices, wrong-domain words, and disarmed words without changing its current mode.
 
 Track: quick (tightens the existing `uxs-control` `MAV_CMD_DO_SET_MODE` encoding without adding a spec Requirement, touching a second capability, adding exported surface, or changing boot, durability/ack, or gate files).
 Issue: #60
@@ -18,9 +18,9 @@ The `bbstack` MAVLink edge (`boxbotix/bbstack#101`, `boxbotix/bbstack#102`) drop
 
 ## What changes
 
-- Update `internal/control/service.go` (`ActionModeTeleop`, `ActionModeAutonomous`) to parse `ActuationTarget.Domain` into `mavcodec.VehicleDomain`, build the `0xB1` word with `mavcodec.EncodeCustomMode` (zero `LinkTier`, `HealthFlags`, and `ControlAuthority`), assert `uint32(float32(word)) == word` before sending, and refuse locally without persisting or sending if the domain is unknown or the float32 round-trip fails. Keep `Param1 = ModeFlagCustomModeEnabled (1)`, `Param3 = 0`, and `ActionHoldPosition` (`MAV_CMD_NAV_LOITER_UNLIM`) unchanged.
-- Update `internal/e2eharness/harness.go` (`MAVCmdDoSetMode`) to require a finite integral `f32`-exact `uint32` `Param2`, decode it with `mavcodec.DecodeCustomMode`, require `cm.Domain == vs.domain` and `cm.CompanionMode != ModeDisarmed`, and return `MAVResultDenied` for anything else (including bare `1.0`, `2.0`, `3.0`).
-- Add spec-attributed Go tests covering literal per-domain words (including `SurfaceBoat` `0xB1002100` / `0xB1002200`), unknown-domain refusal, failing `f32` round-trip (nonzero authority byte), harness denial/acceptance cases, and `task mutate:check` verification.
+- Update `internal/control/service.go` (`ActionModeTeleop`, `ActionModeAutonomous`) to encode `Param2` from the target snapshot used to register the command via `mavcodec.EncodeCustomMode` (zero `LinkTier`, `HealthFlags`, and `ControlAuthority`), retain the existing pre-send domain check, assert `uint32(float32(word)) == word`, and return an error before creating that command or sending its `COMMAND_LONG` on an unknown domain or lossy word. Keep `Param1 = ModeFlagCustomModeEnabled (1)`, `Param3 = 0`, and `ActionHoldPosition` (`MAV_CMD_NAV_LOITER_UNLIM`) unchanged.
+- Update `internal/e2eharness/harness.go` (`MAVCmdDoSetMode`) to keep its existing direct CRSF override / MCU failsafe authority gate (`MAVResultTemporarilyRejected`) and, when that gate permits a mode change, require a finite integral `f32`-exact `uint32` `Param2`, decode via `mavcodec.DecodeCustomMode`, accept own-domain non-disarmed words, and return `MAVResultDenied` preserving the current mode for anything else (including bare `1.0`, `2.0`, `3.0`).
+- Add spec-attributed Go tests covering literal per-domain words (including `SurfaceBoat` `0xB1002100` / `0xB1002200`), unknown-domain submission refusal, direct sender conversion check on a lossy nonzero-authority word, harness acceptance/denial plus override/failsafe cases, and `task mutate:check` verification.
 
 ## Capabilities and impact
 
