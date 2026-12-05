@@ -16,5 +16,5 @@
 
 ## Close
 
-- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote the `uxs-control` spec delta and archive `openspec/changes/do-set-mode-0xb1-word/` in one document-only commit, wait for coordinator release, merge `main` if behind, and arm squash auto-merge once required checks pass.
+- [x] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote the `uxs-control` spec delta and archive `openspec/changes/do-set-mode-0xb1-word/` in one document-only commit, wait for coordinator release, merge `main` if behind, and arm squash auto-merge once required checks pass.
   Premise: `.agents/protocol.md:29`, `.agents/contracts/developer.md:23`. Acceptance: `task merge:check -- <pr>` passes, squash merge lands on `main`, and worktree plus remote branch are pruned.

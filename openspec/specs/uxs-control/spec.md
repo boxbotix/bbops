@@ -2,7 +2,9 @@
 
 ## Purpose
 Defines the `bbops` non-retrying operator actuation and velocity teleop capability (`internal/control`, `internal/mavlink`, and same-origin HTTP `/control/command` + `/control/teleop` host surfaces), covering pin-on-admission per-`sysid` UDP peer endpoint pinning, `1 Hz` GCS `#0 HEARTBEAT` liveness, `< 250 ms` lease-bound at-most-once `#84 SET_POSITION_TARGET_LOCAL_NED` velocity teleop with `LinkTier`/`ControlAuthority` safety gates, ADR-111 Decision 3 non-retrying `#76 COMMAND_LONG` -> `#77 COMMAND_ACK` execution with `lifecycle.Manager` CAS state transitions (`pending -> confirmed | rejected | commit_unknown | preempted`), `sitl-local`-only `MAV_CMD_USER_1` fault injection, and synchronous hardware preemption revocation.
+
 ## Requirements
+
 ### Requirement: Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
 `internal/mavlink` and `internal/control` SHALL pin each `0xB1` vehicle peer's `netip.AddrPort` (`sysid` `1..=254`, `compid = 1`, gated by `allowed_peers`) on initial `#0 HEARTBEAT` admission until `link_lost`, send `#0`, `#76`, and `#84` frames strictly to that pinned peer, emit `1 Hz` GCS `#0 HEARTBEAT` (`MAV_TYPE_GCS = 6`, `sysid = 255`) while active, and decode `#77 COMMAND_ACK` from the pinned peer.
 
@@ -26,7 +28,7 @@ Defines the `bbops` non-retrying operator actuation and velocity teleop capabili
 - **THEN** `internal/control` expires the active teleop lease within `< 250 ms`, transmits a single zeroed `#84` (`vx=0, vy=0, vz=0, yaw_rate=0`) release datagram, and ceases further `#84` transmissions
 
 ### Requirement: ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
-`internal/control` and same-origin `POST /control/command` SHALL execute `#76 COMMAND_LONG` (`ARM_DISARM = 400`, mode/loiter `176`/`17`, and `sitl-local`-only `MAV_CMD_USER_1 = 31010`) with `Confirmation = 0` and zero retries, projecting `pending -> confirmed | rejected | commit_unknown | preempted` via `lifecycle.Manager` CAS in `ENTITY_STATES`, timing out dropped ACKs to `commit_unknown`, and revoking teleop + preempting `pending` commands on `direct-crsf-override`/`mcu-failsafe`.
+`internal/control` and same-origin `POST /control/command` SHALL execute `#76 COMMAND_LONG` (`ARM_DISARM = 400`, `0xB1` mode `176`, loiter `17`, and `sitl-local`-only `MAV_CMD_USER_1 = 31010`) with `Confirmation = 0` and zero retries, projecting `pending -> confirmed | rejected | commit_unknown | preempted` via `lifecycle.Manager` CAS in `ENTITY_STATES`, timing out dropped ACKs to `commit_unknown`, and revoking teleop + preempting `pending` commands on `direct-crsf-override`/`mcu-failsafe`.
 
 #### Scenario: Dropped COMMAND_ACK transitions to commit_unknown with zero blind retries while HEARTBEAT updates vehicle state separately
 - **WHEN** an operator dispatches a `#76 COMMAND_LONG` (`ARM_DISARM` or `HoldPosition`), the vehicle's `#77 COMMAND_ACK` is dropped in transit past the ACK timeout, and a subsequent `#0 HEARTBEAT` reports the updated vehicle state without any `#77 COMMAND_ACK`
@@ -53,6 +55,15 @@ For newly written transitions, `confirmed` and `rejected` SHALL require an attri
 #### Scenario: Restart and peer return preserve open command uncertainty without mutating terminal rows
 - **WHEN** unresolved commands recover across a restart (including clock-rollback timestamps, legacy bit-27 fallback rows, or a returning displaced peer) alongside an earlier already-settled terminal command (`confirmed`, `rejected`, or `preempted`)
 - **THEN** recovery orders history deterministically without cycles, preserves uncertainty and displacement on open commands so heartbeats or returning peers cannot confirm them, and does not rewrite the settled terminal command's phase or `uxs.command.displaced` predicate
+
+#### Scenario: DO_SET_MODE sends f32-exact 0xB1 custom-mode words and refuses unknown domains or lossy words
+- **WHEN** an operator dispatches `mode-teleop` or `mode-autonomous` for a vehicle with a known domain (`Quadcopter`, `Rover`, or `SurfaceBoat`), for a vehicle with an unknown domain, or when encoding a `0xB1` word whose `float32` conversion loses precision
+- **THEN** `internal/control` encodes `Param2` from the target snapshot used to register the command (retaining the pre-send domain check) and sends `Param1 = 1`, `Param3 = 0`, and `Param2 = float32(word)` matching the exact per-domain `0xB1` words (`0xB1002100`/`0xB1002200` for `SurfaceBoat`)
+- **AND** on an unknown domain or lossy word, `internal/control` returns an error before creating that command or sending its `#76 COMMAND_LONG`
+
+#### Scenario: Simulated harness enforces authority gate and 0xB1 custom-mode word validation on DO_SET_MODE
+- **WHEN** `internal/e2eharness` receives `MAV_CMD_DO_SET_MODE` carrying an own-domain non-disarmed `0xB1` word (both when permitted and under direct CRSF override or MCU failsafe), bare `1.0`/`2.0`/`3.0`, a wrong-domain word, or a `Disarmed` word
+- **THEN** the harness keeps its CRSF override and MCU failsafe `MAV_RESULT_TEMPORARILY_REJECTED` gate, accepts decoded own-domain non-disarmed `0xB1` words when that gate permits a mode change, and returns `MAV_RESULT_DENIED` while preserving the current mode for invalid inputs
 
 ### Requirement: One recovery-capable control persistence contract
 `internal/control.Service` SHALL require a non-nil `RecoverableCommandStore` (rejecting untyped and typed `nil`), including atomic displacement transitions, displacement markers, consumed-ACK accounting, and history reads. It SHALL NOT admit write-only or non-atomic displacement modes, SHALL preserve existing persisted-history readers, and SHALL retain open-command peer displacement across every durable cut point.
