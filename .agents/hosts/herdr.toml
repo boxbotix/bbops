@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 C360Studio
 # Adapted from C360Studio/ateam .agents/hosts/herdr.toml @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b.
+# Copyright (c) 2026 boxbotix
+# Local launch constraints from boxbotix/bbstack .agents/hosts/herdr.toml
+# @ 894ab3e94aee0cd0705bb8e46675bfeebcc57f3c (MIT election).
 # Changes require direct owner confirmation of the final PR head under protocol § 4.
 
 # hc runs the reviewer with its first task in one call, as hc --skill asks ("a
