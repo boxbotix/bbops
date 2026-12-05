@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"strconv"
@@ -40,6 +41,16 @@ type Component struct {
 
 	actuationHooks atomic.Pointer[actuationCallbacks]
 	wallNowFn      atomic.Pointer[func() time.Time]
+
+	skgIntervalNs  atomic.Int64
+	skgRateChanged chan struct{}
+
+	udpDatagramsRead  atomic.Uint64
+	acceptedFrames    atomic.Uint64
+	decodeErrors      atomic.Uint64
+	lane1FramesTotal  atomic.Uint64
+	lane1FramesBySys  [256]atomic.Uint64
+	readLoopProcessNs atomic.Uint64
 
 	// Test-only synchronization hooks (nil in production).
 	beforeIngestFrame func(frame mavcodec.Frame)
@@ -115,11 +126,13 @@ func NewComponent(rawConfig json.RawMessage, deps component.Dependencies) (*Comp
 	}
 	logger := deps.GetLoggerWithComponent(DefaultInstanceName)
 	c := &Component{
-		settings: settings,
-		deps:     deps,
-		logger:   logger,
-		tracker:  tracker,
+		settings:       settings,
+		deps:           deps,
+		logger:         logger,
+		tracker:        tracker,
+		skgRateChanged: make(chan struct{}, 1),
 	}
+	c.skgIntervalNs.Store(settings.skgInterval.Nanoseconds())
 	c.publisher = NewPublisher(
 		settings.entitySubject,
 		func(ctx context.Context, subject string, msgs [][]byte) error {
@@ -257,6 +270,63 @@ func (c *Component) SetActuationFrameCallbacks(
 	})
 }
 
+// IngestStats reports non-blocking read-only UDP ingest and Lane 1 telemetry
+// counters accumulated by Component since startup.
+type IngestStats struct {
+	UDPDatagramsRead   uint64
+	AcceptedFrames     uint64
+	DecodeErrors       uint64
+	Lane1FramesTotal   uint64
+	Lane1FramesBySysID map[uint8]uint64
+	ReadLoopProcessNs  uint64
+	SKGHz              float64
+}
+
+// SetSKGHz adjusts the Lane 2 periodic SKG snapshot rate live within [MinSKGHz, MaxSKGHz]
+// (1..5 Hz) without restarting the UDP listener or losing active vehicle sessions.
+func (c *Component) SetSKGHz(hz float64) error {
+	if math.IsNaN(hz) || math.IsInf(hz, 0) || hz < MinSKGHz || hz > MaxSKGHz {
+		return fmt.Errorf("mavlink: skg_hz %v out of range [%v, %v]", hz, MinSKGHz, MaxSKGHz)
+	}
+	intervalNs := int64(math.Round(float64(time.Second) / hz))
+	c.skgIntervalNs.Store(intervalNs)
+	if c.skgRateChanged != nil {
+		select {
+		case c.skgRateChanged <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+// SKGHz returns the currently active Lane 2 periodic SKG snapshot rate in Hz.
+func (c *Component) SKGHz() float64 {
+	if ns := c.skgIntervalNs.Load(); ns > 0 {
+		return float64(time.Second) / float64(ns)
+	}
+	return c.settings.skgHz
+}
+
+// Stats returns a non-blocking snapshot of UDP ingest, Lane 1 emission, and
+// read-loop processing counters.
+func (c *Component) Stats() IngestStats {
+	bySys := make(map[uint8]uint64)
+	for i := range c.lane1FramesBySys {
+		if n := c.lane1FramesBySys[i].Load(); n > 0 {
+			bySys[uint8(i)] = n
+		}
+	}
+	return IngestStats{
+		UDPDatagramsRead:   c.udpDatagramsRead.Load(),
+		AcceptedFrames:     c.acceptedFrames.Load(),
+		DecodeErrors:       c.decodeErrors.Load(),
+		Lane1FramesTotal:   c.lane1FramesTotal.Load(),
+		Lane1FramesBySysID: bySys,
+		ReadLoopProcessNs:  c.readLoopProcessNs.Load(),
+		SKGHz:              c.SKGHz(),
+	}
+}
+
 // SendFrame encodes frame as a MAVLink v2 (`0xFD`) packet and transmits it over
 // the bound UDP socket to peer.
 func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
@@ -364,16 +434,27 @@ func (c *Component) readLoop(ctx context.Context, conn *net.UDPConn) {
 		if n <= 0 {
 			continue
 		}
+		c.udpDatagramsRead.Add(1)
+		procStart := time.Now()
 
 		frame, decErr := mavcodec.DecodeFrame(buf[:n])
 		if decErr != nil {
+			c.decodeErrors.Add(1)
 			c.lifecycle.CountError()
+			c.recordReadLoopProc(procStart)
 			continue
 		}
 		if c.beforeIngestFrame != nil {
 			c.beforeIngestFrame(frame)
 		}
 		c.ingestDecodedFrame(ctx, frame, peerAddr, n)
+		c.recordReadLoopProc(procStart)
+	}
+}
+
+func (c *Component) recordReadLoopProc(start time.Time) {
+	if d := time.Since(start).Nanoseconds(); d > 0 {
+		c.readLoopProcessNs.Add(uint64(d))
 	}
 }
 
@@ -392,12 +473,15 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 		return
 	}
 	c.lifecycle.CountInput(n)
+	c.acceptedFrames.Add(1)
 
 	for i := range outcome.Events {
 		c.publishCoreJSON(ctx, c.eventSubject(outcome.SysID), outcome.Events[i])
 	}
 	if outcome.Telemetry != nil {
 		c.publishCoreJSON(ctx, c.telemetrySubject(outcome.SysID), outcome.Telemetry)
+		c.lane1FramesTotal.Add(1)
+		c.lane1FramesBySys[outcome.SysID].Add(1)
 	}
 	if outcome.UrgentSKGSync {
 		c.publisher.NotifyUrgent(outcome.SysID)
@@ -421,12 +505,22 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 }
 
 func (c *Component) tickLoop(ctx context.Context) {
-	ticker := time.NewTicker(c.settings.skgInterval)
+	interval := time.Duration(c.skgIntervalNs.Load())
+	if interval <= 0 {
+		interval = c.settings.skgInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.skgRateChanged:
+			next := time.Duration(c.skgIntervalNs.Load())
+			if next > 0 && next != interval {
+				interval = next
+				ticker.Reset(interval)
+			}
 		case <-ticker.C:
 			c.evaluateSilenceTick(ctx)
 		}
