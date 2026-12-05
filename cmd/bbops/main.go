@@ -45,6 +45,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		graphWSPort     = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
 		metricsPort     = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
 		mavlinkUDPPort  = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
+		mavlinkPeer     = fs.String("mavlink-peer", "", "optional passive MAVLink v2 UDP peer (ip:port) for cold-start GCS HEARTBEAT discovery")
 		bindHost        = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
 		shutdownTimeout = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
 	)
@@ -62,12 +63,13 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	}
 
 	overrides := host.PortOverrides{
-		HTTPPort:        *httpPort,
-		TelemetryWSPort: *telemetryWSPort,
-		GraphWSPort:     *graphWSPort,
-		MetricsPort:     *metricsPort,
-		MAVLinkUDPPort:  *mavlinkUDPPort,
-		BindHost:        *bindHost,
+		HTTPPort:             *httpPort,
+		TelemetryWSPort:      *telemetryWSPort,
+		GraphWSPort:          *graphWSPort,
+		MetricsPort:          *metricsPort,
+		MAVLinkUDPPort:       *mavlinkUDPPort,
+		MAVLinkBootstrapPeer: *mavlinkPeer,
+		BindHost:             *bindHost,
 	}
 
 	if *validateOnly {

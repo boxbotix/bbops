@@ -15,6 +15,10 @@ import (
 )
 
 const (
+	// UpstreamBBStackCommit pins the boxbotix/bbstack revision whose MAVLink v2
+	// command and SITL fault contract internal/mocksitl implements.
+	UpstreamBBStackCommit = "327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b"
+
 	// MinVehicles is the minimum supported synthetic swarm size.
 	MinVehicles = 1
 	// MaxVehicles is the maximum supported synthetic swarm size (1..=25).
@@ -33,10 +37,17 @@ const (
 	// DefaultDeadmanTimeout matches bbnav CommandMux's 300 ms teleop deadman clamp.
 	DefaultDeadmanTimeout = 300 * time.Millisecond
 
-	minKinematicsHz = 1.0
-	maxKinematicsHz = 50.0
-	minHeartbeatHz  = 0.2
-	maxHeartbeatHz  = 10.0
+	// MinKinematicsHz and MaxKinematicsHz bound per-vehicle kinematics cadence.
+	MinKinematicsHz = 1.0
+	MaxKinematicsHz = 50.0
+	// MinHeartbeatHz and MaxHeartbeatHz bound per-vehicle #0 HEARTBEAT cadence.
+	MinHeartbeatHz = 0.2
+	MaxHeartbeatHz = 10.0
+
+	// PositionTargetVelocityYawRateMask matches bbnav POSITION_TARGET_VELOCITY_YAW_RATE_MASK (0x07C7).
+	PositionTargetVelocityYawRateMask uint16 = 0x07C7
+
+	maxExactU32Ms = 16_777_216.0
 
 	wgs84SemiMajorM     = 6378137.0
 	wgs84Flattening     = 1.0 / 298.257223563
@@ -87,7 +98,9 @@ type VehicleSnapshot struct {
 	Flags             uxsvocab.HealthFlags
 	NED               [3]float64
 	Vel               [3]float64
+	CmdVel            [3]float64
 	CrossCurrentNED   [2]float64
+	YawRateDegS       float64
 	RollDeg           float64
 	PitchDeg          float64
 	YawDeg            float64
@@ -152,16 +165,16 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 	if kinHz == 0 {
 		kinHz = DefaultKinematicsHz
 	}
-	if math.IsNaN(kinHz) || math.IsInf(kinHz, 0) || kinHz < minKinematicsHz || kinHz > maxKinematicsHz {
-		return resolvedConfig{}, fmt.Errorf("mocksitl: kinematics_hz %v out of range [%v, %v]", kinHz, minKinematicsHz, maxKinematicsHz)
+	if math.IsNaN(kinHz) || math.IsInf(kinHz, 0) || kinHz < MinKinematicsHz || kinHz > MaxKinematicsHz {
+		return resolvedConfig{}, fmt.Errorf("mocksitl: kinematics_hz %v out of range [%v, %v]", kinHz, MinKinematicsHz, MaxKinematicsHz)
 	}
 
 	hbHz := cfg.HeartbeatHz
 	if hbHz == 0 {
 		hbHz = DefaultHeartbeatHz
 	}
-	if math.IsNaN(hbHz) || math.IsInf(hbHz, 0) || hbHz < minHeartbeatHz || hbHz > maxHeartbeatHz {
-		return resolvedConfig{}, fmt.Errorf("mocksitl: heartbeat_hz %v out of range [%v, %v]", hbHz, minHeartbeatHz, maxHeartbeatHz)
+	if math.IsNaN(hbHz) || math.IsInf(hbHz, 0) || hbHz < MinHeartbeatHz || hbHz > MaxHeartbeatHz {
+		return resolvedConfig{}, fmt.Errorf("mocksitl: heartbeat_hz %v out of range [%v, %v]", hbHz, MinHeartbeatHz, MaxHeartbeatHz)
 	}
 
 	deadman := cfg.DeadmanTimeout
@@ -239,16 +252,17 @@ type simVehicle struct {
 
 // Swarm manages 1..=25 deterministic 0xB1 MAVLink v2 UDP vehicle peers.
 type Swarm struct {
-	cfg         resolvedConfig
-	sysids      []uint8
-	mu          sync.Mutex
-	vehicles    map[uint8]*simVehicle
-	rxWg        sync.WaitGroup
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	loopStarted atomic.Bool
-	stopOnce    sync.Once
-	startedAt   time.Time
+	cfg          resolvedConfig
+	sysids       []uint8
+	mu           sync.Mutex
+	vehicles     map[uint8]*simVehicle
+	rxWg         sync.WaitGroup
+	deadlineWake chan struct{}
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	loopStarted  atomic.Bool
+	stopOnce     sync.Once
+	startedAt    time.Time
 
 	sentDatagrams  atomic.Uint64
 	sentHeartbeats atomic.Uint64
@@ -261,8 +275,8 @@ type Swarm struct {
 }
 
 // Start validates cfg, binds one ephemeral loopback UDP socket per vehicle,
-// emits an initial burst of 0xB1 telemetry, and runs the deterministic simulation
-// and inbound command loops until Stop or ctx cancellation.
+// emits an initial burst of 0xB1 telemetry, and runs independent heartbeat,
+// kinematics, deadline, and inbound command loops until Stop or ctx cancellation.
 func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 	if ctx == nil {
 		return nil, errors.New("mocksitl: nil context")
@@ -273,12 +287,13 @@ func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 	}
 
 	s := &Swarm{
-		cfg:       resolved,
-		sysids:    make([]uint8, 0, resolved.vehicles),
-		vehicles:  make(map[uint8]*simVehicle, resolved.vehicles),
-		stopCh:    make(chan struct{}),
-		doneCh:    make(chan struct{}),
-		startedAt: resolved.nowFn(),
+		cfg:          resolved,
+		sysids:       make([]uint8, 0, resolved.vehicles),
+		vehicles:     make(map[uint8]*simVehicle, resolved.vehicles),
+		deadlineWake: make(chan struct{}, 1),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		startedAt:    resolved.nowFn(),
 	}
 
 	for i := 0; i < resolved.vehicles; i++ {
@@ -367,7 +382,6 @@ func seedVehicle(index int, sysid uint8, tier mavcodec.LinkTier) *simVehicle {
 			phaseRad:  phase,
 		}
 	default: // SurfaceBoat with deterministic cross-current crab angle
-		// Bow due East (90 deg), surge +3.2 m/s East, cross-current +1.8 m/s North -> ~-29.4 deg crab.
 		surge := [3]float64{0.0, 3.2, 0.0}
 		current := [2]float64{1.8, 0.0}
 		return &simVehicle{
@@ -393,7 +407,10 @@ func seedVehicle(index int, sysid uint8, tier mavcodec.LinkTier) *simVehicle {
 
 func (s *Swarm) emitInitialBurstLocked() error {
 	now := s.cfg.nowFn()
-	if err := s.sendAllTelemetryLocked(now, true); err != nil {
+	if err := s.sendAllHeartbeatsLocked(); err != nil {
+		return err
+	}
+	if err := s.sendAllKinematicsLocked(now); err != nil {
 		return err
 	}
 	if !s.cfg.emitInitialStatusText {
@@ -464,7 +481,9 @@ func (s *Swarm) VehicleState(sysid uint8) (VehicleSnapshot, bool) {
 		Flags:             vs.flags,
 		NED:               vs.ned,
 		Vel:               vs.vel,
+		CmdVel:            vs.cmdVel,
 		CrossCurrentNED:   vs.crossCurrentNED,
+		YawRateDegS:       vs.yawRateDegS,
 		RollDeg:           vs.rollDeg,
 		PitchDeg:          vs.pitchDeg,
 		YawDeg:            vs.yawDeg,
@@ -495,7 +514,7 @@ func (s *Swarm) EmitStatusText(sysid uint8, severity uint8, text string) error {
 	return nil
 }
 
-// Stop halts simulation ticks, closes all per-vehicle UDP sockets, and waits for
+// Stop halts simulation loops, closes all per-vehicle UDP sockets, and waits for
 // reader goroutines to exit. It is safe to call more than once.
 func (s *Swarm) Stop(ctx context.Context) error {
 	if ctx == nil {
@@ -536,47 +555,126 @@ func (s *Swarm) Stop(ctx context.Context) error {
 	return stopErr
 }
 
+func (s *Swarm) signalDeadlineWake() {
+	select {
+	case s.deadlineWake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Swarm) runLoop(ctx context.Context) {
 	defer close(s.doneCh)
-	kinInterval := time.Duration(math.Round(float64(time.Second) / s.cfg.kinematicsHz))
-	if kinInterval < time.Millisecond {
-		kinInterval = time.Millisecond
+	kinInterval := max(time.Millisecond, time.Duration(math.Round(float64(time.Second)/s.cfg.kinematicsHz)))
+	hbInterval := max(time.Millisecond, time.Duration(math.Round(float64(time.Second)/s.cfg.heartbeatHz)))
+
+	kinTicker := time.NewTicker(kinInterval)
+	defer kinTicker.Stop()
+	hbTicker := time.NewTicker(hbInterval)
+	defer hbTicker.Stop()
+
+	deadlineTimer := time.NewTimer(time.Hour)
+	if !deadlineTimer.Stop() {
+		select {
+		case <-deadlineTimer.C:
+		default:
+		}
 	}
-	hbEveryTicks := max(1, int(math.Round(s.cfg.kinematicsHz/s.cfg.heartbeatHz)))
-	ticker := time.NewTicker(kinInterval)
-	defer ticker.Stop()
+	defer deadlineTimer.Stop()
+	var deadlineCh <-chan time.Time
+
+	armDeadlineLocked := func(now time.Time) {
+		if !deadlineTimer.Stop() {
+			select {
+			case <-deadlineTimer.C:
+			default:
+			}
+		}
+		nextAt, hasDeadline := s.earliestDeadlineLocked()
+		if !hasDeadline {
+			deadlineCh = nil
+			return
+		}
+		wait := nextAt.Sub(now)
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		deadlineTimer.Reset(wait)
+		deadlineCh = deadlineTimer.C
+	}
 
 	dt := kinInterval.Seconds()
-	tick := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.stopCh:
 			return
-		case <-ticker.C:
-			tick++
+		case <-s.deadlineWake:
 			now := s.cfg.nowFn()
-			includeHB := tick%hbEveryTicks == 0
 			s.mu.Lock()
-			s.stepAllLocked(now, dt)
-			_ = s.sendAllTelemetryLocked(now, includeHB)
+			s.checkDeadlinesLocked(now)
+			armDeadlineLocked(now)
+			s.mu.Unlock()
+		case <-deadlineCh:
+			now := s.cfg.nowFn()
+			s.mu.Lock()
+			s.checkDeadlinesLocked(now)
+			armDeadlineLocked(now)
+			s.mu.Unlock()
+		case <-hbTicker.C:
+			now := s.cfg.nowFn()
+			s.mu.Lock()
+			s.checkDeadlinesLocked(now)
+			_ = s.sendAllHeartbeatsLocked()
+			armDeadlineLocked(now)
+			s.mu.Unlock()
+		case <-kinTicker.C:
+			now := s.cfg.nowFn()
+			s.mu.Lock()
+			s.checkDeadlinesLocked(now)
+			s.stepPhysicsAllLocked(dt)
+			_ = s.sendAllKinematicsLocked(now)
+			armDeadlineLocked(now)
 			s.mu.Unlock()
 		}
 	}
 }
 
-func (s *Swarm) stepAllLocked(now time.Time, dt float64) {
+func (s *Swarm) earliestDeadlineLocked() (time.Time, bool) {
+	var earliest time.Time
+	has := false
+	consider := func(t time.Time) {
+		if !has || t.Before(earliest) {
+			earliest = t
+			has = true
+		}
+	}
 	for _, sysid := range s.sysids {
 		vs := s.vehicles[sysid]
 		if vs == nil {
 			continue
 		}
-		s.stepVehicleLocked(vs, now, dt)
+		if !vs.blackoutUntil.IsZero() {
+			consider(vs.blackoutUntil)
+		}
+		if vs.teleopActive && !vs.lastTeleopAt.IsZero() {
+			consider(vs.lastTeleopAt.Add(s.cfg.deadmanTimeout))
+		}
+	}
+	return earliest, has
+}
+
+func (s *Swarm) checkDeadlinesLocked(now time.Time) {
+	for _, sysid := range s.sysids {
+		vs := s.vehicles[sysid]
+		if vs == nil {
+			continue
+		}
+		s.checkVehicleDeadlinesLocked(vs, now)
 	}
 }
 
-func (s *Swarm) stepVehicleLocked(vs *simVehicle, now time.Time, dt float64) {
+func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) {
 	if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
 		vs.blackoutUntil = time.Time{}
 		vs.flags.CompanionTrunkHealthy = true
@@ -586,7 +684,7 @@ func (s *Swarm) stepVehicleLocked(vs *simVehicle, now time.Time, dt float64) {
 		}
 		_ = s.sendVehicleHeartbeatLocked(vs)
 	}
-	if vs.teleopActive && now.Sub(vs.lastTeleopAt) > s.cfg.deadmanTimeout {
+	if vs.teleopActive && !now.Before(vs.lastTeleopAt.Add(s.cfg.deadmanTimeout)) {
 		vs.teleopActive = false
 		vs.cmdVel = [3]float64{}
 		vs.yawRateDegS = 0
@@ -594,36 +692,43 @@ func (s *Swarm) stepVehicleLocked(vs *simVehicle, now time.Time, dt float64) {
 		recomputeEffectiveVelLocked(vs)
 		_ = s.sendVehicleHeartbeatLocked(vs)
 	}
-	if dt <= 0 || !vs.armed {
+}
+
+func (s *Swarm) stepPhysicsAllLocked(dt float64) {
+	if dt <= 0 {
 		return
 	}
-	if vs.teleopControlled {
-		vs.ned[0] += vs.vel[0] * dt
-		vs.ned[1] += vs.vel[1] * dt
-		vs.ned[2] += vs.vel[2] * dt
-		vs.yawDeg = normalizeDeg360(vs.yawDeg + vs.yawRateDegS*dt)
-		return
-	}
-	// Deterministic bounded cruise motion so coordinates stay well-behaved across long soaks.
-	vs.phaseRad += dt * 0.25
-	if vs.domain == mavcodec.DomainSurfaceBoat {
-		// Keep constant East bow heading + explicit cross-current crab vector.
-		vs.yawDeg = 90.0
-		vs.vel = [3]float64{
-			vs.cruiseVel[0] + vs.crossCurrentNED[0],
-			vs.cruiseVel[1] + vs.crossCurrentNED[1],
-			0.0,
+	for _, sysid := range s.sysids {
+		vs := s.vehicles[sysid]
+		if vs == nil || !vs.armed {
+			continue
 		}
-		vs.ned[0] = vs.homeNED[0] + 12.0*math.Sin(vs.phaseRad)
-		vs.ned[1] = vs.homeNED[1] + 18.0*math.Cos(vs.phaseRad)
-		return
+		if vs.teleopControlled {
+			vs.ned[0] += vs.vel[0] * dt
+			vs.ned[1] += vs.vel[1] * dt
+			vs.ned[2] += vs.vel[2] * dt
+			vs.yawDeg = normalizeDeg360(vs.yawDeg + vs.yawRateDegS*dt)
+			continue
+		}
+		vs.phaseRad += dt * 0.25
+		if vs.domain == mavcodec.DomainSurfaceBoat {
+			vs.yawDeg = 90.0
+			vs.vel = [3]float64{
+				vs.cruiseVel[0] + vs.crossCurrentNED[0],
+				vs.cruiseVel[1] + vs.crossCurrentNED[1],
+				0.0,
+			}
+			vs.ned[0] = vs.homeNED[0] + 12.0*math.Sin(vs.phaseRad)
+			vs.ned[1] = vs.homeNED[1] + 18.0*math.Cos(vs.phaseRad)
+			continue
+		}
+		vx := vs.cruiseVel[0]*math.Cos(vs.phaseRad) - vs.cruiseVel[1]*math.Sin(vs.phaseRad)
+		vy := vs.cruiseVel[0]*math.Sin(vs.phaseRad) + vs.cruiseVel[1]*math.Cos(vs.phaseRad)
+		vs.vel = [3]float64{vx + vs.crossCurrentNED[0], vy + vs.crossCurrentNED[1], 0.0}
+		vs.ned[0] = vs.homeNED[0] + 20.0*math.Sin(vs.phaseRad)
+		vs.ned[1] = vs.homeNED[1] + 20.0*(1.0-math.Cos(vs.phaseRad))
+		vs.yawDeg = normalizeDeg360(math.Atan2(vy, vx) * 180.0 / math.Pi)
 	}
-	vx := vs.cruiseVel[0]*math.Cos(vs.phaseRad) - vs.cruiseVel[1]*math.Sin(vs.phaseRad)
-	vy := vs.cruiseVel[0]*math.Sin(vs.phaseRad) + vs.cruiseVel[1]*math.Cos(vs.phaseRad)
-	vs.vel = [3]float64{vx, vy, 0.0}
-	vs.ned[0] = vs.homeNED[0] + 20.0*math.Sin(vs.phaseRad)
-	vs.ned[1] = vs.homeNED[1] + 20.0*(1.0-math.Cos(vs.phaseRad))
-	vs.yawDeg = normalizeDeg360(math.Atan2(vy, vx) * 180.0 / math.Pi)
 }
 
 func recomputeEffectiveVelLocked(vs *simVehicle) {
@@ -632,11 +737,24 @@ func recomputeEffectiveVelLocked(vs *simVehicle) {
 		return
 	}
 	v := vs.cmdVel
-	if vs.crossCurrentNED[0] != 0 || vs.crossCurrentNED[1] != 0 {
+	if vs.domain != mavcodec.DomainRover && (vs.crossCurrentNED[0] != 0 || vs.crossCurrentNED[1] != 0) {
 		v[0] += vs.crossCurrentNED[0]
 		v[1] += vs.crossCurrentNED[1]
 	}
-	vs.vel = v
+	vs.vel = [3]float64{cleanZero(v[0]), cleanZero(v[1]), cleanZero(v[2])}
+}
+
+func cleanZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func targetsThisNode(selfSysID, targetSys, targetComp uint8) bool {
+	sysOK := targetSys == 0 || targetSys == selfSysID
+	compOK := targetComp == 0 || targetComp == mavcodec.CompIDAutopilot1
+	return sysOK && compOK
 }
 
 func (s *Swarm) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
@@ -654,26 +772,37 @@ func (s *Swarm) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 		s.receivedFrames.Add(1)
 		s.mu.Lock()
 		vs := s.vehicles[sysid]
+		wake := false
 		if vs != nil {
-			s.handleInboundFrameLocked(vs, frame, s.cfg.nowFn())
+			wake = s.handleInboundFrameLocked(vs, frame, s.cfg.nowFn())
 		}
 		s.mu.Unlock()
+		if wake {
+			s.signalDeadlineWake()
+		}
 	}
 }
 
-func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, now time.Time) {
+func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, now time.Time) bool {
 	switch msg := frame.Message.(type) {
 	case mavcodec.Heartbeat:
 		if frame.SystemID == mavcodec.GCSSystemID && msg.Type == mavcodec.MAVTypeGCS {
 			vs.gcsHeartbeatCount++
 		}
+		return false
 
 	case mavcodec.SetPositionTargetLocalNED:
-		if msg.TargetSystem != vs.sysid {
-			return
+		if vs.linkTier == mavcodec.LinkTierMeshSupervisory {
+			return false
 		}
-		if !vs.armed || vs.authority != mavcodec.AuthorityCompanionTeleop || vs.linkTier == mavcodec.LinkTierMeshSupervisory {
-			return
+		if !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return false
+		}
+		if msg.TypeMask != PositionTargetVelocityYawRateMask {
+			return false
+		}
+		if !vs.armed || vs.authority != mavcodec.AuthorityCompanionTeleop {
+			return false
 		}
 		vx := float64(msg.Vx)
 		vy := float64(msg.Vy)
@@ -683,29 +812,38 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 			math.IsNaN(vy) || math.IsInf(vy, 0) ||
 			math.IsNaN(vz) || math.IsInf(vz, 0) ||
 			math.IsNaN(yawRate) || math.IsInf(yawRate, 0) {
-			return
+			return false
 		}
-		vN, vE := vx, vy
-		if msg.CoordinateFrame == mavcodec.MAVFrameBodyNED {
+		var vN, vE float64
+		switch msg.CoordinateFrame {
+		case mavcodec.MAVFrameLocalNED:
+			vN, vE = cleanZero(vx), cleanZero(vy)
+		case mavcodec.MAVFrameBodyNED:
 			yawRad := vs.yawDeg * math.Pi / 180.0
 			cy, sy := math.Cos(yawRad), math.Sin(yawRad)
-			vN = vx*cy - vy*sy
-			vE = vx*sy + vy*cy
+			vN = cleanZero(vx*cy - vy*sy)
+			vE = cleanZero(vx*sy + vy*cy)
+		default:
+			return false
 		}
+		vz = cleanZero(vz)
+		yawRate = cleanZero(yawRate)
+
 		vs.teleopControlled = true
 		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{vN, vE, vz}
-		vs.yawRateDegS = yawRate * 180.0 / math.Pi
+		vs.yawRateDegS = cleanZero(yawRate * 180.0 / math.Pi)
 		vs.flags.TeleopDeadmanClamped = false
 		vs.lastTeleopAt = now
-		vs.teleopActive = math.Abs(vN) > 1e-4 || math.Abs(vE) > 1e-4 || math.Abs(vz) > 1e-4 || math.Abs(yawRate) > 1e-4
+		vs.teleopActive = vN != 0 || vE != 0 || vz != 0 || yawRate != 0
 		recomputeEffectiveVelLocked(vs)
+		return vs.teleopActive
 
 	case mavcodec.CommandLong:
-		if msg.TargetSystem != vs.sysid {
-			return
+		if !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return false
 		}
-		result := applyCommandLocked(vs, msg, now)
+		result, wake := applyCommandLocked(vs, msg, now)
 		if err := s.sendFrameLocked(vs, mavcodec.CommandAck{
 			Command:         msg.Command,
 			Result:          result,
@@ -717,166 +855,204 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 		if result == mavcodec.MAVResultAccepted {
 			_ = s.sendVehicleHeartbeatLocked(vs)
 		}
+		return wake
 	}
+	return false
 }
 
-func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time) uint8 {
+func allCommandParamsFinite(msg mavcodec.CommandLong) bool {
+	params := [7]float32{msg.Param1, msg.Param2, msg.Param3, msg.Param4, msg.Param5, msg.Param6, msg.Param7}
+	for _, p := range params {
+		v := float64(p)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func exactU8(val float32) (uint8, bool) {
+	v := float64(val)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 255 || math.Trunc(v) != v {
+		return 0, false
+	}
+	return uint8(v), true
+}
+
+func exactU32Ms(val float32) (uint32, bool) {
+	v := float64(val)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxExactU32Ms || math.Trunc(v) != v {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+// sitlSwitchParam matches bbstack crates/bbnav/src/mavlink.rs:2853-2863:
+// < 0 leaves switch unchanged (present=false, ok=true), 0.0 => false, 1.0 => true,
+// any other value is invalid (ok=false -> MAV_RESULT_DENIED).
+func sitlSwitchParam(val float32) (value bool, present bool, ok bool) {
+	if val < 0 {
+		return false, false, true
+	}
+	if val == 0 {
+		return false, true, true
+	}
+	if val == 1 {
+		return true, true, true
+	}
+	return false, false, false
+}
+
+func clearCommandedMotionLocked(vs *simVehicle) {
+	vs.teleopControlled = true
+	vs.teleopActive = false
+	vs.lastTeleopAt = time.Time{}
+	vs.cmdVel = [3]float64{}
+	vs.yawRateDegS = 0
+	recomputeEffectiveVelLocked(vs)
+}
+
+func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time) (uint8, bool) {
+	if !allCommandParamsFinite(msg) {
+		return mavcodec.MAVResultDenied, false
+	}
 	switch msg.Command {
 	case mavcodec.MAVCmdComponentArmDisarm:
-		if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
-			return mavcodec.MAVResultDenied
-		}
-		if msg.Param1 >= 0.5 {
-			if vs.authority == mavcodec.AuthorityMCUFailsafe {
-				return mavcodec.MAVResultTemporarilyRejected
-			}
-			vs.armed = true
-			if vs.mode == mavcodec.ModeDisarmed {
-				vs.mode = mavcodec.ModeTeleopVelocity
-			}
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.flags.TeleopDeadmanClamped = false
-			return mavcodec.MAVResultAccepted
-		}
-		vs.armed = false
-		vs.mode = mavcodec.ModeDisarmed
-		vs.teleopControlled = true
-		vs.teleopActive = false
-		vs.cmdVel = [3]float64{}
-		vs.yawRateDegS = 0
-		if vs.authority == mavcodec.AuthorityMCUFailsafe {
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.flags.CompanionTrunkHealthy = true
-		}
-		recomputeEffectiveVelLocked(vs)
-		return mavcodec.MAVResultAccepted
+		// Matches boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/mavlink.rs:2793-2796):
+		// deny MAVLink ARM_DISARM until companion arm request frame & MCU-side checks land (bbstack#90).
+		return mavcodec.MAVResultDenied, false
 
 	case mavcodec.MAVCmdNavLoiterUnlim:
-		if vs.authority == mavcodec.AuthorityDirectCRSFOverride || vs.authority == mavcodec.AuthorityMCUFailsafe {
-			return mavcodec.MAVResultTemporarilyRejected
-		}
 		vs.mode = mavcodec.ModeHoldPosition
-		vs.teleopControlled = true
-		vs.teleopActive = false
-		vs.cmdVel = [3]float64{}
-		vs.yawRateDegS = 0
-		recomputeEffectiveVelLocked(vs)
-		return mavcodec.MAVResultAccepted
+		vs.flags.TeleopDeadmanClamped = false
+		clearCommandedMotionLocked(vs)
+		return mavcodec.MAVResultAccepted, false
 
 	case mavcodec.MAVCmdDoSetMode:
-		if vs.authority == mavcodec.AuthorityDirectCRSFOverride || vs.authority == mavcodec.AuthorityMCUFailsafe {
-			return mavcodec.MAVResultTemporarilyRejected
+		baseFlags, ok := exactU8(msg.Param1)
+		if !ok || (baseFlags&mavcodec.ModeFlagCustomModeEnabled) == 0 {
+			return mavcodec.MAVResultDenied, false
 		}
 		p2 := float64(msg.Param2)
-		if math.IsNaN(p2) || math.IsInf(p2, 0) || p2 < 0 || p2 > math.MaxUint32 || math.Trunc(p2) != p2 {
-			return mavcodec.MAVResultDenied
+		if p2 < 1.0 || p2 >= 4_294_967_296.0 || math.Trunc(p2) != p2 {
+			return mavcodec.MAVResultDenied, false
 		}
 		word := uint32(p2)
 		if float32(word) != msg.Param2 {
-			return mavcodec.MAVResultDenied
+			return mavcodec.MAVResultDenied, false
 		}
 		cm, err := mavcodec.DecodeCustomMode(word)
-		if err != nil || cm.Domain != vs.domain {
-			return mavcodec.MAVResultDenied
+		if err != nil || cm.Domain != vs.domain || cm.CompanionMode == mavcodec.ModeDisarmed {
+			return mavcodec.MAVResultDenied, false
 		}
+		vs.flags.TeleopDeadmanClamped = false
+		clearCommandedMotionLocked(vs)
 		switch cm.CompanionMode {
 		case mavcodec.ModeTeleopVelocity:
 			vs.mode = mavcodec.ModeTeleopVelocity
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.flags.TeleopDeadmanClamped = false
-			return mavcodec.MAVResultAccepted
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionTeleop
+			}
+			return mavcodec.MAVResultAccepted, false
 		case mavcodec.ModeAutonomousVelocity:
 			vs.mode = mavcodec.ModeAutonomousVelocity
-			vs.authority = mavcodec.AuthorityCompanionAutonomous
-			vs.teleopActive = false
-			return mavcodec.MAVResultAccepted
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionAutonomous
+			}
+			return mavcodec.MAVResultAccepted, false
 		case mavcodec.ModeHoldPosition:
 			vs.mode = mavcodec.ModeHoldPosition
-			vs.teleopControlled = true
-			vs.teleopActive = false
-			vs.cmdVel = [3]float64{}
-			vs.yawRateDegS = 0
-			recomputeEffectiveVelLocked(vs)
-			return mavcodec.MAVResultAccepted
+			return mavcodec.MAVResultAccepted, false
 		default:
-			return mavcodec.MAVResultDenied
+			return mavcodec.MAVResultDenied, false
 		}
 
 	case mavcodec.MAVCmdUser1:
+		// Matches boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/mavlink.rs:2822-2863):
+		// param1 = trunk_blackout_ms (exact u32 in 0..=16_777_216; 0 unchanged),
+		// param2 = crsf_override_active (<0 unchanged, 0 off, 1 on),
+		// param3, param4 = drift_ned_m_s [north, east] (water current on SurfaceBoat, wind on Quadcopter, ignored on Rover),
+		// param5 = arm_switch_high (<0 unchanged, 0 disarmed, 1 armed).
 		if vs.linkTier != mavcodec.LinkTierSITLLocal {
-			return mavcodec.MAVResultDenied
+			return mavcodec.MAVResultDenied, false
 		}
-		switch int(math.Round(float64(msg.Param1))) {
-		case 1: // Simulated companion trunk blackout -> MCU failsafe.
-			durMs := float64(msg.Param2)
-			if math.IsNaN(durMs) || math.IsInf(durMs, 0) || durMs <= 0 {
-				durMs = 350
-			}
-			if durMs > 5000 {
-				durMs = 5000
-			}
+		blackoutMs, ok := exactU32Ms(msg.Param1)
+		if !ok {
+			return mavcodec.MAVResultDenied, false
+		}
+		crsfOn, hasCRSF, ok := sitlSwitchParam(msg.Param2)
+		if !ok {
+			return mavcodec.MAVResultDenied, false
+		}
+		armHigh, hasArm, ok := sitlSwitchParam(msg.Param5)
+		if !ok {
+			return mavcodec.MAVResultDenied, false
+		}
+
+		wake := false
+		if blackoutMs > 0 {
 			vs.authority = mavcodec.AuthorityMCUFailsafe
 			vs.mode = mavcodec.ModeHoldPosition
 			vs.flags.CompanionTrunkHealthy = false
 			vs.flags.TeleopDeadmanClamped = true
 			vs.failsafeCount++
-			vs.teleopControlled = true
-			vs.teleopActive = false
-			vs.cmdVel = [3]float64{}
-			vs.yawRateDegS = 0
-			vs.blackoutUntil = now.Add(time.Duration(durMs) * time.Millisecond)
-			recomputeEffectiveVelLocked(vs)
-			return mavcodec.MAVResultAccepted
-
-		case 2: // Simulated P1 CRSF override set / restore / toggle.
-			enableCRSF := msg.Param2 >= 0.5 || (math.Abs(float64(msg.Param2)) < 0.5 && vs.authority != mavcodec.AuthorityDirectCRSFOverride)
-			if enableCRSF {
+			clearCommandedMotionLocked(vs)
+			vs.blackoutUntil = now.Add(time.Duration(blackoutMs) * time.Millisecond)
+			wake = true
+		}
+		if hasCRSF {
+			if crsfOn {
 				vs.authority = mavcodec.AuthorityDirectCRSFOverride
 				vs.mode = mavcodec.ModeHoldPosition
 				vs.flags.TeleopDeadmanClamped = true
-				vs.teleopActive = false
-				vs.cmdVel = [3]float64{}
-				vs.yawRateDegS = 0
-				if vs.teleopControlled {
-					recomputeEffectiveVelLocked(vs)
-				}
-			} else {
+				clearCommandedMotionLocked(vs)
+			} else if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
 				vs.mode = mavcodec.ModeTeleopVelocity
 				vs.flags.TeleopDeadmanClamped = false
 			}
-			return mavcodec.MAVResultAccepted
-
-		case 3: // Simulated cross-current drift vector (m/s North, m/s East).
-			vN, vE := float64(msg.Param2), float64(msg.Param3)
-			if math.IsNaN(vN) || math.IsInf(vN, 0) || math.IsNaN(vE) || math.IsInf(vE, 0) {
-				return mavcodec.MAVResultDenied
-			}
-			vs.crossCurrentNED = [2]float64{vN, vE}
-			vs.teleopControlled = true
-			recomputeEffectiveVelLocked(vs)
-			return mavcodec.MAVResultAccepted
-
-		default:
-			return mavcodec.MAVResultUnsupported
 		}
+		if hasArm {
+			vs.armed = armHigh
+			if !armHigh {
+				vs.mode = mavcodec.ModeDisarmed
+				clearCommandedMotionLocked(vs)
+			} else if vs.mode == mavcodec.ModeDisarmed {
+				vs.mode = mavcodec.ModeTeleopVelocity
+			}
+		}
+		if vs.domain != mavcodec.DomainRover {
+			vs.crossCurrentNED = [2]float64{cleanZero(float64(msg.Param3)), cleanZero(float64(msg.Param4))}
+			if vs.teleopControlled {
+				recomputeEffectiveVelLocked(vs)
+			}
+		}
+		return mavcodec.MAVResultAccepted, wake
 
 	default:
-		return mavcodec.MAVResultUnsupported
+		return mavcodec.MAVResultUnsupported, false
 	}
 }
 
-func (s *Swarm) sendAllTelemetryLocked(now time.Time, includeHeartbeat bool) error {
-	bootMs := uint32(max(int64(0), now.Sub(s.startedAt).Milliseconds()))
+func (s *Swarm) sendAllHeartbeatsLocked() error {
 	for _, sysid := range s.sysids {
 		vs := s.vehicles[sysid]
 		if vs == nil {
 			continue
 		}
-		if includeHeartbeat {
-			if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
-				return err
-			}
+		if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Swarm) sendAllKinematicsLocked(now time.Time) error {
+	bootMs := uint32(max(int64(0), now.Sub(s.startedAt).Milliseconds()))
+	for _, sysid := range s.sysids {
+		vs := s.vehicles[sysid]
+		if vs == nil {
+			continue
 		}
 		if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
 			Load:         820,

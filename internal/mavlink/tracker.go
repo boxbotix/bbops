@@ -2375,6 +2375,21 @@ func (t *Tracker) Peers() map[uint8]netip.AddrPort {
 	return out
 }
 
+func (t *Tracker) hasLivePeer(peer netip.AddrPort) bool {
+	norm := normalizeAddrPort(peer)
+	if !norm.IsValid() {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, sess := range t.sessions {
+		if !sess.linkLost && sess.peerAddr == norm {
+			return true
+		}
+	}
+	return false
+}
+
 // ActuationTarget returns the pinned UDP endpoint and current safety snapshot
 // for sysid atomically under the Tracker lock (`OQ1 Option A`).
 func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {

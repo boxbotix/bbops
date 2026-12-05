@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/signal"
 	"syscall"
@@ -37,7 +38,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		startSysID  = fs.Int("start-sysid", 1, "starting MAVLink system ID (1..254)")
 		kinHz       = fs.Float64("hz", mocksitl.DefaultKinematicsHz, "kinematics publish rate per vehicle in Hz (1..50)")
 		hbHz        = fs.Float64("heartbeat-hz", mocksitl.DefaultHeartbeatHz, "HEARTBEAT publish rate per vehicle in Hz (0.2..10)")
-		deadman     = fs.Duration("deadman", mocksitl.DefaultDeadmanTimeout, "teleop #84 deadman clamp timeout")
+		deadman     = fs.Duration("deadman", mocksitl.DefaultDeadmanTimeout, "teleop #84 deadman clamp timeout (> 0)")
 		duration    = fs.Duration("duration", 0, "optional run duration before clean exit (0 runs until signal)")
 		statusText  = fs.Bool("statustext", true, "emit startup #253 STATUSTEXT banner per vehicle")
 	)
@@ -53,8 +54,24 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		_, _ = fmt.Fprintf(stdout, "bbops-mock-sitl %s (%s)\n", ver, sha)
 		return 0
 	}
+	if *vehicles < mocksitl.MinVehicles || *vehicles > mocksitl.MaxVehicles {
+		_, _ = fmt.Fprintf(stderr, "invalid -vehicles %d: must be in %d..%d\n", *vehicles, mocksitl.MinVehicles, mocksitl.MaxVehicles)
+		return 1
+	}
 	if *startSysID < 1 || *startSysID > 254 {
 		_, _ = fmt.Fprintf(stderr, "invalid -start-sysid %d: must be in 1..254\n", *startSysID)
+		return 1
+	}
+	if math.IsNaN(*kinHz) || math.IsInf(*kinHz, 0) || *kinHz < mocksitl.MinKinematicsHz || *kinHz > mocksitl.MaxKinematicsHz {
+		_, _ = fmt.Fprintf(stderr, "invalid -hz %v: must be in %v..%v\n", *kinHz, mocksitl.MinKinematicsHz, mocksitl.MaxKinematicsHz)
+		return 1
+	}
+	if math.IsNaN(*hbHz) || math.IsInf(*hbHz, 0) || *hbHz < mocksitl.MinHeartbeatHz || *hbHz > mocksitl.MaxHeartbeatHz {
+		_, _ = fmt.Fprintf(stderr, "invalid -heartbeat-hz %v: must be in %v..%v\n", *hbHz, mocksitl.MinHeartbeatHz, mocksitl.MaxHeartbeatHz)
+		return 1
+	}
+	if *deadman <= 0 {
+		_, _ = fmt.Fprintf(stderr, "invalid -deadman %v: must be > 0\n", *deadman)
 		return 1
 	}
 	if *duration < 0 {

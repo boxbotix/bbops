@@ -68,24 +68,29 @@ tasks:
       - GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles "{{.VEHICLES | default "3"}}" -hz "{{.HZ | default "20"}}" -target "{{.TARGET | default "127.0.0.1:14550"}}"
 
   demo:sitl:
-    desc: Launch bbops host prepared for side-by-side boxbotix/bbstack SITL (set BBSTACK_DIR to auto-verify checkout; see docs/BBSTACK_SITL.md)
+    desc: Launch bbops (:14550) connected to live boxbotix/bbstack bbnav sitl (:14551) across quad, rover, and boat (requires BBSTACK_DIR; see docs/BBSTACK_SITL.md)
     cmds:
       - |
+        if [ -z "${BBSTACK_DIR:-}" ] || [ ! -d "$BBSTACK_DIR" ]; then
+          echo "demo:sitl requires BBSTACK_DIR pointing to a boxbotix/bbstack checkout (pinned @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b)."
+          echo "For a standalone pure-Go swarm without Rust, run 'task demo:mock-sitl'. See docs/BBSTACK_SITL.md."
+          exit 1
+        fi
         if [ ! -f ui/build/index.html ]; then
           npm --prefix ui run build
         fi
         mkdir -p bin
         GOTOOLCHAIN=auto go build -ldflags "-X main.version={{.VERSION}} -X main.commit={{.COMMIT}}" -o bin/bbops ./cmd/bbops
-        echo "bbops SITL host starting on http://127.0.0.1:8080 (MAVLink UDP 127.0.0.1:14550)"
-        if [ -n "${BBSTACK_DIR:-}" ] && [ -d "$BBSTACK_DIR" ]; then
-          echo "Detected BBSTACK_DIR=$BBSTACK_DIR — in a second terminal run:"
-          echo "  cd \"$BBSTACK_DIR\" && cargo run --release -p bbsim -- --domain quadcopter --sysid 1"
-          echo "  cd \"$BBSTACK_DIR\" && cargo run --release -p bbnav -- --sitl --domain quadcopter --sysid 1 --mavlink-udp 127.0.0.1:14550"
-        else
-          echo "Set BBSTACK_DIR=/path/to/bbstack for live bbsim+bbnav, or run 'task demo:mock-sitl' for pure-Go synthetic vehicles."
-          echo "Full runbook: docs/BBSTACK_SITL.md"
-        fi
-        ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data
+        SITL_UDP="${SITL_UDP:-127.0.0.1:14551}"
+        BBOPS_UDP_PORT="${BBOPS_UDP_PORT:-14550}"
+        VEHICLES="${VEHICLES:-quad,rover,boat}"
+        SYSID_BASE="${SYSID_BASE:-1}"
+        echo "Starting bbnav sitl ($VEHICLES, sysid_base=$SYSID_BASE) on $SITL_UDP ..."
+        (cd "$BBSTACK_DIR" && cargo run --release -p bbnav -- sitl --vehicles "$VEHICLES" --sysid-base "$SYSID_BASE" --mavlink-udp "$SITL_UDP") &
+        SITL_PID=$!
+        trap 'kill "$SITL_PID" 2>/dev/null || true; wait "$SITL_PID" 2>/dev/null || true' EXIT INT TERM
+        echo "Starting bbops on http://127.0.0.1:8080 (MAVLink UDP 127.0.0.1:$BBOPS_UDP_PORT -> bootstrap peer $SITL_UDP)"
+        ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port "$BBOPS_UDP_PORT" -mavlink-peer "$SITL_UDP"
 
   soak:
     desc: Run 65-second 20-vehicle x 20 Hz SKG/WebSocket soak qualification (1 Hz -> 5 Hz live SKG dial)

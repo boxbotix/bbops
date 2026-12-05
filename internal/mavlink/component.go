@@ -44,13 +44,15 @@ type Component struct {
 
 	skgIntervalNs  atomic.Int64
 	skgRateChanged chan struct{}
+	bootstrapSeq   atomic.Uint32
 
-	udpDatagramsRead  atomic.Uint64
-	acceptedFrames    atomic.Uint64
-	decodeErrors      atomic.Uint64
-	lane1FramesTotal  atomic.Uint64
-	lane1FramesBySys  [256]atomic.Uint64
-	readLoopProcessNs atomic.Uint64
+	udpDatagramsRead          atomic.Uint64
+	acceptedFrames            atomic.Uint64
+	decodeErrors              atomic.Uint64
+	lane1FramesPublished      atomic.Uint64
+	lane1PublishErrors        atomic.Uint64
+	lane1FramesPublishedBySys [256]atomic.Uint64
+	readLoopBusyNs            atomic.Uint64
 
 	// Test-only synchronization hooks (nil in production).
 	beforeIngestFrame func(frame mavcodec.Frame)
@@ -270,16 +272,19 @@ func (c *Component) SetActuationFrameCallbacks(
 	})
 }
 
-// IngestStats reports non-blocking read-only UDP ingest and Lane 1 telemetry
-// counters accumulated by Component since startup.
+// IngestStats reports non-blocking read-only UDP ingest, Lane 1 publish, and
+// read-loop wall-time processing occupancy counters accumulated by Component since startup.
+// ReadLoopBusyNs measures elapsed wall time around decode, locking, and Core NATS publish
+// (processing occupancy, including lock wait and scheduler preemption — not pure CPU time).
 type IngestStats struct {
-	UDPDatagramsRead   uint64
-	AcceptedFrames     uint64
-	DecodeErrors       uint64
-	Lane1FramesTotal   uint64
-	Lane1FramesBySysID map[uint8]uint64
-	ReadLoopProcessNs  uint64
-	SKGHz              float64
+	UDPDatagramsRead            uint64
+	AcceptedFrames              uint64
+	DecodeErrors                uint64
+	Lane1FramesPublished        uint64
+	Lane1PublishErrors          uint64
+	Lane1FramesPublishedBySysID map[uint8]uint64
+	ReadLoopBusyNs              uint64
+	SKGHz                       float64
 }
 
 // SetSKGHz adjusts the Lane 2 periodic SKG snapshot rate live within [MinSKGHz, MaxSKGHz]
@@ -307,23 +312,24 @@ func (c *Component) SKGHz() float64 {
 	return c.settings.skgHz
 }
 
-// Stats returns a non-blocking snapshot of UDP ingest, Lane 1 emission, and
-// read-loop processing counters.
+// Stats returns a non-blocking snapshot of UDP ingest, confirmed Lane 1 publish,
+// publish error, and read-loop wall occupancy counters.
 func (c *Component) Stats() IngestStats {
 	bySys := make(map[uint8]uint64)
-	for i := range c.lane1FramesBySys {
-		if n := c.lane1FramesBySys[i].Load(); n > 0 {
+	for i := range c.lane1FramesPublishedBySys {
+		if n := c.lane1FramesPublishedBySys[i].Load(); n > 0 {
 			bySys[uint8(i)] = n
 		}
 	}
 	return IngestStats{
-		UDPDatagramsRead:   c.udpDatagramsRead.Load(),
-		AcceptedFrames:     c.acceptedFrames.Load(),
-		DecodeErrors:       c.decodeErrors.Load(),
-		Lane1FramesTotal:   c.lane1FramesTotal.Load(),
-		Lane1FramesBySysID: bySys,
-		ReadLoopProcessNs:  c.readLoopProcessNs.Load(),
-		SKGHz:              c.SKGHz(),
+		UDPDatagramsRead:            c.udpDatagramsRead.Load(),
+		AcceptedFrames:              c.acceptedFrames.Load(),
+		DecodeErrors:                c.decodeErrors.Load(),
+		Lane1FramesPublished:        c.lane1FramesPublished.Load(),
+		Lane1PublishErrors:          c.lane1PublishErrors.Load(),
+		Lane1FramesPublishedBySysID: bySys,
+		ReadLoopBusyNs:              c.readLoopBusyNs.Load(),
+		SKGHz:                       c.SKGHz(),
 	}
 }
 
@@ -378,6 +384,7 @@ func (c *Component) start(ctx context.Context) error {
 		defer c.wg.Done()
 		c.readLoop(runCtx, conn)
 	}()
+	c.sendBootstrapHeartbeatIfIdle()
 	go func() {
 		defer c.wg.Done()
 		c.tickLoop(runCtx)
@@ -454,7 +461,7 @@ func (c *Component) readLoop(ctx context.Context, conn *net.UDPConn) {
 
 func (c *Component) recordReadLoopProc(start time.Time) {
 	if d := time.Since(start).Nanoseconds(); d > 0 {
-		c.readLoopProcessNs.Add(uint64(d))
+		c.readLoopBusyNs.Add(uint64(d))
 	}
 }
 
@@ -479,9 +486,12 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 		c.publishCoreJSON(ctx, c.eventSubject(outcome.SysID), outcome.Events[i])
 	}
 	if outcome.Telemetry != nil {
-		c.publishCoreJSON(ctx, c.telemetrySubject(outcome.SysID), outcome.Telemetry)
-		c.lane1FramesTotal.Add(1)
-		c.lane1FramesBySys[outcome.SysID].Add(1)
+		if c.publishCoreJSON(ctx, c.telemetrySubject(outcome.SysID), outcome.Telemetry) {
+			c.lane1FramesPublished.Add(1)
+			c.lane1FramesPublishedBySys[outcome.SysID].Add(1)
+		} else {
+			c.lane1PublishErrors.Add(1)
+		}
 	}
 	if outcome.UrgentSKGSync {
 		c.publisher.NotifyUrgent(outcome.SysID)
@@ -504,25 +514,68 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 	}
 }
 
+func (c *Component) sendBootstrapHeartbeatIfIdle() {
+	if !c.settings.bootstrapPeer.IsValid() || c.tracker.hasLivePeer(c.settings.bootstrapPeer) {
+		return
+	}
+	seq := uint8(c.bootstrapSeq.Add(1))
+	_ = c.SendFrame(mavcodec.Frame{
+		Sequence:    seq,
+		SystemID:    mavcodec.GCSSystemID,
+		ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.Heartbeat{
+			Type:           mavcodec.MAVTypeGCS,
+			Autopilot:      mavcodec.AutopilotGeneric,
+			BaseMode:       0,
+			CustomMode:     0,
+			SystemStatus:   mavcodec.MAVStateActive,
+			MAVLinkVersion: mavcodec.MAVLinkVersionV2,
+		},
+	}, c.settings.bootstrapPeer)
+}
+
 func (c *Component) tickLoop(ctx context.Context) {
 	interval := time.Duration(c.skgIntervalNs.Load())
 	if interval <= 0 {
 		interval = c.settings.skgInterval
 	}
+	lastTick := time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	shortened := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.skgRateChanged:
 			next := time.Duration(c.skgIntervalNs.Load())
-			if next > 0 && next != interval {
-				interval = next
+			if next <= 0 {
+				continue
+			}
+			interval = next
+			elapsed := time.Since(lastTick)
+			if elapsed >= interval {
+				c.evaluateSilenceTick(ctx)
+				c.sendBootstrapHeartbeatIfIdle()
+				lastTick = time.Now()
 				ticker.Reset(interval)
+				shortened = false
+			} else {
+				rem := interval - elapsed
+				if rem < time.Millisecond {
+					rem = time.Millisecond
+				}
+				ticker.Reset(rem)
+				shortened = true
 			}
 		case <-ticker.C:
 			c.evaluateSilenceTick(ctx)
+			c.sendBootstrapHeartbeatIfIdle()
+			lastTick = time.Now()
+			if shortened {
+				ticker.Reset(interval)
+				shortened = false
+			}
 		}
 	}
 }
@@ -548,15 +601,19 @@ func (c *Component) evaluateSilenceTick(ctx context.Context) {
 	c.publisher.NotifyPeriodic()
 }
 
-func (c *Component) publishCoreJSON(ctx context.Context, subject string, v any) {
+func (c *Component) publishCoreJSON(ctx context.Context, subject string, v any) bool {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		c.lifecycle.CountError()
-		return
+		return false
 	}
-	if err := c.deps.NATSClient.Publish(ctx, subject, raw); err != nil && ctx.Err() == nil {
-		c.lifecycle.CountError()
+	if err := c.deps.NATSClient.Publish(ctx, subject, raw); err != nil {
+		if ctx.Err() == nil {
+			c.lifecycle.CountError()
+		}
+		return false
 	}
+	return true
 }
 
 func (c *Component) telemetrySubject(sysid uint8) string {
