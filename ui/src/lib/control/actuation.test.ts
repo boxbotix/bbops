@@ -275,7 +275,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
   });
 
   // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
-  it("enforces Engage Teleop gate, <2ms CRSF preemption latch, mesh-supervisory collapse, commit_unknown zero-retry UX, sitl-local lab gating, and #41/#43 non-actuating boundaries", async () => {
+  it("enforces Engage Teleop gate, synchronous CRSF preemption latch, mesh-supervisory collapse, commit_unknown zero-retry UX, sitl-local lab gating, and #41/#43 non-actuating boundaries", async () => {
     vi.useFakeTimers();
     try {
       const nowMs = Date.parse("2026-11-24T11:00:01.000Z");
@@ -453,8 +453,14 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       const countBeforePreempt = teleopCalls.length;
       expect(countBeforePreempt).toBeGreaterThanOrEqual(4);
 
-      // 3. Inject P1 direct-crsf-override on WS1 -> sticks zero synchronously (<2ms), preemption banner latches,
+      // 3. Inject P1 direct-crsf-override on WS1 -> teleop disengages and timer clears synchronously inside
+      // ingestRawFrame (before any flushSync, microtask, or timer tick), preemption banner latches,
       // and restoring P2 companion-teleop does NOT resume #84 nudges until explicit re-engage!
+      const controlPanelEl = hostEl.querySelector(
+        '[data-testid="control-panel"]',
+      ) as HTMLElement;
+      expect(controlPanelEl.dataset.engaged).toBe("true");
+      const timersBeforePreempt = vi.getTimerCount();
       const preemptFrame = buildTransitionFrame(1, {
         seq: 2,
         kind: "heartbeat_edge",
@@ -463,16 +469,27 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         linkTier: "sitl-local",
         timestamp: nowMs + 100,
       });
-      const t0 = realPerfNow();
       telemetryStore.ingestRawFrame(preemptFrame);
-      const elapsedMs = realPerfNow() - t0;
+      // Synchronous transition-callback checks before flushSync(), microtasks, or timer ticks:
+      // both the 20 Hz teleop interval and lease-expiry timer clear synchronously on ingest.
+      expect(vi.getTimerCount()).toBe(timersBeforePreempt - 2);
+      const keyAfterPreempt = new KeyboardEvent("keydown", {
+        key: "w",
+        bubbles: true,
+        cancelable: true,
+      });
+      padEl.dispatchEvent(keyAfterPreempt);
+      expect(keyAfterPreempt.defaultPrevented).toBe(false);
       flushSync();
-      expect(elapsedMs).toBeLessThan(2);
 
-      expect(
+      expect(controlPanelEl.dataset.engaged).toBe("false");
+      const preemptBannerText =
         hostEl.querySelector('[data-testid="control-preemption-banner"]')
-          ?.textContent,
-      ).toContain("PREEMPTED");
+          ?.textContent ?? "";
+      expect(preemptBannerText).toContain("PREEMPTED");
+      expect(preemptBannerText).toContain(
+        "P1 RC PILOT OVERRIDE preempted teleop",
+      );
       expect(
         hostEl.querySelector('[data-testid="teleop-axes-readout"]')
           ?.textContent,
