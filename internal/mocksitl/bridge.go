@@ -53,34 +53,35 @@ type Bridge struct {
 	sitlToBBops  atomic.Uint64
 	bbopsToSITL  atomic.Uint64
 
-	stopCh   chan struct{}
-	doneWg   sync.WaitGroup
-	stopOnce sync.Once
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	doneWg       sync.WaitGroup
+	closeOnce    sync.Once
+	stopAfterCtx func() bool
 }
 
-// StartBridge validates cfg, opens an ephemeral loopback UDP socket, probes
-// cfg.SITLAddr until telemetry arrives, and forwards datagrams strictly between
-// cfg.SITLAddr and cfg.BBopsAddr until Stop or ctx cancellation.
+// StartBridge validates cfg (strictly requiring loopback bind and peer addresses),
+// opens an ephemeral loopback UDP socket, probes cfg.SITLAddr until telemetry arrives,
+// and forwards datagrams strictly between cfg.SITLAddr and cfg.BBopsAddr until Stop
+// or ctx cancellation.
 func StartBridge(ctx context.Context, cfg BridgeConfig) (*Bridge, error) {
 	if ctx == nil {
 		return nil, errors.New("mocksitl: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("mocksitl: bridge context already done: %w", err)
 	}
 	bbopsStr := cfg.BBopsAddr
 	if bbopsStr == "" {
 		bbopsStr = DefaultTargetAddr
 	}
-	bbopsUDP, err := net.ResolveUDPAddr("udp", bbopsStr)
-	if err != nil || bbopsUDP.Port <= 0 || bbopsUDP.Port > 65535 {
-		return nil, fmt.Errorf("mocksitl: invalid bbops address %q: %w", bbopsStr, err)
+	bbopsAP, err := resolveLoopbackEndpoint("bbops", bbopsStr)
+	if err != nil {
+		return nil, err
 	}
-	sitlUDP, err := net.ResolveUDPAddr("udp", cfg.SITLAddr)
-	if err != nil || sitlUDP.Port <= 0 || sitlUDP.Port > 65535 {
-		return nil, fmt.Errorf("mocksitl: invalid sitl address %q: %w", cfg.SITLAddr, err)
-	}
-	bbopsAP := normalizeUDPAddrPort(bbopsUDP)
-	sitlAP := normalizeUDPAddrPort(sitlUDP)
-	if !bbopsAP.IsValid() || !sitlAP.IsValid() {
-		return nil, errors.New("mocksitl: bridge endpoints must resolve to valid IP:port pairs")
+	sitlAP, err := resolveLoopbackEndpoint("sitl", cfg.SITLAddr)
+	if err != nil {
+		return nil, err
 	}
 	if bbopsAP == sitlAP {
 		return nil, fmt.Errorf("mocksitl: bridge bbops (%s) and sitl (%s) addresses must be distinct", bbopsAP, sitlAP)
@@ -88,11 +89,18 @@ func StartBridge(ctx context.Context, cfg BridgeConfig) (*Bridge, error) {
 
 	bindHost := cfg.BindHost
 	if bindHost == "" {
-		bindHost = DefaultBindHost
+		if bbopsAP.Addr().Is6() && sitlAP.Addr().Is6() {
+			bindHost = "::1"
+		} else {
+			bindHost = DefaultBindHost
+		}
 	}
-	bindIP := net.ParseIP(bindHost)
-	if bindIP == nil {
-		return nil, fmt.Errorf("mocksitl: invalid bind host %q", bindHost)
+	bindAddr, err := parseLoopbackBindAddr(bindHost)
+	if err != nil {
+		return nil, err
+	}
+	if bindAddr.Is4() != bbopsAP.Addr().Is4() || bindAddr.Is4() != sitlAP.Addr().Is4() {
+		return nil, fmt.Errorf("mocksitl: bridge bind (%s), bbops (%s), and sitl (%s) must share IP address family", bindAddr, bbopsAP, sitlAP)
 	}
 
 	probeInterval := cfg.ProbeInterval
@@ -104,11 +112,15 @@ func StartBridge(ctx context.Context, cfg BridgeConfig) (*Bridge, error) {
 		silenceTimeout = defaultBridgeSilenceTimeout
 	}
 
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: bindIP, Port: 0})
+	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindAddr, 0)))
 	if err != nil {
 		return nil, fmt.Errorf("mocksitl: listen bridge UDP: %w", err)
 	}
 	localAP := normalizeUDPAddrPort(conn.LocalAddr().(*net.UDPAddr))
+	if !localAP.IsValid() || !localAP.Addr().IsLoopback() {
+		_ = conn.Close()
+		return nil, fmt.Errorf("mocksitl: bridge local socket %s is not loopback", localAP)
+	}
 
 	b := &Bridge{
 		conn:           conn,
@@ -118,13 +130,55 @@ func StartBridge(ctx context.Context, cfg BridgeConfig) (*Bridge, error) {
 		probeInterval:  probeInterval,
 		silenceTimeout: silenceTimeout,
 		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
+	b.stopAfterCtx = context.AfterFunc(ctx, b.closeSocket)
 
-	b.sendProbe()
+	if ctx.Err() == nil {
+		b.sendProbe()
+	}
 	b.doneWg.Add(2)
 	go b.readLoop()
-	go b.probeLoop(ctx)
+	go b.probeLoop()
+	go func() {
+		b.doneWg.Wait()
+		b.stopAfterCtx()
+		close(b.doneCh)
+	}()
 	return b, nil
+}
+
+func resolveLoopbackEndpoint(role, raw string) (netip.AddrPort, error) {
+	if raw == "" {
+		return netip.AddrPort{}, fmt.Errorf("mocksitl: empty %s address", role)
+	}
+	udpAddr, err := net.ResolveUDPAddr("udp", raw)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("mocksitl: invalid %s address %q: %w", role, raw, err)
+	}
+	if udpAddr.Port <= 0 || udpAddr.Port > 65535 {
+		return netip.AddrPort{}, fmt.Errorf("mocksitl: %s address %q port %d out of range 1..65535", role, raw, udpAddr.Port)
+	}
+	ap := normalizeUDPAddrPort(udpAddr)
+	if !ap.IsValid() {
+		return netip.AddrPort{}, fmt.Errorf("mocksitl: %s address %q must resolve to a valid IP:port pair", role, raw)
+	}
+	if !ap.Addr().IsLoopback() {
+		return netip.AddrPort{}, fmt.Errorf("mocksitl: %s address %q (%s) must be loopback", role, raw, ap.Addr())
+	}
+	return ap, nil
+}
+
+func parseLoopbackBindAddr(raw string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("mocksitl: invalid bind host %q: %w", raw, err)
+	}
+	addr = addr.Unmap()
+	if !addr.IsLoopback() {
+		return netip.Addr{}, fmt.Errorf("mocksitl: bind host %q (%s) must be loopback", raw, addr)
+	}
+	return addr, nil
 }
 
 func normalizeUDPAddrPort(a *net.UDPAddr) netip.AddrPort {
@@ -150,28 +204,28 @@ func (b *Bridge) Stats() BridgeStats {
 	}
 }
 
+func (b *Bridge) closeSocket() {
+	b.closeOnce.Do(func() {
+		close(b.stopCh)
+		_ = b.conn.Close()
+	})
+}
+
 // Stop closes the bridge socket and waits for background loops to exit.
+// It is safe to call multiple times or after parent context cancellation.
 func (b *Bridge) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var stopErr error
-	b.stopOnce.Do(func() {
-		close(b.stopCh)
-		_ = b.conn.Close()
-		done := make(chan struct{})
-		go func() {
-			b.doneWg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			stopErr = ctx.Err()
-		case <-time.After(3 * time.Second):
-		}
-	})
-	return stopErr
+	b.closeSocket()
+	select {
+	case <-b.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(3 * time.Second):
+		return nil
+	}
 }
 
 func (b *Bridge) sendProbe() {
@@ -197,14 +251,12 @@ func (b *Bridge) sendProbe() {
 	}
 }
 
-func (b *Bridge) probeLoop(ctx context.Context) {
+func (b *Bridge) probeLoop() {
 	defer b.doneWg.Done()
 	ticker := time.NewTicker(b.probeInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			return
 		case <-b.stopCh:
 			return
 		case now := <-ticker.C:

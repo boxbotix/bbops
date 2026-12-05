@@ -684,7 +684,8 @@ func (s *Swarm) checkDeadlinesLocked(now time.Time) {
 	}
 }
 
-func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) {
+func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool {
+	fired := false
 	if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
 		advanceVehicleMotionLocked(vs, vs.blackoutUntil)
 		vs.blackoutUntil = time.Time{}
@@ -695,6 +696,7 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) {
 		}
 		advanceVehicleMotionLocked(vs, now)
 		_ = s.sendVehicleHeartbeatLocked(vs)
+		fired = true
 	}
 	if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
 		deadmanAt := vs.lastTeleopAt.Add(s.cfg.deadmanTimeout)
@@ -709,8 +711,10 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) {
 			recomputeEffectiveVelLocked(vs)
 			advanceVehicleMotionLocked(vs, now)
 			_ = s.sendVehicleHeartbeatLocked(vs)
+			fired = true
 		}
 	}
+	return fired
 }
 
 func (s *Swarm) advanceAllMotionLocked(now time.Time) {
@@ -819,25 +823,31 @@ func (s *Swarm) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 }
 
 func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, now time.Time) bool {
+	// Reconcile elapsed deadlines and integrate position/yaw up to event receipt time BEFORE
+	// inspecting authority, mode, or heading so incoming LOCAL_NED/BODY_NED setpoints and
+	// hold/mode/fault/arm commands never outrun an expired deadman/blackout or rotate by stale yaw.
+	deadlineFired := s.checkVehicleDeadlinesLocked(vs, now)
+	advanceVehicleMotionLocked(vs, now)
+
 	switch msg := frame.Message.(type) {
 	case mavcodec.Heartbeat:
 		if frame.SystemID == mavcodec.GCSSystemID && msg.Type == mavcodec.MAVTypeGCS {
 			vs.gcsHeartbeatCount++
 		}
-		return false
+		return deadlineFired
 
 	case mavcodec.SetPositionTargetLocalNED:
 		if vs.linkTier == mavcodec.LinkTierMeshSupervisory {
-			return false
+			return deadlineFired
 		}
 		if !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
-			return false
+			return deadlineFired
 		}
 		if msg.TypeMask != PositionTargetVelocityYawRateMask {
-			return false
+			return deadlineFired
 		}
 		if !vs.armed || vs.authority != mavcodec.AuthorityCompanionTeleop {
-			return false
+			return deadlineFired
 		}
 		vx := float64(msg.Vx)
 		vy := float64(msg.Vy)
@@ -847,7 +857,7 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 			math.IsNaN(vy) || math.IsInf(vy, 0) ||
 			math.IsNaN(vz) || math.IsInf(vz, 0) ||
 			math.IsNaN(yawRate) || math.IsInf(yawRate, 0) {
-			return false
+			return deadlineFired
 		}
 		var vN, vE float64
 		switch msg.CoordinateFrame {
@@ -859,12 +869,11 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 			vN = cleanZero(vx*cy - vy*sy)
 			vE = cleanZero(vx*sy + vy*cy)
 		default:
-			return false
+			return deadlineFired
 		}
 		vz = cleanZero(vz)
 		yawRate = cleanZero(yawRate)
 
-		advanceVehicleMotionLocked(vs, now)
 		vs.teleopControlled = true
 		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{vN, vE, vz}
@@ -878,7 +887,7 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 
 	case mavcodec.CommandLong:
 		if !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
-			return false
+			return deadlineFired
 		}
 		result, wake := applyCommandLocked(vs, msg, now)
 		if err := s.sendFrameLocked(vs, mavcodec.CommandAck{
@@ -892,9 +901,9 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 		if result == mavcodec.MAVResultAccepted {
 			_ = s.sendVehicleHeartbeatLocked(vs)
 		}
-		return wake
+		return wake || deadlineFired
 	}
-	return false
+	return deadlineFired
 }
 
 func allCommandParamsFinite(msg mavcodec.CommandLong) bool {

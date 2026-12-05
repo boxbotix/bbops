@@ -678,3 +678,387 @@ func TestSITLBridgeDiscoveryAndBidirectionalForwarding(t *testing.T) {
 		t.Fatalf("bridge emitted unexpected probes while SITL live: probes %d -> %d", probesAfterLive, got)
 	}
 }
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestInboundEventReconcilesDeadlinesAndMotionBeforeInterpreting(t *testing.T) {
+	newUnitSwarm := func(t *testing.T, base time.Time) (*Swarm, *simVehicle) {
+		t.Helper()
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		txConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP tx: %v", err)
+		}
+		t.Cleanup(func() { _ = txConn.Close() })
+
+		vs := seedVehicle(1, 2, mavcodec.LinkTierSITLLocal) // Rover: zero cross-current
+		vs.conn = txConn
+		vs.ned = [3]float64{0, 0, 0}
+		vs.yawDeg = 0
+		vs.teleopControlled = true
+		vs.vel = [3]float64{}
+		vs.lastMotionAt = base
+		s := &Swarm{
+			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
+				deadmanTimeout: 300 * time.Millisecond,
+			},
+			sysids:    []uint8{2},
+			vehicles:  map[uint8]*simVehicle{2: vs},
+			startedAt: base,
+		}
+		return s, vs
+	}
+
+	t.Run("LOCAL_NED inbound after deadman expiry clamps at 300ms without prior deadline timer", func(t *testing.T) {
+		base := time.Unix(1_700_000_000, 0)
+		s, vs := newUnitSwarm(t, base)
+
+		// 1 m/s North pulse starting at t=0 (deadman expires at t=300ms).
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              1.0,
+			},
+		}, base)
+
+		// Zero setpoint arrives at t=450ms BEFORE any external deadline handler ran.
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+			},
+		}, base.Add(450*time.Millisecond))
+
+		// Independent oracle: active window [0, 300ms] at 1.0 m/s = 0.300 m (NOT 0.450 m).
+		if math.Abs(vs.ned[0]-0.300) > 1e-6 {
+			t.Fatalf("post-expiry LOCAL_NED displacement = %.6f m, want 0.300000 m", vs.ned[0])
+		}
+	})
+
+	t.Run("BODY_NED setpoint mid-turn and post-expiry rotates using yaw integrated to receipt time", func(t *testing.T) {
+		base := time.Unix(1_700_000_000, 0)
+		s, vs := newUnitSwarm(t, base)
+
+		// Command 90 deg/s (pi/2 rad/s) turn at t=0, starting from yaw=0 deg.
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				YawRate:         float32(math.Pi / 2.0),
+			},
+		}, base)
+
+		// At t=200ms (before any kinematics tick), send BODY_NED vx=1.0 m/s forward.
+		// Independent oracle: yaw = 90 deg/s * 0.2 s = 18.0 deg; vN = cos(18 deg), vE = sin(18 deg) = 0.309017.
+		s.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameBodyNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              1.0,
+			},
+		}, base.Add(200*time.Millisecond))
+
+		wantYaw := 18.0
+		wantVN := math.Cos(wantYaw * math.Pi / 180.0)
+		wantVE := math.Sin(wantYaw * math.Pi / 180.0)
+		if math.Abs(vs.yawDeg-wantYaw) > 1e-4 {
+			t.Fatalf("mid-turn yaw = %.6f deg, want %.6f deg", vs.yawDeg, wantYaw)
+		}
+		if math.Abs(vs.vel[0]-wantVN) > 1e-5 || math.Abs(vs.vel[1]-wantVE) > 1e-5 {
+			t.Fatalf("mid-turn BODY_NED vel = (%.6f, %.6f), want (%.6f, %.6f)", vs.vel[0], vs.vel[1], wantVN, wantVE)
+		}
+
+		// Now test BODY_NED arriving AFTER deadman expiry (450ms after a 90 deg/s turn from yaw=0).
+		// Yaw must clamp at 300ms -> 27.0 deg (NOT 40.5 deg).
+		s2, vs2 := newUnitSwarm(t, base)
+		s2.handleInboundFrameLocked(vs2, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				YawRate:         float32(math.Pi / 2.0),
+			},
+		}, base)
+		s2.handleInboundFrameLocked(vs2, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameBodyNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              1.0,
+			},
+		}, base.Add(450*time.Millisecond))
+
+		wantExpiredYaw := 27.0
+		wantExpiredVE := math.Sin(wantExpiredYaw * math.Pi / 180.0)
+		if math.Abs(vs2.yawDeg-wantExpiredYaw) > 1e-4 || math.Abs(vs2.vel[1]-wantExpiredVE) > 1e-5 {
+			t.Fatalf("post-expiry BODY_NED yaw=%.6f vE=%.6f, want yaw=%.6f vE=%.6f", vs2.yawDeg, vs2.vel[1], wantExpiredYaw, wantExpiredVE)
+		}
+	})
+
+	t.Run("hold, mode switch, fault/arm, and post-blackout inbound events reconcile deadlines and motion first", func(t *testing.T) {
+		base := time.Unix(1_700_000_000, 0)
+		autoWord, err := mavcodec.EncodeCustomMode(mavcodec.CustomMode{
+			Domain:        mavcodec.DomainRover,
+			CompanionMode: mavcodec.ModeAutonomousVelocity,
+		})
+		if err != nil {
+			t.Fatalf("EncodeCustomMode: %v", err)
+		}
+
+		cases := []struct {
+			name string
+			cmd  mavcodec.CommandLong
+		}{
+			{
+				name: "hold-position (NAV_LOITER_UNLIM)",
+				cmd: mavcodec.CommandLong{
+					TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+					Command: mavcodec.MAVCmdNavLoiterUnlim,
+				},
+			},
+			{
+				name: "mode switch (DO_SET_MODE autonomous)",
+				cmd: mavcodec.CommandLong{
+					TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+					Command: mavcodec.MAVCmdDoSetMode,
+					Param1:  float32(mavcodec.ModeFlagCustomModeEnabled),
+					Param2:  float32(autoWord),
+				},
+			},
+			{
+				name: "fault/arm switch (MAV_CMD_USER_1 disarm)",
+				cmd: mavcodec.CommandLong{
+					TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+					Command: mavcodec.MAVCmdUser1,
+					Param1:  0, Param2: -1, Param5: 0,
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			s, vs := newUnitSwarm(t, base)
+			s.handleInboundFrameLocked(vs, mavcodec.Frame{
+				SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: mavcodec.SetPositionTargetLocalNED{
+					TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+					CoordinateFrame: mavcodec.MAVFrameLocalNED,
+					TypeMask:        PositionTargetVelocityYawRateMask,
+					Vx:              1.0,
+				},
+			}, base)
+			s.handleInboundFrameLocked(vs, mavcodec.Frame{
+				SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: tc.cmd,
+			}, base.Add(450*time.Millisecond))
+
+			if math.Abs(vs.ned[0]-0.300) > 1e-6 {
+				t.Errorf("%s: post-expiry displacement = %.6f m, want 0.300000 m", tc.name, vs.ned[0])
+			}
+			if vs.vel != [3]float64{} {
+				t.Errorf("%s: vel after transition = %v, want zero", tc.name, vs.vel)
+			}
+		}
+
+		// Mid-pulse disarm at 150ms integrates 0.150 m and 13.5 deg before stopping.
+		sDis, vsDis := newUnitSwarm(t, base)
+		sDis.handleInboundFrameLocked(vsDis, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              1.0, YawRate: float32(math.Pi / 2.0),
+			},
+		}, base)
+		sDis.handleInboundFrameLocked(vsDis, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 0,
+			},
+		}, base.Add(150*time.Millisecond))
+		if math.Abs(vsDis.ned[0]-0.150) > 1e-6 || math.Abs(vsDis.yawDeg-13.5) > 1e-4 || vsDis.armed {
+			t.Fatalf("mid-pulse disarm state: ned[0]=%.6f yaw=%.6f armed=%v, want 0.150 / 13.5 / false", vsDis.ned[0], vsDis.yawDeg, vsDis.armed)
+		}
+
+		// Post-blackout #84 arriving after blackout expiry (300ms > 250ms) reconciles failsafe first and accepts teleop.
+		sBlk, vsBlk := newUnitSwarm(t, base)
+		sBlk.handleInboundFrameLocked(vsBlk, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1, Param1: 250, Param2: -1, Param5: -1,
+			},
+		}, base)
+		sBlk.handleInboundFrameLocked(vsBlk, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              2.0,
+			},
+		}, base.Add(300*time.Millisecond))
+		if vsBlk.authority != mavcodec.AuthorityCompanionTeleop || math.Abs(vsBlk.cmdVel[0]-2.0) > 1e-6 {
+			t.Fatalf("post-blackout #84 state: authority=%v cmdVel=%v, want companion-teleop / 2.0", vsBlk.authority, vsBlk.cmdVel)
+		}
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestSITLBridgeLoopbackBoundaryAndContextCancellation(t *testing.T) {
+	t.Run("rejects non-loopback, wildcard, invalid-port, and family-mismatched addresses across all 3 roles without probing", func(t *testing.T) {
+		localSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP localSink: %v", err)
+		}
+		defer func() { _ = localSink.Close() }()
+		localOther, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP localOther: %v", err)
+		}
+		defer func() { _ = localOther.Close() }()
+
+		validBBops := localOther.LocalAddr().String()
+		validSITL := localSink.LocalAddr().String()
+
+		badCases := []struct {
+			name string
+			cfg  BridgeConfig
+		}{
+			// BBopsAddr role
+			{"bbops wildcard ipv4", BridgeConfig{BBopsAddr: "0.0.0.0:14550", SITLAddr: validSITL}},
+			{"bbops wildcard ipv6", BridgeConfig{BBopsAddr: "[::]:14550", SITLAddr: validSITL}},
+			{"bbops off-host ipv4", BridgeConfig{BBopsAddr: "192.0.2.10:14550", SITLAddr: validSITL}},
+			{"bbops off-host ipv6", BridgeConfig{BBopsAddr: "[2001:db8::1]:14550", SITLAddr: validSITL}},
+			{"bbops ipv4-mapped off-host", BridgeConfig{BBopsAddr: "[::ffff:192.0.2.10]:14550", SITLAddr: validSITL}},
+			{"bbops zero port", BridgeConfig{BBopsAddr: "127.0.0.1:0", SITLAddr: validSITL}},
+			// SITLAddr role
+			{"sitl empty", BridgeConfig{BBopsAddr: validBBops, SITLAddr: ""}},
+			{"sitl wildcard ipv4", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "0.0.0.0:14551"}},
+			{"sitl wildcard ipv6", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "[::]:14551"}},
+			{"sitl off-host ipv4", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "192.0.2.11:14551"}},
+			{"sitl off-host ipv6", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "[2001:db8::2]:14551"}},
+			{"sitl ipv4-mapped off-host", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "[::ffff:192.0.2.11]:14551"}},
+			{"sitl zero port", BridgeConfig{BBopsAddr: validBBops, SITLAddr: "127.0.0.1:0"}},
+			// BindHost role
+			{"bind wildcard ipv4", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "0.0.0.0"}},
+			{"bind wildcard ipv6", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "::"}},
+			{"bind off-host ipv4", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "192.0.2.12"}},
+			{"bind off-host ipv6", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "2001:db8::3"}},
+			{"bind ipv4-mapped off-host", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "::ffff:192.0.2.12"}},
+			{"bind invalid literal", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "not-an-ip"}},
+			// Family mismatch
+			{"bind ipv6 loopback with ipv4 peers", BridgeConfig{BBopsAddr: validBBops, SITLAddr: validSITL, BindHost: "::1"}},
+		}
+
+		for _, tc := range badCases {
+			b, startErr := StartBridge(context.Background(), tc.cfg)
+			if startErr == nil {
+				_ = b.Stop(context.Background())
+				t.Errorf("%s: StartBridge succeeded unexpectedly", tc.name)
+			}
+		}
+
+		// Confirm zero probes leaked to localSink from any rejected configuration.
+		buf := make([]byte, 256)
+		_ = localSink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		if n, _, rErr := localSink.ReadFromUDP(buf); rErr == nil && n > 0 {
+			t.Fatalf("rejected bridge configs sent %d unexpected bytes to sitl sink", n)
+		}
+	})
+
+	t.Run("parent context cancellation alone closes socket, stops forwarding, releases port, and allows safe Stop", func(t *testing.T) {
+		bbopsSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP bbopsSink: %v", err)
+		}
+		defer func() { _ = bbopsSink.Close() }()
+		sitlSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sitlSink: %v", err)
+		}
+		defer func() { _ = sitlSink.Close() }()
+
+		// Already-canceled parent context fails closed without opening a socket.
+		preCanceled, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		if b, err := StartBridge(preCanceled, BridgeConfig{
+			BBopsAddr: bbopsSink.LocalAddr().String(),
+			SITLAddr:  sitlSink.LocalAddr().String(),
+		}); err == nil {
+			_ = b.Stop(context.Background())
+			t.Fatal("StartBridge with already-canceled context succeeded, want error")
+		}
+
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+		bridge, err := StartBridge(parentCtx, BridgeConfig{
+			BBopsAddr:      bbopsSink.LocalAddr().String(),
+			SITLAddr:       sitlSink.LocalAddr().String(),
+			ProbeInterval:  40 * time.Millisecond,
+			SilenceTimeout: 500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("StartBridge: %v", err)
+		}
+		localAddr := bridge.LocalAddr()
+
+		// Confirm bridge is live and forwarding before cancellation.
+		buf := make([]byte, 256)
+		_ = sitlSink.SetReadDeadline(time.Now().Add(time.Second))
+		if _, _, err := sitlSink.ReadFromUDP(buf); err != nil {
+			t.Fatalf("initial probe read failed: %v", err)
+		}
+		if _, err := sitlSink.WriteToUDP([]byte("before-cancel"), net.UDPAddrFromAddrPort(localAddr)); err != nil {
+			t.Fatalf("WriteToUDP before cancel: %v", err)
+		}
+		_ = bbopsSink.SetReadDeadline(time.Now().Add(time.Second))
+		if n, _, err := bbopsSink.ReadFromUDP(buf); err != nil || string(buf[:n]) != "before-cancel" {
+			t.Fatalf("bbopsSink before cancel = %q err=%v", string(buf[:n]), err)
+		}
+		forwardedBefore := bridge.Stats().SITLToBBops
+
+		// Cancel parent context WITHOUT calling Stop().
+		cancelParent()
+		select {
+		case <-bridge.doneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("bridge did not finish workers after parent context cancellation")
+		}
+
+		// Local UDP port MUST be released immediately by cancellation alone.
+		rebound, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(localAddr))
+		if err != nil {
+			t.Fatalf("bridge port %s remained bound after parent cancellation: %v", localAddr, err)
+		}
+		_ = rebound.Close()
+
+		// Confirm forwarding stopped and subsequent Stop() is safe and idempotent.
+		_, _ = sitlSink.WriteToUDP([]byte("after-cancel"), net.UDPAddrFromAddrPort(localAddr))
+		_ = bbopsSink.SetReadDeadline(time.Now().Add(60 * time.Millisecond))
+		if n, _, rErr := bbopsSink.ReadFromUDP(buf); rErr == nil && n > 0 {
+			t.Fatalf("bridge forwarded %q after parent cancellation", string(buf[:n]))
+		}
+		if got := bridge.Stats().SITLToBBops; got != forwardedBefore {
+			t.Fatalf("SITLToBBops advanced after cancel: %d -> %d", forwardedBefore, got)
+		}
+		if err := bridge.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop after parent cancellation returned error: %v", err)
+		}
+	})
+}
