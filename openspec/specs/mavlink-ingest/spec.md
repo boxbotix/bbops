@@ -4,6 +4,7 @@
 Defines the `bbops` UXS consumer vocabulary pack (`internal/uxsvocab`), SemEngine ADR-102 6-part vehicle entity identity, constant-predicate `Graphable` vehicle SKG snapshot (`uxs.vehicle.v1`), `bbstack` `0xB1` `HEARTBEAT.custom_mode` bitfield codec, clean-room `common.xml` MAVLink v2 (`0xFD`) frame codec (`internal/mavcodec`), and external 3-lane hybrid MAVLink v2 UDP telemetry & SKG ingest component (`internal/mavlink`).
 
 ## Requirements
+
 ### Requirement: UXS consumer vocabulary pack and ADR-102 vehicle entity identity
 The `internal/uxsvocab` package SHALL register `bbops`'s consumer vocabulary pack with `semengine/vocabulary`, declaring the `uxs.vehicle` entity type, `EntityDomainDelegation` (`Producer: "bbops"`, `Domain: "uxs"`, `Type: "vehicle"`), and all 18 lowercase 3-part underscore-free `uxs.*` predicates (`uxs.domain.kind`, `uxs.authority.state`, `uxs.mode.companion`, `uxs.link.tier`, `uxs.health.armed`, `uxs.health.flags`, `uxs.health.failsafes`, `uxs.health.crcerrors`, `uxs.health.loopdtus`, `uxs.health.maxloopdtus`, `uxs.health.rttus`, `uxs.attitude.quaternion`, `uxs.attitude.rates`, `uxs.kinematics.ned`, `uxs.kinematics.vx`, `uxs.kinematics.vy`, `uxs.kinematics.vz`, `uxs.kinematics.headingdeg`) within `semengine`'s closed 7-datatype set (`string`, `entity_id`, `int`, `float`, `bool`, `datetime`, `json`), while reusing `semengine/vocabulary` built-ins (`geo.location.latitude`, `geo.location.longitude`, `geo.location.altitude`, `dc.terms.title`, `entity.indexing.profile`), and SHALL construct canonical 6-part ADR-102 vehicle entity IDs `<org>.<platform>.robotics.uxs.vehicle.<sysid>` (`<= 256` bytes) for MAVLink `sysid` in `1..=254`.
 
@@ -77,3 +78,10 @@ The `internal/mavlink` package SHALL operate as `bbops`'s clean-room MAVLink v2 
 #### Scenario: Non-0xB1 heartbeats, invalid sender IDs, and non-finite kinematic packets are rejected without poisoning vehicle state
 - **WHEN** the UDP listener receives a peer GCS `#0 HEARTBEAT` (`MAV_TYPE_GCS = 6`, `custom_mode = 0`), a packet with `sysid = 255` or `compid != 1`, a corrupted/non-v2 datagram, or a `#31/#32/#33` packet with `NaN`/`±Inf` or out-of-bounds coordinates
 - **THEN** the adapter drops the offending datagram without panicking, creating a bogus entity, refreshing link-loss timers, or corrupting an existing `sysid`'s last valid `VehicleSnapshot`
+
+### Requirement: Runtime SKG snapshot rate dial and Lane 1 ingest observability
+`internal/mavlink.Component` SHALL support live runtime adjustment of the Lane 2 SKG snapshot rate in `[1.0, 5.0]` Hz (`SetSKGHz`) without restarting the UDP socket or dropping active sessions (rejecting `NaN`, `±Inf`, and out-of-range rates while keeping the active rate), and SHALL expose non-blocking `Stats()` counters for accepted UDP datagrams, total and per-`sysid` Lane 1 frames, and read-loop processing nanoseconds.
+
+#### Scenario: SetSKGHz steps periodic SKG cadence live from 1 Hz to 5 Hz and rejects invalid rates
+- **WHEN** a running `internal/mavlink.Component` starts at `1 Hz` (`skg_hz = 1`), rejects invalid `SetSKGHz` inputs (`0`, `0.5`, `5.5`, `NaN`, `+Inf`), and then receives `SetSKGHz(5.0)` while vehicle telemetry is streaming
+- **THEN** invalid calls return an error without altering the active ticker cadence, `SetSKGHz(5.0)` re-arms the periodic SKG ticker to `200 ms` without closing the UDP listener or dropping vehicle state, and `Stats()` reports accepted datagrams, total and per-`sysid` Lane 1 `TelemetryFrame` counts, and non-zero cumulative read-loop processing time
