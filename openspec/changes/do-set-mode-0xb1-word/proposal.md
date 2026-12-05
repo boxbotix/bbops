@@ -11,6 +11,7 @@ Track: quick (tightens the existing `uxs-control` `MAV_CMD_DO_SET_MODE` encoding
 Issue: #60
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:5c31f0012bc8
 
 ## Why
 

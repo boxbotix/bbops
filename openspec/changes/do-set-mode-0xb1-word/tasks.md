@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Approve the `quick`-track proposal at the current `task spec:queue` digest. Hold: OPEN-Q proposal awaits owner approval
+- [ ] 1.1 Approve the `quick`-track proposal at the current `task spec:queue` digest.
   Premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-8`. Acceptance: `Approved-by:` (or `Judged-by:` under `hold_my_beer`) carries the current `task spec:queue` digest, this hold is removed in the same commit, and `task spec:check` passes. Gate files this change will modify: none.
 
 ## Implementation and verification
