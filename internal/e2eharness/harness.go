@@ -976,7 +976,19 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 		if vs.authority == mavcodec.AuthorityDirectCRSFOverride || vs.authority == mavcodec.AuthorityMCUFailsafe {
 			return mavcodec.MAVResultTemporarilyRejected
 		}
-		switch mavcodec.CompanionMode(math.Round(float64(msg.Param2))) {
+		p2 := float64(msg.Param2)
+		if math.IsNaN(p2) || math.IsInf(p2, 0) || p2 < 0 || p2 > math.MaxUint32 || math.Trunc(p2) != p2 {
+			return mavcodec.MAVResultDenied
+		}
+		word := uint32(p2)
+		if float32(word) != msg.Param2 {
+			return mavcodec.MAVResultDenied
+		}
+		cm, err := mavcodec.DecodeCustomMode(word)
+		if err != nil || cm.Domain != vs.domain {
+			return mavcodec.MAVResultDenied
+		}
+		switch cm.CompanionMode {
 		case mavcodec.ModeTeleopVelocity:
 			vs.mode = mavcodec.ModeTeleopVelocity
 			vs.authority = mavcodec.AuthorityCompanionTeleop
@@ -996,7 +1008,8 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 			recomputeEffectiveVelLocked(vs)
 			return mavcodec.MAVResultAccepted
 		default:
-			return mavcodec.MAVResultUnsupported
+			// Rejects ModeDisarmed and any unrecognized mode.
+			return mavcodec.MAVResultDenied
 		}
 
 	case mavcodec.MAVCmdUser1:

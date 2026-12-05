@@ -14577,3 +14577,275 @@ func (s *snapshotRecordingStore) ListCommands(ctx context.Context) ([]CommandEnt
 func (s *snapshotRecordingStore) ListNonTerminal(ctx context.Context) ([]CommandEntity, error) {
 	return s.inner.ListNonTerminal(ctx)
 }
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestDoSetModeEncodes0xB1CustomModeWordAndRefusesUnknownOrLossy(t *testing.T) {
+	now := time.Date(2026, 12, 5, 13, 40, 0, 0, time.UTC)
+	peer := netip.MustParseAddrPort("127.0.0.1:19860")
+
+	t.Run("literal_words_per_domain", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			sysid    uint8
+			domain   string
+			action   string
+			wantWord uint32
+		}{
+			{name: "quadcopter_teleop", sysid: 1, domain: uxsvocab.DomainQuadcopter, action: ActionModeTeleop, wantWord: 0xB1000100},
+			{name: "quadcopter_autonomous", sysid: 1, domain: uxsvocab.DomainQuadcopter, action: ActionModeAutonomous, wantWord: 0xB1000200},
+			{name: "rover_teleop", sysid: 2, domain: uxsvocab.DomainRover, action: ActionModeTeleop, wantWord: 0xB1001100},
+			{name: "rover_autonomous", sysid: 2, domain: uxsvocab.DomainRover, action: ActionModeAutonomous, wantWord: 0xB1001200},
+			{name: "surface_boat_teleop", sysid: 3, domain: uxsvocab.DomainSurfaceBoat, action: ActionModeTeleop, wantWord: 0xB1002100},
+			{name: "surface_boat_autonomous", sysid: 3, domain: uxsvocab.DomainSurfaceBoat, action: ActionModeAutonomous, wantWord: 0xB1002200},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				targets := newFakeTargetSource()
+				sender := &fakeFrameSender{}
+				store := newFakeCommandStore()
+				targets.set(mavlink.ActuationTarget{
+					SysID:                   tc.sysid,
+					EntityID:                fmt.Sprintf("boxbotix.bbops.robotics.uxs.vehicle.%d", tc.sysid),
+					Domain:                  tc.domain,
+					Authority:               uxsvocab.AuthorityCompanionTeleop,
+					CompanionMode:           uxsvocab.ModeTeleopVelocity,
+					LinkTier:                uxsvocab.LinkTierSITLLocal,
+					Armed:                   true,
+					PeerAddr:                peer,
+					HeartbeatObservedUnixNs: now.UnixNano(),
+				})
+
+				svc, err := NewService(Options{
+					Org:      "boxbotix",
+					Platform: "bbops",
+					Targets:  targets,
+					Sender:   sender,
+					Store:    store,
+					Now:      func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+
+				res, err := svc.SubmitCommand(context.Background(), CommandRequest{
+					SysID:  tc.sysid,
+					Action: tc.action,
+				})
+				if err != nil {
+					t.Fatalf("SubmitCommand(%s, %s): %v", tc.domain, tc.action, err)
+				}
+				if res.CmdID != mavcodec.MAVCmdDoSetMode {
+					t.Fatalf("CmdID = %d, want %d", res.CmdID, mavcodec.MAVCmdDoSetMode)
+				}
+
+				var sent []mavcodec.CommandLong
+				for _, sf := range sender.snapshot() {
+					if cl, ok := sf.frame.Message.(mavcodec.CommandLong); ok {
+						sent = append(sent, cl)
+					}
+				}
+				if len(sent) != 1 {
+					t.Fatalf("sent %d COMMAND_LONG frames, want 1", len(sent))
+				}
+				got := sent[0]
+				if got.Command != mavcodec.MAVCmdDoSetMode {
+					t.Fatalf("Command = %d, want %d", got.Command, mavcodec.MAVCmdDoSetMode)
+				}
+				if got.Param1 != float32(mavcodec.ModeFlagCustomModeEnabled) {
+					t.Fatalf("Param1 = %v, want %v", got.Param1, float32(mavcodec.ModeFlagCustomModeEnabled))
+				}
+				if got.Param2 != float32(tc.wantWord) || uint32(got.Param2) != tc.wantWord {
+					t.Fatalf("Param2 = %v (0x%08X), want float32(0x%08X)", got.Param2, uint32(got.Param2), tc.wantWord)
+				}
+				if got.Param3 != 0 {
+					t.Fatalf("Param3 = %v, want 0", got.Param3)
+				}
+				if got.Confirmation != 0 {
+					t.Fatalf("Confirmation = %d, want 0", got.Confirmation)
+				}
+			})
+		}
+
+		// Hold still uses MAV_CMD_NAV_LOITER_UNLIM (17) unchanged.
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		targets.set(mavlink.ActuationTarget{
+			SysID:                   3,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.3",
+			Domain:                  uxsvocab.DomainSurfaceBoat,
+			Authority:               uxsvocab.AuthorityCompanionTeleop,
+			CompanionMode:           uxsvocab.ModeTeleopVelocity,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   true,
+			PeerAddr:                peer,
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		})
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  targets,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService hold: %v", err)
+		}
+		if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 3, Action: ActionHoldPosition}); err != nil {
+			t.Fatalf("SubmitCommand hold: %v", err)
+		}
+		var holdCmds []mavcodec.CommandLong
+		for _, sf := range sender.snapshot() {
+			if cl, ok := sf.frame.Message.(mavcodec.CommandLong); ok {
+				holdCmds = append(holdCmds, cl)
+			}
+		}
+		if len(holdCmds) != 1 || holdCmds[0].Command != mavcodec.MAVCmdNavLoiterUnlim || holdCmds[0].Param1 != 0 || holdCmds[0].Param2 != 0 || holdCmds[0].Param3 != 0 {
+			t.Fatalf("hold COMMAND_LONG = %+v, want MAV_CMD_NAV_LOITER_UNLIM (17) with zero params", holdCmds)
+		}
+	})
+
+	t.Run("unknown_domain_refused_before_create_or_send", func(t *testing.T) {
+		for _, badDomain := range []string{"", "submarine"} {
+			for _, action := range []string{ActionModeTeleop, ActionModeAutonomous} {
+				targets := newFakeTargetSource()
+				sender := &fakeFrameSender{}
+				store := newFakeCommandStore()
+				targets.set(mavlink.ActuationTarget{
+					SysID:                   3,
+					EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.3",
+					Domain:                  badDomain,
+					Authority:               uxsvocab.AuthorityCompanionTeleop,
+					CompanionMode:           uxsvocab.ModeTeleopVelocity,
+					LinkTier:                uxsvocab.LinkTierSITLLocal,
+					Armed:                   true,
+					PeerAddr:                peer,
+					HeartbeatObservedUnixNs: now.UnixNano(),
+				})
+				svc, err := NewService(Options{
+					Org:      "boxbotix",
+					Platform: "bbops",
+					Targets:  targets,
+					Sender:   sender,
+					Store:    store,
+					Now:      func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+
+				_, err = svc.SubmitCommand(context.Background(), CommandRequest{
+					SysID:  3,
+					Action: action,
+				})
+				var ce *ControlError
+				if !errors.As(err, &ce) || ce.Code != "unknown_vehicle_domain" || ce.Status != http.StatusConflict {
+					t.Fatalf("domain=%q action=%s err=%v, want 409 unknown_vehicle_domain", badDomain, action, err)
+				}
+				if gotCmds := countMessages[mavcodec.CommandLong](sender.snapshot()); gotCmds != 0 {
+					t.Fatalf("domain=%q action=%s sent %d COMMAND_LONG frames, want 0", badDomain, action, gotCmds)
+				}
+				persisted, listErr := store.ListCommands(context.Background())
+				if listErr != nil || len(persisted) != 0 {
+					t.Fatalf("domain=%q action=%s persisted %d commands (err=%v), want 0", badDomain, action, len(persisted), listErr)
+				}
+			}
+		}
+	})
+
+	t.Run("pre_send_domain_change_aborts_before_send", func(t *testing.T) {
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		baseTarget := mavlink.ActuationTarget{
+			SysID:                   3,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.3",
+			Domain:                  uxsvocab.DomainSurfaceBoat,
+			Authority:               uxsvocab.AuthorityCompanionTeleop,
+			CompanionMode:           uxsvocab.ModeTeleopVelocity,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   true,
+			PeerAddr:                peer,
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		}
+		targets.set(baseTarget)
+		store.afterCreate = func(_ CommandEntity) {
+			changed := baseTarget
+			changed.Domain = uxsvocab.DomainRover
+			targets.set(changed)
+		}
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  targets,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		_, err = svc.SubmitCommand(context.Background(), CommandRequest{
+			SysID:  3,
+			Action: ActionModeTeleop,
+		})
+		var ce *ControlError
+		if !errors.As(err, &ce) || ce.Code != "vehicle_peer_changed" {
+			t.Fatalf("domain change during Create err=%v, want vehicle_peer_changed", err)
+		}
+		if gotCmds := countMessages[mavcodec.CommandLong](sender.snapshot()); gotCmds != 0 {
+			t.Fatalf("domain change during Create sent %d COMMAND_LONG frames, want 0", gotCmds)
+		}
+	})
+
+	t.Run("f32_round_trip_rejects_lossy_words", func(t *testing.T) {
+		for _, auth := range []mavcodec.ControlAuthority{
+			mavcodec.AuthorityCompanionTeleop,
+			mavcodec.AuthorityCompanionAutonomous,
+			mavcodec.AuthorityMCUFailsafe,
+		} {
+			_, err := encodeDoSetModeParam2(mavcodec.CustomMode{
+				Domain:           mavcodec.DomainSurfaceBoat,
+				CompanionMode:    mavcodec.ModeTeleopVelocity,
+				ControlAuthority: auth,
+			})
+			var ce *ControlError
+			if !errors.As(err, &ce) || ce.Code != "lossy_custom_mode" {
+				t.Fatalf("encodeDoSetModeParam2(authority=%d) err=%v, want lossy_custom_mode", auth, err)
+			}
+		}
+
+		// Issue #60 hazard: 0xB10021FF rounds up to 0xB1002200 (autonomous) in float32.
+		if _, err := customModeWordToFloat32(0xB10021FF); err == nil {
+			t.Fatalf("customModeWordToFloat32(0xB10021FF) = nil, want lossy_custom_mode error")
+		} else {
+			var ce *ControlError
+			if !errors.As(err, &ce) || ce.Code != "lossy_custom_mode" {
+				t.Fatalf("customModeWordToFloat32(0xB10021FF) err=%v, want lossy_custom_mode", err)
+			}
+		}
+
+		// Exact zero-authority words pass and match literal hex oracles.
+		for _, tc := range []struct {
+			mode     mavcodec.CompanionMode
+			wantWord uint32
+		}{
+			{mode: mavcodec.ModeTeleopVelocity, wantWord: 0xB1002100},
+			{mode: mavcodec.ModeAutonomousVelocity, wantWord: 0xB1002200},
+		} {
+			got, err := encodeDoSetModeParam2(mavcodec.CustomMode{
+				Domain:        mavcodec.DomainSurfaceBoat,
+				CompanionMode: tc.mode,
+			})
+			if err != nil {
+				t.Fatalf("encodeDoSetModeParam2(0x%08X) unexpected err: %v", tc.wantWord, err)
+			}
+			if got != float32(tc.wantWord) || uint32(got) != tc.wantWord {
+				t.Fatalf("encodeDoSetModeParam2(0x%08X) = %v (0x%08X), want exact 0x%08X", tc.wantWord, got, uint32(got), tc.wantWord)
+			}
+		}
+	})
+}
