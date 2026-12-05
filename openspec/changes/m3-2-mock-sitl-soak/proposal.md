@@ -3,7 +3,7 @@
 Track: `design` (adds requirements to `mavlink-ingest` and `host-runtime`, adds a new CLI generator entrypoint, and proposes adding developer tasks to gate file `Taskfile.yml`)
 Addresses: #12
 Author: `gemini` (`gemini-4-neon`, `high`)
-Approved-by:
+Approved-by: coby (2026-12-05) sha256:3097d0d182ac
 
 ## Decisions you are making by approving
 

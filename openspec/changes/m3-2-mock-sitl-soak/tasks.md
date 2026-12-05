@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`) covering Decisions 1–4 (including gate-file `Taskfile.yml` under Decision 4 Option A). Premise: `.agents/protocol.md:23,59-65`, `openspec/config.yaml:4-13`. Acceptance: `Approved-by:` carries `<name> (<YYYY-MM-DD>) sha256:<12 hex>`, this hold is cleared in the same commit, and `task spec:check` passes. Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Approve the proposal and design (`proposal.md` + `design.md` digest from `task spec:queue`) covering Decisions 1–4 (including gate-file `Taskfile.yml` under Decision 4 Option A). Premise: `.agents/protocol.md:23,59-65`, `openspec/config.yaml:4-13`. Acceptance: `Approved-by:` carries `<name> (<YYYY-MM-DD>) sha256:<12 hex>`, this hold is cleared in the same commit, and `task spec:check` passes.
 
 ## Implementation and verification
 
