@@ -1,0 +1,1239 @@
+package host_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/boxbotix/bbops/internal/control"
+	"github.com/boxbotix/bbops/internal/host"
+	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/mocksitl"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/vocabulary"
+	"github.com/gorilla/websocket"
+)
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
+	// Models boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/sitl.rs:698-731):
+	// one shared UDP socket bound on its own port that emits zero packets until a decoded inbound
+	// MAVLink v2 frame reveals the peer address, then streams Quad (#1), Rover (#2), and Boat (#3)
+	// and ACKs #76 NAV_LOITER_UNLIM through the mocksitl loopback discovery bridge to unmodified bbops.
+	passiveConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP passive SITL peer: %v", err)
+	}
+	defer func() { _ = passiveConn.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var (
+		peerMu   sync.Mutex
+		lastPeer *net.UDPAddr
+	)
+	stopPassive := make(chan struct{})
+	var passiveWg sync.WaitGroup
+	passiveWg.Add(2)
+	go func() {
+		defer passiveWg.Done()
+		buf := make([]byte, 1024)
+		var ackSeq uint8
+		for {
+			_ = passiveConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, src, rErr := passiveConn.ReadFromUDP(buf)
+			if rErr != nil {
+				select {
+				case <-stopPassive:
+					return
+				default:
+					continue
+				}
+			}
+			frame, decErr := mavcodec.DecodeFrame(buf[:n])
+			if decErr != nil {
+				continue
+			}
+			peerMu.Lock()
+			lastPeer = src
+			peerMu.Unlock()
+			if cmd, ok := frame.Message.(mavcodec.CommandLong); ok && cmd.Command == mavcodec.MAVCmdNavLoiterUnlim {
+				ackSeq++
+				if raw, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+					Sequence: ackSeq, SystemID: cmd.TargetSystem, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{
+						Command:         cmd.Command,
+						Result:          mavcodec.MAVResultAccepted,
+						TargetSystem:    frame.SystemID,
+						TargetComponent: frame.ComponentID,
+					},
+				}); eErr == nil {
+					_, _ = passiveConn.WriteToUDP(raw, src)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer passiveWg.Done()
+		domains := []struct {
+			sysid  uint8
+			domain mavcodec.VehicleDomain
+		}{
+			{1, mavcodec.DomainQuadcopter},
+			{2, mavcodec.DomainRover},
+			{3, mavcodec.DomainSurfaceBoat},
+		}
+		var seq [4]uint8
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPassive:
+				return
+			case <-ticker.C:
+				peerMu.Lock()
+				dst := lastPeer
+				peerMu.Unlock()
+				if dst == nil {
+					continue
+				}
+				for _, d := range domains {
+					hb, hErr := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+						Armed:        true,
+						SystemStatus: mavcodec.MAVStateActive,
+						Custom: mavcodec.CustomMode{
+							Domain:           d.domain,
+							ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+							CompanionMode:    mavcodec.ModeTeleopVelocity,
+							LinkTier:         mavcodec.LinkTierSITLLocal,
+							HealthFlags:      uxsvocab.HealthFlags{ClockSyncLocked: true, CRSFLinkHealthy: true, CompanionTrunkHealthy: true},
+						},
+					})
+					if hErr != nil {
+						continue
+					}
+					seq[d.sysid]++
+					if raw, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+						Sequence: seq[d.sysid], SystemID: d.sysid, ComponentID: mavcodec.CompIDAutopilot1, Message: hb,
+					}); eErr == nil {
+						_, _ = passiveConn.WriteToUDP(raw, dst)
+					}
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(stopPassive)
+		_ = passiveConn.Close()
+		passiveWg.Wait()
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Logger:  slog.New(slog.DiscardHandler),
+		Overrides: host.PortOverrides{
+			MetricsPort: -1,
+		},
+		Version: "test-m3.2-passive-discovery",
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	bridge, err := mocksitl.StartBridge(ctx, mocksitl.BridgeConfig{
+		SITLAddr:      passiveConn.LocalAddr().String(),
+		BBopsAddr:     rt.Endpoints().MAVLinkUDPAddr,
+		ProbeInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.StartBridge: %v", err)
+	}
+	defer func() { _ = bridge.Stop(context.Background()) }()
+
+	passiveAddr := passiveConn.LocalAddr().String()
+	bbopsAddr := rt.Endpoints().MAVLinkUDPAddr
+	bridgeAddr := bridge.LocalAddr().String()
+	if bbopsAddr == passiveAddr || bbopsAddr == bridgeAddr || passiveAddr == bridgeAddr {
+		t.Fatalf("expected three distinct loopback UDP ports (bbops=%s bridge=%s passive=%s)", bbopsAddr, bridgeAddr, passiveAddr)
+	}
+
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+	platform := rt.Platform()
+	wantDomains := map[uint8]string{
+		1: uxsvocab.DomainQuadcopter,
+		2: uxsvocab.DomainRover,
+		3: uxsvocab.DomainSurfaceBoat,
+	}
+	waitForCondition(t, 10*time.Second, "all three domains discovered from cold start via SITL bridge", func() bool {
+		for sysid, wantDomain := range wantDomains {
+			id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, sysid)
+			if idErr != nil {
+				return false
+			}
+			triples, ok := queryEntityTriples(ctx, gqlURL, id)
+			if !ok || triples[uxsvocab.PredicateDomainKind] != wantDomain {
+				return false
+			}
+		}
+		return true
+	})
+
+	// Confirm bidirectional forwarding: unmodified bbops sends #76 -> bridge -> passive peer -> #77 ACK -> bridge -> bbops.
+	rawReq, _ := json.Marshal(control.CommandRequest{SysID: 1, Action: control.ActionHoldPosition})
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.CommandFrontDoorPath, bytes.NewReader(rawReq))
+	if err != nil {
+		t.Fatalf("NewRequest hold-position: %v", err)
+	}
+	httpReq.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST /control/command hold-position: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("hold-position status=%d body=%s", resp.StatusCode, string(respBody))
+	}
+	var env control.Envelope[control.CommandResult]
+	if err := json.Unmarshal(respBody, &env); err != nil || !env.OK || env.Result == nil {
+		t.Fatalf("decode hold-position envelope: err=%v body=%s", err, string(respBody))
+	}
+	waitForCondition(t, 5*time.Second, "hold-position confirmed round-trip through SITL bridge", func() bool {
+		triples, ok := queryEntityTriples(ctx, gqlURL, env.Result.CommandID)
+		return ok && triples[control.PredicateCommandPhase] == control.PhaseConfirmed
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestMockSITLClosedLoopIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir:   t.TempDir(),
+		UIDir:     t.TempDir(),
+		Logger:    slog.New(slog.DiscardHandler),
+		Overrides: host.PortOverrides{MetricsPort: -1},
+		Version:   "test-m3.2-loopback",
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	endpoints := rt.Endpoints()
+	baseURL := endpoints.HTTPBaseURL
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", baseURL, err)
+	}
+	sameOriginHdr := http.Header{"Origin": []string{baseURL}}
+	wsBase := "ws://" + parsedBase.Host
+
+	telConn, _, err := websocket.DefaultDialer.DialContext(ctx, wsBase+"/ws/telemetry", sameOriginHdr) //nolint:bodyclose
+	if err != nil {
+		t.Fatalf("dial /ws/telemetry: %v", err)
+	}
+	defer func() { _ = telConn.Close() }()
+
+	graphConn, _, err := websocket.DefaultDialer.DialContext(ctx, wsBase+"/ws/graph", sameOriginHdr) //nolint:bodyclose
+	if err != nil {
+		t.Fatalf("dial /ws/graph: %v", err)
+	}
+	defer func() { _ = graphConn.Close() }()
+
+	var (
+		wsMu              sync.Mutex
+		seenTelSys        = make(map[string]int)
+		seenEventKinds    = make(map[string]int)
+		seenGraphEntities = make(map[string]bool)
+		seenGraphSynced   bool
+	)
+	var wsWg sync.WaitGroup
+	wsWg.Add(2)
+	go func() {
+		defer wsWg.Done()
+		for {
+			_, payload, rErr := telConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			var env wsEnvelope
+			if json.Unmarshal(payload, &env) != nil || env.Type != "data" {
+				continue
+			}
+			wsMu.Lock()
+			if strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
+				var ev struct {
+					Kind string `json:"kind"`
+				}
+				if json.Unmarshal(env.Payload, &ev) == nil && ev.Kind != "" {
+					seenEventKinds[ev.Kind]++
+				}
+			} else if strings.HasPrefix(env.Subject, "bbops.telemetry.") {
+				seenTelSys[env.Subject]++
+			}
+			wsMu.Unlock()
+		}
+	}()
+	go func() {
+		defer wsWg.Done()
+		for {
+			_, payload, rErr := graphConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			var env wsEnvelope
+			if json.Unmarshal(payload, &env) != nil {
+				continue
+			}
+			wsMu.Lock()
+			switch env.Type {
+			case "put":
+				if env.Bucket == graph.BucketEntityStates && env.Key != "" {
+					seenGraphEntities[env.Key] = true
+				}
+			case "synced":
+				if env.Bucket == graph.BucketEntityStates {
+					seenGraphSynced = true
+				}
+			}
+			wsMu.Unlock()
+		}
+	}()
+	defer func() {
+		_ = telConn.Close()
+		_ = graphConn.Close()
+		wsWg.Wait()
+	}()
+
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:            endpoints.MAVLinkUDPAddr,
+		Vehicles:              3,
+		KinematicsHz:          20,
+		HeartbeatHz:           2,
+		DeadmanTimeout:        300 * time.Millisecond,
+		EmitInitialStatusText: true,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	platform := rt.Platform()
+	wantIDs := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, uint8(i+1))
+		if idErr != nil {
+			t.Fatalf("VehicleEntityID(%d): %v", i+1, idErr)
+		}
+		wantIDs[i] = id
+	}
+
+	// 1. Verify WS #1 telemetry + statustext and WS #2 ENTITY_STATES puts + synced.
+	waitForCondition(t, 10*time.Second, "WS #1 and WS #2 deliver all 3 mock-sitl vehicles", func() bool {
+		wsMu.Lock()
+		defer wsMu.Unlock()
+		if !seenGraphSynced || seenEventKinds["statustext"] < 3 {
+			return false
+		}
+		for i, id := range wantIDs {
+			subj := fmt.Sprintf("bbops.telemetry.%d", i+1)
+			if seenTelSys[subj] < 2 || !seenGraphEntities[id] {
+				return false
+			}
+		}
+		return true
+	})
+
+	// 2. Query GraphQL for SurfaceBoat (#3) and assert 23 predicates, signal profile, and crabbing drift.
+	gqlURL := baseURL + "/graph-gateway/graphql"
+	waitForCondition(t, 10*time.Second, "GraphQL returns crabbing SurfaceBoat #3 with 23 triples", func() bool {
+		triples, ok := queryEntityTriples(ctx, gqlURL, wantIDs[2])
+		if !ok || len(triples) != 23 {
+			return false
+		}
+		if triples[vocabulary.EntityIndexingProfile] != vocabulary.IndexingProfileSignal {
+			return false
+		}
+		if triples[uxsvocab.PredicateDomainKind] != uxsvocab.DomainSurfaceBoat {
+			return false
+		}
+		hdg, hOK := triples[uxsvocab.PredicateKinematicsHeadingDeg].(float64)
+		vx, vxOK := triples[uxsvocab.PredicateKinematicsVx].(float64)
+		vy, vyOK := triples[uxsvocab.PredicateKinematicsVy].(float64)
+		return hOK && vxOK && vyOK && math.Abs(hdg-90.0) < 0.5 && vx > 1.0 && vy > 2.0
+	})
+
+	postControl := func(path string, body any) (int, []byte) {
+		t.Helper()
+		raw, mErr := json.Marshal(body)
+		if mErr != nil {
+			t.Fatalf("Marshal %s: %v", path, mErr)
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(raw))
+		if rErr != nil {
+			t.Fatalf("NewRequest %s: %v", path, rErr)
+		}
+		req.Header.Set("Origin", baseURL)
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("POST %s: %v", path, dErr)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, respBody
+	}
+
+	submitCommandAndAwaitPhase := func(req control.CommandRequest, wantPhase string) string {
+		t.Helper()
+		status, body := postControl(control.CommandFrontDoorPath, req)
+		if status != http.StatusOK {
+			t.Fatalf("POST /control/command %+v status=%d body=%s", req, status, string(body))
+		}
+		var env control.Envelope[control.CommandResult]
+		if err := json.Unmarshal(body, &env); err != nil || !env.OK || env.Result == nil {
+			t.Fatalf("decode command envelope: err=%v body=%s", err, string(body))
+		}
+		cmdID := env.Result.CommandID
+		waitForCondition(t, 5*time.Second, fmt.Sprintf("command %s (%s) -> %s", cmdID, req.Action, wantPhase), func() bool {
+			triples, ok := queryEntityTriples(ctx, gqlURL, cmdID)
+			return ok && triples[control.PredicateCommandPhase] == wantPhase
+		})
+		return cmdID
+	}
+
+	// 3. #84 velocity teleop on Quadcopter (#1) + server lease expiry / 300ms deadman clamp.
+	status, teleopBody := postControl(control.TeleopFrontDoorPath, map[string]any{
+		"sysid": 1, "frame": control.FrameLocalNED,
+		"vx": 3.5, "vy": -1.0, "vz": 0.0, "yaw_rate": 0.15, "engage": true,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /control/teleop status=%d body=%s", status, string(teleopBody))
+	}
+	waitForCondition(t, 3*time.Second, "Quadcopter #1 applies #84 velocity and receives GCS heartbeat", func() bool {
+		st, ok := swarm.VehicleState(1)
+		return ok && st.TeleopActive && st.GCSHeartbeatCount > 0 && math.Abs(st.Vel[0]-3.5) < 1e-3
+	})
+	waitForCondition(t, 3*time.Second, "Quadcopter #1 returns to zero velocity after teleop silence", func() bool {
+		st, ok := swarm.VehicleState(1)
+		return ok && !st.TeleopActive && st.Vel == [3]float64{}
+	})
+
+	// 4. Active teleop -> #76 DO_SET_MODE (mode-autonomous) on Rover (#2) verifies f32-exact 0xB1 word and clears motion.
+	status, teleopBody = postControl(control.TeleopFrontDoorPath, map[string]any{
+		"sysid": 2, "frame": control.FrameLocalNED,
+		"vx": 2.0, "vy": 0.5, "vz": 0.0, "yaw_rate": 0.3, "engage": true,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /control/teleop Rover #2 status=%d body=%s", status, string(teleopBody))
+	}
+	waitForCondition(t, 3*time.Second, "Rover #2 moving under #84 teleop", func() bool {
+		st, ok := swarm.VehicleState(2)
+		return ok && st.TeleopActive && math.Abs(st.CmdVel[0]-2.0) < 1e-3
+	})
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionModeAutonomous}, control.PhaseConfirmed)
+	waitForCondition(t, 3*time.Second, "Rover #2 switches to companion-autonomous and zeros stale motion", func() bool {
+		st, ok := swarm.VehicleState(2)
+		return ok && st.Mode == mavcodec.ModeAutonomousVelocity &&
+			st.Authority == mavcodec.AuthorityCompanionAutonomous &&
+			!st.TeleopActive && st.CmdVel == [3]float64{} && st.YawRateDegS == 0 && st.Vel == [3]float64{}
+	})
+
+	// 5. #76 NAV_LOITER_UNLIM (hold-position) confirmed on Rover (#2).
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionHoldPosition}, control.PhaseConfirmed)
+
+	// 6. Upstream bbstack@327a2f15 contract honesty:
+	// - ARM_DISARM is denied upstream (bbstack#90) -> rejected, armed state preserved.
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 1, Action: control.ActionDisarm}, control.PhaseRejected)
+	if st1, _ := swarm.VehicleState(1); !st1.Armed {
+		t.Fatal("denied ARM_DISARM mutated armed state")
+	}
+	// - Pre-existing bbops selector-based ActionSITLCompanionBlackout (param1=1, param2=350) is denied upstream.
+	submitCommandAndAwaitPhase(control.CommandRequest{
+		SysID: 1, Action: control.ActionSITLCompanionBlackout, Param1: 350,
+	}, control.PhaseRejected)
+
+	// 7. Direct upstream-pinned positional MAV_CMD_USER_1 fault frames flow through mocksitl -> bbops WS #1 & SKG.
+	peer1, ok := rt.MAVLinkIngest().PeerAddr(1)
+	if !ok {
+		t.Fatal("missing pinned peer for sysid 1")
+	}
+	if err := rt.MAVLinkIngest().SendFrame(mavcodec.Frame{
+		Sequence: 10, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+			Command: mavcodec.MAVCmdUser1,
+			Param1:  250, Param2: -1, Param5: -1,
+		},
+	}, peer1); err != nil {
+		t.Fatalf("SendFrame positional blackout: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "WS #1 sees failsafe_increment + heartbeat_edge from positional USER_1 blackout", func() bool {
+		wsMu.Lock()
+		defer wsMu.Unlock()
+		return seenEventKinds["failsafe_increment"] > 0 && seenEventKinds["heartbeat_edge"] > 0
+	})
+
+	peer3, ok := rt.MAVLinkIngest().PeerAddr(3)
+	if !ok {
+		t.Fatal("missing pinned peer for sysid 3")
+	}
+	if err := rt.MAVLinkIngest().SendFrame(mavcodec.Frame{
+		Sequence: 11, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.CommandLong{
+			TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+			Command: mavcodec.MAVCmdUser1,
+			Param1:  0, Param2: -1, Param3: 2.8, Param4: 0.4, Param5: -1,
+		},
+	}, peer3); err != nil {
+		t.Fatalf("SendFrame positional drift: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 updates cross-current drift via positional USER_1", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+}
+
+type drainedUDPAccounting struct {
+	TotalSent           uint64
+	TotalRead           uint64
+	DrainComplete       bool
+	DropsDrained        *int64
+	OutstandingEstimate int64
+}
+
+func computeDrainedUDPDrops(totalSent, totalRead uint64) int64 {
+	return int64(totalSent) - int64(totalRead)
+}
+
+// waitForDrainedUDPAccounting polls readCount until it catches up to totalSent or maxWait expires.
+// When maxWait expires with read < totalSent, DrainComplete is false and DropsDrained is nil so
+// slow-to-drain datagrams are reported as an outstanding estimate rather than confirmed drops.
+func waitForDrainedUDPAccounting(
+	totalSent uint64,
+	readCount func() uint64,
+	maxWait time.Duration,
+	pollInterval time.Duration,
+) drainedUDPAccounting {
+	if pollInterval <= 0 {
+		pollInterval = 10 * time.Millisecond
+	}
+	deadline := time.Now().Add(maxWait)
+	for {
+		read := readCount()
+		if read >= totalSent {
+			drops := computeDrainedUDPDrops(totalSent, read)
+			return drainedUDPAccounting{
+				TotalSent:           totalSent,
+				TotalRead:           read,
+				DrainComplete:       true,
+				DropsDrained:        &drops,
+				OutstandingEstimate: 0,
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return drainedUDPAccounting{
+				TotalSent:           totalSent,
+				TotalRead:           read,
+				DrainComplete:       false,
+				DropsDrained:        nil,
+				OutstandingEstimate: computeDrainedUDPDrops(totalSent, read),
+			}
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			continue
+		}
+		if remaining < pollInterval {
+			time.Sleep(remaining)
+		} else {
+			time.Sleep(pollInterval)
+		}
+	}
+}
+
+func computeKernelUDPDropsDelta(before uint64, beforeOK bool, after uint64, afterOK bool) (*uint64, bool) {
+	if !beforeOK || !afterOK || after < before {
+		return nil, false
+	}
+	delta := after - before
+	return &delta, true
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestSoakAccountingBoundaryAndAvailabilityHelpers(t *testing.T) {
+	// Signed UDP diff must NOT clip negative differences (e.g. unsynchronized in-flight packets) to zero.
+	if got := computeDrainedUDPDrops(100, 105); got != -5 {
+		t.Fatalf("computeDrainedUDPDrops(100, 105) = %d, want -5 (no zero-clipping)", got)
+	}
+	if got := computeDrainedUDPDrops(100, 97); got != 3 {
+		t.Fatalf("computeDrainedUDPDrops(100, 97) = %d, want 3", got)
+	}
+	if got := computeDrainedUDPDrops(100, 100); got != 0 {
+		t.Fatalf("computeDrainedUDPDrops(100, 100) = %d, want 0", got)
+	}
+
+	// Drained accounting completes with exact signed drops when read catches up before maxWait.
+	var caughtUp atomic.Uint64
+	caughtUp.Store(95)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		caughtUp.Store(100)
+	}()
+	doneAcc := waitForDrainedUDPAccounting(100, caughtUp.Load, 200*time.Millisecond, 5*time.Millisecond)
+	if !doneAcc.DrainComplete || doneAcc.DropsDrained == nil || *doneAcc.DropsDrained != 0 || doneAcc.OutstandingEstimate != 0 {
+		t.Fatalf("caught-up drain = %+v, want DrainComplete=true DropsDrained=0 OutstandingEstimate=0", doneAcc)
+	}
+
+	// Negative signed delta is preserved when read > totalSent at a complete boundary.
+	overAcc := waitForDrainedUDPAccounting(100, func() uint64 { return 105 }, 50*time.Millisecond, 5*time.Millisecond)
+	if !overAcc.DrainComplete || overAcc.DropsDrained == nil || *overAcc.DropsDrained != -5 || overAcc.OutstandingEstimate != 0 {
+		t.Fatalf("over-read drain = %+v, want DrainComplete=true DropsDrained=-5 OutstandingEstimate=0", overAcc)
+	}
+
+	// Delayed reader that finishes AFTER maxWait expires MUST report DrainComplete=false and
+	// DropsDrained=nil (unavailable), exposing the un-drained remainder only as OutstandingEstimate.
+	var delayed atomic.Uint64
+	delayed.Store(97)
+	delayedDone := make(chan struct{})
+	go func() {
+		defer close(delayedDone)
+		time.Sleep(120 * time.Millisecond)
+		delayed.Store(100)
+	}()
+	incompleteAcc := waitForDrainedUDPAccounting(100, delayed.Load, 40*time.Millisecond, 5*time.Millisecond)
+	if incompleteAcc.DrainComplete {
+		t.Fatalf("incomplete drain reported DrainComplete=true: %+v", incompleteAcc)
+	}
+	if incompleteAcc.DropsDrained != nil {
+		t.Fatalf("incomplete drain reported non-nil DropsDrained=%d (must not mislabel slow drain as drop)", *incompleteAcc.DropsDrained)
+	}
+	if incompleteAcc.OutstandingEstimate != 3 {
+		t.Fatalf("incomplete drain OutstandingEstimate = %d, want 3", incompleteAcc.OutstandingEstimate)
+	}
+	<-delayedDone
+	if delayed.Load() != 100 {
+		t.Fatalf("delayed reader sanity check = %d, want 100", delayed.Load())
+	}
+
+	// Unavailable kernel UDP drop samples MUST return (nil, false), never 0.
+	if d, ok := computeKernelUDPDropsDelta(0, false, 0, true); ok || d != nil {
+		t.Fatalf("before unavailable: got (%v, %v), want (nil, false)", d, ok)
+	}
+	if d, ok := computeKernelUDPDropsDelta(10, true, 0, false); ok || d != nil {
+		t.Fatalf("after unavailable: got (%v, %v), want (nil, false)", d, ok)
+	}
+	if d, ok := computeKernelUDPDropsDelta(10, true, 12, true); !ok || d == nil || *d != 2 {
+		t.Fatalf("both available: got (%v, %v), want (2, true)", d, ok)
+	}
+}
+
+type soakReport struct {
+	RecordedAtUTC                  string   `json:"recorded_at_utc"`
+	GOOS                           string   `json:"goos"`
+	GOARCH                         string   `json:"goarch"`
+	NumCPU                         int      `json:"num_cpu"`
+	Vehicles                       int      `json:"vehicles"`
+	KinematicsHz                   float64  `json:"kinematics_hz"`
+	SoakDurationSec                float64  `json:"soak_duration_sec"`
+	Phase1DurationSec              float64  `json:"phase1_1hz_sec"`
+	Phase2DurationSec              float64  `json:"phase2_5hz_sec"`
+	TotalSentDatagramsDrained      uint64   `json:"total_sent_datagrams_drained"`
+	TotalReadDatagramsDrained      uint64   `json:"total_read_datagrams_drained"`
+	DrainComplete                  bool     `json:"drain_complete"`
+	LoopbackUDPDropsDrained        *int64   `json:"loopback_udp_drops_drained"`
+	LoopbackUDPOutstandingEstimate int64    `json:"loopback_udp_outstanding_estimate"`
+	WindowAcceptedFrames           uint64   `json:"window_accepted_frames"`
+	WindowDecodeErrors             uint64   `json:"window_decode_errors"`
+	KernelUDPDropsAvailable        bool     `json:"kernel_udp_drops_available"`
+	KernelUDPDropsDelta            *uint64  `json:"kernel_udp_drops_delta"`
+	KernelUDPDropsSource           string   `json:"kernel_udp_drops_source"`
+	Lane1PublishedTotal            uint64   `json:"lane1_published_total"`
+	Lane1PublishErrors             uint64   `json:"lane1_publish_errors"`
+	Lane1MsgsPerSecTotal           float64  `json:"lane1_msgs_per_sec_total"`
+	Lane1MsgsPerSecPerVehAvg       float64  `json:"lane1_msgs_per_sec_per_vehicle_avg"`
+	Lane1MsgsPerSecPerVehMin       float64  `json:"lane1_msgs_per_sec_per_vehicle_min"`
+	Lane1MsgsPerSecPerVehMax       float64  `json:"lane1_msgs_per_sec_per_vehicle_max"`
+	ReadLoopBusyMs                 float64  `json:"read_loop_busy_ms"`
+	ReadLoopOccupancyPct           float64  `json:"read_loop_occupancy_pct"`
+	ProcessCPUAvailable            bool     `json:"process_cpu_available"`
+	ProcessCPUPct                  *float64 `json:"process_cpu_pct"`
+	WS1FramesTotal                 uint64   `json:"ws1_frames_total"`
+	WS1BytesTotal                  uint64   `json:"ws1_bytes_total"`
+	WS1BytesPerSec                 float64  `json:"ws1_bytes_per_sec"`
+	WS1Disconnects                 uint64   `json:"ws1_disconnects"`
+	WS2FramesTotal                 uint64   `json:"ws2_frames_total"`
+	WS2BytesTotal                  uint64   `json:"ws2_bytes_total"`
+	WS2BytesPerSec                 float64  `json:"ws2_bytes_per_sec"`
+	WS2Disconnects                 uint64   `json:"ws2_disconnects"`
+	EntityStatesKeys               int      `json:"entity_states_keys"`
+	EntityStatesValues             uint64   `json:"entity_states_values"`
+	EntityStatesBytes              uint64   `json:"entity_states_bytes"`
+	EntityStatesHistory            int64    `json:"entity_states_history"`
+	PredicateIndexKeys             int      `json:"predicate_index_keys"`
+	PredicateIndexRewrites         int      `json:"predicate_index_rewrites"`
+	GraphIndexPredicatePutsPre     uint64   `json:"graph_index_predicate_puts_pre"`
+	GraphIndexPredicatePutsEnd     uint64   `json:"graph_index_predicate_puts_end"`
+	GraphIndexUnchangedEnd         uint64   `json:"graph_index_unchanged_end"`
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+// spec: mavlink-ingest / Runtime SKG snapshot rate dial and Lane 1 ingest observability
+func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
+	soakDuration := 5 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("BBOPS_SOAK_DURATION")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed < 2*time.Second {
+			t.Fatalf("invalid BBOPS_SOAK_DURATION %q (want Go duration >= 2s): %v", raw, err)
+		}
+		soakDuration = parsed
+	}
+	const (
+		vehicleCount = 20
+		kinematicsHz = 20.0
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), soakDuration+45*time.Second)
+	defer cancel()
+
+	metricsPorts, err := host.AllocateLoopbackPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts(metrics): %v", err)
+	}
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Logger:  slog.New(slog.DiscardHandler),
+		Overrides: host.PortOverrides{
+			MetricsPort: metricsPorts[0],
+		},
+		Version: "test-m3.2-soak",
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	endpoints := rt.Endpoints()
+	metricsURL := fmt.Sprintf("http://127.0.0.1:%d/metrics", endpoints.MetricsPort)
+
+	// Capture kernel UDP counter before any vehicle sends so the drained run covers the full life of swarm.
+	beforeKernelDrops, beforeKernelOK, kernelDropSrc := readKernelUDPRcvbufErrors()
+
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:            endpoints.MAVLinkUDPAddr,
+		Vehicles:              vehicleCount,
+		KinematicsHz:          kinematicsHz,
+		HeartbeatHz:           1.0,
+		EmitInitialStatusText: false,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start(20): %v", err)
+	}
+	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	platform := rt.Platform()
+	entityIDs := make([]string, vehicleCount)
+	for i := 0; i < vehicleCount; i++ {
+		id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, uint8(i+1))
+		if idErr != nil {
+			t.Fatalf("VehicleEntityID(%d): %v", i+1, idErr)
+		}
+		entityIDs[i] = id
+	}
+
+	entityBucket, err := rt.NATSClient().GetKeyValueBucket(ctx, graph.BucketEntityStates)
+	if err != nil {
+		t.Fatalf("lookup ENTITY_STATES: %v", err)
+	}
+	predBucket, err := rt.NATSClient().GetKeyValueBucket(ctx, graph.BucketPredicateIndex)
+	if err != nil {
+		t.Fatalf("lookup PREDICATE_INDEX: %v", err)
+	}
+
+	expectedPreds := append(uxsvocab.SnapshotPredicates(), vocabulary.EntityIndexingProfile)
+	initialPredRevs := make(map[string]uint64, vehicleCount*len(expectedPreds))
+
+	waitForCondition(t, 15*time.Second, "all 20 vehicles materialized in ENTITY_STATES and PREDICATE_INDEX", func() bool {
+		for _, id := range entityIDs {
+			if _, gErr := entityBucket.Get(ctx, id); gErr != nil {
+				return false
+			}
+			for _, pred := range expectedPreds {
+				key := pred + "." + id
+				entry, pErr := predBucket.Get(ctx, key)
+				if pErr != nil || entry.Revision() == 0 {
+					return false
+				}
+				initialPredRevs[key] = entry.Revision()
+			}
+		}
+		return true
+	})
+
+	predPutsPre := scrapePrometheusCounter(t, ctx, metricsURL, `semengine_graph_index_reconcile_operations_total{index_type="predicate",operation="put",result="success"}`)
+
+	parsedBase, err := url.Parse(endpoints.HTTPBaseURL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	wsBase := "ws://" + parsedBase.Host
+	sameOriginHdr := http.Header{"Origin": []string{endpoints.HTTPBaseURL}}
+
+	ws1, _, err := websocket.DefaultDialer.DialContext(ctx, wsBase+"/ws/telemetry", sameOriginHdr) //nolint:bodyclose
+	if err != nil {
+		t.Fatalf("dial /ws/telemetry: %v", err)
+	}
+	ws2, _, err := websocket.DefaultDialer.DialContext(ctx, wsBase+"/ws/graph", sameOriginHdr) //nolint:bodyclose
+	if err != nil {
+		_ = ws1.Close()
+		t.Fatalf("dial /ws/graph: %v", err)
+	}
+
+	var (
+		ws1Frames, ws1Bytes, ws1Disconnects atomic.Uint64
+		ws2Frames, ws2Bytes, ws2Disconnects atomic.Uint64
+		closingWS                           atomic.Bool
+		wsErrMu                             sync.Mutex
+		wsErrs                              []string
+		wsWg                                sync.WaitGroup
+	)
+	recordWSErr := func(name string, err error) {
+		wsErrMu.Lock()
+		wsErrs = append(wsErrs, fmt.Sprintf("%s: %v", name, err))
+		wsErrMu.Unlock()
+	}
+	wsWg.Add(2)
+	go func() {
+		defer wsWg.Done()
+		for {
+			_, payload, rErr := ws1.ReadMessage()
+			if rErr != nil {
+				if !closingWS.Load() {
+					ws1Disconnects.Add(1)
+					recordWSErr("ws1", rErr)
+				}
+				return
+			}
+			ws1Frames.Add(1)
+			ws1Bytes.Add(uint64(len(payload)))
+		}
+	}()
+	go func() {
+		defer wsWg.Done()
+		for {
+			_, payload, rErr := ws2.ReadMessage()
+			if rErr != nil {
+				if !closingWS.Load() {
+					ws2Disconnects.Add(1)
+					recordWSErr("ws2", rErr)
+				}
+				return
+			}
+			ws2Frames.Add(1)
+			ws2Bytes.Add(uint64(len(payload)))
+		}
+	}()
+	defer func() {
+		closingWS.Store(true)
+		_ = ws1.Close()
+		_ = ws2.Close()
+		wsWg.Wait()
+	}()
+
+	startTime := time.Now()
+	beforeIngest := rt.MAVLinkIngest().Stats()
+	beforeCPU, beforeCPUOK := readProcessCPUTime()
+	ws1FramesStart, ws1BytesStart := ws1Frames.Load(), ws1Bytes.Load()
+	ws2FramesStart, ws2BytesStart := ws2Frames.Load(), ws2Bytes.Load()
+
+	phase1Dur := soakDuration / 2
+	phase2Dur := soakDuration - phase1Dur
+
+	checkBoundedEntities := func(phase string) {
+		keys, kErr := entityBucket.Keys(ctx)
+		if kErr != nil {
+			t.Fatalf("%s: ENTITY_STATES Keys: %v", phase, kErr)
+		}
+		if len(keys) != vehicleCount {
+			t.Fatalf("%s: ENTITY_STATES key count = %d, want strictly %d", phase, len(keys), vehicleCount)
+		}
+		st, sErr := entityBucket.Status(ctx)
+		if sErr != nil {
+			t.Fatalf("%s: ENTITY_STATES Status: %v", phase, sErr)
+		}
+		if st.History() != 1 {
+			t.Fatalf("%s: ENTITY_STATES History = %d, want 1", phase, st.History())
+		}
+		if st.Values() != vehicleCount {
+			t.Fatalf("%s: ENTITY_STATES Values = %d, want strictly %d", phase, st.Values(), vehicleCount)
+		}
+	}
+
+	phase1Start := time.Now()
+	sampleTicker := time.NewTicker(time.Second)
+	defer sampleTicker.Stop()
+	phase1Timer := time.NewTimer(phase1Dur)
+	for done := false; !done; {
+		select {
+		case <-ctx.Done():
+			phase1Timer.Stop()
+			t.Fatalf("context canceled during phase 1: %v", ctx.Err())
+		case <-sampleTicker.C:
+			checkBoundedEntities("phase1-1hz")
+		case <-phase1Timer.C:
+			done = true
+		}
+	}
+	actualPhase1 := time.Since(phase1Start)
+	checkBoundedEntities("phase1-end")
+
+	if err := rt.MAVLinkIngest().SetSKGHz(5.0); err != nil {
+		t.Fatalf("SetSKGHz(5.0): %v", err)
+	}
+
+	phase2Start := time.Now()
+	phase2Timer := time.NewTimer(phase2Dur)
+	for done := false; !done; {
+		select {
+		case <-ctx.Done():
+			phase2Timer.Stop()
+			t.Fatalf("context canceled during phase 2: %v", ctx.Err())
+		case <-sampleTicker.C:
+			checkBoundedEntities("phase2-5hz")
+		case <-phase2Timer.C:
+			done = true
+		}
+	}
+	actualPhase2 := time.Since(phase2Start)
+
+	// Capture rate-window counters right at window end before closing sockets/stopping swarm.
+	elapsed := time.Since(startTime)
+	afterIngest := rt.MAVLinkIngest().Stats()
+	afterCPU, afterCPUOK := readProcessCPUTime()
+	ws1FramesDelta := ws1Frames.Load() - ws1FramesStart
+	ws1BytesDelta := ws1Bytes.Load() - ws1BytesStart
+	ws2FramesDelta := ws2Frames.Load() - ws2FramesStart
+	ws2BytesDelta := ws2Bytes.Load() - ws2BytesStart
+	ws1Disc := ws1Disconnects.Load()
+	ws2Disc := ws2Disconnects.Load()
+
+	closingWS.Store(true)
+	_ = ws1.Close()
+	_ = ws2.Close()
+	wsWg.Wait()
+
+	// Stop swarm and drain in-flight loopback UDP packets so sent vs read comparison uses a drained boundary.
+	if err := swarm.Stop(ctx); err != nil {
+		t.Fatalf("swarm.Stop: %v", err)
+	}
+	drainAcc := waitForDrainedUDPAccounting(
+		swarm.Stats().SentDatagrams,
+		func() uint64 { return rt.MAVLinkIngest().Stats().UDPDatagramsRead },
+		500*time.Millisecond,
+		10*time.Millisecond,
+	)
+	afterKernelDrops, afterKernelOK, afterKernelSrc := readKernelUDPRcvbufErrors()
+	if !beforeKernelOK {
+		afterKernelSrc = kernelDropSrc
+	}
+	kernelDelta, kernelAvail := computeKernelUDPDropsDelta(beforeKernelDrops, beforeKernelOK, afterKernelDrops, afterKernelOK)
+
+	checkBoundedEntities("final")
+	finalKeys, err := entityBucket.Keys(ctx)
+	if err != nil {
+		t.Fatalf("final ENTITY_STATES Keys: %v", err)
+	}
+	finalStatus, err := entityBucket.Status(ctx)
+	if err != nil {
+		t.Fatalf("final ENTITY_STATES Status: %v", err)
+	}
+
+	rewrites := 0
+	for key, wantRev := range initialPredRevs {
+		entry, pErr := predBucket.Get(ctx, key)
+		if pErr != nil {
+			t.Fatalf("PREDICATE_INDEX missing %s after soak: %v", key, pErr)
+		}
+		if entry.Revision() != wantRev {
+			rewrites++
+		}
+	}
+	predPutsEnd := scrapePrometheusCounter(t, ctx, metricsURL, `semengine_graph_index_reconcile_operations_total{index_type="predicate",operation="put",result="success"}`)
+	unchangedEnd := scrapePrometheusCounter(t, ctx, metricsURL, `semengine_graph_index_reindex_events_total{result="unchanged"}`)
+
+	elapsedSec := elapsed.Seconds()
+	lane1Delta := afterIngest.Lane1FramesPublished - beforeIngest.Lane1FramesPublished
+	minPerVeh, maxPerVeh := math.MaxFloat64, 0.0
+	for sysid := uint8(1); sysid <= vehicleCount; sysid++ {
+		d := afterIngest.Lane1FramesPublishedBySysID[sysid] - beforeIngest.Lane1FramesPublishedBySysID[sysid]
+		rate := float64(d) / elapsedSec
+		if rate < minPerVeh {
+			minPerVeh = rate
+		}
+		if rate > maxPerVeh {
+			maxPerVeh = rate
+		}
+	}
+	if minPerVeh == math.MaxFloat64 {
+		minPerVeh = 0
+	}
+	readLoopBusyNs := afterIngest.ReadLoopBusyNs - beforeIngest.ReadLoopBusyNs
+	readLoopOccPct := 100.0 * float64(readLoopBusyNs) / float64(elapsed.Nanoseconds())
+
+	var procCPUPct *float64
+	procCPUAvail := beforeCPUOK && afterCPUOK && afterCPU >= beforeCPU
+	if procCPUAvail {
+		pct := 100.0 * float64(afterCPU-beforeCPU) / float64(elapsed.Nanoseconds())
+		procCPUPct = &pct
+	}
+
+	report := soakReport{
+		RecordedAtUTC:                  time.Now().UTC().Format(time.RFC3339),
+		GOOS:                           runtime.GOOS,
+		GOARCH:                         runtime.GOARCH,
+		NumCPU:                         runtime.NumCPU(),
+		Vehicles:                       vehicleCount,
+		KinematicsHz:                   kinematicsHz,
+		SoakDurationSec:                elapsedSec,
+		Phase1DurationSec:              actualPhase1.Seconds(),
+		Phase2DurationSec:              actualPhase2.Seconds(),
+		TotalSentDatagramsDrained:      drainAcc.TotalSent,
+		TotalReadDatagramsDrained:      drainAcc.TotalRead,
+		DrainComplete:                  drainAcc.DrainComplete,
+		LoopbackUDPDropsDrained:        drainAcc.DropsDrained,
+		LoopbackUDPOutstandingEstimate: drainAcc.OutstandingEstimate,
+		WindowAcceptedFrames:           afterIngest.AcceptedFrames - beforeIngest.AcceptedFrames,
+		WindowDecodeErrors:             afterIngest.DecodeErrors - beforeIngest.DecodeErrors,
+		KernelUDPDropsAvailable:        kernelAvail,
+		KernelUDPDropsDelta:            kernelDelta,
+		KernelUDPDropsSource:           afterKernelSrc,
+		Lane1PublishedTotal:            lane1Delta,
+		Lane1PublishErrors:             afterIngest.Lane1PublishErrors - beforeIngest.Lane1PublishErrors,
+		Lane1MsgsPerSecTotal:           float64(lane1Delta) / elapsedSec,
+		Lane1MsgsPerSecPerVehAvg:       float64(lane1Delta) / elapsedSec / float64(vehicleCount),
+		Lane1MsgsPerSecPerVehMin:       minPerVeh,
+		Lane1MsgsPerSecPerVehMax:       maxPerVeh,
+		ReadLoopBusyMs:                 float64(readLoopBusyNs) / 1e6,
+		ReadLoopOccupancyPct:           readLoopOccPct,
+		ProcessCPUAvailable:            procCPUAvail,
+		ProcessCPUPct:                  procCPUPct,
+		WS1FramesTotal:                 ws1FramesDelta,
+		WS1BytesTotal:                  ws1BytesDelta,
+		WS1BytesPerSec:                 float64(ws1BytesDelta) / elapsedSec,
+		WS1Disconnects:                 ws1Disc,
+		WS2FramesTotal:                 ws2FramesDelta,
+		WS2BytesTotal:                  ws2BytesDelta,
+		WS2BytesPerSec:                 float64(ws2BytesDelta) / elapsedSec,
+		WS2Disconnects:                 ws2Disc,
+		EntityStatesKeys:               len(finalKeys),
+		EntityStatesValues:             finalStatus.Values(),
+		EntityStatesBytes:              finalStatus.Bytes(),
+		EntityStatesHistory:            finalStatus.History(),
+		PredicateIndexKeys:             len(initialPredRevs),
+		PredicateIndexRewrites:         rewrites,
+		GraphIndexPredicatePutsPre:     predPutsPre,
+		GraphIndexPredicatePutsEnd:     predPutsEnd,
+		GraphIndexUnchangedEnd:         unchangedEnd,
+	}
+
+	reportJSON, _ := json.MarshalIndent(report, "", "  ")
+	t.Logf("SOAK_REPORT:\n%s", string(reportJSON))
+
+	if outPath := strings.TrimSpace(os.Getenv("BBOPS_SOAK_REPORT_PATH")); outPath != "" {
+		if wErr := os.WriteFile(outPath, append(reportJSON, '\n'), 0o600); wErr != nil {
+			t.Fatalf("write BBOPS_SOAK_REPORT_PATH %q: %v", outPath, wErr)
+		}
+	}
+
+	if ws1Disc > 0 || ws2Disc > 0 {
+		t.Fatalf("passive WebSocket disconnects observed (ws1=%d, ws2=%d): %v", ws1Disc, ws2Disc, wsErrs)
+	}
+	if ws1FramesDelta == 0 || ws2FramesDelta == 0 {
+		t.Fatalf("expected active WS #1 and WS #2 traffic during soak, got ws1=%d ws2=%d", ws1FramesDelta, ws2FramesDelta)
+	}
+	if rewrites != 0 {
+		t.Fatalf("PREDICATE_INDEX had %d steady-state rewrites across %d keys, want 0", rewrites, len(initialPredRevs))
+	}
+	if predPutsEnd != predPutsPre {
+		t.Fatalf("graph-index predicate put counter advanced %d -> %d after initial creation, want 0 extra puts", predPutsPre, predPutsEnd)
+	}
+	if unchangedEnd == 0 {
+		t.Fatal("expected graph-index unchanged reindex counter > 0 across 1 Hz -> 5 Hz soak")
+	}
+}
+
+func queryEntityTriples(ctx context.Context, gqlURL, entityID string) (map[string]any, bool) {
+	reqBody, err := json.Marshal(map[string]any{
+		"query":     `query($id: String!) { entity(id: $id) { kvRevision entity { id triples { predicate object } } } }`,
+		"variables": map[string]any{"id": entityID},
+	})
+	if err != nil {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gqlURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	var decoded struct {
+		Data struct {
+			Entity *struct {
+				Entity struct {
+					Triples []struct {
+						Predicate string `json:"predicate"`
+						Object    any    `json:"object"`
+					} `json:"triples"`
+				} `json:"entity"`
+			} `json:"entity"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &decoded) != nil || decoded.Data.Entity == nil {
+		return nil, false
+	}
+	out := make(map[string]any, len(decoded.Data.Entity.Entity.Triples))
+	for _, tr := range decoded.Data.Entity.Entity.Triples {
+		out[tr.Predicate] = tr.Object
+	}
+	return out, true
+}
+
+func scrapePrometheusCounter(t *testing.T, ctx context.Context, metricsURL, prefix string) uint64 {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest(%s): %v", metricsURL, err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", metricsURL, err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status=%d", metricsURL, resp.StatusCode)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, prefix+" ") {
+			continue
+		}
+		valStr := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		f, pErr := strconv.ParseFloat(valStr, 64)
+		if pErr != nil {
+			t.Fatalf("parse counter %q (%q): %v", prefix, valStr, pErr)
+		}
+		return uint64(math.Round(f))
+	}
+	return 0
+}
+
+func readKernelUDPRcvbufErrors() (uint64, bool, string) {
+	switch runtime.GOOS {
+	case "linux":
+		raw, err := os.ReadFile("/proc/net/snmp")
+		if err != nil {
+			return 0, false, "linux:/proc/net/snmp(unavailable)"
+		}
+		lines := strings.Split(string(raw), "\n")
+		for i := 0; i+1 < len(lines); i++ {
+			if !strings.HasPrefix(lines[i], "Udp:") || !strings.HasPrefix(lines[i+1], "Udp:") {
+				continue
+			}
+			headers := strings.Fields(lines[i])
+			values := strings.Fields(lines[i+1])
+			if len(headers) != len(values) {
+				continue
+			}
+			for j, h := range headers {
+				if h == "RcvbufErrors" {
+					v, pErr := strconv.ParseUint(values[j], 10, 64)
+					if pErr == nil {
+						return v, true, "linux:/proc/net/snmp:Udp.RcvbufErrors"
+					}
+				}
+			}
+		}
+		return 0, false, "linux:/proc/net/snmp(missing-RcvbufErrors)"
+	case "darwin":
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command("netstat", "-s", "-p", "udp")
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return 0, false, "darwin:netstat(unavailable)"
+		}
+		if strings.Contains(stderr.String(), "Operation not permitted") {
+			return 0, false, "darwin:netstat(unavailable:eperm)"
+		}
+		for _, line := range strings.Split(stdout.String(), "\n") {
+			if strings.Contains(line, "dropped due to full socket buffers") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 {
+					v, pErr := strconv.ParseUint(fields[0], 10, 64)
+					if pErr == nil {
+						return v, true, "darwin:netstat-udp-full-socket-buffers"
+					}
+				}
+			}
+		}
+		return 0, false, "darwin:netstat(missing-full-socket-buffers-counter)"
+	default:
+		return 0, false, fmt.Sprintf("%s:unsupported", runtime.GOOS)
+	}
+}
