@@ -37,7 +37,8 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["src/**/*.{test,spec}.{js,ts}", "e2e/**/*.{test,spec}.{js,ts}"],
+    // Playwright owns e2e/*.spec.ts; Vitest collects only e2e/*.test.ts unit tests (C360Studio/ateam#352).
+    include: ["src/**/*.{test,spec}.{js,ts}", "e2e/**/*.test.{js,ts}"],
     environment: "jsdom",
     globals: true,
   },

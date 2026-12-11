@@ -6,7 +6,8 @@ import { resolvePlaywrightOutputDir } from "./e2e/paths";
 
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: "**/*.e2e.ts",
+  testMatch: "**/*.spec.ts",
+  forbidOnly: !!process.env.CI,
   fullyParallel: false,
   workers: 1,
   retries: 0,
@@ -21,9 +22,9 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
     deviceScaleFactor: 2,
     headless: true,
-    trace: "off",
+    trace: "retain-on-failure",
     video: "off",
-    screenshot: "off",
+    screenshot: "only-on-failure",
     launchOptions: {
       args: [
         "--enable-webgl",

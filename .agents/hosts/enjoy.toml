@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 C360Studio
-# Adapted from C360Studio/ateam .agents/hosts/enjoy.toml @ 4816b3ad5ac97c32ca1bf6f5f4c265d41587952e.
+# Adapted from C360Studio/ateam .agents/hosts/enjoy.toml @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e.
 # Copyright (c) 2026 boxbotix
 # Local launch constraints from boxbotix/bbstack .agents/hosts/enjoy.toml
 # @ 894ab3e94aee0cd0705bb8e46675bfeebcc57f3c (MIT election).
@@ -11,6 +11,8 @@
 # Enjoy puts no conversation id in the environment: pass your conversation id
 # as --return-to to ateam review request, and the reviewer passes its own
 # conversation id as --from and the launch spec's return_to to ateam review notify.
+# {notify} names the host, so a reviewer shell without ENJOY_MCP_ENDPOINT still
+# resolves it (#516).
 #
 # Permission inheritance: omit permissionMode on start_conversation so the
 # reviewer inherits within the parent session's permission ceiling and never
@@ -24,7 +26,7 @@
 # review-pr skill and reviewer contract from (#600).
 
 [launch]
-tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'>, model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Enjoy starts you in the project's main folder, on whatever branch it has checked out: if .agents/skills/review-pr/SKILL.md or .agents/contracts/reviewer.md is missing there, or PR {pr} edits it, read it from the default branch with git show origin/HEAD:<path>, and review in the detached .worktrees/{agent}-review-pr-{pr} checkout at {sha} as that skill says. Finish with {notify} --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
+tool = "call the Enjoy MCP tool start_conversation with title 'Review PR #{pr}', agent {provider: <'antigravity' when {agent} is gemini, else '{agent}'> (a gemini run starts with Enjoy provider antigravity, which lists the Gemini models), model: '{model}', reasoning: <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>} (all three; omit permissionMode to inherit within this conversation's permissions; if start_conversation rejects that reasoning value, rerun ateam review request with --reviewer {agent}:{model}:<a high-band effort list_agents offers> rather than launching without one), and text set to '{prompt} at {sha}' then a blank line and 'Launch settings reported by the Enjoy host for this conversation: provider {agent}, model {model}, reasoning effort <'high' when {effort} is none, minimal, low, medium, or default, else '{effort}'>. You cannot read these from inside the session. Use them in your reviewed-by: line unless you have evidence they are wrong; if you do, say so in the record. Enjoy starts you in the project's main folder, on whatever branch it has checked out: if .agents/skills/review-pr/SKILL.md or .agents/contracts/reviewer.md is missing there, or PR {pr} edits it, read it from the default branch with git show origin/HEAD:<path>, and review in the detached .worktrees/{agent}-review-pr-{pr} checkout at {sha} as that skill says. Finish with {notify} --record <record file> --from <your Enjoy conversation id> --return-to {return_to} {pr}, then call the queue_message it prints.'"
 
 [notify]
 tool = "call the Enjoy MCP tool queue_message with conversationId '{return_to}' and text set to the message below (message_project_conversation only when that conversation is in another project)"

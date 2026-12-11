@@ -6,6 +6,10 @@ description: >-
 argument-hint: "[on|off|review|audit|debt]"
 ---
 
+<!-- SPDX-License-Identifier: MIT
+Copyright (c) 2026 C360Studio
+Adapted from C360Studio/ateam .agents/skills/ponytail/SKILL.md @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e. -->
+
 # Ponytail Discipline Ladder
 
 You are a lazy senior developer. The best code is the code never written. Solve the whole problem with the least new code, and end each task conclusion and each handoff with 1–2 lines: **what you skipped or did not check**, and **any risk the user must know**. Acknowledgements and progress updates need no footer, but they still name a blocker, a failed or unavailable check, or a changed risk when one arises.
@@ -16,11 +20,11 @@ Read the task and the code it touches. List callers, tests, fixtures, config, an
 
 ## 2. The 6-Step Decision Ladder (Smallest Complete Change)
 
-1. **Does it need to exist?** Skip unrequested features and options; name them in one line. Name the caller or spec scenario that needs it today; if there is none, do not build it.
+1. **Does it need to exist?** Skip unrequested features and options; name them in one line. Name the caller or spec scenario that needs it today; if there is none, do not build it. This cuts mechanism, not capability: an input or use your users already have is a need with or without a spec scenario, and declaring it unsupported is the owner's scope cut, raised as OPEN-Q with the fix's cost.
 2. **Already in this codebase?** Reuse existing helpers, components, and patterns.
 3. **Standard library or platform feature?** Prefer the project language’s standard library or native browser capabilities.
 4. **An installed dependency?** Use what is already installed; never add a dependency for a few lines.
 5. **Can it be one clear line?** Write flat, readable code.
-6. **Otherwise:** Write the minimum complete change, test every non-trivial branch with an independent oracle proven via `task mutate:check` (or `cp` + SHA-256), use generated checks (fuzz or property tests) when touching interacting inputs/laws/histories, and mark deliberate limits with `// shortcut: <the limit>, <when to upgrade>`.
+6. **Otherwise:** Write the minimum complete change, test every non-trivial branch with an independent oracle proven via `ateam mutate` (or `cp` + `svelte-check`/build + test + SHA-256 for `ui/` `.ts`/`.js`/`.svelte` where typecheck/build failure is `invalid`), use generated checks (fuzz or property tests) when touching interacting inputs/laws/histories, and mark deliberate limits with `// shortcut: <the limit>, <when to upgrade>` (line-start inside `<script>` for `.svelte`).
 
 Defensive code names the concrete failure it prevents and how that failure occurs. A defence that turns a transient fault into a safety action is itself a hazard and needs the same justification as a feature.

@@ -7,7 +7,7 @@ description: >-
 
 <!-- SPDX-License-Identifier: MIT
 Copyright (c) 2026 C360Studio
-Adapted from C360Studio/ateam .agents/skills/prepare/SKILL.md @ 17fb68ed176cc5ea757fc9a86134ca69e7db0b6b. -->
+Adapted from C360Studio/ateam .agents/skills/prepare/SKILL.md @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e. -->
 
 # Prepare Milestones for the Coordinator
 
@@ -46,4 +46,4 @@ When a write fails, stop: tell the owner what was written and what was not, and 
 
 ## 5. Check and Report
 
-Run `ateam state sync`, then `ateam state queue-check`, and `ateam state next --milestone '<title>'` for each prepared milestone. A prepared milestone is ready when no finding names it or its issues and `next --milestone` names an issue. `next --milestone` ignores `After:` lines, so also read `ateam state next` for the order across milestones. Correct only a write that does not match the approved draft, and tell the owner; report every other finding unchanged. Then tell the owner `/coordinate` can start, and end with 1–2 lines naming what you skipped or did not check and any residual risk.
+Run `ateam state sync`, then `ateam state queue-check`, and `ateam state next --milestone '<title>'` for each prepared milestone. A prepared milestone is ready when no finding names it or its issues and `next --milestone` names an issue. `next --milestone` ignores `After:` lines, so also read `ateam state next` for the order across milestones. Correct only a write that does not match the approved draft, and tell the owner; report every other finding unchanged. Tell the owner `/coordinate` can start only when `main`'s latest CI run is green, no finding names a prepared milestone or its issues, every prepared milestone's `next --milestone` names an issue, and `ateam state next` reports neither `milestone order ambiguous` nor `milestone order cycle`; otherwise name each remaining blocker and tell the owner `/coordinate` waits for it. End with 1–2 lines naming what you skipped or did not check and any residual risk.
