@@ -13,7 +13,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (touches gate files `.agents/review-policy.json`, `.agents/hosts/enjoy.toml`, `.agents/hosts/t3code.toml`, `.github/workflows/ci.yml`, and `Taskfile.yml`, and updates `openspec/specs/review-workflow/spec.md`).
 Issue: #80
 Author: gemini (gemini-4-carbon, high)
-Approved-by:
+Approved-by: cglusky (2026-12-11) sha256:dee82269da40
 
 ## Why
 

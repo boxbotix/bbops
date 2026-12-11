@@ -1,6 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — obtain direct owner `Approved-by:` digest on `proposal.md`, `design.md`, and `specs/review-workflow/spec.md`.
+- [x] 1.1 Owner approves the proposal, design, and spec delta at the current digest.
   Premises: `.agents/protocol.md:23`, `.agents/protocol.md:59-65`. Acceptance: `Approved-by:` carries `<name> (<YYYY-MM-DD>) sha256:<12 hex>` matching `task spec:queue` and this `Hold:` is removed in the same commit. Gate files this change will modify: `.agents/review-policy.json`, `.agents/hosts/enjoy.toml`, `.agents/hosts/t3code.toml` (delete), `.github/workflows/ci.yml`, `Taskfile.yml`.
 
 ## Implementation and verification
