@@ -19,6 +19,20 @@ const config = {
       precompress: false,
       strict: true,
     }),
+    typescript: {
+      config: (tsConfig) => ({
+        ...tsConfig,
+        include: [
+          ...tsConfig.include,
+          "../e2e/**/*.js",
+          "../e2e/**/*.ts",
+          "../e2e/**/*.svelte",
+          "../playwright.config.ts",
+          "../svelte.config.js",
+          "../eslint.config.js",
+        ],
+      }),
+    },
   },
 };
 
