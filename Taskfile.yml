@@ -98,8 +98,6 @@ tasks:
     desc: Check deterministic Go, Vitest, and Playwright E2E test-to-spec citations
     cmds:
       - ateam test-spec
-      - node ui/e2e/check-spec-attribution.mjs --self-test
-      - node ui/e2e/check-spec-attribution.mjs
 
   doctor:
     desc: Check ateam version pin, multi-agent parity, MCP schema budget, and hook latency
@@ -109,7 +107,7 @@ tasks:
   merge:check:
     desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
     cmds:
-      - "ATEAM_REQUIRED_CHECKS='Required,Merge check' ateam review gate {{.CLI_ARGS}}"
+      - "ateam review gate --required-checks 'Required,Merge check' {{.CLI_ARGS}}"
 
   verify:
     desc: Run every Definition of Done gate and fail if verify mutates the working tree

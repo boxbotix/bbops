@@ -5,13 +5,17 @@ description: >-
   Use before implementation pushes, handoffs, or concluding a task.
 ---
 
+<!-- SPDX-License-Identifier: MIT
+Copyright (c) 2026 C360Studio
+Adapted from C360Studio/ateam .agents/skills/preflight/SKILL.md @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e. -->
+
 # Verify Changes (Preflight)
 
 From [the shared protocol](../../protocol.md), read § 2 step 4 (Verify), § 3 and *Test-to-spec attribution*. If your protocol has no such numbered sections, read all of it. One `Taskfile.yml` entrypoint serves local verification, MCP (`ateam_task`), and CI.
 
 ## 1. Select Gates by Diff Scope
 
-Inspect `git status --short` and `git diff --stat`, run `task test:spec` for test/spec changes (syntax and reference existence, not semantic coverage), run `task mutate:check` for non-trivial refusals/branches, and run `task verify` (via `ateam_task` or CLI) before any push or completion. Before a handoff, run `ateam state queue-check` (advice that never fails) and name any queue finding your work caused or can fix.
+Inspect `git status --short` and `git diff --stat`, run `ateam test-spec` for test/spec changes (syntax and reference existence, not semantic coverage), run `ateam mutate` for non-trivial Go refusals/branches (or the protocol § 3 `mktemp`-typecheck-test-restore gate for `ui/` `.ts`/`.js`/`.svelte`), and run `task verify` (via `ateam_task` or CLI) before any push or completion. Before a handoff, run `ateam state queue-check` (advice that never fails) and name any queue finding your work caused or can fix.
 
 ## 2. Record Evidence
 

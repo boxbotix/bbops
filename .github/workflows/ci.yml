@@ -2,7 +2,8 @@
 # Copyright (c) 2026 C360Studio
 # Copyright (c) 2026 boxbotix
 # Adapted from C360Studio/ateam .github/workflows/ci.yml @ 39a53023c01dd300c69bf5f29e64a8983d9d0b8f
-# and boxbotix/bbstack .github/workflows/ci.yml @ a2ca3ef6a953857dcb2fca5aff1fc278bad07e4d.
+# and boxbotix/bbstack .github/workflows/ci.yml @ a2ca3ef6a953857dcb2fca5aff1fc278bad07e4d;
+# the Playwright failure-artifact upload from C360Studio/ateam @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e.
 #
 # The workflow name `CI` and job name `Required` are read by `ateam review gate`
 # and by the active ruleset on `main`; renaming either breaks the merge gate.
@@ -63,3 +64,12 @@ jobs:
 
       - name: task verify
         run: task verify
+
+      - name: Upload Playwright failure traces and screenshots
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-e2e
+          path: ui/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
