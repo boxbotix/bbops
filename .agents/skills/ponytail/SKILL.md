@@ -8,7 +8,7 @@ argument-hint: "[on|off|review|audit|debt]"
 
 <!-- SPDX-License-Identifier: MIT
 Copyright (c) 2026 C360Studio
-Adapted from C360Studio/ateam .agents/skills/ponytail/SKILL.md @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e. -->
+Adapted from C360Studio/ateam .agents/skills/ponytail/SKILL.md @ 579e7ef5f6899730d4d20e67ccfb70eb9132208a. -->
 
 # Ponytail Discipline Ladder
 
@@ -25,6 +25,6 @@ Read the task and the code it touches. List callers, tests, fixtures, config, an
 3. **Standard library or platform feature?** Prefer the project language’s standard library or native browser capabilities.
 4. **An installed dependency?** Use what is already installed; never add a dependency for a few lines.
 5. **Can it be one clear line?** Write flat, readable code.
-6. **Otherwise:** Write the minimum complete change, test every non-trivial branch with an independent oracle proven via `ateam mutate` (or `mktemp` backup + file-included `npm --prefix ui run check`/build + `npm --prefix ui run test -- <ui-rel-test>` or `task test:e2e` + SHA-256 restore for `ui/` `.ts`/`.js`/`.svelte` where typecheck/build failure is `invalid`), use generated checks (fuzz or property tests) when touching interacting inputs/laws/histories, and mark deliberate limits with `// shortcut: <the limit>, <when to upgrade>` (line-start inside `<script>` for `.svelte`).
+6. **Otherwise:** Write the minimum complete change. Test every non-trivial branch with an independent oracle proven via `ateam mutate` (or `mktemp` backup + file-included `npm --prefix ui run check`/build + `npm --prefix ui run test -- <ui-rel-test>` or `task test:e2e` + SHA-256 restore for `ui/` `.ts`/`.js`/`.svelte` where typecheck/build failure is `invalid`). When the change touches interacting inputs, laws or histories, use generated checks (fuzz or property tests). Mark deliberate limits with `// shortcut: <the limit>, <when to upgrade>` (line-start inside `<script>` for `.svelte`).
 
 Defensive code names the concrete failure it prevents and how that failure occurs. A defence that turns a transient fault into a safety action is itself a hazard and needs the same justification as a feature.
