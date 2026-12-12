@@ -1,7 +1,7 @@
 ## 1. Interoperability profile approval (#20)
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval for the candidate TAK client interoperability profile, clean-room provenance inventory, exact candidate build matrix, and phased COP architecture (`proposal.md`, `design.md`, and `specs/{tak-interop,host-runtime,cop-ui}/spec.md`).
-  Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `.agents/contracts/judge.md:11`, `PROVENANCE.md:7-33`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/tak-interop-profile/proposal.md` carries either owner approval on `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` or, under `"hold_my_beer": true`, a separate `Judged-by: <agent> (<model>, <effort>) sha256:<12 hex>` line below an unchanged empty `Approved-by:` line, matching `ateam state spec-queue`, and `Hold: OPEN-Q proposal awaits owner approval` is removed in the same commit. Gate files this change will modify: none.
+- [x] 1.1 Owner approved the candidate TAK client interoperability profile, clean-room provenance inventory, exact candidate build matrix, and phased COP architecture (`proposal.md`, `design.md`, and `specs/{tak-interop,host-runtime,cop-ui}/spec.md`).
+  Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `.agents/contracts/judge.md:11`, `PROVENANCE.md:7-33`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/tak-interop-profile/proposal.md` carries owner approval on `Approved-by: cglusky (2026-12-12) sha256:7592bdd298fa` matching `ateam state spec-queue` with the proposal approval hold removed in the same commit. Gate files this change will modify: none.
 
 ## 2. Shared COP vocabulary, identity, and freshness foundation (#17, depends on #20, #16)
 

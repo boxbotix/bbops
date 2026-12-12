@@ -12,7 +12,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (adds the `tak-interop` capability and extends `host-runtime` and `cop-ui` specifications).
 Issue: #20
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-12) sha256:7592bdd298fa
 
 ## Why
 
