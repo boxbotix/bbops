@@ -1,7 +1,6 @@
 ## Approval
 
-- [ ] 1.1 Owner approves the proposal, design, and spec delta at the current digest.
-  Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Owner approves the proposal, design, and spec delta at the current digest.
   Premises: `.agents/protocol.md:23`, `.agents/protocol.md:61-67`. Acceptance: `Approved-by:` carries `<name> (<YYYY-MM-DD>) sha256:<12 hex>` matching `ateam state spec-queue` and `Hold: OPEN-Q proposal awaits owner approval` is removed in the same commit. Gate files this change will modify: `.agents/review-policy.json`, `.github/workflows/merge-check.yml`.
 
 ## Implementation and verification

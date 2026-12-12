@@ -11,7 +11,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (modifies gate files `.agents/review-policy.json` and `.github/workflows/merge-check.yml`, and updates `openspec/specs/review-workflow/spec.md`).
 Issue: #82
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-12) sha256:a6b3deddc6b6
 
 ## Why
 
