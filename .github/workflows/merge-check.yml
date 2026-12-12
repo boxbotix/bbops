@@ -3,7 +3,8 @@
 # Copyright (c) 2026 boxbotix
 # Adapted from C360Studio/ateam .github/workflows/merge-check.yml @ 39a53023c01dd300c69bf5f29e64a8983d9d0b8f
 # and boxbotix/bbstack .github/workflows/merge-check.yml @ e485d44993a2503a72e15b1b652c8f6e770e3ca4;
-# the `branches: [main]` trigger filter from C360Studio/ateam @ 4816b3ad5ac97c32ca1bf6f5f4c265d41587952e.
+# the `branches: [main]` trigger filter from C360Studio/ateam @ 4816b3ad5ac97c32ca1bf6f5f4c265d41587952e
+# and `--required-checks` flag from C360Studio/ateam @ 579e7ef5f6899730d4d20e67ccfb70eb9132208a.
 #
 # The workflow and job name `Merge check` are read by `ateam review gate`; renaming
 # either breaks the gate. Runs on `edited` so the reviewer's `reviewed-by:` line in the
@@ -98,8 +99,7 @@ jobs:
 
       - name: ateam review gate
         env:
-          ATEAM_REQUIRED_CHECKS: Required,Merge check
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: ateam review gate "$PR_NUMBER"
+        run: ateam review gate --required-checks 'Required,Merge check' "$PR_NUMBER"

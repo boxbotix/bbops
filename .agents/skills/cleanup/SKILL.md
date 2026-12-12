@@ -7,7 +7,7 @@ description: >-
 
 <!-- SPDX-License-Identifier: MIT
 Copyright (c) 2026 C360Studio
-Adapted from C360Studio/ateam .agents/skills/cleanup/SKILL.md @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e. -->
+Adapted from C360Studio/ateam .agents/skills/cleanup/SKILL.md @ 579e7ef5f6899730d4d20e67ccfb70eb9132208a. -->
 
 # Clean Up Finished Worktrees
 
@@ -15,7 +15,7 @@ Run this in the owner's session, at milestone close or whenever pickup lists fin
 
 ## 1. Read What Is There
 
-From the repository root, run `ateam state sync`, then `ateam state pickup` and `git worktree list`. List the agent prefixes present: branches on `claude/`, `codex/`, `gemini/` or `agy/`, and detached review checkouts named `<agent>-review-pr-<n>`. In the owner's session cover every prefix; run by an agent, cover only your own.
+From the repository root, run `ateam state sync`, then `ateam state pickup` and `git worktree list`. List the agent prefixes present: branches on `claude/`, `codex/`, `gemini/` or `agy/`, and detached review checkouts named `<agent>-review-pr-<n>`. In the owner's session, cover every prefix. When an agent runs this skill outside the owner's session, it covers only its own prefix.
 
 ## 2. Preview Once
 
