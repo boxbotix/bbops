@@ -8,7 +8,7 @@
   @ 37dbdb088438a2601c8556d012ab2c33bec85da2 (MIT).
 -->
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, untrack, type Snippet } from "svelte";
   import {
     type ResolvedVehiclePose,
     evaluateVehicleFreshness,
@@ -295,6 +295,14 @@
           });
           lastHydratedPoseSig = poseSig;
           lastHydratedZoomSig = zoomSig;
+        } else {
+          // Geographic cam= awaiting originLla: apply zoom, bearing, and pitch immediately while keeping centerNed pending.
+          adapter.setCamera({
+            zoomPxPerM: targetPose.zoomPxPerM,
+            bearingRad,
+            pitchDeg: effectivePitchDeg,
+          });
+          lastHydratedZoomSig = zoomSig;
         }
       } else {
         const cam = adapter.getCamera();
@@ -328,13 +336,14 @@
     }
 
     const hydratedZoomPatch: { zoomPxPerM?: number } = {};
+    let shouldMarkZoomHydrated = false;
     if (zoomSig !== lastHydratedZoomSig) {
       if (targetPose !== null) {
         hydratedZoomPatch.zoomPxPerM = targetPose.zoomPxPerM;
       } else if (lastHydratedZoomSig !== "") {
         hydratedZoomPatch.zoomPxPerM = DEFAULT_ZOOM_PX_PER_M;
       }
-      lastHydratedZoomSig = zoomSig;
+      shouldMarkZoomHydrated = true;
     }
 
     const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
@@ -355,6 +364,9 @@
           ...hydratedZoomPatch,
         });
       }
+      if (shouldMarkZoomHydrated) {
+        lastHydratedZoomSig = zoomSig;
+      }
       updateTrackedClearance(vehicles, poses);
       return;
     }
@@ -371,11 +383,27 @@
         ],
         clampToGround: contact.location.altitude === null,
       };
-      adapter.flyTo(worldPt, hydratedZoomPatch.zoomPxPerM);
+      const flew = adapter.flyTo(worldPt, hydratedZoomPatch.zoomPxPerM);
       adapter.setCamera({
         ...(!headingLocked ? { bearingRad: 0 } : {}),
         pitchDeg: effectivePitchDeg,
+        ...(!flew ? hydratedZoomPatch : {}),
       });
+      if (shouldMarkZoomHydrated) {
+        lastHydratedZoomSig = zoomSig;
+      }
+      updateTrackedClearance(vehicles, poses);
+      return;
+    }
+
+    // Tethered entity has not arrived in SKG yet: apply pitch, unlocked bearing, and hydrated zoom scale immediately.
+    adapter.setCamera({
+      ...(!headingLocked ? { bearingRad: 0 } : {}),
+      pitchDeg: effectivePitchDeg,
+      ...hydratedZoomPatch,
+    });
+    if (shouldMarkZoomHydrated) {
+      lastHydratedZoomSig = zoomSig;
     }
     updateTrackedClearance(vehicles, poses);
   }
@@ -402,9 +430,11 @@
         activeLayers !== null ? new Set(activeLayers) : null,
       );
       availableMapLayers = adapter.getAvailableLayerIds();
-      const vehicles = skgStore.vehicles;
-      const poses = reconcileSharedOriginAndStatuses(vehicles);
-      updateTrackedClearance(vehicles, poses);
+      untrack(() => {
+        const vehicles = skgStore.vehicles;
+        const poses = reconcileSharedOriginAndStatuses(vehicles);
+        updateTrackedClearance(vehicles, poses);
+      });
     }
   });
 

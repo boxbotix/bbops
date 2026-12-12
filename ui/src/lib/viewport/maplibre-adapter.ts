@@ -2,7 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import type { StyleSpecification } from "maplibre-gl";
-import { PMTiles, Protocol } from "pmtiles";
+import { PMTiles, Protocol, type RangeResponse, type Source } from "pmtiles";
 import { isFiniteNumber, isValidLatLon } from "../uxs";
 import type {
   ScreenProjection,
@@ -163,6 +163,26 @@ export interface MapLibreAdapterOptions extends NedGridAdapterOptions {
  * Delegates smoothly to NedGridAdapter kinematics whenever detached or whenever no
  * verified geographic `(NED, LLA)` origin is anchored.
  */
+function computeLayerFilterSignature(
+  activeLayers: ReadonlySet<string> | null,
+  baseOrigin?: string,
+): string {
+  const originPart = baseOrigin ?? "";
+  if (activeLayers === null) {
+    return `${originPart}|*`;
+  }
+  const normalized = new Set<string>();
+  for (const token of activeLayers) {
+    if (typeof token === "string") {
+      const lower = token.trim().toLowerCase();
+      if (lower.length > 0 && lower !== "none") {
+        normalized.add(lower);
+      }
+    }
+  }
+  return `${originPart}|${Array.from(normalized).sort().join(",")}`;
+}
+
 export class MapLibreAdapter implements ViewportAdapter {
   private readonly fallback: NedGridAdapter;
   private map: MapLibreMapLike | null;
@@ -170,6 +190,7 @@ export class MapLibreAdapter implements ViewportAdapter {
   private availableLayerIds: readonly string[] = [];
   private activeManifest: HostTilesManifest | null = null;
   private activeLayerFilter: ReadonlySet<string> | null = null;
+  private lastAppliedLayerSig: string | null = null;
 
   constructor(options: MapLibreAdapterOptions = {}) {
     this.fallback = new NedGridAdapter(options);
@@ -215,6 +236,10 @@ export class MapLibreAdapter implements ViewportAdapter {
     if (activeLayers !== undefined) {
       this.activeLayerFilter = activeLayers;
     }
+    this.lastAppliedLayerSig = computeLayerFilterSignature(
+      this.activeLayerFilter,
+      baseOrigin,
+    );
     const built = buildOfflineStyleFromManifest(manifest, {
       baseOrigin,
       activeMapLayers: this.activeLayerFilter,
@@ -232,8 +257,9 @@ export class MapLibreAdapter implements ViewportAdapter {
     activeLayers: ReadonlySet<string> | null,
     baseOrigin?: string,
   ): void {
+    const nextSig = computeLayerFilterSignature(activeLayers, baseOrigin);
     this.activeLayerFilter = activeLayers;
-    if (this.activeManifest) {
+    if (this.activeManifest && nextSig !== this.lastAppliedLayerSig) {
       this.applyManifest(this.activeManifest, activeLayers, baseOrigin);
     }
   }
@@ -524,8 +550,9 @@ export interface MountMapLibreSurfaceOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
-async function hydrateMissingVectorLayers(
+export async function hydrateMissingVectorLayers(
   entries: readonly PMTilesManifestDescriptor[],
+  fetchImpl?: typeof fetch,
 ): Promise<readonly PMTilesManifestDescriptor[]> {
   const origin =
     typeof window !== "undefined" && window.location?.origin
@@ -545,15 +572,43 @@ async function hydrateMissingVectorLayers(
       const httpUrl = /^https?:\/\//i.test(pm.url)
         ? pm.url
         : `${origin}${pm.url.startsWith("/") ? pm.url : `/${pm.url}`}`;
-      const archive = new PMTiles(httpUrl);
+      const sourceOrUrl: string | Source = fetchImpl
+        ? {
+            getKey: () => httpUrl,
+            getBytes: async (
+              offset: number,
+              length: number,
+            ): Promise<RangeResponse> => {
+              const resp = await fetchImpl(httpUrl, {
+                headers: {
+                  Range: `bytes=${offset}-${offset + length - 1}`,
+                },
+              });
+              if (!resp.ok) {
+                throw new Error(`PMTiles range status ${resp.status}`);
+              }
+              return { data: await resp.arrayBuffer() };
+            },
+          }
+        : httpUrl;
+      const archive = new PMTiles(sourceOrUrl);
       const meta = (await archive.getMetadata()) as {
         vector_layers?: Array<{ id?: unknown }>;
       } | null;
-      const ids = Array.isArray(meta?.vector_layers)
-        ? meta.vector_layers
-            .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
-            .filter((s) => s.length > 0)
-        : [];
+      const seenIds = new Set<string>();
+      const ids: string[] = [];
+      if (Array.isArray(meta?.vector_layers)) {
+        for (const item of meta.vector_layers) {
+          if (
+            typeof item?.id === "string" &&
+            item.id.length > 0 &&
+            !seenIds.has(item.id)
+          ) {
+            seenIds.add(item.id);
+            ids.push(item.id);
+          }
+        }
+      }
       out.push(ids.length > 0 ? { ...pm, vector_layers: ids } : pm);
     } catch {
       out.push(pm);
@@ -607,7 +662,10 @@ export async function mountMapLibreSurface(
     if (res.ok) {
       const parsed = (await res.json()) as Partial<HostTilesManifest>;
       const rawPmtiles = Array.isArray(parsed.pmtiles) ? parsed.pmtiles : [];
-      const hydratedPmtiles = await hydrateMissingVectorLayers(rawPmtiles);
+      const hydratedPmtiles = await hydrateMissingVectorLayers(
+        rawPmtiles,
+        options.fetchImpl,
+      );
       manifest = {
         pmtiles: hydratedPmtiles,
         ogc_sources: Array.isArray(parsed.ogc_sources)

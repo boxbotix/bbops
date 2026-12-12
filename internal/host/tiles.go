@@ -243,6 +243,97 @@ func containsAnyFold(haystack string, needles ...string) bool {
 	return false
 }
 
+func resolveOGCFormatAndEncoding(id, kind, rawFormat, rawEncoding string) (string, string, string, error) {
+	enc := strings.ToLower(strings.TrimSpace(rawEncoding))
+	fmtTrim := strings.TrimSpace(rawFormat)
+	fmtMedia := ""
+	if fmtTrim != "" {
+		parsed, _, err := mime.ParseMediaType(fmtTrim)
+		if err != nil {
+			return "", "", "", fmt.Errorf("OGC source %q: malformed format %q", id, rawFormat)
+		}
+		fmtMedia = strings.ToLower(parsed)
+	}
+
+	switch kind {
+	case "vector":
+		switch enc {
+		case "", "mvt", "mlt":
+		default:
+			return "", "", "", fmt.Errorf("OGC source %q (vector): unsupported encoding %q (want mvt or mlt)", id, rawEncoding)
+		}
+		if enc == "" && fmtMedia == "application/vnd.maplibre-tile" {
+			enc = "mlt"
+		}
+		if fmtTrim != "" {
+			switch fmtMedia {
+			case "application/vnd.mapbox-vector-tile", "application/vnd.maplibre-tile",
+				"application/x-protobuf", "application/protobuf", "application/octet-stream":
+			default:
+				return "", "", "", fmt.Errorf("OGC source %q (vector): incompatible format %q", id, rawFormat)
+			}
+			if enc == "mlt" && fmtMedia == "application/vnd.mapbox-vector-tile" {
+				return "", "", "", fmt.Errorf("OGC source %q (vector): encoding mlt conflicts with MVT format %q", id, rawFormat)
+			}
+			if enc == "mvt" && fmtMedia == "application/vnd.maplibre-tile" {
+				return "", "", "", fmt.Errorf("OGC source %q (vector): encoding mvt conflicts with MLT format %q", id, rawFormat)
+			}
+		}
+		defaultReqFmt := fmtTrim
+		if defaultReqFmt == "" {
+			if enc == "mlt" {
+				defaultReqFmt = "application/vnd.maplibre-tile"
+			} else {
+				defaultReqFmt = "application/vnd.mapbox-vector-tile"
+			}
+		}
+		manifestFmt := fmtTrim
+		if manifestFmt == "" && enc == "mlt" {
+			manifestFmt = "application/vnd.maplibre-tile"
+		}
+		return defaultReqFmt, manifestFmt, enc, nil
+
+	case "raster", "raster-dem":
+		if kind == "raster-dem" {
+			switch enc {
+			case "", "terrarium", "mapbox":
+			default:
+				return "", "", "", fmt.Errorf("OGC source %q (raster-dem): unsupported encoding %q (want terrarium or mapbox)", id, rawEncoding)
+			}
+		} else if enc != "" {
+			return "", "", "", fmt.Errorf("OGC source %q (raster): encoding %q is unsupported", id, rawEncoding)
+		}
+		if fmtTrim != "" {
+			switch fmtMedia {
+			case "image/png", "image/jpeg", "image/webp", "image/avif", "image/tiff":
+			default:
+				return "", "", "", fmt.Errorf("OGC source %q (%s): incompatible format %q", id, kind, rawFormat)
+			}
+		}
+		defaultReqFmt := fmtTrim
+		if defaultReqFmt == "" {
+			defaultReqFmt = "image/png"
+		}
+		return defaultReqFmt, fmtTrim, enc, nil
+
+	case "geojson":
+		if enc != "" {
+			return "", "", "", fmt.Errorf("OGC source %q (geojson): encoding %q is unsupported", id, rawEncoding)
+		}
+		if fmtTrim != "" {
+			switch fmtMedia {
+			case "application/geo+json", "application/json":
+			default:
+				return "", "", "", fmt.Errorf("OGC source %q (geojson): incompatible format %q", id, rawFormat)
+			}
+		}
+		return fmtTrim, fmtTrim, "", nil
+
+	default:
+		return "", "", "", fmt.Errorf("OGC source %q: unsupported kind %q", id, kind)
+	}
+}
+
 func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 	id := strings.TrimSpace(src.ID)
 	if !isValidTileSlug(id) {
@@ -269,10 +360,14 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 
 	protocol := strings.ToLower(strings.TrimSpace(src.Protocol))
 	kind := strings.ToLower(strings.TrimSpace(src.Kind))
-	layers := strings.TrimSpace(src.Layers)
-	format := strings.TrimSpace(src.Format)
+	hasLayers := strings.TrimSpace(src.Layers) != ""
+	layers := ""
+	if hasLayers {
+		layers = src.Layers
+	}
 	proxyBase := "/tiles/ogc/" + id
 	var canonicalCRS, effectiveTMS, tileTemplate, upstreamTileTemplate string
+	var reqFormat, manifestFormat, normalizedEnc string
 
 	switch protocol {
 	case "wmts":
@@ -281,6 +376,11 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		}
 		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): unsupported kind %q", id, src.Kind)
+		}
+		var fmtErr error
+		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		if fmtErr != nil {
+			return validatedOGCSource{}, fmtErr
 		}
 		tms, crs, crsErr := normalizeWebMercatorMatrixAndCRS(src.TileMatrixSet, src.CRS)
 		if crsErr != nil {
@@ -292,12 +392,8 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			tileTemplate = proxyBase + "/tile/{z}/{y}/{x}"
 			upstreamTileTemplate = rawURL
 		} else {
-			if layers == "" {
+			if !hasLayers {
 				return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): layers is required for WMTS KVP GetTile", id)
-			}
-			reqFormat := format
-			if reqFormat == "" {
-				reqFormat = "image/png"
 			}
 			q := url.Values{}
 			q.Set("SERVICE", "WMTS")
@@ -315,6 +411,11 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		}
 		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-tiles): unsupported kind %q", id, src.Kind)
+		}
+		var fmtErr error
+		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		if fmtErr != nil {
+			return validatedOGCSource{}, fmtErr
 		}
 		tms, crs, crsErr := normalizeWebMercatorMatrixAndCRS(src.TileMatrixSet, src.CRS)
 		if crsErr != nil {
@@ -338,18 +439,19 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		if kind != "raster" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): unsupported kind %q (want raster)", id, src.Kind)
 		}
-		if layers == "" {
+		if !hasLayers {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): layers is required", id)
+		}
+		var fmtErr error
+		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		if fmtErr != nil {
+			return validatedOGCSource{}, fmtErr
 		}
 		crs, crsErr := normalizeWMSCRS(src.CRS)
 		if crsErr != nil {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): %w", id, crsErr)
 		}
 		canonicalCRS = crs
-		reqFormat := format
-		if reqFormat == "" {
-			reqFormat = "image/png"
-		}
 		q := url.Values{}
 		q.Set("SERVICE", "WMS")
 		q.Set("VERSION", "1.3.0")
@@ -371,6 +473,11 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		}
 		if kind != "geojson" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-features): unsupported kind %q (want geojson)", id, src.Kind)
+		}
+		var fmtErr error
+		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		if fmtErr != nil {
+			return validatedOGCSource{}, fmtErr
 		}
 		crs, crsErr := normalizeFeaturesCRS(src.CRS)
 		if crsErr != nil {
@@ -398,8 +505,8 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			CRS:           canonicalCRS,
 			TileMatrixSet: effectiveTMS,
 			Layers:        layers,
-			Format:        format,
-			Encoding:      strings.TrimSpace(src.Encoding),
+			Format:        manifestFormat,
+			Encoding:      normalizedEnc,
 			Attribution:   strings.TrimSpace(src.Attribution),
 			MinZoom:       minZoom,
 			MaxZoom:       maxZoom,
@@ -414,11 +521,10 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 }
 
 func buildDefaultOGCTilesUpstreamTemplate(base *url.URL, effectiveTMS string) string {
-	u := *base
-	trimmedPath := strings.TrimRight(u.Path, "/")
-	lowerPath := strings.ToLower(trimmedPath)
-	lowerTMS := strings.ToLower(effectiveTMS)
+	escapedPath := strings.TrimRight(base.EscapedPath(), "/")
+	lowerPath := strings.ToLower(escapedPath)
 	escapedTMS := url.PathEscape(effectiveTMS)
+	lowerTMS := strings.ToLower(escapedTMS)
 
 	var suffix string
 	switch {
@@ -429,9 +535,9 @@ func buildDefaultOGCTilesUpstreamTemplate(base *url.URL, effectiveTMS string) st
 	default:
 		suffix = "/tiles/" + escapedTMS + "/{z}/{y}/{x}"
 	}
-	baseStr := u.Scheme + "://" + u.Host + trimmedPath + suffix
-	if u.RawQuery != "" {
-		baseStr += "?" + u.RawQuery
+	baseStr := base.Scheme + "://" + base.Host + escapedPath + suffix
+	if base.RawQuery != "" {
+		baseStr += "?" + base.RawQuery
 	}
 	return baseStr
 }
@@ -910,7 +1016,16 @@ func resolveAllowlistedOGCTargetURL(src validatedOGCSource, subPath string, clie
 	case "ogc-features":
 		target := *src.upstreamURL
 		if subPath != "" {
-			target.Path = strings.TrimRight(src.upstreamURL.Path, "/") + subPath
+			escapedBase := strings.TrimRight(src.upstreamURL.EscapedPath(), "/")
+			subSegs := strings.Split(strings.TrimPrefix(subPath, "/"), "/")
+			for i, seg := range subSegs {
+				subSegs[i] = url.PathEscape(seg)
+			}
+			parsedSub, parseErr := url.Parse(src.upstreamURL.Scheme + "://" + src.upstreamURL.Host + escapedBase + "/" + strings.Join(subSegs, "/"))
+			if parseErr != nil {
+				return nil, http.StatusBadGateway, "invalid OGC Features upstream path"
+			}
+			target = *parsedSub
 		}
 		merged := src.upstreamURL.Query()
 		for k, vals := range clientQuery {
@@ -1029,8 +1144,8 @@ func validateOGCUpstreamResponseMedia(kind, rawContentType string, body []byte, 
 
 	case "vector":
 		switch mediaType {
-		case "application/vnd.mapbox-vector-tile", "application/x-protobuf",
-			"application/protobuf", "application/octet-stream":
+		case "application/vnd.mapbox-vector-tile", "application/vnd.maplibre-tile",
+			"application/x-protobuf", "application/protobuf", "application/octet-stream":
 			return mediaType, nil
 		default:
 			return "", fmt.Errorf("OGC vector upstream returned unsupported Content-Type %q", mediaType)

@@ -142,8 +142,9 @@ func TestPMTilesArchiveAndHilbertOracle(t *testing.T) {
 		t.Fatalf("coastline VectorLayers = %v, want [land coastline]", summary.VectorLayers)
 	}
 
-	// Verify custom operator vector archive metadata discovery (both uncompressed and gzip metadata).
-	roadsArchive, err := BuildSingleLayerVectorPMTiles("roads", 0, 1, [][][2]float64{
+	// Verify custom operator vector archive metadata discovery (both uncompressed and gzip metadata),
+	// preserving exact non-empty layer IDs (including significant trailing spaces) and MLT tile type (6).
+	roadsArchive, err := BuildSingleLayerVectorPMTiles("roads ", 0, 1, [][][2]float64{
 		{{-122.43, 37.76}, {-122.41, 37.78}},
 	})
 	if err != nil {
@@ -153,30 +154,106 @@ func TestPMTilesArchiveAndHilbertOracle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InspectPMTilesHeader(survey): %v", err)
 	}
-	if !slices.Equal(roadsSummary.VectorLayers, []string{"roads"}) {
-		t.Fatalf("roadsSummary.VectorLayers = %v, want [roads]", roadsSummary.VectorLayers)
+	if !slices.Equal(roadsSummary.VectorLayers, []string{"roads "}) {
+		t.Fatalf("roadsSummary.VectorLayers = %q, want [\"roads \"]", roadsSummary.VectorLayers)
 	}
 
-	// Build a PMTiles v3 header with gzip-compressed JSON metadata (internalComp == 2) and verify extraction.
+	mltArchive, err := BuildPMTilesArchive(
+		pmtilesTileTypeMLT,
+		0,
+		2,
+		1,
+		map[string]any{"vector_layers": []map[string]any{{"id": "roads"}, {"id": "roads "}}},
+		[]PMTilesTile{{Z: 0, X: 0, Y: 0, Data: []byte("mlt-v1-tile")}},
+	)
+	if err != nil {
+		t.Fatalf("BuildPMTilesArchive(MLT): %v", err)
+	}
+	mltSummary, err := InspectPMTilesHeader(bytes.NewReader(mltArchive), int64(len(mltArchive)), "tracks.pmtiles")
+	if err != nil {
+		t.Fatalf("InspectPMTilesHeader(MLT): %v", err)
+	}
+	if mltSummary.Kind != "vector" || mltSummary.TileType != "mlt" || !slices.Equal(mltSummary.VectorLayers, []string{"roads", "roads "}) {
+		t.Fatalf("unexpected MLT summary: %+v", mltSummary)
+	}
+
+	// Build a PMTiles v3 header with gzip-compressed JSON metadata (internalComp == 2) and verify verbatim extraction.
 	var gzBuf bytes.Buffer
 	gzw := gzip.NewWriter(&gzBuf)
-	_, _ = gzw.Write([]byte(`{"vector_layers":[{"id":"harbors"},{"id":"lanes"},{"id":"harbors"}]}`))
+	_, _ = gzw.Write([]byte(`{"vector_layers":[{"id":"harbors"},{"id":"harbors "},{"id":"lanes"},{"id":"harbors"}]}`))
 	_ = gzw.Close()
 	gzMeta := gzBuf.Bytes()
+	roadsRootLen := binary.LittleEndian.Uint64(roadsArchive[16:24])
+	roadsRootBytes := roadsArchive[PMTilesHeaderSize : PMTilesHeaderSize+int(roadsRootLen)]
 	var gzArchive [PMTilesHeaderSize]byte
 	copy(gzArchive[:], roadsArchive[:PMTilesHeaderSize])
-	binary.LittleEndian.PutUint64(gzArchive[24:32], uint64(PMTilesHeaderSize))
+	metaStart := uint64(PMTilesHeaderSize) + roadsRootLen
+	tileStart := metaStart + uint64(len(gzMeta))
+	binary.LittleEndian.PutUint64(gzArchive[24:32], metaStart)
 	binary.LittleEndian.PutUint64(gzArchive[32:40], uint64(len(gzMeta)))
-	binary.LittleEndian.PutUint64(gzArchive[56:64], uint64(PMTilesHeaderSize+len(gzMeta)))
+	binary.LittleEndian.PutUint64(gzArchive[40:48], tileStart)
+	binary.LittleEndian.PutUint64(gzArchive[48:56], 0)
+	binary.LittleEndian.PutUint64(gzArchive[56:64], tileStart)
 	binary.LittleEndian.PutUint64(gzArchive[64:72], 4)
 	gzArchive[97] = pmtilesCompGzip
-	fullGz := append(append(gzArchive[:], gzMeta...), []byte("tile")...)
+	fullGz := append(append(append(gzArchive[:], roadsRootBytes...), gzMeta...), []byte("tile")...)
 	gzSummary, err := InspectPMTilesHeader(bytes.NewReader(fullGz), int64(len(fullGz)), "harbor.pmtiles")
 	if err != nil {
 		t.Fatalf("InspectPMTilesHeader(gzip meta): %v", err)
 	}
-	if !slices.Equal(gzSummary.VectorLayers, []string{"harbors", "lanes"}) {
-		t.Fatalf("gzip VectorLayers = %v, want [harbors lanes]", gzSummary.VectorLayers)
+	if !slices.Equal(gzSummary.VectorLayers, []string{"harbors", "harbors ", "lanes"}) {
+		t.Fatalf("gzip VectorLayers = %q, want [\"harbors\" \"harbors \" \"lanes\"]", gzSummary.VectorLayers)
+	}
+
+	// Structural header bounds validation: out-of-file section offsets/lengths and invalid compression bytes fail closed.
+	structuralCorruptions := []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{
+			name: "root directory offset past EOF",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint64(b[8:16], uint64(len(b)+512))
+			},
+		},
+		{
+			name: "root directory length zero",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint64(b[16:24], 0)
+			},
+		},
+		{
+			name: "metadata span exceeds EOF",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint64(b[32:40], uint64(len(b)))
+			},
+		},
+		{
+			name: "leaf directory span exceeds EOF",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint64(b[40:48], uint64(PMTilesHeaderSize))
+				binary.LittleEndian.PutUint64(b[48:56], uint64(len(b)))
+			},
+		},
+		{
+			name: "tile data span exceeds EOF",
+			mutate: func(b []byte) {
+				binary.LittleEndian.PutUint64(b[64:72], uint64(len(b)))
+			},
+		},
+		{
+			name: "invalid compression code",
+			mutate: func(b []byte) {
+				b[98] = 9
+			},
+		},
+	}
+	for _, tc := range structuralCorruptions {
+		bad := slices.Clone(coastline)
+		tc.mutate(bad)
+		if _, badErr := InspectPMTilesHeader(bytes.NewReader(bad), int64(len(bad)), "broken.pmtiles"); badErr == nil {
+			t.Fatalf("InspectPMTilesHeader accepted %s", tc.name)
+		}
 	}
 
 	demArchive, err := BuildTerrariumDEMPMTiles(0, 1, 125.5)
@@ -309,13 +386,15 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		t.Fatal("ValidateTilesDir accepted regular file instead of directory")
 	}
 
-	// 5. Unusable local coastline.pmtiles (corrupt, symlink, directory) never shadows bundled 206 bytes,
-	// while ordinary symlinks/corrupt archives stay 404.
+	// 5. Unusable local coastline.pmtiles (corrupt, bad-bounds, symlink, directory) never shadows bundled 206 bytes,
+	// while ordinary symlinks/corrupt/out-of-bounds archives stay 404.
 	demBytes, err := BuildTerrariumDEMPMTiles(0, 1, 240.0)
 	if err != nil {
 		t.Fatalf("BuildTerrariumDEMPMTiles: %v", err)
 	}
-	for _, shadowMode := range []string{"corrupt", "symlink", "directory"} {
+	badRootArchive := slices.Clone(bundledCoastBytes)
+	binary.LittleEndian.PutUint64(badRootArchive[8:16], uint64(len(bundledCoastBytes)+512))
+	for _, shadowMode := range []string{"corrupt", "bad-bounds", "symlink", "directory"} {
 		shadowDir := t.TempDir()
 		demPath := filepath.Join(shadowDir, "hadr-dem.pmtiles")
 		if err := os.WriteFile(demPath, demBytes, 0o600); err != nil {
@@ -324,6 +403,9 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(shadowDir, "corrupt.pmtiles"), []byte("not-a-pmtiles-header"), 0o600); err != nil {
 			t.Fatalf("write corrupt.pmtiles: %v", err)
 		}
+		if err := os.WriteFile(filepath.Join(shadowDir, "bad-root.pmtiles"), badRootArchive, 0o600); err != nil {
+			t.Fatalf("write bad-root.pmtiles: %v", err)
+		}
 		_ = os.Symlink(demPath, filepath.Join(shadowDir, "symlink-dem.pmtiles"))
 
 		coastShadowPath := filepath.Join(shadowDir, BundledCoastlineArchiveName)
@@ -331,6 +413,10 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		case "corrupt":
 			if err := os.WriteFile(coastShadowPath, []byte("damaged-local-coastline"), 0o600); err != nil {
 				t.Fatalf("write corrupt coastline: %v", err)
+			}
+		case "bad-bounds":
+			if err := os.WriteFile(coastShadowPath, badRootArchive, 0o600); err != nil {
+				t.Fatalf("write bad-bounds coastline: %v", err)
 			}
 		case "symlink":
 			if err := os.Symlink(demPath, coastShadowPath); err != nil {
@@ -366,7 +452,7 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 			t.Fatalf("%s: Range /tiles/coastline.pmtiles = %d (match=%v), want 206 matching bundled header", shadowMode, cRec.Code, bytes.Equal(cRec.Body.Bytes(), bundledCoastBytes[:PMTilesHeaderSize]))
 		}
 
-		for _, refused := range []string{"/tiles/symlink-dem.pmtiles", "/tiles/corrupt.pmtiles"} {
+		for _, refused := range []string{"/tiles/symlink-dem.pmtiles", "/tiles/corrupt.pmtiles", "/tiles/bad-root.pmtiles"} {
 			rec := httptest.NewRecorder()
 			shadowHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, refused, nil))
 			if rec.Code != http.StatusNotFound {
@@ -535,6 +621,42 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			},
 			want: "all three",
 		},
+		{
+			name: "vector WMTS with raster image/png format",
+			cfg: OGCSourceConfig{
+				ID:          "vec-png-wmts",
+				Protocol:    "wmts",
+				Kind:        "vector",
+				Layers:      "roads",
+				Format:      "image/png",
+				UpstreamURL: "https://maps.example.mil/wmts",
+			},
+			want: "incompatible format",
+		},
+		{
+			name: "vector OGC Tiles with conflicting mlt encoding and mvt format",
+			cfg: OGCSourceConfig{
+				ID:          "vec-conflict",
+				Protocol:    "ogc-tiles",
+				Kind:        "vector",
+				Encoding:    "mlt",
+				Format:      "application/vnd.mapbox-vector-tile",
+				UpstreamURL: "https://maps.example.mil/tiles",
+			},
+			want: "conflicts",
+		},
+		{
+			name: "raster WMTS with vector MVT format",
+			cfg: OGCSourceConfig{
+				ID:          "ras-mvt-wmts",
+				Protocol:    "wmts",
+				Kind:        "raster",
+				Layers:      "ortho",
+				Format:      "application/vnd.mapbox-vector-tile",
+				UpstreamURL: "https://maps.example.mil/wmts",
+			},
+			want: "incompatible format",
+		},
 	}
 	for _, tc := range rejected {
 		err := ValidateOGCSource(tc.cfg)
@@ -548,12 +670,13 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 		secretAPIKey = "apikey_secret_992200"
 	)
 	pngPayload := tinyValidPNGBytes(t)
-	var receivedAuth, receivedKey, receivedPath string
+	var receivedAuth, receivedKey, receivedPath, receivedEscapedPath string
 	var receivedQuery string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuth = r.Header.Get("Authorization")
 		receivedKey = r.URL.Query().Get("apikey")
 		receivedPath = r.URL.Path
+		receivedEscapedPath = r.URL.EscapedPath()
 		receivedQuery = r.URL.RawQuery
 
 		switch {
@@ -562,17 +685,45 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			if q.Get("SERVICE") != "WMTS" ||
 				q.Get("REQUEST") != "GetTile" ||
 				q.Get("VERSION") != "1.0.0" ||
-				q.Get("LAYER") != "chart" ||
-				q.Get("TILEMATRIXSET") != "GoogleMapsCompatible" ||
 				q.Get("TILEMATRIX") == "" ||
 				q.Get("TILEROW") == "" ||
 				q.Get("TILECOL") == "" {
 				http.Error(w, "<html>invalid WMTS GetTile request</html>", http.StatusBadRequest)
 				return
 			}
-			w.Header().Set("Content-Type", "image/png")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(pngPayload)
+			switch q.Get("FORMAT") {
+			case "application/vnd.mapbox-vector-tile":
+				if q.Get("LAYER") != "roads " {
+					http.Error(w, "unexpected vector WMTS layer", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("wmts-mvt-payload"))
+				}
+			case "application/vnd.maplibre-tile":
+				if q.Get("LAYER") != "tracks" {
+					http.Error(w, "unexpected MLT WMTS layer", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.maplibre-tile")
+				w.Header().Set("Content-Length", "16")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte("wmts-mlt-payload"))
+				}
+			default:
+				if q.Get("LAYER") != "chart" || q.Get("TILEMATRIXSET") != "GoogleMapsCompatible" {
+					http.Error(w, "<html>invalid raster WMTS GetTile request</html>", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "image/png")
+				w.WriteHeader(http.StatusOK)
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(pngPayload)
+				}
+			}
 
 		case strings.HasPrefix(r.URL.Path, "/wmts-rest/"):
 			w.Header().Set("Content-Type", "image/png")
@@ -583,6 +734,18 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("mvt-tile-payload"))
+
+		case strings.HasPrefix(r.URL.EscapedPath(), "/collections/north%23survey/tiles/WebMercatorQuad/"):
+			w.Header().Set("Content-Type", "application/vnd.maplibre-tile")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("escaped-mlt-payload"))
+			}
+
+		case r.URL.EscapedPath() == "/collections/north%23survey/items":
+			w.Header().Set("Content-Type", "application/geo+json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[]}`))
 
 		case strings.HasPrefix(r.URL.Path, "/custom-xyz/"):
 			w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
@@ -656,6 +819,41 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			UpstreamURL: upstream.URL + "/collections/samplingFeatures/items",
 			CRS:         "CRS84",
 		},
+		{
+			ID:            "escaped-collection-mlt",
+			Name:          "Escaped Collection MLT Tiles",
+			Protocol:      "ogc-tiles",
+			Kind:          "vector",
+			Encoding:      "mlt",
+			UpstreamURL:   upstream.URL + "/collections/north%23survey?apikey=" + secretAPIKey,
+			TileMatrixSet: "WebMercatorQuad",
+		},
+		{
+			ID:          "escaped-features",
+			Name:        "Escaped Collection Features",
+			Protocol:    "ogc-features",
+			UpstreamURL: upstream.URL + "/collections/north%23survey?apikey=" + secretAPIKey,
+			CRS:         "CRS84",
+		},
+		{
+			ID:            "vec-wmts-mvt",
+			Name:          "Vector WMTS MVT",
+			Protocol:      "wmts",
+			Kind:          "vector",
+			Layers:        "roads ",
+			TileMatrixSet: "WebMercatorQuad",
+			UpstreamURL:   upstream.URL + "/wmts?apikey=" + secretAPIKey,
+		},
+		{
+			ID:            "vec-wmts-mlt",
+			Name:          "Vector WMTS MLT",
+			Protocol:      "wmts",
+			Kind:          "vector",
+			Encoding:      "mlt",
+			Layers:        "tracks",
+			TileMatrixSet: "WebMercatorQuad",
+			UpstreamURL:   upstream.URL + "/wmts?apikey=" + secretAPIKey,
+		},
 	}
 
 	// Default SSRF guard blocks loopback upstream when AllowLoopbackUpstream is false.
@@ -692,8 +890,8 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	if err := json.Unmarshal(manRec.Body.Bytes(), &man); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if len(man.OGCSources) != 6 {
-		t.Fatalf("expected 6 OGC manifest entries, got %d", len(man.OGCSources))
+	if len(man.OGCSources) != 10 {
+		t.Fatalf("expected 10 OGC manifest entries, got %d", len(man.OGCSources))
 	}
 
 	// 1. Default OGC API - Tiles appends /tiles/{tileMatrixSetId}/{z}/{y}/{x}.
@@ -733,6 +931,53 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	handler.ServeHTTP(wmtsRestRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/chart-wmts-rest/tile/3/2/1", nil))
 	if wmtsRestRec.Code != http.StatusOK || receivedPath != "/wmts-rest/chart/WebMercatorQuad/3/2/1.png" {
 		t.Fatalf("WMTS REST = %d path=%q, want 200 /wmts-rest/chart/WebMercatorQuad/3/2/1.png", wmtsRestRec.Code, receivedPath)
+	}
+
+	// 4b. Escaped collection paths (%23) on ogc-tiles and ogc-features preserve %23 + configured query,
+	// and vector WMTS KVP defaults to MVT (or MLT when encoding=mlt) while preserving trailing-space LAYER verbatim.
+	escTileRec := httptest.NewRecorder()
+	handler.ServeHTTP(escTileRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/escaped-collection-mlt/tile/2/1/0", nil))
+	if escTileRec.Code != http.StatusOK || escTileRec.Body.String() != "escaped-mlt-payload" {
+		t.Fatalf("escaped OGC MLT tile = %d %q (escapedPath=%q)", escTileRec.Code, escTileRec.Body.String(), receivedEscapedPath)
+	}
+	if receivedEscapedPath != "/collections/north%23survey/tiles/WebMercatorQuad/2/1/0" || receivedKey != secretAPIKey {
+		t.Fatalf("escaped OGC tile upstream escapedPath=%q key=%q", receivedEscapedPath, receivedKey)
+	}
+	if ct := escTileRec.Header().Get("Content-Type"); ct != "application/vnd.maplibre-tile" {
+		t.Fatalf("escaped MLT Content-Type = %q, want application/vnd.maplibre-tile", ct)
+	}
+
+	escFeatRec := httptest.NewRecorder()
+	handler.ServeHTTP(escFeatRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/escaped-features/items", nil))
+	if escFeatRec.Code != http.StatusOK || receivedEscapedPath != "/collections/north%23survey/items" || receivedKey != secretAPIKey {
+		t.Fatalf("escaped OGC features = %d escapedPath=%q key=%q", escFeatRec.Code, receivedEscapedPath, receivedKey)
+	}
+
+	vecWmtsMvtEntry := man.OGCSources[8]
+	if vecWmtsMvtEntry.Layers != "roads " || !strings.Contains(vecWmtsMvtEntry.TileTemplate, "FORMAT=application%2Fvnd.mapbox-vector-tile") {
+		t.Fatalf("vec-wmts-mvt manifest = %+v, want Layers=%q and MVT FORMAT", vecWmtsMvtEntry, "roads ")
+	}
+	vecWmtsMvtURL := strings.NewReplacer("{z}", "2", "{y}", "1", "{x}", "0").Replace(vecWmtsMvtEntry.TileTemplate)
+	vecWmtsMvtRec := httptest.NewRecorder()
+	handler.ServeHTTP(vecWmtsMvtRec, httptest.NewRequest(http.MethodGet, vecWmtsMvtURL, nil))
+	if vecWmtsMvtRec.Code != http.StatusOK || vecWmtsMvtRec.Body.String() != "wmts-mvt-payload" {
+		t.Fatalf("vec-wmts-mvt GetTile = %d %q", vecWmtsMvtRec.Code, vecWmtsMvtRec.Body.String())
+	}
+
+	vecWmtsMltEntry := man.OGCSources[9]
+	if vecWmtsMltEntry.Encoding != "mlt" || vecWmtsMltEntry.Format != "application/vnd.maplibre-tile" || !strings.Contains(vecWmtsMltEntry.TileTemplate, "FORMAT=application%2Fvnd.maplibre-tile") {
+		t.Fatalf("vec-wmts-mlt manifest = %+v, want encoding=mlt and MLT FORMAT", vecWmtsMltEntry)
+	}
+	vecWmtsMltURL := strings.NewReplacer("{z}", "2", "{y}", "1", "{x}", "0").Replace(vecWmtsMltEntry.TileTemplate)
+	vecWmtsMltRec := httptest.NewRecorder()
+	handler.ServeHTTP(vecWmtsMltRec, httptest.NewRequest(http.MethodGet, vecWmtsMltURL, nil))
+	if vecWmtsMltRec.Code != http.StatusOK || vecWmtsMltRec.Body.String() != "wmts-mlt-payload" || vecWmtsMltRec.Header().Get("Content-Type") != "application/vnd.maplibre-tile" {
+		t.Fatalf("vec-wmts-mlt GetTile = %d ct=%q body=%q", vecWmtsMltRec.Code, vecWmtsMltRec.Header().Get("Content-Type"), vecWmtsMltRec.Body.String())
+	}
+	vecWmtsMltHeadRec := httptest.NewRecorder()
+	handler.ServeHTTP(vecWmtsMltHeadRec, httptest.NewRequest(http.MethodHead, vecWmtsMltURL, nil))
+	if vecWmtsMltHeadRec.Code != http.StatusOK || vecWmtsMltHeadRec.Body.Len() != 0 || vecWmtsMltHeadRec.Header().Get("Content-Type") != "application/vnd.maplibre-tile" {
+		t.Fatalf("vec-wmts-mlt HEAD GetTile = %d ct=%q len=%d", vecWmtsMltHeadRec.Code, vecWmtsMltHeadRec.Header().Get("Content-Type"), vecWmtsMltHeadRec.Body.Len())
 	}
 
 	// 5. Out-of-bounds tile coordinate (x=5 at z=1) fails closed locally with 400.

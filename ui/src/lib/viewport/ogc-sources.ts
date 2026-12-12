@@ -36,8 +36,9 @@ export interface OgcSourceDescriptor {
   readonly crs?: string;
   readonly tile_matrix_set?: string;
   readonly layers?: string;
+  readonly vector_layers?: readonly string[];
   readonly format?: string;
-  readonly encoding?: "terrarium" | "mapbox";
+  readonly encoding?: "terrarium" | "mapbox" | "mvt" | "mlt";
   readonly attribution?: string;
   readonly min_zoom?: number;
   readonly max_zoom?: number;
@@ -81,6 +82,25 @@ export class UnsupportedOgcCrsError extends Error {
 }
 
 const VALID_SOURCE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const VALID_PUBLIC_LAYER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function isValidPublicLayerId(id: string): boolean {
+  return (
+    typeof id === "string" && VALID_PUBLIC_LAYER_ID_RE.test(id) && id !== "none"
+  );
+}
+
+function deduplicateExactNonEmptyStrings(items: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item === "string" && item.length > 0 && !seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 function assertValidSourceId(id: string): string {
   const trimmed = typeof id === "string" ? id.trim() : "";
@@ -447,10 +467,99 @@ function buildCustomVectorStyleLayers(
   return out;
 }
 
+function validateOgcMediaAndEncoding(
+  desc: OgcSourceDescriptor,
+  id: string,
+  kind: "vector" | "raster" | "raster-dem",
+): {
+  readonly rawEnc: string;
+  readonly rawFormat: string;
+  readonly lowerFormat: string;
+} {
+  const rawEnc = (desc.encoding ?? "").trim().toLowerCase();
+  const rawFormat = (desc.format ?? "").trim();
+  const lowerFormat = (rawFormat.split(";")[0] ?? "").trim().toLowerCase();
+
+  if (kind === "vector") {
+    if (rawEnc !== "" && rawEnc !== "mvt" && rawEnc !== "mlt") {
+      throw new Error(
+        `OGC vector source "${id}" has unsupported encoding "${desc.encoding}" (want "mvt" or "mlt")`,
+      );
+    }
+    if (
+      lowerFormat !== "" &&
+      lowerFormat !== "application/vnd.mapbox-vector-tile" &&
+      lowerFormat !== "application/vnd.maplibre-tile" &&
+      lowerFormat !== "application/x-protobuf" &&
+      lowerFormat !== "application/protobuf" &&
+      lowerFormat !== "application/octet-stream"
+    ) {
+      throw new Error(
+        `OGC vector source "${id}" has incompatible format "${rawFormat}"`,
+      );
+    }
+    if (
+      rawEnc === "mlt" &&
+      lowerFormat === "application/vnd.mapbox-vector-tile"
+    ) {
+      throw new Error(
+        `OGC vector source "${id}" has conflicting encoding "mlt" and MVT format "${rawFormat}"`,
+      );
+    }
+    if (rawEnc === "mvt" && lowerFormat === "application/vnd.maplibre-tile") {
+      throw new Error(
+        `OGC vector source "${id}" has conflicting encoding "mvt" and MLT format "${rawFormat}"`,
+      );
+    }
+  } else if (kind === "raster-dem") {
+    if (rawEnc !== "" && rawEnc !== "terrarium" && rawEnc !== "mapbox") {
+      throw new Error(
+        `OGC raster-dem source "${id}" has unsupported encoding "${desc.encoding}" (want "terrarium" or "mapbox")`,
+      );
+    }
+    if (
+      lowerFormat !== "" &&
+      lowerFormat !== "image/png" &&
+      lowerFormat !== "image/jpeg" &&
+      lowerFormat !== "image/webp" &&
+      lowerFormat !== "image/avif" &&
+      lowerFormat !== "image/tiff"
+    ) {
+      throw new Error(
+        `OGC raster-dem source "${id}" has incompatible format "${rawFormat}"`,
+      );
+    }
+  } else {
+    if (rawEnc !== "") {
+      throw new Error(
+        `OGC raster source "${id}" does not support encoding "${desc.encoding}"`,
+      );
+    }
+    if (
+      lowerFormat !== "" &&
+      lowerFormat !== "image/png" &&
+      lowerFormat !== "image/jpeg" &&
+      lowerFormat !== "image/webp" &&
+      lowerFormat !== "image/avif" &&
+      lowerFormat !== "image/tiff"
+    ) {
+      throw new Error(
+        `OGC raster source "${id}" has incompatible format "${rawFormat}"`,
+      );
+    }
+  }
+
+  return { rawEnc, rawFormat, lowerFormat };
+}
+
 function resolveTileUrlForOgcProtocol(
   desc: OgcSourceDescriptor,
   id: string,
   effectiveTms: SupportedWebMercatorTileMatrixSet,
+  kind: "vector" | "raster" | "raster-dem",
+  rawEnc: string,
+  rawFormat: string,
+  lowerFormat: string,
 ): string {
   const rawCandidate = (
     desc.tile_url_template ??
@@ -471,8 +580,16 @@ function resolveTileUrlForOgcProtocol(
   const hasZ = /\{(?:z|tilematrix)\}/i.test(rawCandidate);
   if (desc.protocol === "wmts") {
     if (!hasZ) {
-      const layerName = (desc.layers ?? "").trim() || id;
-      const format = (desc.format ?? "").trim() || "image/png";
+      const hasLayers =
+        typeof desc.layers === "string" && desc.layers.trim().length > 0;
+      const layerName = hasLayers ? desc.layers! : id;
+      const defaultFormat =
+        kind === "vector"
+          ? rawEnc === "mlt" || lowerFormat === "application/vnd.maplibre-tile"
+            ? "application/vnd.maplibre-tile"
+            : "application/vnd.mapbox-vector-tile"
+          : "image/png";
+      const format = rawFormat || defaultFormat;
       const sep = rawCandidate.includes("?") ? "&" : "?";
       return `${rawCandidate}${sep}SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${encodeURIComponent(layerName)}&STYLE=default&TILEMATRIXSET=${encodeURIComponent(effectiveTms)}&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=${encodeURIComponent(format)}`;
     }
@@ -534,10 +651,34 @@ export function buildOgcMapLibreSource(
       desc.tile_matrix_set,
       desc.crs,
     );
-    const tileUrl = resolveTileUrlForOgcProtocol(desc, id, effectiveTms);
+    const rawKind = desc.kind ?? "raster";
+    if (
+      rawKind !== "vector" &&
+      rawKind !== "raster" &&
+      rawKind !== "raster-dem"
+    ) {
+      throw new Error(
+        `OGC ${desc.protocol} source "${id}" has unsupported kind "${String(rawKind)}"`,
+      );
+    }
+    const { rawEnc, rawFormat, lowerFormat } = validateOgcMediaAndEncoding(
+      desc,
+      id,
+      rawKind,
+    );
+    const tileUrl = resolveTileUrlForOgcProtocol(
+      desc,
+      id,
+      effectiveTms,
+      rawKind,
+      rawEnc,
+      rawFormat,
+      lowerFormat,
+    );
 
-    const kind = desc.kind ?? "raster";
-    if (kind === "raster-dem") {
+    if (rawKind === "raster-dem") {
+      const demEncoding: "terrarium" | "mapbox" =
+        rawEnc === "mapbox" ? "mapbox" : "terrarium";
       return {
         sourceId,
         source: {
@@ -546,19 +687,36 @@ export function buildOgcMapLibreSource(
           tileSize: 256,
           minzoom,
           maxzoom,
-          encoding: desc.encoding ?? "terrarium",
+          encoding: demEncoding,
         },
         layers: [],
         isTerrainDem: true,
       };
     }
-    if (kind === "vector") {
-      const configuredLayers = (desc.layers ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
+    if (rawKind === "vector") {
+      const explicitVecLayers = Array.isArray(desc.vector_layers)
+        ? deduplicateExactNonEmptyStrings(desc.vector_layers)
+        : [];
+      const csvLayers =
+        explicitVecLayers.length === 0 &&
+        typeof desc.layers === "string" &&
+        desc.layers.trim().length > 0
+          ? deduplicateExactNonEmptyStrings(desc.layers.split(","))
+          : [];
       const vectorLayers =
-        configuredLayers.length > 0 ? configuredLayers : ["default"];
+        explicitVecLayers.length > 0
+          ? explicitVecLayers
+          : csvLayers.length > 0
+            ? csvLayers
+            : ["default"];
+      const vectorEncoding: "mvt" | "mlt" | undefined =
+        rawEnc === "mlt" ||
+        lowerFormat === "application/vnd.maplibre-tile" ||
+        /\.mlt(?:$|\?)/i.test(tileUrl)
+          ? "mlt"
+          : rawEnc === "mvt"
+            ? "mvt"
+            : undefined;
       return {
         sourceId,
         source: {
@@ -566,6 +724,7 @@ export function buildOgcMapLibreSource(
           tiles: [tileUrl],
           minzoom,
           maxzoom,
+          ...(vectorEncoding ? { encoding: vectorEncoding } : {}),
         },
         layers: buildCustomVectorStyleLayers(sourceId, vectorLayers),
         isTerrainDem: false,
@@ -712,9 +871,7 @@ function resolvePmtilesVectorStyleLayers(
   cleanId: string,
 ): LayerSpecification[] {
   const rawLayers = pm.vector_layers ?? pm.layers ?? [];
-  const discovered = rawLayers
-    .map((item) => (typeof item === "string" ? item.trim() : ""))
-    .filter((item) => item.length > 0);
+  const discovered = deduplicateExactNonEmptyStrings(rawLayers);
 
   if (discovered.length === 0) {
     if (pm.bundled || cleanId === "coastline") {
@@ -828,16 +985,40 @@ export function buildOfflineStyleFromManifest(
   const isLayerActive = (id: string): boolean =>
     normalizedActiveSet === null || normalizedActiveSet.has(id);
 
-  // Allocate canonical unique IDs across OGC sources first, then PMTiles archives,
-  // matching the Go host manifest allocator so OGC /tiles/ogc/<id> slugs keep priority.
+  // Two-pass public layer ID reservation:
+  // Pass 1 preserves every already-valid, unique public ID published by /tiles/manifest.json
+  // verbatim (including trailing dashes, double hyphens, and 64-char OGC slugs) so #maplayers=...
+  // never shifts onto a sibling source. Pass 2 canonicalizes and deduplicates any non-canonical
+  // or colliding stems in Go-host priority order (OGC sources first, then PMTiles archives).
   const usedPublicIds = new Set<string>();
-  const resolvedOgcEntries = manifest.ogc_sources.map((ogc) => ({
+  const preclaimedOgcIds = manifest.ogc_sources.map((ogc) => {
+    const raw = typeof ogc.id === "string" ? ogc.id.trim() : "";
+    if (isValidPublicLayerId(raw) && !usedPublicIds.has(raw)) {
+      usedPublicIds.add(raw);
+      return raw;
+    }
+    return null;
+  });
+  const preclaimedPmIds = manifest.pmtiles.map((pm) => {
+    const raw = typeof pm.id === "string" ? pm.id.trim() : "";
+    if (isValidPublicLayerId(raw) && !usedPublicIds.has(raw)) {
+      usedPublicIds.add(raw);
+      return raw;
+    }
+    return null;
+  });
+
+  const resolvedOgcEntries = manifest.ogc_sources.map((ogc, idx) => ({
     ogc,
-    cleanId: allocateUniqueManifestLayerId(ogc.id, usedPublicIds),
+    cleanId:
+      preclaimedOgcIds[idx] ??
+      allocateUniqueManifestLayerId(ogc.id, usedPublicIds),
   }));
-  const resolvedPmEntries = manifest.pmtiles.map((pm) => ({
+  const resolvedPmEntries = manifest.pmtiles.map((pm, idx) => ({
     pm,
-    cleanId: allocateUniqueManifestLayerId(pm.id, usedPublicIds),
+    cleanId:
+      preclaimedPmIds[idx] ??
+      allocateUniqueManifestLayerId(pm.id, usedPublicIds),
   }));
 
   const availableLayerIds: string[] = [];
@@ -877,11 +1058,13 @@ export function buildOfflineStyleFromManifest(
         paint: { "raster-opacity": 0.78 },
       });
     } else {
+      const pmTileType = (pm.tile_type ?? "").trim().toLowerCase();
       sources[sourceId] = {
         type: "vector",
         url: pmtilesUrl,
         minzoom: pm.min_zoom,
         maxzoom: pm.max_zoom,
+        ...(pmTileType === "mlt" ? { encoding: "mlt" } : {}),
       };
       layers.push(...resolvePmtilesVectorStyleLayers(sourceId, pm, cleanId));
     }

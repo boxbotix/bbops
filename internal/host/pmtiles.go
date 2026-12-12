@@ -34,6 +34,7 @@ const (
 	pmtilesCompGzip    = 2
 	pmtilesTileTypeMVT = 1
 	pmtilesTileTypePNG = 2
+	pmtilesTileTypeMLT = 6
 	mvtExtent          = 4096
 )
 
@@ -260,15 +261,33 @@ func InspectPMTilesHeader(r io.ReaderAt, size int64, filenameHint string) (PMTil
 	if ver != PMTilesSpecVersion {
 		return PMTilesHeaderSummary{}, fmt.Errorf("pmtiles: unsupported spec version %d", ver)
 	}
+	uSize := uint64(size)
+	rootOff := binary.LittleEndian.Uint64(hdr[8:16])
+	rootLen := binary.LittleEndian.Uint64(hdr[16:24])
+	if rootLen == 0 || rootOff < PMTilesHeaderSize || rootOff > uSize || rootLen > uSize-rootOff {
+		return PMTilesHeaderSummary{}, errors.New("pmtiles: root directory bounds invalid or exceed file size")
+	}
 	metaOff := binary.LittleEndian.Uint64(hdr[24:32])
 	metaLen := binary.LittleEndian.Uint64(hdr[32:40])
+	if metaOff > uSize || metaLen > uSize-metaOff || (metaLen > 0 && metaOff < PMTilesHeaderSize) {
+		return PMTilesHeaderSummary{}, errors.New("pmtiles: metadata bounds invalid or exceed file size")
+	}
+	leafOff := binary.LittleEndian.Uint64(hdr[40:48])
+	leafLen := binary.LittleEndian.Uint64(hdr[48:56])
+	if leafOff > uSize || leafLen > uSize-leafOff || (leafLen > 0 && leafOff < PMTilesHeaderSize) {
+		return PMTilesHeaderSummary{}, errors.New("pmtiles: leaf directory bounds invalid or exceed file size")
+	}
 	tileOff := binary.LittleEndian.Uint64(hdr[56:64])
 	tileLen := binary.LittleEndian.Uint64(hdr[64:72])
-	if tileOff > uint64(size) || tileLen > uint64(size)-tileOff {
-		return PMTilesHeaderSummary{}, errors.New("pmtiles: tile data bounds exceed file size")
+	if tileLen == 0 || tileOff < PMTilesHeaderSize || tileOff > uSize || tileLen > uSize-tileOff {
+		return PMTilesHeaderSummary{}, errors.New("pmtiles: tile data bounds invalid or exceed file size")
 	}
 
 	internalComp := hdr[97]
+	tileComp := hdr[98]
+	if internalComp < 1 || internalComp > 4 || tileComp < 1 || tileComp > 4 {
+		return PMTilesHeaderSummary{}, fmt.Errorf("pmtiles: invalid compression codes (%d, %d)", internalComp, tileComp)
+	}
 	rawType := hdr[99]
 	minZoom := hdr[100]
 	maxZoom := hdr[101]
@@ -278,10 +297,10 @@ func InspectPMTilesHeader(r io.ReaderAt, size int64, filenameHint string) (PMTil
 
 	var tileType, kind string
 	switch rawType {
-	case 1:
+	case pmtilesTileTypeMVT:
 		tileType = "mvt"
 		kind = "vector"
-	case 2:
+	case pmtilesTileTypePNG:
 		tileType = "png"
 		kind = "raster"
 	case 3:
@@ -293,6 +312,9 @@ func InspectPMTilesHeader(r io.ReaderAt, size int64, filenameHint string) (PMTil
 	case 5:
 		tileType = "avif"
 		kind = "raster"
+	case pmtilesTileTypeMLT:
+		tileType = "mlt"
+		kind = "vector"
 	default:
 		return PMTilesHeaderSummary{}, fmt.Errorf("pmtiles: unsupported header tile type %d", rawType)
 	}
@@ -375,16 +397,15 @@ func extractPMTilesVectorLayers(metaDoc map[string]any) []string {
 		if !ok {
 			continue
 		}
-		id, _ := obj["id"].(string)
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
+		id, ok := obj["id"].(string)
+		if !ok || id == "" {
 			continue
 		}
-		if _, dup := seen[trimmed]; dup {
+		if _, dup := seen[id]; dup {
 			continue
 		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
 	return out
 }
@@ -672,10 +693,10 @@ func lonLatToTileXY(lonDeg, latDeg float64, z int) (int, int) {
 // BuildSingleLayerVectorPMTiles builds a deterministic MVT PMTiles v3 archive carrying a custom
 // vector_layers[].id (for example "roads") across minZoom..maxZoom from [lonDeg, latDeg] polylines.
 func BuildSingleLayerVectorPMTiles(layerName string, minZoom, maxZoom uint8, polylines [][][2]float64) ([]byte, error) {
-	trimmedLayer := strings.TrimSpace(layerName)
-	if trimmedLayer == "" {
+	if layerName == "" {
 		return nil, errors.New("pmtiles: vector layer name is required")
 	}
+	trimmedLayer := layerName
 	if len(polylines) == 0 {
 		return nil, errors.New("pmtiles: at least one polyline is required")
 	}

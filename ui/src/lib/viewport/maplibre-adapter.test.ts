@@ -13,12 +13,14 @@ import { createTelemetryStore } from "../stores/telemetry.svelte";
 import {
   MockWebSocketRig,
   buildVehicleStoredPayload,
+  makeTriple,
 } from "../stores/test-helpers";
 import { createViewportStore } from "../stores/viewport.svelte";
 import {
   MapLibreAdapter,
   type MapLibreMapLike,
   type TerrainDemSampleState,
+  hydrateMissingVectorLayers,
   probeWebGL2Support,
   pxPerMFromZoomLevel,
   zoomLevelFromPxPerM,
@@ -73,7 +75,7 @@ function encodeUvarint(val: number): number[] {
  * Builds a minimal uncompressed PMTiles v3 binary fixture matching internal/host/pmtiles.go
  * so pmtiles v4.5.0 decodes header, directory, metadata, and tile bytes end-to-end.
  */
-function buildTestPMTilesV3Bytes(): Uint8Array {
+function buildTestPMTilesV3Bytes(customMetaJson?: string): Uint8Array {
   const tilePayload = new TextEncoder().encode("mvt-coastline-z0");
   const tileId = zxyToTileId(0, 0, 0);
   const dirBytes = new Uint8Array([
@@ -84,10 +86,11 @@ function buildTestPMTilesV3Bytes(): Uint8Array {
     ...encodeUvarint(1),
   ]);
   const metaBytes = new TextEncoder().encode(
-    JSON.stringify({
-      name: "bbops-offline-coastline",
-      vector_layers: [{ id: "land" }, { id: "coastline" }],
-    }),
+    customMetaJson ??
+      JSON.stringify({
+        name: "bbops-offline-coastline",
+        vector_layers: [{ id: "land" }, { id: "coastline" }],
+      }),
   );
 
   const rootOff = 127;
@@ -1362,5 +1365,480 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
     expect(noticesText).toContain("Copyright (c) 2026, Mapbox");
     expect(noticesText).toContain("### BSD 2-Clause License Texts");
     expect(noticesText).toContain("### ISC License Text");
+  });
+
+  // spec: cop-ui / MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("hydrates cold-boot zoom scale before fleet or origin arrival, avoids MapLibre style teardown on fleet/clearance updates, preserves exact host public layer IDs, and supports MLT + verbatim vector source-layers", async () => {
+    const nowMs = Date.parse("2026-12-12T16:00:00.000Z");
+    const isoNow = new Date(nowMs).toISOString();
+
+    const delayedQuad = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "geo.location.latitude": 37.7749,
+        "geo.location.longitude": -122.4194,
+        "geo.location.altitude": 160.0,
+        "uxs.kinematics.ned": [25, -15, -60],
+        "uxs.kinematics.headingdeg": 90,
+      },
+      { observedAt: isoNow, updatedAt: isoNow },
+    );
+
+    // 1a. Cold-mounted TacticalCanvas with EMPTY fleet and tethered #ned=0,0,6.996,0&cockpit=1:
+    // adapter zoomPxPerM (6.996) and 60° cockpit pitch apply on Tick 0 and survive delayed vehicle arrival.
+    const makeLiveSkg = () => {
+      const rig = new MockWebSocketRig();
+      const store = createSkgStore({
+        url: "ws://127.0.0.1:8080/ws/graph",
+        createSocket: rig.createSocket,
+        now: () => nowMs,
+      });
+      store.connect();
+      rig.latest.serverOpen();
+      return store;
+    };
+
+    const coldSkg = makeLiveSkg();
+    const coldTelemetry = createTelemetryStore();
+    const coldViewport = createViewportStore({
+      skgStore: coldSkg,
+      initialHash: `#sel=${delayedQuad.id}&tether=${delayedQuad.id}&cockpit=1&ned=0%2C0%2C6.996%2C0`,
+    });
+    const coldMapMock = createAnalyticalMapLibreMock({
+      terrainElevationM: 100.0,
+      demState: "loaded",
+    });
+    const coldAdapter = new MapLibreAdapter({ map: coldMapMock });
+    const coldManifest: HostTilesManifest = {
+      pmtiles: [
+        {
+          id: "coastline",
+          name: "coastline",
+          url: "/tiles/coastline.pmtiles",
+          kind: "vector",
+          tile_type: "mvt",
+          bundled: true,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 2,
+        },
+        {
+          id: "local-dem",
+          name: "local-dem",
+          url: "/tiles/local-dem.pmtiles",
+          kind: "raster-dem",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 1024,
+          min_zoom: 0,
+          max_zoom: 4,
+        },
+      ],
+      ogc_sources: [],
+    };
+    coldAdapter.applyManifest(coldManifest);
+
+    const coldHost = document.createElement("div");
+    document.body.appendChild(coldHost);
+    const coldApp = mount(TacticalCanvas, {
+      target: coldHost,
+      props: {
+        telemetryStore: coldTelemetry,
+        skgStore: coldSkg,
+        viewportStore: coldViewport,
+        adapter: coldAdapter,
+        now: () => nowMs,
+      },
+    });
+    flushSync();
+
+    // Before ANY vehicle arrives, tether + cockpitLock are active and zoomPxPerM + cockpit pitch are already applied!
+    expect(coldSkg.vehicles).toHaveLength(0);
+    expect(coldViewport.tetheredEntityId).toBe(delayedQuad.id);
+    expect(coldViewport.cockpitLock).toBe(true);
+    expect(coldAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+    expect(coldAdapter.getCamera().pitchDeg).toBe(COCKPIT_CAMERA_PITCH_DEG);
+
+    const baselineStyleCount = coldMapMock.styleCount;
+
+    // Delayed arrival of delayedQuad anchors originLla, centers camera, aligns heading, AND keeps zoomPxPerM = 6.996.
+    coldSkg.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: delayedQuad.id,
+        revision: 1,
+        payload: delayedQuad,
+      }),
+    );
+    coldSkg.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    flushSync();
+
+    expect(coldAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+    expect(coldAdapter.getCamera().centerNed).toEqual([25, -15]);
+    expect(coldAdapter.getCamera().bearingRad).toBeCloseTo(Math.PI / 2, 6);
+
+    // 2. Regression guard: consecutive 4 Hz fleet & DEM clearance updates NEVER rebuild MapLibre style.
+    for (let step = 1; step <= 4; step += 1) {
+      coldMapMock.demElevationM = 100 - step * 5;
+      const movedQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": 37.7749 + step * 0.0001,
+          "geo.location.longitude": -122.4194 + step * 0.0001,
+          "geo.location.altitude": 160.0 + step * 3,
+          "uxs.kinematics.ned": [25 + step * 5, -15 + step * 2, -60 - step * 3],
+          "uxs.kinematics.headingdeg": 90 + step * 5,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      coldSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: movedQuad.id,
+          revision: 1 + step,
+          payload: movedQuad,
+        }),
+      );
+      flushSync();
+    }
+    expect(coldMapMock.styleCount).toBe(baselineStyleCount);
+
+    // Unchanged setActiveLayers calls also short-circuit without map.setStyle teardown.
+    coldAdapter.setActiveLayers(null);
+    expect(coldMapMock.styleCount).toBe(baselineStyleCount);
+
+    // Actual operator layer toggle increments styleCount strictly by 1.
+    coldViewport.toggleMapLayer("local-dem", ["coastline", "local-dem"], false);
+    flushSync();
+    expect(coldMapMock.styleCount).toBe(baselineStyleCount + 1);
+
+    unmount(coldApp);
+    coldHost.remove();
+
+    // 1b. Cold-mounted tethered external contact arriving BEFORE originLla preserves zoomPxPerM = 6.996 once originLla anchors.
+    const aisContactId = "boxbotix.local.maritime.cop.contact.366999111";
+    const contactSkg = makeLiveSkg();
+    contactSkg.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: aisContactId,
+        revision: 1,
+        payload: {
+          id: aisContactId,
+          triples: [
+            makeTriple(aisContactId, "cop.contact.type", "ais", {
+              source: "ais",
+              timestamp: isoNow,
+            }),
+            makeTriple(aisContactId, "geo.location.latitude", 37.78, {
+              source: "ais",
+              timestamp: isoNow,
+            }),
+            makeTriple(aisContactId, "geo.location.longitude", -122.41, {
+              source: "ais",
+              timestamp: isoNow,
+            }),
+          ],
+          updated_at: isoNow,
+        },
+      }),
+    );
+    contactSkg.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    const contactViewport = createViewportStore({
+      skgStore: contactSkg,
+      initialHash: `#tether=${aisContactId}&ned=0%2C0%2C6.996%2C0`,
+    });
+    const contactAdapter = new MapLibreAdapter();
+    const contactHost = document.createElement("div");
+    document.body.appendChild(contactHost);
+    const contactApp = mount(TacticalCanvas, {
+      target: contactHost,
+      props: {
+        telemetryStore: createTelemetryStore(),
+        skgStore: contactSkg,
+        viewportStore: contactViewport,
+        adapter: contactAdapter,
+        now: () => nowMs,
+      },
+    });
+    flushSync();
+    expect(contactViewport.tetheredEntityId).toBe(aisContactId);
+    expect(contactAdapter.getCamera().originLla).toBeNull();
+    expect(contactAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+
+    contactSkg.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: delayedQuad.id,
+        revision: 2,
+        payload: delayedQuad,
+      }),
+    );
+    flushSync();
+    expect(contactAdapter.getCamera().originLla).not.toBeNull();
+    expect(contactAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+    expect(
+      Math.hypot(
+        contactAdapter.getCamera().centerNed[0],
+        contactAdapter.getCamera().centerNed[1],
+      ),
+    ).toBeGreaterThan(100);
+    unmount(contactApp);
+    contactHost.remove();
+
+    // 1c. Cold-mounted untethered geographic #cam=lat,lon,6.996,45&pitch=35 applies scale/bearing/pitch immediately,
+    // then resolves centerNed when originLla arrives.
+    const geoSkg = makeLiveSkg();
+    const geoViewport = createViewportStore({
+      skgStore: geoSkg,
+      initialHash: "#cam=37.78%2C-122.41%2C6.996%2C45&pitch=35",
+    });
+    const geoAdapter = new MapLibreAdapter();
+    const geoHost = document.createElement("div");
+    document.body.appendChild(geoHost);
+    const geoApp = mount(TacticalCanvas, {
+      target: geoHost,
+      props: {
+        telemetryStore: createTelemetryStore(),
+        skgStore: geoSkg,
+        viewportStore: geoViewport,
+        adapter: geoAdapter,
+        now: () => nowMs,
+      },
+    });
+    flushSync();
+    expect(geoAdapter.getCamera().originLla).toBeNull();
+    expect(geoAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+    expect(geoAdapter.getCamera().bearingRad).toBeCloseTo(Math.PI / 4, 6);
+    expect(geoAdapter.getCamera().pitchDeg).toBe(OBLIQUE_CAMERA_PITCH_DEG);
+
+    geoSkg.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: delayedQuad.id,
+        revision: 1,
+        payload: delayedQuad,
+      }),
+    );
+    geoSkg.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    flushSync();
+    expect(geoAdapter.getCamera().originLla).not.toBeNull();
+    expect(geoAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+    expect(
+      Math.hypot(
+        geoAdapter.getCamera().centerNed[0],
+        geoAdapter.getCamera().centerNed[1],
+      ),
+    ).toBeGreaterThan(100);
+    unmount(geoApp);
+    geoHost.remove();
+
+    // 3. Exact Go-host public layer ID fidelity: valid OGC IDs ("chart-", "a--b", 64-char slug) never shift sibling "chart".
+    const maxLenOgcId = `s${"x".repeat(63)}`;
+    const hostFidelityManifest: HostTilesManifest = {
+      pmtiles: [
+        {
+          id: "chart",
+          name: "chart",
+          url: "/tiles/chart.pmtiles",
+          kind: "raster",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 8,
+        },
+      ],
+      ogc_sources: [
+        {
+          id: "chart-",
+          protocol: "wms",
+          layers: "enc",
+          proxy_url: "/tiles/ogc/chart-",
+        },
+        {
+          id: "a--b",
+          protocol: "ogc-tiles",
+          kind: "raster",
+          proxy_url: "/tiles/ogc/a--b",
+        },
+        {
+          id: maxLenOgcId,
+          protocol: "ogc-tiles",
+          kind: "raster",
+          proxy_url: `/tiles/ogc/${maxLenOgcId}`,
+        },
+      ],
+    };
+
+    const pmChartSelect = buildOfflineStyleFromManifest(hostFidelityManifest, {
+      baseOrigin: "http://127.0.0.1:8080",
+      activeMapLayers: new Set(["chart"]),
+    });
+    expect(pmChartSelect.availableLayerIds).toEqual([
+      "chart",
+      "chart-",
+      "a--b",
+      maxLenOgcId,
+    ]);
+    expect(Object.keys(pmChartSelect.style.sources)).toEqual(["pmtiles-chart"]);
+    expect(
+      (pmChartSelect.style.sources["pmtiles-chart"] as { url: string }).url,
+    ).toBe("pmtiles://http://127.0.0.1:8080/tiles/chart.pmtiles");
+
+    const ogcTrailingSelect = buildOfflineStyleFromManifest(
+      hostFidelityManifest,
+      {
+        baseOrigin: "http://127.0.0.1:8080",
+        activeMapLayers: new Set(["chart-"]),
+      },
+    );
+    expect(Object.keys(ogcTrailingSelect.style.sources)).toEqual([
+      "ogc-chart-",
+    ]);
+
+    // 4. Vector WMTS default FORMAT (MVT & MLT), MLT encoding: "mlt", and verbatim source-layer IDs ("roads" vs "roads ").
+    const vecWmtsDefault = buildOgcMapLibreSource({
+      id: "vec-wmts",
+      protocol: "wmts",
+      kind: "vector",
+      layers: "roads ",
+      proxy_url: "/tiles/ogc/vec-wmts",
+    });
+    const vecWmtsUrl = (vecWmtsDefault.source as { tiles: string[] }).tiles[0]!;
+    expect(vecWmtsUrl).toContain("FORMAT=application%2Fvnd.mapbox-vector-tile");
+    expect(vecWmtsUrl).toContain("LAYER=roads%20");
+    expect(
+      vecWmtsDefault.layers.map(
+        (l) => (l as { "source-layer": string })["source-layer"],
+      ),
+    ).toEqual(["roads ", "roads ", "roads "]);
+
+    const vecWmtsMlt = buildOgcMapLibreSource({
+      id: "mlt-wmts",
+      protocol: "wmts",
+      kind: "vector",
+      encoding: "mlt",
+      vector_layers: ["roads", "roads "],
+      proxy_url: "/tiles/ogc/mlt-wmts",
+    });
+    expect((vecWmtsMlt.source as { encoding?: string }).encoding).toBe("mlt");
+    expect((vecWmtsMlt.source as { tiles: string[] }).tiles[0]).toContain(
+      "FORMAT=application%2Fvnd.maplibre-tile",
+    );
+    const mltStyleLayers = vecWmtsMlt.layers.map((l) => ({
+      id: l.id,
+      sourceLayer: (l as { "source-layer": string })["source-layer"],
+    }));
+    expect(new Set(mltStyleLayers.map((l) => l.id)).size).toBe(6);
+    expect(mltStyleLayers.map((l) => l.sourceLayer)).toEqual([
+      "roads",
+      "roads",
+      "roads",
+      "roads ",
+      "roads ",
+      "roads ",
+    ]);
+
+    expect(() =>
+      buildOgcMapLibreSource({
+        id: "bad-vec-png",
+        protocol: "wmts",
+        kind: "vector",
+        format: "image/png",
+        layers: "roads",
+        proxy_url: "/tiles/ogc/bad-vec-png",
+      }),
+    ).toThrow(/incompatible format/i);
+
+    const mltPmStyle = buildOfflineStyleFromManifest({
+      pmtiles: [
+        {
+          id: "mlt-archive",
+          name: "mlt-archive",
+          url: "/tiles/mlt-archive.pmtiles",
+          kind: "vector",
+          tile_type: "mlt",
+          bundled: false,
+          size_bytes: 1024,
+          min_zoom: 0,
+          max_zoom: 6,
+          vector_layers: ["roads", "roads "],
+        },
+      ],
+      ogc_sources: [],
+    });
+    expect(
+      (mltPmStyle.style.sources["pmtiles-mlt-archive"] as { encoding?: string })
+        .encoding,
+    ).toBe("mlt");
+    expect(
+      mltPmStyle.style.layers
+        .filter((l) => "source-layer" in l)
+        .map((l) => (l as { "source-layer": string })["source-layer"]),
+    ).toEqual(["roads", "roads", "roads", "roads ", "roads ", "roads "]);
+
+    // Verify hydrateMissingVectorLayers fallback against PMTiles.getMetadata() preserves trailing spaces verbatim.
+    const trailingArchiveBytes = buildTestPMTilesV3Bytes(
+      '{"vector_layers":[{"id":"roads"},{"id":"roads "}]}',
+    );
+    const rangeFetch: typeof fetch = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      const hdrs = init?.headers as
+        | { get?(name: string): string | null; Range?: string; range?: string }
+        | undefined;
+      const rangeHeader =
+        typeof hdrs?.get === "function"
+          ? (hdrs.get("range") ?? hdrs.get("Range"))
+          : (hdrs?.Range ?? hdrs?.range);
+      const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader ?? "");
+      if (m) {
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), trailingArchiveBytes.byteLength - 1);
+        const slice = trailingArchiveBytes.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${end}/${trailingArchiveBytes.byteLength}`,
+          },
+        });
+      }
+      return new Response(trailingArchiveBytes.slice(), { status: 200 });
+    }) as typeof fetch;
+
+    const hydrated = await hydrateMissingVectorLayers(
+      [
+        {
+          id: "trailing",
+          name: "trailing",
+          url: "http://127.0.0.1:8080/tiles/trailing.pmtiles",
+          kind: "vector",
+          tile_type: "mvt",
+          bundled: false,
+          size_bytes: trailingArchiveBytes.byteLength,
+          min_zoom: 0,
+          max_zoom: 2,
+        },
+      ],
+      rangeFetch,
+    );
+    expect(hydrated[0]?.vector_layers).toEqual(["roads", "roads "]);
   });
 });

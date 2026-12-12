@@ -460,6 +460,62 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await expect(cockpitBtn).toHaveAttribute("aria-pressed", "true");
     expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996%2C0");
 
+    // Prove the restored adapter scale (6.996 px/m, ringStepM = 10m -> first ring at ~70 CSS px,
+    // NOT default 4 px/m where ringStepM = 20m -> first ring at 80 CSS px) both on the rendered
+    // .surface-grid-canvas and by applying one settled wheel tick (6.996 * 1.15 = 8.045 px/m).
+    await expect
+      .poll(
+        async () =>
+          await page.evaluate(() => {
+            const c = document.querySelector(
+              ".surface-grid-canvas",
+            ) as HTMLCanvasElement | null;
+            if (!c || c.width === 0 || c.height === 0) {
+              return { hit70: false, hit80: true };
+            }
+            const ctx = c.getContext("2d");
+            if (!ctx) {
+              return { hit70: false, hit80: true };
+            }
+            const dpr = c.width / Math.max(1, c.clientWidth);
+            const cx = c.width * 0.5;
+            const cy = Math.round(c.height * 0.5);
+            // Sample diagonally at 45° so cardinal North/East crosshairs cannot cause false positives.
+            const cos45 = Math.SQRT1_2;
+            const hasStrokeNearRadius = (radiusCssPx: number): boolean => {
+              for (let dr = -1.5; dr <= 1.5; dr += 0.5) {
+                const rDev = (radiusCssPx + dr) * dpr;
+                const px = Math.round(cx + rDev * cos45);
+                const py = Math.round(cy + rDev * cos45);
+                const alpha = ctx.getImageData(px, py, 1, 1).data[3] ?? 0;
+                if (alpha > 0) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            return {
+              hit70: hasStrokeNearRadius(69.96),
+              hit80: hasStrokeNearRadius(80),
+            };
+          }),
+        { timeout: 5_000 },
+      )
+      .toEqual({ hit70: true, hit80: false });
+
+    const reloadedHudBox = await page
+      .locator(".safety-hud-canvas")
+      .boundingBox();
+    expect(reloadedHudBox).not.toBeNull();
+    await page.mouse.move(
+      reloadedHudBox!.x + reloadedHudBox!.width * 0.5,
+      reloadedHudBox!.y + reloadedHudBox!.height * 0.5,
+    );
+    await page.mouse.wheel(0, -120);
+    await expect
+      .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
+      .toContain("ned=0%2C0%2C8.045%2C0");
+
     // 4. Hash change during delayed /tiles/manifest.json loading applies the updated layer selection when manifest arrives.
     let releaseDelayedManifest: (() => void) | null = null;
     let markManifestContinued: (() => void) | null = null;
