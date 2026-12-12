@@ -20,5 +20,5 @@
 
 ## Close
 
-- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/review-workflow/spec.md` and archive this change in one docs-only commit, wait for coordinator release and green `Required` + `Merge check`, obtain owner live-head `gate-change-approved: <sha>`, and squash-merge with `--match-head-commit`.
+- [x] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/review-workflow/spec.md` and archive this change in one docs-only commit, wait for coordinator release and green `Required` + `Merge check`, obtain owner live-head `gate-change-approved: <sha>`, and squash-merge with `--match-head-commit`.
   Premises: `.agents/protocol.md:29`, `.agents/protocol.md:61-67`. Acceptance: PR squash-merged with `--match-head-commit <owner-approved-sha>` and worktree/remote branch removed.
