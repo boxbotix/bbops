@@ -17,7 +17,7 @@ The GitHub workflow SHALL reserve the exact required check name for a full revie
 - **THEN** the workflow runs the full merge check with its required name and reports its actual result
 
 ### Requirement: Hold-my-beer judge delegation preserves owner-only gate approvals
-When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec-check` SHALL accept an OpenSpec proposal whose `Judged-by:` line carries the current `ateam state spec-queue` digest while `Approved-by:` is empty, and coordinated runs MAY route eligible non-gate rulings to an independent cross-provider judge. Gate-file pull requests, unopted gate-file proposals, and releases SHALL require the owner's direct approval.
+When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec-check` SHALL accept an OpenSpec proposal whose `Judged-by:` line carries the current `ateam state spec-queue` digest while `Approved-by:` is empty, and coordinated runs MAY route eligible non-gate rulings to an independent cross-provider judge with one judged continuation per pull request. Gate-file pull requests, unopted gate-file proposals, fourth rejections, and releases SHALL require direct owner approval.
 
 #### Scenario: Proposal judged under hold-my-beer mode
 - **WHEN** `.agents/review-policy.json` sets `"hold_my_beer": true` and a proposal carries `Judged-by:` with the current `ateam state spec-queue` digest covering `proposal.md`, `design.md`, and any `specs/*/spec.md` deltas and no open approval task block
@@ -34,6 +34,14 @@ When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec
 #### Scenario: Judge declines a proposal that plans a gate-file change
 - **WHEN** `"judge_gate_proposals": true` is absent or false on the default branch and a judge is asked to rule on a proposal whose `tasks.md` names a path matching the gate paths in `.agents/protocol.md` § 4 *Gate files*
 - **THEN** the judge answers "cannot decide" and writes no `Judged-by:` line
+
+#### Scenario: Third-rejection judge separation from implementer and reviewer
+- **WHEN** `"hold_my_beer": true` is active and a pull request receives a third `Verdict: REQUEST CHANGES`
+- **THEN** the coordinator selects a judge on a third provider when available, or otherwise a model distinct from both runs on a non-implementer provider while `cross_provider` is `true`, stopping for the owner when no run qualifies
+
+#### Scenario: Fourth review rejection stops for the owner
+- **WHEN** a pull request already granted a third-rejection judged continuation receives a fourth or later `Verdict: REQUEST CHANGES`
+- **THEN** the coordinator starts no further judge for that pull request and stops the unit for the owner
 
 ### Requirement: Review host selection and result delivery
 The harness SHALL select the herdr app launcher for `herdr` and the legacy terminal launcher for `herdr-cli`. Each supported host manifest SHALL use the host-bound notification command to return the review result to the requesting session.
