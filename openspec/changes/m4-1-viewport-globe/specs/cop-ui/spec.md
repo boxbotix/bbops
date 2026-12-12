@@ -1,0 +1,23 @@
+## ADDED Requirements
+
+### Requirement: MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+`ui/src/lib/viewport/` and `TacticalCanvas.svelte` SHALL mount `MapLibreAdapter` (`maplibre-gl` + `pmtiles`, `BSD-3-Clause` in `THIRD_PARTY_NOTICES`) inside `.viewport-surface` beneath `.safety-hud-canvas` with zero `ViewportAdapter` optics hooks, supporting `globe`/Mercator projection, `.pmtiles` (`terrarium` DEM), `EPSG:3857` OGC Tiles/WMTS/WMS, and `CRS84` GeoJSON while rejecting `WorldCRS84Quad`-only WMTS and falling back to `NedGridAdapter`.
+
+#### Scenario: OGC source builders normalize WebMercatorQuad, WMS EPSG:3857, and CRS84 GeoJSON while rejecting WorldCRS84Quad-only WMTS
+- **WHEN** `ui/src/lib/viewport/` builds MapLibre source/layer specifications from `/tiles/manifest.json` `.pmtiles` archives, `WebMercatorQuad` (`EPSG:3857`) OGC API – Tiles (vector `MVT` and raster/`terrarium` DEM), `{bbox-epsg-3857}` WMS, `EPSG:3857` WMTS, `CRS84` `[lon, lat, altEllipsoid]` OGC API – Features / CS API Part 1 GeoJSON (`Systems`, `Deployments`, `SamplingFeatures` viewing-frustum / viewing-sector footprints), and a `WorldCRS84Quad`-only (`EPSG:4326`) WMTS endpoint
+- **THEN** `.pmtiles` and `EPSG:3857` OGC sources emit deterministic MapLibre style descriptors, `CRS84` `[lon, lat, altEllipsoid]` coordinates translate cleanly against `[lat, lon, altM]` viewport points without mutating `skg.svelte.ts` / `telemetry.svelte.ts`, and `WorldCRS84Quad`-only (`EPSG:4326`) WMTS inputs fail closed with an explicit unsupported-CRS error
+
+#### Scenario: MapLibreAdapter mounts beneath the safety HUD and falls back cleanly to NedGridAdapter when WebGL2 is unavailable
+- **WHEN** `TacticalCanvas.svelte` mounts in a WebGL2-capable browser with `/tiles/manifest.json` offline `.pmtiles` versus in `jsdom` or a browser context where WebGL2 creation is unavailable, and subsequently unmounts
+- **THEN** WebGL2 environments mount `MapLibreAdapter`'s `<canvas>` inside `.viewport-surface` strictly below `.safety-hud-canvas` (keeping reserved `red`/`amber`/`green` safety HUD rendering untouched above it) and release the map WebGL context on unmount, while WebGL2-unavailable environments run on `NedGridAdapter` with zero unhandled exceptions or `pageerror` faults
+
+### Requirement: Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+`ui/src/lib/viewport/`, `viewport.svelte.ts`, and `TacticalCanvas.svelte` SHALL clamp surface entities (`Rover`, `SurfaceBoat`, surface contacts) to terrain/MSL, report `Quadcopter` `AGL` strictly when DEM data is loaded (never fabricated `0 m`), compute pitch-compensated `screenCourseRad` across `0°..60°` tilt, expose tether, Chase, Cockpit, Oblique (`35°`), and North-Up (`0°`) controls, and round-trip camera, follow, and layer state in settle-synced `#...` URL hashes.
+
+#### Scenario: Terrain clamping, DEM-gated AGL clearance, and pitched world-course projection preserve multi-domain geodesy invariants
+- **WHEN** `Quadcopter`, `Rover`, `SurfaceBoat` (with cross-current crab split), and external contact points project across `WGS-84 <-> CRS84 <-> NED <-> screen-space` under `0°`, `35°` oblique, and `60°` chase/cockpit camera pitches both with `terrarium` DEM elevation loaded and without DEM elevation
+- **THEN** `WGS-84`, `CRS84`, `NED`, and screen projections satisfy round-trip parity within floating-point tolerance, `Rover` and `SurfaceBoat` clamp to surface elevation while `Quadcopter` reports `altMsl - terrainElevationM` `AGL` only when DEM data is present (falling back to explicit relative/`AGL N/A` labeling when absent), and `screenCourseRad` aligns glyph and crab vectors with projected horizontal world-course steps across all camera pitches
+
+#### Scenario: Chase, Cockpit, Oblique, North-Up, and camera/layer URL hash handoff round-trip losslessly and sanitize malformed fragments
+- **WHEN** an operator toggles entity tether, `Chase` lock, `Cockpit` lock, `Oblique` (`35°`), `North-Up` (`0°`), free-camera pan/zoom/bearing/pitch, and active COP/map layers, serializes the state to a `#...` URL hash and hydrates a fresh store (and separately parses malformed coordinates, out-of-range pitches/bearings, or unknown layer tokens)
+- **THEN** canonical defaults serialize to `""` preserving existing `M2` hash compatibility, non-default camera pose, follow mode (`chase`/`cockpit`), tracked entity ID, and active layers round-trip losslessly without per-`rAF` `history.replaceState` churn, manual map drag releases tether/follow lock cleanly, and malformed hash parameters clamp or fall back safely to canonical defaults without throwing
