@@ -450,4 +450,148 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     sandboxed.setCharacterShortcutsEnabled(false);
     expect(sandboxed.characterShortcutsEnabled).toBe(false);
   });
+
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("round-trips Cockpit lock, 35° oblique pitch, North-Up reset, camera pose, and map layers across seeded histories while sanitizing malformed fragments", () => {
+    const store = createViewportStore();
+    const vehicleId = "boxbotix.local.robotics.uxs.vehicle.3";
+    const allMapLayers = ["coastline", "hadr-dem", "noaa-wms"];
+
+    // Default state still serializes to ""
+    expect(store.toUrlHash()).toBe("");
+
+    // Cockpit lock auto-tethers selected entity and is mutually exclusive with chaseLock.
+    store.selectEntity(vehicleId);
+    store.setChaseLock(true);
+    expect(store.chaseLock).toBe(true);
+    store.setCockpitLock(true);
+    expect(store.cockpitLock).toBe(true);
+    expect(store.chaseLock).toBe(false);
+    expect(store.toUrlHash()).toContain("cockpit=1");
+    expect(store.toUrlHash()).not.toContain("chase=1");
+
+    // Oblique 35° toggle exits cockpitLock into 35° oblique pitch; North-Up clears pitch & heading locks.
+    store.toggleObliquePitch();
+    expect(store.cockpitLock).toBe(false);
+    expect(store.pitchDeg).toBe(35);
+    expect(store.toUrlHash()).toContain("pitch=35");
+
+    store.setCameraPose({
+      latDeg: 37.774912,
+      lonDeg: -122.419401,
+      zoomPxPerM: 6.5,
+      bearingDeg: -42.5,
+    });
+    store.toggleMapLayer("noaa-wms", allMapLayers, false);
+
+    const encodedShareHash = store.toUrlHash();
+    expect(encodedShareHash).toContain(
+      "cam=37.774912%2C-122.419401%2C6.5%2C-42.5",
+    );
+    expect(encodedShareHash).toContain("maplayers=coastline%2Chadr-dem");
+
+    const hydrated = createViewportStore({ initialHash: encodedShareHash });
+    expect(hydrated.snapshot()).toEqual(store.snapshot());
+    expect(serializeViewportHash(hydrated.snapshot())).toBe(encodedShareHash);
+
+    hydrated.resetNorthUp();
+    expect(hydrated.pitchDeg).toBe(0);
+    expect(hydrated.chaseLock).toBe(false);
+    expect(hydrated.cockpitLock).toBe(false);
+    expect(hydrated.cameraPose?.bearingDeg).toBe(0);
+
+    // Re-enabling all known map layers collapses activeMapLayers back to null (canonical default).
+    store.toggleMapLayer("noaa-wms", allMapLayers, true);
+    expect(store.activeMapLayers).toBeNull();
+
+    // Malformed cam, ned, pitch, cockpit, and maplayers tokens sanitize safely without throwing.
+    const badCameraHashes = [
+      "#cockpit=1&pitch=notanumber&cam=999,-122,4,0&maplayers=$$$",
+      "#cam=37.77,-122.41,-5,0",
+      "#cam=37.77,-122.41,NaN,10",
+      "#ned=10,20,0,0",
+      "#ned=10,20",
+    ];
+    for (const bad of badCameraHashes) {
+      expect(parseViewportHash(bad)).toEqual(defaultViewportSnapshot());
+    }
+
+    // Out-of-bounds pitch clamps to [0, 60], and dual-lock URL fragments enforce cockpitLock over chaseLock.
+    expect(parseViewportHash("#pitch=95").pitchDeg).toBe(60);
+    expect(parseViewportHash("#pitch=-15").pitchDeg).toBe(0);
+    const dualLock = parseViewportHash(
+      `#tether=${vehicleId}&cockpit=1&chase=1`,
+    );
+    expect(dualLock.cockpitLock).toBe(true);
+    expect(dualLock.chaseLock).toBe(false);
+
+    // Seeded 160-step round-trip & idempotence property check across camerapose, pitch, cockpit/chase, and maplayers.
+    const rng = createSeededRng(0x4d34_0116);
+    store.reset();
+    store.selectEntity(vehicleId);
+    let sawCockpit = false;
+    let sawGeoCam = false;
+    let sawNedCam = false;
+    let sawEmptyMapLayers = false;
+
+    for (let step = 0; step < 160; step += 1) {
+      const pick = rng();
+      if (pick < 0.2) {
+        const on = rng() < 0.6;
+        store.setCockpitLock(on);
+        if (store.cockpitLock) sawCockpit = true;
+      } else if (pick < 0.35) {
+        store.setChaseLock(rng() < 0.6);
+      } else if (pick < 0.5) {
+        if (rng() < 0.5) {
+          store.toggleObliquePitch();
+        } else {
+          store.setPitchDeg(Math.floor(rng() * 75) - 5);
+        }
+      } else if (pick < 0.72) {
+        if (rng() < 0.2) {
+          store.setCameraPose(null);
+        } else if (rng() < 0.6) {
+          store.setCameraPose({
+            latDeg: (rng() - 0.5) * 140,
+            lonDeg: (rng() - 0.5) * 340,
+            zoomPxPerM: 0.2 + rng() * 25,
+            bearingDeg: (rng() * 2 - 1) * 180,
+          });
+          if (store.cameraPose?.latDeg !== null) sawGeoCam = true;
+        } else {
+          store.setCameraPose({
+            northM: (rng() - 0.5) * 800,
+            eastM: (rng() - 0.5) * 800,
+            zoomPxPerM: 0.5 + rng() * 20,
+            bearingDeg: (rng() * 2 - 1) * 180,
+          });
+          if (store.cameraPose && store.cameraPose.latDeg === null) {
+            sawNedCam = true;
+          }
+        }
+      } else if (pick < 0.88) {
+        if (rng() < 0.2) {
+          store.setActiveMapLayers([]);
+          sawEmptyMapLayers = true;
+        } else {
+          const layer = allMapLayers[Math.floor(rng() * allMapLayers.length)]!;
+          store.toggleMapLayer(layer, allMapLayers);
+        }
+      } else {
+        store.resetNorthUp();
+      }
+
+      const snap = store.snapshot();
+      const hash = store.toUrlHash();
+      const parsed = parseViewportHash(hash);
+      expect(parsed).toEqual(snap);
+      expect(serializeViewportHash(parsed)).toBe(hash);
+    }
+
+    expect(sawCockpit).toBe(true);
+    expect(sawGeoCam).toBe(true);
+    expect(sawNedCam).toBe(true);
+    expect(sawEmptyMapLayers).toBe(true);
+  });
 });

@@ -32,15 +32,17 @@ type commandReply struct {
 }
 
 func main() {
-	var uiDir string
+	var uiDir, tilesDir string
 	flag.StringVar(&uiDir, "ui-dir", "", "Path to compiled SvelteKit ui/build directory")
+	flag.StringVar(&tilesDir, "tiles-dir", "", "Optional directory of offline .pmtiles archives")
 	flag.Parse()
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
 	stack, err := e2eharness.StartStack(ctx, e2eharness.Options{
-		UIDir: uiDir,
+		UIDir:    uiDir,
+		TilesDir: tilesDir,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2eharness start failed: %v\n", err)
