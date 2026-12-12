@@ -5,6 +5,7 @@ package host
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ const (
 
 	pmtilesMagic       = "PMTiles"
 	pmtilesCompNone    = 1
+	pmtilesCompGzip    = 2
 	pmtilesTileTypeMVT = 1
 	pmtilesTileTypePNG = 2
 	mvtExtent          = 4096
@@ -52,12 +54,13 @@ type PMTilesTile struct {
 
 // PMTilesHeaderSummary holds validated archive header and metadata properties.
 type PMTilesHeaderSummary struct {
-	SpecVersion uint8
-	TileType    string
-	Kind        string
-	MinZoom     uint8
-	MaxZoom     uint8
-	SizeBytes   int64
+	SpecVersion  uint8
+	TileType     string
+	Kind         string
+	MinZoom      uint8
+	MaxZoom      uint8
+	SizeBytes    int64
+	VectorLayers []string
 }
 
 // ZXYToTileID maps a WebMercatorQuad (z, x, y) coordinate to its PMTiles v3 64-bit Hilbert TileID.
@@ -294,33 +297,96 @@ func InspectPMTilesHeader(r io.ReaderAt, size int64, filenameHint string) (PMTil
 		return PMTilesHeaderSummary{}, fmt.Errorf("pmtiles: unsupported header tile type %d", rawType)
 	}
 
+	metaDoc := readPMTilesJSONMetadata(r, size, metaOff, metaLen, internalComp)
+	var vectorLayers []string
+	if kind == "vector" && metaDoc != nil {
+		vectorLayers = extractPMTilesVectorLayers(metaDoc)
+	}
 	if kind == "raster" {
 		lowerName := strings.ToLower(filenameHint)
 		if strings.Contains(lowerName, "terrarium") || strings.HasSuffix(lowerName, "-dem.pmtiles") || strings.HasSuffix(lowerName, "_dem.pmtiles") {
 			kind = "raster-dem"
-		} else if internalComp == pmtilesCompNone && metaLen > 0 && metaLen <= 65536 && metaOff <= uint64(size) && metaLen <= uint64(size)-metaOff {
-			metaBuf := make([]byte, metaLen)
-			if _, err := r.ReadAt(metaBuf, int64(metaOff)); err == nil {
-				var metaDoc map[string]any
-				if json.Unmarshal(metaBuf, &metaDoc) == nil {
-					if enc, _ := metaDoc["encoding"].(string); strings.EqualFold(enc, "terrarium") {
-						kind = "raster-dem"
-					} else if typ, _ := metaDoc["type"].(string); strings.EqualFold(typ, "raster-dem") {
-						kind = "raster-dem"
-					}
-				}
+		} else if metaDoc != nil {
+			if enc, _ := metaDoc["encoding"].(string); strings.EqualFold(enc, "terrarium") {
+				kind = "raster-dem"
+			} else if typ, _ := metaDoc["type"].(string); strings.EqualFold(typ, "raster-dem") {
+				kind = "raster-dem"
 			}
 		}
 	}
 
 	return PMTilesHeaderSummary{
-		SpecVersion: ver,
-		TileType:    tileType,
-		Kind:        kind,
-		MinZoom:     minZoom,
-		MaxZoom:     maxZoom,
-		SizeBytes:   size,
+		SpecVersion:  ver,
+		TileType:     tileType,
+		Kind:         kind,
+		MinZoom:      minZoom,
+		MaxZoom:      maxZoom,
+		SizeBytes:    size,
+		VectorLayers: vectorLayers,
 	}, nil
+}
+
+func readPMTilesJSONMetadata(r io.ReaderAt, size int64, metaOff, metaLen uint64, internalComp uint8) map[string]any {
+	const (
+		maxCompressedMetaBytes   = 64 * 1024
+		maxDecompressedMetaBytes = 256 * 1024
+	)
+	if metaLen == 0 || metaLen > maxCompressedMetaBytes || metaOff > uint64(size) || metaLen > uint64(size)-metaOff {
+		return nil
+	}
+	rawBuf := make([]byte, metaLen)
+	if _, err := r.ReadAt(rawBuf, int64(metaOff)); err != nil {
+		return nil
+	}
+	var jsonBytes []byte
+	switch internalComp {
+	case pmtilesCompNone:
+		jsonBytes = rawBuf
+	case pmtilesCompGzip:
+		gz, err := gzip.NewReader(bytes.NewReader(rawBuf))
+		if err != nil {
+			return nil
+		}
+		defer func() { _ = gz.Close() }()
+		decoded, readErr := io.ReadAll(io.LimitReader(gz, maxDecompressedMetaBytes+1))
+		if readErr != nil || len(decoded) > maxDecompressedMetaBytes {
+			return nil
+		}
+		jsonBytes = decoded
+	default:
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(jsonBytes, &doc); err != nil {
+		return nil
+	}
+	return doc
+}
+
+func extractPMTilesVectorLayers(metaDoc map[string]any) []string {
+	rawList, ok := metaDoc["vector_layers"].([]any)
+	if !ok || len(rawList) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rawList))
+	out := make([]string, 0, len(rawList))
+	for _, item := range rawList {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := obj["id"].(string)
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 // BundledCoastlinePMTiles returns the deterministic < 2 MB embedded global coastline MVT PMTiles v3 archive.
@@ -581,4 +647,101 @@ func BuildTerrariumDEMPMTiles(minZoom, maxZoom uint8, elevationM float64) ([]byt
 		"format":   "png",
 	}
 	return BuildPMTilesArchive(pmtilesTileTypePNG, minZoom, maxZoom, minZoom, metadata, tiles)
+}
+
+func lonLatToTileXY(lonDeg, latDeg float64, z int) (int, int) {
+	clampedLat := math.Max(-85.05112878, math.Min(85.05112878, latDeg))
+	latRad := clampedLat * math.Pi / 180.0
+	dim := 1 << z
+	n := float64(dim)
+	tx := int(math.Floor(((lonDeg + 180.0) / 360.0) * n))
+	ty := int(math.Floor(((1.0 - math.Log(math.Tan(latRad)+1.0/math.Cos(latRad))/math.Pi) * 0.5) * n))
+	if tx < 0 {
+		tx = 0
+	} else if tx >= dim {
+		tx = dim - 1
+	}
+	if ty < 0 {
+		ty = 0
+	} else if ty >= dim {
+		ty = dim - 1
+	}
+	return tx, ty
+}
+
+// BuildSingleLayerVectorPMTiles builds a deterministic MVT PMTiles v3 archive carrying a custom
+// vector_layers[].id (for example "roads") across minZoom..maxZoom from [lonDeg, latDeg] polylines.
+func BuildSingleLayerVectorPMTiles(layerName string, minZoom, maxZoom uint8, polylines [][][2]float64) ([]byte, error) {
+	trimmedLayer := strings.TrimSpace(layerName)
+	if trimmedLayer == "" {
+		return nil, errors.New("pmtiles: vector layer name is required")
+	}
+	if len(polylines) == 0 {
+		return nil, errors.New("pmtiles: at least one polyline is required")
+	}
+	minLon, maxLon := 180.0, -180.0
+	minLat, maxLat := 90.0, -90.0
+	hasVertex := false
+	for _, line := range polylines {
+		for _, ll := range line {
+			hasVertex = true
+			if ll[0] < minLon {
+				minLon = ll[0]
+			}
+			if ll[0] > maxLon {
+				maxLon = ll[0]
+			}
+			if ll[1] < minLat {
+				minLat = ll[1]
+			}
+			if ll[1] > maxLat {
+				maxLat = ll[1]
+			}
+		}
+	}
+	if !hasVertex {
+		return nil, errors.New("pmtiles: polylines contain no vertices")
+	}
+
+	var tiles []PMTilesTile
+	for z := int(minZoom); z <= int(maxZoom); z++ {
+		x0, y0 := lonLatToTileXY(minLon, maxLat, z)
+		x1, y1 := lonLatToTileXY(maxLon, minLat, z)
+		for x := x0; x <= x1; x++ {
+			for y := y0; y <= y1; y++ {
+				var feats [][]byte
+				for idx, line := range polylines {
+					pts := make([][2]int32, 0, len(line))
+					for _, ll := range line {
+						px, py := lonLatToTileExtent(ll[0], ll[1], z, x, y)
+						if len(pts) > 0 && pts[len(pts)-1][0] == px && pts[len(pts)-1][1] == py {
+							continue
+						}
+						pts = append(pts, [2]int32{px, py})
+					}
+					if len(pts) >= 2 {
+						if geom := encodeMVTLineString(pts); len(geom) > 0 {
+							feats = append(feats, encodeMVTFeature(uint64(idx+1), 2, geom))
+						}
+					}
+				}
+				var tileBytes []byte
+				if len(feats) > 0 {
+					tileBytes = appendProtoBytes(tileBytes, 3, encodeMVTLayer(trimmedLayer, feats))
+				} else {
+					tileBytes = appendProtoBytes(tileBytes, 3, encodeMVTLayer(trimmedLayer, nil))
+				}
+				tiles = append(tiles, PMTilesTile{Z: z, X: x, Y: y, Data: tileBytes})
+			}
+		}
+	}
+	metadata := map[string]any{
+		"name":   trimmedLayer,
+		"format": "pbf",
+		"type":   "overlay",
+		"vector_layers": []map[string]any{
+			{"id": trimmedLayer, "minzoom": minZoom, "maxzoom": maxZoom},
+		},
+	}
+	return BuildPMTilesArchive(pmtilesTileTypeMVT, minZoom, maxZoom, minZoom, metadata, tiles)
 }

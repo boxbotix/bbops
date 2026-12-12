@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { PMTiles, type RangeResponse, type Source, zxyToTileId } from "pmtiles";
 import { flushSync, mount, unmount } from "svelte";
 import { describe, expect, it, vi } from "vitest";
@@ -15,6 +18,7 @@ import { createViewportStore } from "../stores/viewport.svelte";
 import {
   MapLibreAdapter,
   type MapLibreMapLike,
+  type TerrainDemSampleState,
   probeWebGL2Support,
   pxPerMFromZoomLevel,
   zoomLevelFromPxPerM,
@@ -137,6 +141,7 @@ function createAnalyticalMapLibreMock(options?: {
   widthPx?: number;
   heightPx?: number;
   terrainElevationM?: number | null;
+  demState?: TerrainDemSampleState;
 }): MapLibreMapLike & {
   center: [number, number];
   zoom: number;
@@ -144,6 +149,10 @@ function createAnalyticalMapLibreMock(options?: {
   pitchDeg: number;
   removed: boolean;
   styleCount: number;
+  jumpToCount: number;
+  demElevationM: number | null;
+  demState: TerrainDemSampleState;
+  terrainEnabled: boolean;
 } {
   const widthPx = options?.widthPx ?? 800;
   const heightPx = options?.heightPx ?? 600;
@@ -160,6 +169,10 @@ function createAnalyticalMapLibreMock(options?: {
   const mercYToLat = (my: number): number =>
     Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * radToDeg;
 
+  const initialElev = options?.terrainElevationM ?? null;
+  const initialDemState: TerrainDemSampleState =
+    options?.demState ?? (initialElev !== null ? "loaded" : "none");
+
   const mock = {
     center: [0, 0] as [number, number],
     zoom: 15,
@@ -167,12 +180,17 @@ function createAnalyticalMapLibreMock(options?: {
     pitchDeg: 0,
     removed: false,
     styleCount: 0,
+    jumpToCount: 0,
+    demElevationM: initialElev,
+    demState: initialDemState,
+    terrainEnabled: initialElev !== null || options?.demState !== undefined,
     jumpTo(patch: {
       center?: [number, number];
       zoom?: number;
       bearing?: number;
       pitch?: number;
     }) {
+      mock.jumpToCount += 1;
       if (patch.center) mock.center = [patch.center[0], patch.center[1]];
       if (patch.zoom !== undefined) mock.zoom = patch.zoom;
       if (patch.bearing !== undefined) mock.bearingDeg = patch.bearing;
@@ -211,11 +229,41 @@ function createAnalyticalMapLibreMock(options?: {
       return { lng: mercXToLon(mx), lat: mercYToLat(my) };
     },
     resize() {},
-    setStyle() {
+    setStyle(style: { terrain?: unknown }) {
       mock.styleCount += 1;
+      mock.terrainEnabled = Boolean(style?.terrain);
     },
+    getZoom() {
+      return mock.zoom;
+    },
+    get terrain() {
+      if (!mock.terrainEnabled) {
+        return null;
+      }
+      return {
+        getElevationAndDEMStateForLngLat(lnglat: {
+          wrap(): { lng: number; lat: number };
+        }) {
+          // Exercise MapLibre Mercator wraps=true path requiring LngLat.wrap().
+          const wrapped = lnglat.wrap();
+          if (!Number.isFinite(wrapped.lng) || !Number.isFinite(wrapped.lat)) {
+            return { elevation: 0, demState: "none" as const };
+          }
+          return {
+            elevation:
+              mock.demState === "loaded" ? (mock.demElevationM ?? 0) : 0,
+            demState: mock.demState,
+          };
+        },
+      };
+    },
+    // Mirrors MapLibre 6.22.0 src/ui/map.ts & src/render/terrain.ts: returns 0 when terrain
+    // is enabled even before DEM tiles finish loading ("loading" / "none").
     queryTerrainElevation() {
-      return options?.terrainElevationM ?? null;
+      if (!mock.terrainEnabled) {
+        return null;
+      }
+      return mock.demState === "loaded" ? (mock.demElevationM ?? 0) : 0;
     },
     remove() {
       mock.removed = true;
@@ -790,5 +838,529 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       ]),
     ).toBe(true);
     expect(freshAdapter.getCamera().originLla).not.toBeNull();
+  });
+
+  // spec: cop-ui / MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("withholds geographic map on unreferenced or revoked local poses, requires positive DEM sample evidence, and preserves tethered wheel-zoom and in-flight layer selections", () => {
+    vi.useFakeTimers();
+    try {
+      let currentNowMs = Date.parse("2026-12-12T15:00:00.000Z");
+      vi.setSystemTime(currentNowMs);
+
+      const skgRig = new MockWebSocketRig();
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8080/ws/graph",
+        createSocket: skgRig.createSocket,
+      });
+      skgStore.connect();
+      skgRig.latest.serverOpen();
+
+      const telemetryStore = createTelemetryStore();
+      const viewportStore = createViewportStore({ skgStore });
+
+      // Start with DEM configured but tile data still loading (queryTerrainElevation returns 0 in MapLibre 6.22.0).
+      const mapMock = createAnalyticalMapLibreMock({
+        terrainElevationM: 120.0,
+        demState: "loading",
+      });
+      const mapAdapter = new MapLibreAdapter({ map: mapMock });
+      const manifestWithDem: HostTilesManifest = {
+        pmtiles: [
+          {
+            id: "coastline",
+            name: "coastline",
+            url: "/tiles/coastline.pmtiles",
+            kind: "vector",
+            tile_type: "mvt",
+            bundled: true,
+            size_bytes: 512,
+            min_zoom: 0,
+            max_zoom: 2,
+          },
+          {
+            id: "local-dem",
+            name: "local-dem",
+            url: "/tiles/local-dem.pmtiles",
+            kind: "raster-dem",
+            tile_type: "png",
+            bundled: false,
+            size_bytes: 1024,
+            min_zoom: 0,
+            max_zoom: 4,
+          },
+        ],
+        ogc_sources: [],
+      };
+      mapAdapter.applyManifest(manifestWithDem);
+      mapMock.jumpToCount = 0;
+
+      // 1. Initial local-only vehicle (NED without LLA): geographic map MUST stay hidden and never jump to [0, 15].
+      const rawLocalQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.kinematics.ned": [0, 0, -45],
+          "uxs.kinematics.headingdeg": 45,
+        },
+        {
+          observedAt: new Date(currentNowMs).toISOString(),
+          updatedAt: new Date(currentNowMs).toISOString(),
+        },
+      );
+      const localOnlyQuad = {
+        ...rawLocalQuad,
+        triples: rawLocalQuad.triples.filter(
+          (t) => !t.predicate.startsWith("geo.location."),
+        ),
+      };
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: localOnlyQuad.id,
+          revision: 1,
+          payload: localOnlyQuad,
+        }),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const syncedHashes: string[] = [];
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter: mapAdapter,
+          now: () => currentNowMs,
+          onSyncHash: (h: string) => syncedHashes.push(h),
+        },
+      });
+      flushSync();
+
+      const viewportEl = host.querySelector(
+        '[data-testid="tactical-viewport"]',
+      )!;
+      const mapHostEl = host.querySelector(
+        '[data-testid="maplibre-surface-host"]',
+      )!;
+      expect(viewportEl.getAttribute("data-origin-anchored")).toBe("false");
+      expect(mapHostEl.getAttribute("data-webgl-active")).toBe("true");
+      expect(mapHostEl.getAttribute("data-geo-visible")).toBe("false");
+      expect(mapMock.jumpToCount).toBe(0);
+
+      // 2. Anchor verified (NED, LLA) origin at 165 m MSL while DEM is "loading" and "none":
+      // MapLibre queryTerrainElevation() returns 0, yet clearance MUST remain relative-only (AGL N/A)
+      // and MapLibreAdapter.project() MUST use local -ned[2] (45 m) rather than 165 - 0 = 165 m.
+      const anchoredQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 165.0,
+          "uxs.kinematics.ned": [0, 0, -45],
+          "uxs.kinematics.headingdeg": 90,
+        },
+        {
+          observedAt: new Date(currentNowMs).toISOString(),
+          updatedAt: new Date(currentNowMs).toISOString(),
+        },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: anchoredQuad.id,
+          revision: 2,
+          payload: anchoredQuad,
+        }),
+      );
+      viewportStore.selectEntity(anchoredQuad.id);
+      viewportStore.setPitchDeg(35);
+      flushSync();
+
+      expect(viewportEl.getAttribute("data-origin-anchored")).toBe("true");
+      expect(mapHostEl.getAttribute("data-geo-visible")).toBe("true");
+      expect(mapMock.queryTerrainElevation?.([0, 0])).toBe(0);
+      expect(
+        mapAdapter.queryTerrainElevationM({ ned: [0, 0, -45] }),
+      ).toBeNull();
+      const clearancePill = host.querySelector(
+        '[data-testid="terrain-clearance-pill"]',
+      )!;
+      expect(clearancePill.getAttribute("data-clearance-kind")).toBe(
+        "relative-only",
+      );
+      expect(clearancePill.textContent?.trim()).toBe("REL 45.0m · AGL N/A");
+
+      const surfaceScreen = mapAdapter.project({
+        ned: [0, 0, 0],
+        clampToGround: true,
+      });
+      const airScreenWhileLoading = mapAdapter.project({ ned: [0, 0, -45] });
+      const expectedRelOffsetPx =
+        45 * mapAdapter.getCamera().zoomPxPerM * Math.sin((35 * Math.PI) / 180);
+      expect(surfaceScreen.y - airScreenWhileLoading.y).toBeCloseTo(
+        expectedRelOffsetPx,
+        5,
+      );
+
+      // Missing DEM coverage ("none") also stays unavailable rather than fabricating 0 m.
+      mapMock.demState = "none";
+      expect(
+        mapAdapter.queryTerrainElevationM({ ned: [0, 0, -45] }),
+      ).toBeNull();
+
+      // Genuine sea-level 0 m DEM tile ("loaded", elevation 0) produces true AGL 165.0m!
+      mapMock.demState = "loaded";
+      mapMock.demElevationM = 0;
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: anchoredQuad.id,
+          revision: 3,
+          payload: anchoredQuad,
+        }),
+      );
+      flushSync();
+      expect(mapAdapter.queryTerrainElevationM({ ned: [0, 0, -45] })).toBe(0);
+      expect(clearancePill.getAttribute("data-clearance-kind")).toBe("dem-agl");
+      expect(clearancePill.textContent?.trim()).toBe("AGL 165.0m");
+
+      // Nonzero 120 m DEM ("loaded") -> AGL 45.0m, and toggling DEM layer off invalidates back to AGL N/A.
+      mapMock.demElevationM = 120.0;
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: anchoredQuad.id,
+          revision: 4,
+          payload: anchoredQuad,
+        }),
+      );
+      flushSync();
+      expect(clearancePill.textContent?.trim()).toBe("AGL 45.0m");
+
+      viewportStore.toggleMapLayer(
+        "local-dem",
+        ["coastline", "local-dem"],
+        false,
+      );
+      flushSync();
+      expect(
+        mapAdapter.queryTerrainElevationM({ ned: [0, 0, -45] }),
+      ).toBeNull();
+      expect(clearancePill.getAttribute("data-clearance-kind")).toBe(
+        "relative-only",
+      );
+
+      // 3. Tethered wheel-zoom persists on settle and round-trips scale on a fresh reload.
+      viewportStore.setCockpitLock(true);
+      flushSync();
+      const hudCanvas =
+        host.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      hudCanvas.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: -120,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      vi.advanceTimersByTime(220);
+      flushSync();
+
+      const zoomedScale = mapAdapter.getCamera().zoomPxPerM;
+      expect(zoomedScale).toBeCloseTo(4 * 1.15, 3);
+      const tetheredZoomHash = viewportStore.toUrlHash();
+      expect(tetheredZoomHash).toContain("cockpit=1");
+      expect(tetheredZoomHash).toContain("4.6");
+
+      const reloadedViewport = createViewportStore({
+        skgStore,
+        initialHash: tetheredZoomHash,
+      });
+      const reloadedMock = createAnalyticalMapLibreMock();
+      const reloadedAdapter = new MapLibreAdapter({ map: reloadedMock });
+      const reloadHost = document.createElement("div");
+      document.body.appendChild(reloadHost);
+      const reloadApp = mount(TacticalCanvas, {
+        target: reloadHost,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore: reloadedViewport,
+          adapter: reloadedAdapter,
+          now: () => currentNowMs,
+        },
+      });
+      flushSync();
+      expect(reloadedAdapter.getCamera().zoomPxPerM).toBeCloseTo(4.6, 3);
+      unmount(reloadApp);
+      reloadHost.remove();
+
+      // 4. Loss/revocation of previously verified (NED, LLA) reference on a live vehicle hides geographic backdrop.
+      currentNowMs += 500;
+      vi.setSystemTime(currentNowMs);
+      const revokedLocalOnly = {
+        ...buildVehicleStoredPayload(
+          1,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.kinematics.ned": [12, -8, -45],
+            "uxs.kinematics.headingdeg": 90,
+          },
+          {
+            observedAt: new Date(currentNowMs).toISOString(),
+            updatedAt: new Date(currentNowMs).toISOString(),
+          },
+        ),
+      };
+      revokedLocalOnly.triples = revokedLocalOnly.triples.filter(
+        (t) => !t.predicate.startsWith("geo.location."),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: revokedLocalOnly.id,
+          revision: 5,
+          payload: revokedLocalOnly,
+        }),
+      );
+      flushSync();
+      expect(mapAdapter.getCamera().originLla).toBeNull();
+      expect(viewportEl.getAttribute("data-origin-anchored")).toBe("false");
+      expect(mapHostEl.getAttribute("data-geo-visible")).toBe("false");
+
+      unmount(app);
+      host.remove();
+
+      // 5. Delayed manifest arrival preserves in-flight activeMapLayers changes rather than overwriting with stale initial snapshot.
+      const delayedAdapter = new MapLibreAdapter();
+      delayedAdapter.setActiveLayers(new Set(["coastline", "local-dem"]));
+      // Simulate hash change updating store & adapter while manifest.json fetch is still pending:
+      delayedAdapter.setActiveLayers(new Set(["coastline"]));
+      const delayedStyle = delayedAdapter.applyManifest(manifestWithDem);
+      expect(Object.keys(delayedStyle.sources)).toEqual(["pmtiles-coastline"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("normalizes mixed-case/underscore/reserved/colliding layer IDs, styles custom vector_layers and strict WMTS/OGC Tiles URLs, and matches installed BSD-2-Clause/3-Clause/ISC package notices", () => {
+    const longStem = "harborsector".repeat(6);
+    const trickyManifest: HostTilesManifest = {
+      pmtiles: [
+        {
+          id: "NorthSea",
+          name: "NorthSea",
+          url: "/tiles/NorthSea.pmtiles",
+          kind: "vector",
+          tile_type: "mvt",
+          bundled: false,
+          size_bytes: 1024,
+          min_zoom: 0,
+          max_zoom: 6,
+          vector_layers: ["fairways", "buoys"],
+        },
+        {
+          id: "_survey",
+          name: "_survey",
+          url: "/tiles/_survey.pmtiles",
+          kind: "vector",
+          tile_type: "mvt",
+          bundled: false,
+          size_bytes: 1024,
+          min_zoom: 0,
+          max_zoom: 12,
+          vector_layers: ["roads"],
+        },
+        {
+          id: "none",
+          name: "none",
+          url: "/tiles/none.pmtiles",
+          kind: "raster",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 4,
+        },
+        {
+          id: "chart",
+          name: "chart",
+          url: "/tiles/chart.pmtiles",
+          kind: "raster",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 8,
+        },
+        {
+          id: longStem,
+          name: longStem,
+          url: `/tiles/${longStem}.pmtiles`,
+          kind: "raster",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 4,
+        },
+      ],
+      ogc_sources: [
+        {
+          id: "chart",
+          protocol: "wmts",
+          kind: "raster",
+          crs: "EPSG:3857",
+          tile_matrix_set: "GoogleMapsCompatible",
+          layers: "enc_harbor",
+          format: "image/png",
+          proxy_url: "/tiles/ogc/chart",
+        },
+        {
+          id: "basemap",
+          protocol: "ogc-tiles",
+          kind: "vector",
+          crs: "EPSG:3857",
+          tile_matrix_set: "WebMercatorQuad",
+          layers: "roads",
+          urlTemplate: "/tiles/ogc/basemap",
+        },
+      ],
+    };
+
+    // Hydrate from a shared link containing canonicalized NorthSea, _survey, OGC chart, and an unknown retired ID.
+    const viewportStore = createViewportStore({
+      initialHash: "#maplayers=NorthSea,survey,chart,retired-unknown-layer",
+    });
+    const mapMock = createAnalyticalMapLibreMock();
+    const mapAdapter = new MapLibreAdapter({ map: mapMock });
+    const style = mapAdapter.applyManifest(
+      trickyManifest,
+      new Set(viewportStore.activeMapLayers ?? []),
+      "http://127.0.0.1:8080",
+    );
+
+    const ids = mapAdapter.getAvailableLayerIds();
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toContain("northsea");
+    expect(ids).toContain("survey");
+    expect(ids).toContain("layer-none");
+    expect(ids).toContain("chart");
+    expect(ids).toContain("chart-2");
+    expect(ids).toContain("basemap");
+    expect(ids.every((id) => id !== "none" && id.length <= 64)).toBe(true);
+
+    // Active sources match #maplayers=northsea,survey,chart (pmtiles-chart-2 and layer-none stay off).
+    expect(Object.keys(style.sources).sort()).toEqual([
+      "ogc-chart",
+      "pmtiles-northsea",
+      "pmtiles-survey",
+    ]);
+
+    // Custom vector archive _survey.pmtiles targets its actual "roads" source-layer rather than "land"/"coastline".
+    const surveySourceLayers = style.layers
+      .filter(
+        (l) =>
+          "source" in l && l.source === "pmtiles-survey" && "source-layer" in l,
+      )
+      .map((l) => (l as { "source-layer": string })["source-layer"]);
+    expect(surveySourceLayers).toEqual(["roads", "roads", "roads"]);
+
+    // WMTS proxy_url-only descriptor produces protocol-accurate GetTile KVP parameters.
+    const wmtsTiles = (style.sources["ogc-chart"] as { tiles: string[] }).tiles;
+    expect(wmtsTiles[0]).toContain("SERVICE=WMTS");
+    expect(wmtsTiles[0]).toContain("REQUEST=GetTile");
+    expect(wmtsTiles[0]).toContain("LAYER=enc_harbor");
+    expect(wmtsTiles[0]).toContain("TILEMATRIXSET=GoogleMapsCompatible");
+    expect(wmtsTiles[0]).toContain("TILEMATRIX={z}&TILEROW={y}&TILECOL={x}");
+
+    // Untemplated OGC API - Tiles base URL expands to /tiles/WebMercatorQuad/{z}/{y}/{x}.
+    const ogcTilesBuilt = buildOgcMapLibreSource(
+      trickyManifest.ogc_sources[1]!,
+    );
+    expect((ogcTilesBuilt.source as { tiles: string[] }).tiles[0]).toBe(
+      "/tiles/ogc/basemap/tiles/WebMercatorQuad/{z}/{y}/{x}",
+    );
+
+    // Mount TacticalCanvas toolbar to confirm unique keyed chips render and toggle cleanly together.
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = mount(TacticalCanvas, {
+      target: host,
+      props: {
+        telemetryStore: createTelemetryStore(),
+        skgStore: createSkgStore(),
+        viewportStore,
+        adapter: mapAdapter,
+      },
+    });
+    flushSync();
+
+    const chipButtons = Array.from(
+      host.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="map-layers-group"] button',
+      ),
+    );
+    expect(chipButtons.map((b) => b.textContent?.trim())).toEqual([...ids]);
+    unmount(app);
+    host.remove();
+
+    // Verify THIRD_PARTY_NOTICES carries actual BSD-2-Clause conditions, Apple & Mapbox disclaimers, and pinned package years.
+    const hereDir = path.dirname(fileURLToPath(import.meta.url));
+    const uiDir = path.resolve(hereDir, "../../..");
+    const noticesText = fs.readFileSync(
+      path.resolve(uiDir, "../THIRD_PARTY_NOTICES"),
+      "utf8",
+    );
+    const tinySdfLic = fs.readFileSync(
+      path.resolve(uiDir, "node_modules/@mapbox/tiny-sdf/LICENSE.txt"),
+      "utf8",
+    );
+    const unitBezierLic = fs.readFileSync(
+      path.resolve(uiDir, "node_modules/@mapbox/unitbezier/LICENSE"),
+      "utf8",
+    );
+    const fflateLic = fs.readFileSync(
+      path.resolve(uiDir, "node_modules/fflate/LICENSE"),
+      "utf8",
+    );
+    const pbfLic = fs.readFileSync(
+      path.resolve(uiDir, "node_modules/pbf/LICENSE"),
+      "utf8",
+    );
+
+    expect(tinySdfLic).toContain("Copyright (c) 2016-2024 Mapbox, Inc.");
+    expect(noticesText).toContain("Copyright (c) 2016-2024 Mapbox, Inc.");
+    expect(unitBezierLic).toContain(
+      "Copyright (C) 2008 Apple Inc. All Rights Reserved.",
+    );
+    expect(noticesText).toContain(
+      "Copyright (C) 2008 Apple Inc. All Rights Reserved.",
+    );
+    expect(noticesText).toContain("THIS SOFTWARE IS PROVIDED BY APPLE INC.");
+    expect(noticesText).toContain("UnitBezier.h");
+    expect(fflateLic).toContain("Copyright (c) 2026 Arjun Barrett");
+    expect(noticesText).toContain("Copyright (c) 2026 Arjun Barrett");
+    expect(pbfLic).toContain("Copyright (c) 2026, Mapbox");
+    expect(noticesText).toContain("Copyright (c) 2026, Mapbox");
+    expect(noticesText).toContain("### BSD 2-Clause License Texts");
+    expect(noticesText).toContain("### ISC License Text");
   });
 });

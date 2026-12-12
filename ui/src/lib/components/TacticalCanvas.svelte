@@ -29,6 +29,7 @@
   } from "$lib/viewport/maplibre-adapter";
   import {
     COCKPIT_CAMERA_PITCH_DEG,
+    DEFAULT_ZOOM_PX_PER_M,
     OBLIQUE_CAMERA_PITCH_DEG,
     type TerrainClearanceReading,
     WakeTrailBook,
@@ -80,6 +81,7 @@
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
   let wheelSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let lastHydratedPoseSig = "";
+  let lastHydratedZoomSig = "";
 
   const wakeTrails = new WakeTrailBook();
 
@@ -148,6 +150,8 @@
       skgStore.externalContacts.some((contact) => contact.location !== null),
   );
 
+  const showGeographicMap = $derived(webglMapActive && originAnchored);
+
   function resolveEffectivePitchDeg(): number {
     if (viewportStore.cockpitLock) {
       return COCKPIT_CAMERA_PITCH_DEG;
@@ -155,11 +159,31 @@
     return viewportStore.pitchDeg;
   }
 
+  function currentPoseHydrationSig(): string {
+    return `${originAnchored ? "1" : "0"}|${JSON.stringify(viewportStore.cameraPose)}`;
+  }
+
+  function currentZoomHydrationSig(): string {
+    return viewportStore.cameraPose !== null
+      ? String(viewportStore.cameraPose.zoomPxPerM)
+      : "default";
+  }
+
   function syncSettledCameraPose(): void {
+    const cam = adapter.getCamera();
     if (viewportStore.tetheredEntityId !== null) {
+      // Persist user-controlled follow zoom on settle without freezing dynamic vehicle coordinates.
+      viewportStore.setCameraPose({
+        northM: 0,
+        eastM: 0,
+        zoomPxPerM: cam.zoomPxPerM,
+        bearingDeg: 0,
+      });
+      lastHydratedPoseSig = currentPoseHydrationSig();
+      lastHydratedZoomSig = currentZoomHydrationSig();
+      onSyncHash?.(viewportStore.toUrlHash());
       return;
     }
-    const cam = adapter.getCamera();
     const bearingDeg = (cam.bearingRad * 180) / Math.PI;
     if (cam.originLla !== null) {
       const centerLla = localNedToLla(
@@ -173,7 +197,8 @@
           zoomPxPerM: cam.zoomPxPerM,
           bearingDeg,
         });
-        lastHydratedPoseSig = JSON.stringify(viewportStore.cameraPose);
+        lastHydratedPoseSig = currentPoseHydrationSig();
+        lastHydratedZoomSig = currentZoomHydrationSig();
         onSyncHash?.(viewportStore.toUrlHash());
         return;
       }
@@ -184,7 +209,8 @@
       zoomPxPerM: cam.zoomPxPerM,
       bearingDeg,
     });
-    lastHydratedPoseSig = JSON.stringify(viewportStore.cameraPose);
+    lastHydratedPoseSig = currentPoseHydrationSig();
+    lastHydratedZoomSig = currentZoomHydrationSig();
     onSyncHash?.(viewportStore.toUrlHash());
   }
 
@@ -234,9 +260,10 @@
   ): void {
     const effectivePitchDeg = resolveEffectivePitchDeg();
     const tetherId = viewportStore.tetheredEntityId;
+    const targetPose = viewportStore.cameraPose;
+    const zoomSig = currentZoomHydrationSig();
     if (!tetherId) {
-      const targetPose = viewportStore.cameraPose;
-      const poseSig = `${originAnchored ? "1" : "0"}|${JSON.stringify(targetPose)}`;
+      const poseSig = currentPoseHydrationSig();
       if (targetPose !== null && poseSig !== lastHydratedPoseSig) {
         const cam = adapter.getCamera();
         const bearingRad = (targetPose.bearingDeg * Math.PI) / 180;
@@ -257,6 +284,7 @@
               pitchDeg: effectivePitchDeg,
             });
             lastHydratedPoseSig = poseSig;
+            lastHydratedZoomSig = zoomSig;
           }
         } else if (targetPose.latDeg === null) {
           adapter.setCamera({
@@ -266,23 +294,47 @@
             pitchDeg: effectivePitchDeg,
           });
           lastHydratedPoseSig = poseSig;
+          lastHydratedZoomSig = zoomSig;
         }
       } else {
         const cam = adapter.getCamera();
+        const resetDefaultScale =
+          targetPose === null &&
+          lastHydratedZoomSig !== "" &&
+          lastHydratedZoomSig !== "default";
         const shouldZeroBearing =
           !viewportStore.chaseLock &&
           !viewportStore.cockpitLock &&
           targetPose === null &&
           cam.bearingRad !== 0;
-        if (shouldZeroBearing || (cam.pitchDeg ?? 0) !== effectivePitchDeg) {
+        if (
+          resetDefaultScale ||
+          shouldZeroBearing ||
+          (cam.pitchDeg ?? 0) !== effectivePitchDeg
+        ) {
           adapter.setCamera({
+            ...(resetDefaultScale ? { zoomPxPerM: DEFAULT_ZOOM_PX_PER_M } : {}),
             ...(shouldZeroBearing ? { bearingRad: 0 } : {}),
             pitchDeg: effectivePitchDeg,
           });
+          if (resetDefaultScale) {
+            lastHydratedZoomSig = "default";
+            lastHydratedPoseSig = poseSig;
+          }
         }
       }
       updateTrackedClearance(vehicles, poses);
       return;
+    }
+
+    const hydratedZoomPatch: { zoomPxPerM?: number } = {};
+    if (zoomSig !== lastHydratedZoomSig) {
+      if (targetPose !== null) {
+        hydratedZoomPatch.zoomPxPerM = targetPose.zoomPxPerM;
+      } else if (lastHydratedZoomSig !== "") {
+        hydratedZoomPatch.zoomPxPerM = DEFAULT_ZOOM_PX_PER_M;
+      }
+      lastHydratedZoomSig = zoomSig;
     }
 
     const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
@@ -294,11 +346,13 @@
           centerNed: [snap.ned[0], snap.ned[1]],
           bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
           pitchDeg: effectivePitchDeg,
+          ...hydratedZoomPatch,
         });
       } else {
         adapter.setCamera({
           bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
           pitchDeg: effectivePitchDeg,
+          ...hydratedZoomPatch,
         });
       }
       updateTrackedClearance(vehicles, poses);
@@ -317,7 +371,7 @@
         ],
         clampToGround: contact.location.altitude === null,
       };
-      adapter.flyTo(worldPt);
+      adapter.flyTo(worldPt, hydratedZoomPatch.zoomPxPerM);
       adapter.setCamera({
         ...(!headingLocked ? { bearingRad: 0 } : {}),
         pitchDeg: effectivePitchDeg,
@@ -347,6 +401,10 @@
       adapter.setActiveLayers(
         activeLayers !== null ? new Set(activeLayers) : null,
       );
+      availableMapLayers = adapter.getAvailableLayerIds();
+      const vehicles = skgStore.vehicles;
+      const poses = reconcileSharedOriginAndStatuses(vehicles);
+      updateTrackedClearance(vehicles, poses);
     }
   });
 
@@ -356,7 +414,7 @@
     heightPx: number,
   ): void {
     ctx.clearRect(0, 0, widthPx, heightPx);
-    if (!webglMapActive) {
+    if (!showGeographicMap) {
       ctx.fillStyle = "#090d16";
       ctx.fillRect(0, 0, widthPx, heightPx);
     }
@@ -380,7 +438,7 @@
         : 46;
 
     ctx.save();
-    ctx.strokeStyle = webglMapActive
+    ctx.strokeStyle = showGeographicMap
       ? "rgba(28, 36, 50, 0.72)"
       : "rgba(51, 65, 85, 0.45)";
     ctx.lineWidth = 1;
@@ -904,14 +962,20 @@
     let unmounted = false;
     let disposeMapLibre: (() => void) | null = null;
     if (adapter instanceof MapLibreAdapter && adapter.isWebGLMounted()) {
+      const currentLayers = viewportStore.activeMapLayers;
+      adapter.setActiveLayers(
+        currentLayers !== null ? new Set(currentLayers) : null,
+      );
       webglMapActive = true;
       availableMapLayers = adapter.getAvailableLayerIds();
     } else if (adapter instanceof MapLibreAdapter && mapContainerEl) {
       const initialLayers = viewportStore.activeMapLayers;
+      adapter.setActiveLayers(
+        initialLayers !== null ? new Set(initialLayers) : null,
+      );
       void mountMapLibreSurface({
         container: mapContainerEl,
         adapter,
-        activeMapLayers: initialLayers !== null ? new Set(initialLayers) : null,
       })
         .then((cleanup) => {
           if (unmounted) {
@@ -919,6 +983,10 @@
             return;
           }
           disposeMapLibre = cleanup;
+          const latestLayers = viewportStore.activeMapLayers;
+          adapter.setActiveLayers(
+            latestLayers !== null ? new Set(latestLayers) : null,
+          );
           webglMapActive = cleanup !== null && adapter.isWebGLMounted();
           availableMapLayers = adapter.getAvailableLayerIds();
         })
@@ -1081,6 +1149,7 @@
       class="maplibre-host"
       data-testid="maplibre-surface-host"
       data-webgl-active={webglMapActive ? "true" : "false"}
+      data-geo-visible={showGeographicMap ? "true" : "false"}
       aria-hidden="true"
     ></div>
     <canvas
@@ -1329,6 +1398,11 @@
     width: 100%;
     height: 100%;
     display: block;
+  }
+
+  .maplibre-host[data-geo-visible="false"] {
+    visibility: hidden;
+    opacity: 0;
   }
 
   .surface-grid-canvas,

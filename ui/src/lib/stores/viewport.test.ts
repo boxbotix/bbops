@@ -500,9 +500,23 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     expect(hydrated.cockpitLock).toBe(false);
     expect(hydrated.cameraPose?.bearingDeg).toBe(0);
 
-    // Re-enabling all known map layers collapses activeMapLayers back to null (canonical default).
+    // Re-enabling all known map layers collapses activeMapLayers back to null (canonical default),
+    // even when a shared link carried an unknown/retired layer ID alongside active layers.
     store.toggleMapLayer("noaa-wms", allMapLayers, true);
     expect(store.activeMapLayers).toBeNull();
+
+    const sharedWithUnknownLayer = createViewportStore({
+      initialHash: "#maplayers=coastline,hadr-dem,retired-radar",
+    });
+    expect(sharedWithUnknownLayer.isMapLayerVisible("coastline")).toBe(true);
+    expect(sharedWithUnknownLayer.isMapLayerVisible("noaa-wms")).toBe(false);
+    sharedWithUnknownLayer.toggleMapLayer("noaa-wms", allMapLayers, true);
+    expect(sharedWithUnknownLayer.activeMapLayers).toBeNull();
+
+    // Reserved "none" token is never accepted as a layer ID and #maplayers=none means zero active map layers.
+    store.setActiveMapLayers(["none", "NorthSea"]);
+    expect(store.activeMapLayers).toEqual(["northsea"]);
+    expect(parseViewportHash("#maplayers=none").activeMapLayers).toEqual([]);
 
     // Malformed cam, ned, pitch, cockpit, and maplayers tokens sanitize safely without throwing.
     const badCameraHashes = [
@@ -525,73 +539,246 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     expect(dualLock.cockpitLock).toBe(true);
     expect(dualLock.chaseLock).toBe(false);
 
-    // Seeded 160-step round-trip & idempotence property check across camerapose, pitch, cockpit/chase, and maplayers.
+    // Requirement-derived independent reference model for 220 seeded order-dependent history steps.
+    const refRound = (val: number, dec: number): number => {
+      const f = Math.pow(10, dec);
+      const r = Math.round(val * f) / f;
+      return Object.is(r, -0) ? 0 : r;
+    };
+    const refWrapBearing = (deg: number): number => {
+      let w = ((((deg + 180) % 360) + 360) % 360) - 180;
+      if (w <= -180) w += 360;
+      return refRound(w, 2);
+    };
+    const refModelPose = (
+      input: {
+        latDeg?: number | null;
+        lonDeg?: number | null;
+        northM?: number;
+        eastM?: number;
+        zoomPxPerM?: number;
+        bearingDeg?: number;
+      } | null,
+    ): ViewportSnapshot["cameraPose"] => {
+      if (input === null) return null;
+      let latDeg: number | null = null;
+      let lonDeg: number | null = null;
+      if (
+        input.latDeg !== undefined &&
+        input.latDeg !== null &&
+        input.lonDeg !== undefined &&
+        input.lonDeg !== null
+      ) {
+        if (Math.abs(input.latDeg) > 90 || Math.abs(input.lonDeg) > 180) {
+          return null;
+        }
+        latDeg = refRound(input.latDeg, 6);
+        lonDeg = refRound(input.lonDeg, 6);
+      }
+      const northM =
+        latDeg !== null
+          ? 0
+          : refRound(
+              Math.max(-10_000_000, Math.min(10_000_000, input.northM ?? 0)),
+              2,
+            );
+      const eastM =
+        latDeg !== null
+          ? 0
+          : refRound(
+              Math.max(-10_000_000, Math.min(10_000_000, input.eastM ?? 0)),
+              2,
+            );
+      const rawZ = input.zoomPxPerM ?? 4;
+      if (!Number.isFinite(rawZ) || rawZ <= 0) return null;
+      const zoomPxPerM = refRound(Math.max(0.05, Math.min(50, rawZ)), 3);
+      const bearingDeg = refWrapBearing(input.bearingDeg ?? 0);
+      if (
+        latDeg === null &&
+        lonDeg === null &&
+        northM === 0 &&
+        eastM === 0 &&
+        zoomPxPerM === 4 &&
+        bearingDeg === 0
+      ) {
+        return null;
+      }
+      return { latDeg, lonDeg, northM, eastM, zoomPxPerM, bearingDeg };
+    };
+
     const rng = createSeededRng(0x4d34_0116);
     store.reset();
     store.selectEntity(vehicleId);
-    let sawCockpit = false;
+    let ref: ViewportSnapshot = {
+      ...defaultViewportSnapshot(),
+      selectedEntityId: vehicleId,
+    };
+
+    let sawCockpitAutoTether = false;
+    let sawCockpitClearedByChase = false;
+    let sawUntetherClearedCockpit = false;
+    let sawPitchClampedLow = false;
+    let sawPitchClampedHigh = false;
     let sawGeoCam = false;
     let sawNedCam = false;
     let sawEmptyMapLayers = false;
+    let sawCollapsedFullMapLayers = false;
 
-    for (let step = 0; step < 160; step += 1) {
+    for (let step = 0; step < 220; step += 1) {
       const pick = rng();
-      if (pick < 0.2) {
-        const on = rng() < 0.6;
-        store.setCockpitLock(on);
-        if (store.cockpitLock) sawCockpit = true;
-      } else if (pick < 0.35) {
-        store.setChaseLock(rng() < 0.6);
-      } else if (pick < 0.5) {
-        if (rng() < 0.5) {
-          store.toggleObliquePitch();
-        } else {
-          store.setPitchDeg(Math.floor(rng() * 75) - 5);
+      if (pick < 0.16) {
+        const on = rng() < 0.65;
+        if (
+          on &&
+          ref.tetheredEntityId === null &&
+          ref.selectedEntityId !== null
+        ) {
+          sawCockpitAutoTether = true;
         }
-      } else if (pick < 0.72) {
-        if (rng() < 0.2) {
+        store.setCockpitLock(on);
+        if (!on) {
+          ref = { ...ref, cockpitLock: false };
+        } else if (ref.tetheredEntityId !== null) {
+          ref = { ...ref, chaseLock: false, cockpitLock: true };
+        } else if (ref.selectedEntityId !== null) {
+          ref = {
+            ...ref,
+            tetheredEntityId: ref.selectedEntityId,
+            chaseLock: false,
+            cockpitLock: true,
+          };
+        }
+      } else if (pick < 0.3) {
+        const on = rng() < 0.65;
+        if (on && ref.cockpitLock) {
+          sawCockpitClearedByChase = true;
+        }
+        store.setChaseLock(on);
+        if (!on) {
+          ref = { ...ref, chaseLock: false };
+        } else if (ref.tetheredEntityId !== null) {
+          ref = { ...ref, cockpitLock: false, chaseLock: true };
+        } else if (ref.selectedEntityId !== null) {
+          ref = {
+            ...ref,
+            tetheredEntityId: ref.selectedEntityId,
+            cockpitLock: false,
+            chaseLock: true,
+          };
+        }
+      } else if (pick < 0.4) {
+        const nextTether = rng() < 0.45 ? null : vehicleId;
+        if (nextTether === null && ref.cockpitLock) {
+          sawUntetherClearedCockpit = true;
+        }
+        store.tetherEntity(nextTether);
+        ref = {
+          ...ref,
+          tetheredEntityId: nextTether,
+          chaseLock: nextTether === null ? false : ref.chaseLock,
+          cockpitLock: nextTether === null ? false : ref.cockpitLock,
+        };
+      } else if (pick < 0.54) {
+        if (rng() < 0.45) {
+          store.toggleObliquePitch();
+          if (ref.cockpitLock) {
+            ref = { ...ref, cockpitLock: false, pitchDeg: 35 };
+          } else {
+            ref = { ...ref, pitchDeg: ref.pitchDeg === 35 ? 0 : 35 };
+          }
+        } else {
+          const rawPitch = Math.floor(rng() * 90) - 12;
+          if (rawPitch < 0) sawPitchClampedLow = true;
+          if (rawPitch > 60) sawPitchClampedHigh = true;
+          store.setPitchDeg(rawPitch);
+          ref = {
+            ...ref,
+            pitchDeg: refRound(Math.max(0, Math.min(60, rawPitch)), 1),
+          };
+        }
+      } else if (pick < 0.74) {
+        const sub = rng();
+        if (sub < 0.18) {
           store.setCameraPose(null);
-        } else if (rng() < 0.6) {
-          store.setCameraPose({
+          ref = { ...ref, cameraPose: null };
+        } else if (sub < 0.6) {
+          const input = {
             latDeg: (rng() - 0.5) * 140,
             lonDeg: (rng() - 0.5) * 340,
             zoomPxPerM: 0.2 + rng() * 25,
-            bearingDeg: (rng() * 2 - 1) * 180,
-          });
-          if (store.cameraPose?.latDeg !== null) sawGeoCam = true;
+            bearingDeg: (rng() * 2 - 1) * 200,
+          };
+          store.setCameraPose(input);
+          ref = { ...ref, cameraPose: refModelPose(input) };
+          if (ref.cameraPose !== null && ref.cameraPose.latDeg !== null) {
+            sawGeoCam = true;
+          }
         } else {
-          store.setCameraPose({
+          const input = {
             northM: (rng() - 0.5) * 800,
             eastM: (rng() - 0.5) * 800,
             zoomPxPerM: 0.5 + rng() * 20,
-            bearingDeg: (rng() * 2 - 1) * 180,
-          });
-          if (store.cameraPose && store.cameraPose.latDeg === null) {
+            bearingDeg: (rng() * 2 - 1) * 200,
+          };
+          store.setCameraPose(input);
+          ref = { ...ref, cameraPose: refModelPose(input) };
+          if (ref.cameraPose !== null && ref.cameraPose.latDeg === null) {
             sawNedCam = true;
           }
         }
-      } else if (pick < 0.88) {
+      } else if (pick < 0.9) {
         if (rng() < 0.2) {
           store.setActiveMapLayers([]);
+          ref = { ...ref, activeMapLayers: [] };
           sawEmptyMapLayers = true;
         } else {
           const layer = allMapLayers[Math.floor(rng() * allMapLayers.length)]!;
           store.toggleMapLayer(layer, allMapLayers);
+          const cur =
+            ref.activeMapLayers !== null
+              ? [...ref.activeMapLayers]
+              : [...allMapLayers];
+          const next = cur.includes(layer)
+            ? cur.filter((x) => x !== layer)
+            : [...cur, layer].sort();
+          const collapsed =
+            next.length === allMapLayers.length &&
+            next.every((v, idx) => v === allMapLayers[idx]);
+          if (collapsed && ref.activeMapLayers !== null) {
+            sawCollapsedFullMapLayers = true;
+          }
+          ref = { ...ref, activeMapLayers: collapsed ? null : next };
         }
       } else {
         store.resetNorthUp();
+        ref = {
+          ...ref,
+          chaseLock: false,
+          cockpitLock: false,
+          pitchDeg: 0,
+          cameraPose:
+            ref.cameraPose !== null
+              ? refModelPose({ ...ref.cameraPose, bearingDeg: 0 })
+              : null,
+        };
       }
 
       const snap = store.snapshot();
+      expect(snap).toEqual(ref);
       const hash = store.toUrlHash();
       const parsed = parseViewportHash(hash);
-      expect(parsed).toEqual(snap);
+      expect(parsed).toEqual(ref);
       expect(serializeViewportHash(parsed)).toBe(hash);
     }
 
-    expect(sawCockpit).toBe(true);
+    expect(sawCockpitAutoTether).toBe(true);
+    expect(sawCockpitClearedByChase).toBe(true);
+    expect(sawUntetherClearedCockpit).toBe(true);
+    expect(sawPitchClampedLow).toBe(true);
+    expect(sawPitchClampedHigh).toBe(true);
     expect(sawGeoCam).toBe(true);
     expect(sawNedCam).toBe(true);
     expect(sawEmptyMapLayers).toBe(true);
+    expect(sawCollapsedFullMapLayers).toBe(true);
   });
 });

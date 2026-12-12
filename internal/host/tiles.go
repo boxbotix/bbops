@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -56,15 +58,16 @@ type OGCSourceConfig struct {
 
 // PMTilesManifestEntry describes one servable .pmtiles archive in /tiles/manifest.json.
 type PMTilesManifestEntry struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Kind      string `json:"kind"`
-	TileType  string `json:"tile_type"`
-	Bundled   bool   `json:"bundled"`
-	SizeBytes int64  `json:"size_bytes"`
-	MinZoom   uint8  `json:"min_zoom"`
-	MaxZoom   uint8  `json:"max_zoom"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	URL          string   `json:"url"`
+	Kind         string   `json:"kind"`
+	TileType     string   `json:"tile_type"`
+	Bundled      bool     `json:"bundled"`
+	SizeBytes    int64    `json:"size_bytes"`
+	MinZoom      uint8    `json:"min_zoom"`
+	MaxZoom      uint8    `json:"max_zoom"`
+	VectorLayers []string `json:"vector_layers,omitempty"`
 }
 
 // OGCSourceManifestEntry describes one public OGC layer entry in /tiles/manifest.json
@@ -101,13 +104,33 @@ type TilesOptions struct {
 }
 
 type validatedOGCSource struct {
-	manifest    OGCSourceManifestEntry
-	upstreamURL *url.URL
-	headers     map[string]string
+	manifest             OGCSourceManifestEntry
+	upstreamURL          *url.URL
+	upstreamTileTemplate string
+	effectiveTMS         string
+	headers              map[string]string
 }
 
 type tilesSourceDocument struct {
 	OGCSources []OGCSourceConfig `json:"ogc_sources"`
+}
+
+var templateTokenReplacements = []string{
+	"{TileMatrixSet}", "WebMercatorQuad",
+	"{tileMatrixSet}", "WebMercatorQuad",
+	"{tileMatrixSetId}", "WebMercatorQuad",
+	"{TileMatrix}", "0",
+	"{tileMatrix}", "0",
+	"{TileRow}", "0",
+	"{tileRow}", "0",
+	"{TileCol}", "0",
+	"{tileCol}", "0",
+	"{z}", "0",
+	"{Z}", "0",
+	"{y}", "0",
+	"{Y}", "0",
+	"{x}", "0",
+	"{X}", "0",
 }
 
 // ValidateTilesDir validates optional tilesDir readability, optional tilesDir/sources.json,
@@ -175,26 +198,64 @@ func ValidateOGCSource(src OGCSourceConfig) error {
 	return err
 }
 
+func parseUpstreamURLAllowingTemplates(id, rawURL string) (*url.URL, bool, error) {
+	if rawURL == "" {
+		return nil, false, fmt.Errorf("OGC source %q: invalid upstream_url", id)
+	}
+	hasZ := containsAnyFold(rawURL, "{z}", "{tilematrix}")
+	hasY := containsAnyFold(rawURL, "{y}", "{tilerow}")
+	hasX := containsAnyFold(rawURL, "{x}", "{tilecol}")
+	hasAnyCoord := hasZ || hasY || hasX
+	if hasAnyCoord && (!hasZ || !hasY || !hasX) {
+		return nil, false, fmt.Errorf("OGC source %q: upstream_url tile template must include all three z/y/x (or TileMatrix/TileRow/TileCol) placeholders", id)
+	}
+
+	sanitized := strings.NewReplacer(templateTokenReplacements...).Replace(rawURL)
+	if strings.ContainsAny(sanitized, "{}") {
+		return nil, false, fmt.Errorf("OGC source %q: unsupported template placeholder in upstream_url", id)
+	}
+	parsedURL, err := url.Parse(sanitized)
+	if err != nil || parsedURL.Scheme == "" {
+		return nil, false, fmt.Errorf("OGC source %q: invalid upstream_url", id)
+	}
+	scheme := strings.ToLower(parsedURL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, false, fmt.Errorf("OGC source %q: unsupported upstream_url scheme %q (want http or https)", id, parsedURL.Scheme)
+	}
+	if parsedURL.Host == "" || parsedURL.Hostname() == "" {
+		return nil, false, fmt.Errorf("OGC source %q: invalid upstream_url host", id)
+	}
+	// Ensure template tokens only appear after scheme://host[:port].
+	schemeHostPrefix := parsedURL.Scheme + "://" + parsedURL.Host
+	if !strings.HasPrefix(strings.ToLower(rawURL), strings.ToLower(schemeHostPrefix)) {
+		return nil, false, fmt.Errorf("OGC source %q: template placeholders are forbidden in upstream host", id)
+	}
+	return parsedURL, hasAnyCoord, nil
+}
+
+func containsAnyFold(haystack string, needles ...string) bool {
+	lower := strings.ToLower(haystack)
+	for _, n := range needles {
+		if strings.Contains(lower, strings.ToLower(n)) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 	id := strings.TrimSpace(src.ID)
 	if !isValidTileSlug(id) {
-		return validatedOGCSource{}, fmt.Errorf("invalid OGC source id %q: want lowercase slug [a-z0-9][a-z0-9_-]{0,63}", src.ID)
+		return validatedOGCSource{}, fmt.Errorf("invalid OGC source id %q: want lowercase non-reserved slug [a-z0-9][a-z0-9_-]{0,63}", src.ID)
 	}
 	name := strings.TrimSpace(src.Name)
 	if name == "" {
 		name = id
 	}
 	rawURL := strings.TrimSpace(src.UpstreamURL)
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil || parsedURL.Scheme == "" {
-		return validatedOGCSource{}, fmt.Errorf("OGC source %q: invalid upstream_url", id)
-	}
-	scheme := strings.ToLower(parsedURL.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return validatedOGCSource{}, fmt.Errorf("OGC source %q: unsupported upstream_url scheme %q (want http or https)", id, parsedURL.Scheme)
-	}
-	if parsedURL.Host == "" || parsedURL.Hostname() == "" {
-		return validatedOGCSource{}, fmt.Errorf("OGC source %q: invalid upstream_url host", id)
+	parsedURL, hasCoordTemplate, err := parseUpstreamURLAllowingTemplates(id, rawURL)
+	if err != nil {
+		return validatedOGCSource{}, err
 	}
 
 	minZoom := src.MinZoom
@@ -208,35 +269,76 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 
 	protocol := strings.ToLower(strings.TrimSpace(src.Protocol))
 	kind := strings.ToLower(strings.TrimSpace(src.Kind))
+	layers := strings.TrimSpace(src.Layers)
+	format := strings.TrimSpace(src.Format)
 	proxyBase := "/tiles/ogc/" + id
-	var canonicalCRS, canonicalTMS, tileTemplate string
+	var canonicalCRS, effectiveTMS, tileTemplate, upstreamTileTemplate string
 
 	switch protocol {
-	case "ogc-tiles", "wmts":
+	case "wmts":
 		if kind == "" {
 			kind = "raster"
 		}
 		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
-			return validatedOGCSource{}, fmt.Errorf("OGC source %q (%s): unsupported kind %q", id, protocol, src.Kind)
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): unsupported kind %q", id, src.Kind)
 		}
 		tms, crs, crsErr := normalizeWebMercatorMatrixAndCRS(src.TileMatrixSet, src.CRS)
 		if crsErr != nil {
-			return validatedOGCSource{}, fmt.Errorf("OGC source %q (%s): %w", id, protocol, crsErr)
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): %w", id, crsErr)
 		}
-		canonicalTMS = tms
+		effectiveTMS = tms
 		canonicalCRS = crs
-		tileTemplate = proxyBase + "/tiles/{z}/{y}/{x}"
-		if protocol == "ogc-tiles" && kind == "vector" {
-			tileTemplate = proxyBase + "/tiles/{z}/{y}/{x}"
+		if hasCoordTemplate {
+			tileTemplate = proxyBase + "/tile/{z}/{y}/{x}"
+			upstreamTileTemplate = rawURL
+		} else {
+			if layers == "" {
+				return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): layers is required for WMTS KVP GetTile", id)
+			}
+			reqFormat := format
+			if reqFormat == "" {
+				reqFormat = "image/png"
+			}
+			q := url.Values{}
+			q.Set("SERVICE", "WMTS")
+			q.Set("VERSION", "1.0.0")
+			q.Set("REQUEST", "GetTile")
+			q.Set("LAYER", layers)
+			q.Set("STYLE", "default")
+			q.Set("TILEMATRIXSET", effectiveTMS)
+			q.Set("FORMAT", reqFormat)
+			tileTemplate = proxyBase + "/wmts?" + q.Encode() + "&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
+		}
+	case "ogc-tiles":
+		if kind == "" {
+			kind = "raster"
+		}
+		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-tiles): unsupported kind %q", id, src.Kind)
+		}
+		tms, crs, crsErr := normalizeWebMercatorMatrixAndCRS(src.TileMatrixSet, src.CRS)
+		if crsErr != nil {
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-tiles): %w", id, crsErr)
+		}
+		effectiveTMS = tms
+		canonicalCRS = crs
+		tileTemplate = proxyBase + "/tile/{z}/{y}/{x}"
+		if hasCoordTemplate {
+			upstreamTileTemplate = rawURL
+		} else {
+			upstreamTileTemplate = buildDefaultOGCTilesUpstreamTemplate(parsedURL, effectiveTMS)
 		}
 	case "wms":
+		if hasCoordTemplate {
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): z/y/x tile placeholders are invalid for WMS GetMap", id)
+		}
 		if kind == "" {
 			kind = "raster"
 		}
 		if kind != "raster" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): unsupported kind %q (want raster)", id, src.Kind)
 		}
-		if strings.TrimSpace(src.Layers) == "" {
+		if layers == "" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): layers is required", id)
 		}
 		crs, crsErr := normalizeWMSCRS(src.CRS)
@@ -244,23 +346,26 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): %w", id, crsErr)
 		}
 		canonicalCRS = crs
-		format := strings.TrimSpace(src.Format)
-		if format == "" {
-			format = "image/png"
+		reqFormat := format
+		if reqFormat == "" {
+			reqFormat = "image/png"
 		}
 		q := url.Values{}
 		q.Set("SERVICE", "WMS")
 		q.Set("VERSION", "1.3.0")
 		q.Set("REQUEST", "GetMap")
-		q.Set("LAYERS", strings.TrimSpace(src.Layers))
+		q.Set("LAYERS", layers)
 		q.Set("STYLES", "")
 		q.Set("CRS", "EPSG:3857")
 		q.Set("WIDTH", "256")
 		q.Set("HEIGHT", "256")
-		q.Set("FORMAT", format)
+		q.Set("FORMAT", reqFormat)
 		q.Set("TRANSPARENT", "TRUE")
 		tileTemplate = proxyBase + "/wms?" + q.Encode() + "&BBOX={bbox-epsg-3857}"
 	case "ogc-features":
+		if hasCoordTemplate {
+			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-features): z/y/x tile placeholders are invalid for OGC Features", id)
+		}
 		if kind == "" {
 			kind = "geojson"
 		}
@@ -291,9 +396,9 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			Protocol:      protocol,
 			Kind:          kind,
 			CRS:           canonicalCRS,
-			TileMatrixSet: canonicalTMS,
-			Layers:        strings.TrimSpace(src.Layers),
-			Format:        strings.TrimSpace(src.Format),
+			TileMatrixSet: effectiveTMS,
+			Layers:        layers,
+			Format:        format,
 			Encoding:      strings.TrimSpace(src.Encoding),
 			Attribution:   strings.TrimSpace(src.Attribution),
 			MinZoom:       minZoom,
@@ -301,9 +406,56 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			ProxyURL:      proxyBase,
 			TileTemplate:  tileTemplate,
 		},
-		upstreamURL: parsedURL,
-		headers:     copiedHeaders,
+		upstreamURL:          parsedURL,
+		upstreamTileTemplate: upstreamTileTemplate,
+		effectiveTMS:         effectiveTMS,
+		headers:              copiedHeaders,
 	}, nil
+}
+
+func buildDefaultOGCTilesUpstreamTemplate(base *url.URL, effectiveTMS string) string {
+	u := *base
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	lowerPath := strings.ToLower(trimmedPath)
+	lowerTMS := strings.ToLower(effectiveTMS)
+	escapedTMS := url.PathEscape(effectiveTMS)
+
+	var suffix string
+	switch {
+	case strings.HasSuffix(lowerPath, "/tiles/"+lowerTMS):
+		suffix = "/{z}/{y}/{x}"
+	case strings.HasSuffix(lowerPath, "/tiles"):
+		suffix = "/" + escapedTMS + "/{z}/{y}/{x}"
+	default:
+		suffix = "/tiles/" + escapedTMS + "/{z}/{y}/{x}"
+	}
+	baseStr := u.Scheme + "://" + u.Host + trimmedPath + suffix
+	if u.RawQuery != "" {
+		baseStr += "?" + u.RawQuery
+	}
+	return baseStr
+}
+
+func expandUpstreamTileTemplate(rawTemplate, effectiveTMS, zStr, yStr, xStr string) (*url.URL, error) {
+	escapedTMS := url.PathEscape(effectiveTMS)
+	expanded := strings.NewReplacer(
+		"{TileMatrixSet}", escapedTMS,
+		"{tileMatrixSet}", escapedTMS,
+		"{tileMatrixSetId}", escapedTMS,
+		"{TileMatrix}", zStr,
+		"{tileMatrix}", zStr,
+		"{TileRow}", yStr,
+		"{tileRow}", yStr,
+		"{TileCol}", xStr,
+		"{tileCol}", xStr,
+		"{z}", zStr,
+		"{Z}", zStr,
+		"{y}", yStr,
+		"{Y}", yStr,
+		"{x}", xStr,
+		"{X}", xStr,
+	).Replace(rawTemplate)
+	return url.Parse(expanded)
 }
 
 func normalizeWebMercatorMatrixAndCRS(rawTMS, rawCRS string) (string, string, error) {
@@ -311,10 +463,14 @@ func normalizeWebMercatorMatrixAndCRS(rawTMS, rawCRS string) (string, string, er
 	crs := strings.TrimSpace(rawCRS)
 
 	// shortcut: reject WorldCRS84Quad (EPSG:4326)-only WMTS/Tiles without server-side raster warping, add EPSG:4326->EPSG:3857 tile reprojection if an operator supplies an endpoint lacking EPSG:3857 and WMS {bbox-epsg-3857}
+	var effectiveTMS string
 	switch strings.ToLower(tms) {
-	case "", "webmercatorquad", "googlemapscompatible", "epsg:3857",
-		"http://www.opengis.net/def/tilematrixset/ogc/1.0/webmercatorquad",
-		"urn:ogc:def:wkss:ogc:1.0:googlemapscompatible":
+	case "", "webmercatorquad", "http://www.opengis.net/def/tilematrixset/ogc/1.0/webmercatorquad":
+		effectiveTMS = "WebMercatorQuad"
+	case "googlemapscompatible", "urn:ogc:def:wkss:ogc:1.0:googlemapscompatible":
+		effectiveTMS = "GoogleMapsCompatible"
+	case "epsg:3857":
+		effectiveTMS = "EPSG:3857"
 	default:
 		return "", "", fmt.Errorf("unsupported tile_matrix_set %q; WebMercatorQuad (EPSG:3857) or WMS {bbox-epsg-3857} is required", tms)
 	}
@@ -325,7 +481,7 @@ func normalizeWebMercatorMatrixAndCRS(rawTMS, rawCRS string) (string, string, er
 	default:
 		return "", "", fmt.Errorf("unsupported crs %q; WebMercatorQuad (EPSG:3857) or WMS {bbox-epsg-3857} is required", crs)
 	}
-	return "WebMercatorQuad", "EPSG:3857", nil
+	return effectiveTMS, "EPSG:3857", nil
 }
 
 func normalizeWMSCRS(rawCRS string) (string, error) {
@@ -351,7 +507,7 @@ func normalizeFeaturesCRS(rawCRS string) (string, error) {
 }
 
 func isValidTileSlug(s string) bool {
-	if len(s) == 0 || len(s) > 64 {
+	if len(s) == 0 || len(s) > 64 || s == "none" {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -365,6 +521,58 @@ func isValidTileSlug(s string) bool {
 		}
 	}
 	return true
+}
+
+// CanonicalizeLayerSlug normalizes any raw filename stem or layer identifier into a
+// non-reserved lowercase slug [a-z0-9][a-z0-9_-]{0,55} safe across MapLibre styles,
+// Svelte keyed toolbars, and #maplayers=... URL hashes.
+func CanonicalizeLayerSlug(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	b.Grow(len(lower))
+	lastDash := false
+	for i := 0; i < len(lower); i++ {
+		c := lower[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			b.WriteByte(c)
+			lastDash = false
+		} else if c == '_' {
+			if b.Len() > 0 {
+				b.WriteByte('_')
+				lastDash = false
+			}
+		} else if b.Len() > 0 && !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.TrimRight(b.String(), "-_")
+	if len(slug) > 56 {
+		slug = strings.TrimRight(slug[:56], "-_")
+	}
+	if slug == "" {
+		return "layer"
+	}
+	if slug == "none" {
+		return "layer-none"
+	}
+	return slug
+}
+
+func allocateUniqueLayerID(rawStem string, used map[string]struct{}) string {
+	base := CanonicalizeLayerSlug(rawStem)
+	if _, exists := used[base]; !exists {
+		used[base] = struct{}{}
+		return base
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := fmt.Sprintf("%s-%d", base, suffix)
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 func isValidPMTilesFilename(name string) bool {
@@ -476,6 +684,32 @@ func isRawTilesRequestPath(r *http.Request) bool {
 	return cleaned == "/tiles" || strings.HasPrefix(cleaned, "/tiles/")
 }
 
+func openVerifiedLocalPMTiles(tilesDir, archiveName string) (*os.File, os.FileInfo, PMTilesHeaderSummary, bool) {
+	if tilesDir == "" {
+		return nil, nil, PMTilesHeaderSummary{}, false
+	}
+	root, err := os.OpenRoot(tilesDir)
+	if err != nil {
+		return nil, nil, PMTilesHeaderSummary{}, false
+	}
+	defer func() { _ = root.Close() }()
+
+	info, lstatErr := root.Lstat(archiveName)
+	if lstatErr != nil || !info.Mode().IsRegular() {
+		return nil, nil, PMTilesHeaderSummary{}, false
+	}
+	f, openErr := root.Open(archiveName)
+	if openErr != nil {
+		return nil, nil, PMTilesHeaderSummary{}, false
+	}
+	summary, inspectErr := InspectPMTilesHeader(f, info.Size(), archiveName)
+	if inspectErr != nil {
+		_ = f.Close()
+		return nil, nil, PMTilesHeaderSummary{}, false
+	}
+	return f, info, summary, true
+}
+
 func serveTilesManifest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -483,21 +717,31 @@ func serveTilesManifest(
 	coastlineSummary PMTilesHeaderSummary,
 	ogcManifests []OGCSourceManifestEntry,
 ) {
-	entries, hasCustomCoastline := discoverLocalPMTiles(tilesDir)
-	if !hasCustomCoastline {
-		entries = append([]PMTilesManifestEntry{
-			{
-				ID:        "coastline",
-				Name:      "Offline Global Coastline",
-				URL:       "/tiles/" + BundledCoastlineArchiveName,
-				Kind:      coastlineSummary.Kind,
-				TileType:  coastlineSummary.TileType,
-				Bundled:   true,
-				SizeBytes: coastlineSummary.SizeBytes,
-				MinZoom:   coastlineSummary.MinZoom,
-				MaxZoom:   coastlineSummary.MaxZoom,
-			},
-		}, entries...)
+	usedIDs := make(map[string]struct{}, len(ogcManifests)+8)
+	for _, ogc := range ogcManifests {
+		usedIDs[ogc.ID] = struct{}{}
+	}
+
+	localRaw, hasValidLocalCoastline := discoverLocalPMTiles(tilesDir)
+	entries := make([]PMTilesManifestEntry, 0, len(localRaw)+1)
+	if !hasValidLocalCoastline {
+		coastID := allocateUniqueLayerID("coastline", usedIDs)
+		entries = append(entries, PMTilesManifestEntry{
+			ID:           coastID,
+			Name:         "Offline Global Coastline",
+			URL:          "/tiles/" + BundledCoastlineArchiveName,
+			Kind:         coastlineSummary.Kind,
+			TileType:     coastlineSummary.TileType,
+			Bundled:      true,
+			SizeBytes:    coastlineSummary.SizeBytes,
+			MinZoom:      coastlineSummary.MinZoom,
+			MaxZoom:      coastlineSummary.MaxZoom,
+			VectorLayers: coastlineSummary.VectorLayers,
+		})
+	}
+	for _, item := range localRaw {
+		item.ID = allocateUniqueLayerID(item.Name, usedIDs)
+		entries = append(entries, item)
 	}
 
 	payload, err := json.Marshal(TilesManifest{
@@ -522,12 +766,6 @@ func discoverLocalPMTiles(tilesDir string) ([]PMTilesManifestEntry, bool) {
 	if tilesDir == "" {
 		return []PMTilesManifestEntry{}, false
 	}
-	root, err := os.OpenRoot(tilesDir)
-	if err != nil {
-		return []PMTilesManifestEntry{}, false
-	}
-	defer func() { _ = root.Close() }()
-
 	dirEntries, err := os.ReadDir(tilesDir)
 	if err != nil {
 		return []PMTilesManifestEntry{}, false
@@ -542,64 +780,39 @@ func discoverLocalPMTiles(tilesDir string) ([]PMTilesManifestEntry, bool) {
 	slices.Sort(names)
 
 	out := make([]PMTilesManifestEntry, 0, len(names))
-	hasCustomCoastline := false
+	hasValidLocalCoastline := false
 	for _, name := range names {
-		info, lstatErr := root.Lstat(name)
-		if lstatErr != nil || !info.Mode().IsRegular() {
+		f, _, summary, ok := openVerifiedLocalPMTiles(tilesDir, name)
+		if !ok {
 			continue
 		}
-		f, openErr := root.Open(name)
-		if openErr != nil {
-			continue
-		}
-		summary, inspectErr := InspectPMTilesHeader(f, info.Size(), name)
 		_ = f.Close()
-		if inspectErr != nil {
-			continue
-		}
 		if name == BundledCoastlineArchiveName {
-			hasCustomCoastline = true
+			hasValidLocalCoastline = true
 		}
-		baseID := strings.TrimSuffix(name, ".pmtiles")
+		stem := strings.TrimSuffix(name, ".pmtiles")
 		out = append(out, PMTilesManifestEntry{
-			ID:        baseID,
-			Name:      baseID,
-			URL:       "/tiles/" + name,
-			Kind:      summary.Kind,
-			TileType:  summary.TileType,
-			Bundled:   false,
-			SizeBytes: summary.SizeBytes,
-			MinZoom:   summary.MinZoom,
-			MaxZoom:   summary.MaxZoom,
+			ID:           stem,
+			Name:         stem,
+			URL:          "/tiles/" + name,
+			Kind:         summary.Kind,
+			TileType:     summary.TileType,
+			Bundled:      false,
+			SizeBytes:    summary.SizeBytes,
+			MinZoom:      summary.MinZoom,
+			MaxZoom:      summary.MaxZoom,
+			VectorLayers: summary.VectorLayers,
 		})
 	}
-	return out, hasCustomCoastline
+	return out, hasValidLocalCoastline
 }
 
 func servePMTilesArchive(w http.ResponseWriter, r *http.Request, tilesDir, archiveName string, coastlineBytes []byte) {
-	if tilesDir != "" {
-		if root, err := os.OpenRoot(tilesDir); err == nil {
-			defer func() { _ = root.Close() }()
-			if info, lstatErr := root.Lstat(archiveName); lstatErr == nil {
-				if !info.Mode().IsRegular() {
-					http.NotFound(w, r)
-					return
-				}
-				f, openErr := root.Open(archiveName)
-				if openErr != nil {
-					http.NotFound(w, r)
-					return
-				}
-				defer func() { _ = f.Close() }()
-				if _, hdrErr := InspectPMTilesHeader(f, info.Size(), archiveName); hdrErr != nil {
-					http.NotFound(w, r)
-					return
-				}
-				w.Header().Set("Content-Type", "application/vnd.pmtiles")
-				http.ServeContent(w, r, archiveName, info.ModTime(), f)
-				return
-			}
-		}
+	if f, info, _, ok := openVerifiedLocalPMTiles(tilesDir, archiveName); ok {
+		defer func() { _ = f.Close() }()
+		w.Header().Set("Content-Type", "application/vnd.pmtiles")
+		http.ServeContent(w, r, archiveName, info.ModTime(), f)
+		return
 	}
 
 	if archiveName == BundledCoastlineArchiveName {
@@ -611,6 +824,237 @@ func servePMTilesArchive(w http.ResponseWriter, r *http.Request, tilesDir, archi
 	http.NotFound(w, r)
 }
 
+func writeInertOGCError(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/plain; charset=utf-8")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte(msg + "\n"))
+	}
+}
+
+func parseStrictTileCoord(seg string, maxExcl int) (string, bool) {
+	if len(seg) == 0 || len(seg) > 10 {
+		return "", false
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] < '0' || seg[i] > '9' {
+			return "", false
+		}
+	}
+	if len(seg) > 1 && seg[0] == '0' {
+		return "", false
+	}
+	v, err := strconv.Atoi(seg)
+	if err != nil || v < 0 || v >= maxExcl {
+		return "", false
+	}
+	return strconv.Itoa(v), true
+}
+
+func resolveAllowlistedOGCTargetURL(src validatedOGCSource, subPath string, clientQuery url.Values) (*url.URL, int, string) {
+	switch src.manifest.Protocol {
+	case "wms":
+		if subPath != "" && subPath != "/wms" {
+			return nil, http.StatusNotFound, "OGC route not found"
+		}
+		target := *src.upstreamURL
+		merged := src.upstreamURL.Query()
+		for k, vals := range clientQuery {
+			merged.Del(k)
+			for _, v := range vals {
+				merged.Add(k, v)
+			}
+		}
+		target.RawQuery = merged.Encode()
+		return &target, 0, ""
+
+	case "wmts":
+		if src.upstreamTileTemplate != "" {
+			return resolveTemplatedTileRequest(src, subPath, clientQuery)
+		}
+		if subPath != "" && subPath != "/wmts" {
+			return nil, http.StatusNotFound, "OGC route not found"
+		}
+		if zRaw := clientQuery.Get("TILEMATRIX"); zRaw != "" {
+			zStr, okZ := parseStrictTileCoord(zRaw, 25)
+			if !okZ {
+				return nil, http.StatusBadRequest, "invalid WMTS TILEMATRIX"
+			}
+			zVal, _ := strconv.Atoi(zStr)
+			limit := 1 << zVal
+			if _, okY := parseStrictTileCoord(clientQuery.Get("TILEROW"), limit); !okY {
+				return nil, http.StatusBadRequest, "invalid WMTS TILEROW"
+			}
+			if _, okX := parseStrictTileCoord(clientQuery.Get("TILECOL"), limit); !okX {
+				return nil, http.StatusBadRequest, "invalid WMTS TILECOL"
+			}
+		}
+		target := *src.upstreamURL
+		merged := src.upstreamURL.Query()
+		for k, vals := range clientQuery {
+			merged.Del(k)
+			for _, v := range vals {
+				merged.Add(k, v)
+			}
+		}
+		target.RawQuery = merged.Encode()
+		return &target, 0, ""
+
+	case "ogc-tiles":
+		return resolveTemplatedTileRequest(src, subPath, clientQuery)
+
+	case "ogc-features":
+		target := *src.upstreamURL
+		if subPath != "" {
+			target.Path = strings.TrimRight(src.upstreamURL.Path, "/") + subPath
+		}
+		merged := src.upstreamURL.Query()
+		for k, vals := range clientQuery {
+			merged.Del(k)
+			for _, v := range vals {
+				merged.Add(k, v)
+			}
+		}
+		target.RawQuery = merged.Encode()
+		return &target, 0, ""
+
+	default:
+		return nil, http.StatusNotFound, "OGC route not found"
+	}
+}
+
+func resolveTemplatedTileRequest(src validatedOGCSource, subPath string, clientQuery url.Values) (*url.URL, int, string) {
+	var coordTail string
+	switch {
+	case strings.HasPrefix(subPath, "/tile/"):
+		coordTail = strings.TrimPrefix(subPath, "/tile/")
+	case strings.HasPrefix(subPath, "/tiles/"):
+		coordTail = strings.TrimPrefix(subPath, "/tiles/")
+	default:
+		return nil, http.StatusNotFound, "OGC tile route expects /tile/{z}/{y}/{x}"
+	}
+	parts := strings.Split(coordTail, "/")
+	if len(parts) != 3 {
+		return nil, http.StatusBadRequest, "invalid OGC tile coordinate path"
+	}
+	zStr, okZ := parseStrictTileCoord(parts[0], 25)
+	if !okZ {
+		return nil, http.StatusBadRequest, "invalid OGC tile zoom"
+	}
+	zVal, _ := strconv.Atoi(zStr)
+	limit := 1 << zVal
+	yStr, okY := parseStrictTileCoord(parts[1], limit)
+	xStr, okX := parseStrictTileCoord(parts[2], limit)
+	if !okY || !okX {
+		return nil, http.StatusBadRequest, "OGC tile coordinate outside zoom bounds"
+	}
+	target, err := expandUpstreamTileTemplate(src.upstreamTileTemplate, src.effectiveTMS, zStr, yStr, xStr)
+	if err != nil {
+		return nil, http.StatusBadGateway, "invalid OGC upstream tile template"
+	}
+	if len(clientQuery) > 0 {
+		merged := target.Query()
+		for k, vals := range clientQuery {
+			merged.Del(k)
+			for _, v := range vals {
+				merged.Add(k, v)
+			}
+		}
+		target.RawQuery = merged.Encode()
+	}
+	return target, 0, ""
+}
+
+func looksLikeActiveMarkup(sample []byte) bool {
+	trimmed := bytes.TrimSpace(sample)
+	if bytes.HasPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF}) {
+		trimmed = bytes.TrimSpace(trimmed[3:])
+	}
+	if len(trimmed) > 256 {
+		trimmed = trimmed[:256]
+	}
+	lower := strings.ToLower(string(trimmed))
+	for _, prefix := range []string{"<!doctype html", "<html", "<head", "<body", "<script", "<svg", "<?xml"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateOGCUpstreamResponseMedia(kind, rawContentType string, body []byte, isHead bool) (string, error) {
+	mediaType := ""
+	if trimmed := strings.TrimSpace(rawContentType); trimmed != "" {
+		parsed, _, err := mime.ParseMediaType(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("OGC upstream returned malformed Content-Type")
+		}
+		mediaType = strings.ToLower(parsed)
+	}
+
+	switch mediaType {
+	case "text/html", "application/xhtml+xml", "image/svg+xml",
+		"text/javascript", "application/javascript", "application/x-javascript",
+		"text/ecmascript", "application/ecmascript", "text/xml", "application/xml":
+		return "", fmt.Errorf("OGC upstream returned disallowed active Content-Type %q", mediaType)
+	}
+	if !isHead && looksLikeActiveMarkup(body) {
+		return "", fmt.Errorf("OGC upstream payload rejected as active markup")
+	}
+
+	switch kind {
+	case "raster", "raster-dem":
+		switch mediaType {
+		case "image/png", "image/jpeg", "image/webp", "image/avif", "image/tiff":
+			return mediaType, nil
+		case "", "application/octet-stream":
+			if !isHead && len(body) > 0 {
+				sniffed := strings.ToLower(http.DetectContentType(body))
+				if semi := strings.IndexByte(sniffed, ';'); semi >= 0 {
+					sniffed = strings.TrimSpace(sniffed[:semi])
+				}
+				switch sniffed {
+				case "image/png", "image/jpeg", "image/webp":
+					return sniffed, nil
+				}
+			}
+			return "", fmt.Errorf("OGC %s upstream requires raster image Content-Type", kind)
+		default:
+			return "", fmt.Errorf("OGC %s upstream returned unsupported Content-Type %q", kind, mediaType)
+		}
+
+	case "vector":
+		switch mediaType {
+		case "application/vnd.mapbox-vector-tile", "application/x-protobuf",
+			"application/protobuf", "application/octet-stream":
+			return mediaType, nil
+		default:
+			return "", fmt.Errorf("OGC vector upstream returned unsupported Content-Type %q", mediaType)
+		}
+
+	case "geojson":
+		switch mediaType {
+		case "application/geo+json", "application/json":
+			if !isHead {
+				trimmed := bytes.TrimSpace(body)
+				if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+					return "", fmt.Errorf("OGC geojson upstream returned invalid GeoJSON object")
+				}
+			}
+			return mediaType + "; charset=utf-8", nil
+		default:
+			return "", fmt.Errorf("OGC geojson upstream returned unsupported Content-Type %q", mediaType)
+		}
+
+	default:
+		return "", fmt.Errorf("unsupported OGC source kind %q", kind)
+	}
+}
+
 func serveAllowlistedOGC(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -619,10 +1063,11 @@ func serveAllowlistedOGC(
 	client *http.Client,
 	shutdownCtx context.Context,
 ) {
-	for key := range r.URL.Query() {
+	clientQuery := r.URL.Query()
+	for key := range clientQuery {
 		lowerKey := strings.ToLower(key)
 		if lowerKey == "url" || lowerKey == "target" || lowerKey == "upstream" || lowerKey == "endpoint" {
-			http.Error(w, "arbitrary upstream URL parameter forbidden", http.StatusBadRequest)
+			writeInertOGCError(w, r, http.StatusBadRequest, "arbitrary upstream URL parameter forbidden")
 			return
 		}
 	}
@@ -636,22 +1081,15 @@ func serveAllowlistedOGC(
 	}
 	src, ok := ogcByID[sourceID]
 	if !ok {
-		http.NotFound(w, r)
+		writeInertOGCError(w, r, http.StatusNotFound, "OGC source not found")
 		return
 	}
 
-	targetURL := *src.upstreamURL
-	if subPath != "" && subPath != "/wms" {
-		targetURL.Path = strings.TrimRight(src.upstreamURL.Path, "/") + subPath
+	targetURL, errStatus, errMsg := resolveAllowlistedOGCTargetURL(src, subPath, clientQuery)
+	if errStatus != 0 {
+		writeInertOGCError(w, r, errStatus, errMsg)
+		return
 	}
-	mergedQuery := src.upstreamURL.Query()
-	for k, vals := range r.URL.Query() {
-		mergedQuery.Del(k)
-		for _, v := range vals {
-			mergedQuery.Add(k, v)
-		}
-	}
-	targetURL.RawQuery = mergedQuery.Encode()
 
 	reqCtx := r.Context()
 	var cancel context.CancelFunc
@@ -664,7 +1102,7 @@ func serveAllowlistedOGC(
 
 	upReq, err := http.NewRequestWithContext(reqCtx, r.Method, targetURL.String(), nil)
 	if err != nil {
-		http.Error(w, "invalid OGC upstream request", http.StatusBadGateway)
+		writeInertOGCError(w, r, http.StatusBadGateway, "invalid OGC upstream request")
 		return
 	}
 	if rng := r.Header.Get("Range"); rng != "" {
@@ -679,21 +1117,64 @@ func serveAllowlistedOGC(
 
 	resp, err := client.Do(upReq)
 	if err != nil {
-		http.Error(w, "OGC upstream unavailable", http.StatusBadGateway)
+		writeInertOGCError(w, r, http.StatusBadGateway, "OGC upstream unavailable")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	for _, hdr := range []string{"Content-Type", "Cache-Control", "ETag", "Content-Range", "Accept-Ranges"} {
-		if val := resp.Header.Get(hdr); val != "" {
-			w.Header().Set(hdr, val)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead {
+	if resp.StatusCode == http.StatusNotFound {
+		writeInertOGCError(w, r, http.StatusNotFound, "OGC upstream resource not found")
 		return
 	}
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxOGCProxyBodyBytes))
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		writeInertOGCError(w, r, http.StatusBadGateway, fmt.Sprintf("OGC upstream returned status %d", resp.StatusCode))
+		return
+	}
+	if resp.ContentLength > maxOGCProxyBodyBytes {
+		writeInertOGCError(w, r, http.StatusBadGateway, "OGC upstream response exceeds 16 MiB limit")
+		return
+	}
+
+	isHead := r.Method == http.MethodHead
+	var body []byte
+	if !isHead {
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, maxOGCProxyBodyBytes+1))
+		if readErr != nil {
+			writeInertOGCError(w, r, http.StatusBadGateway, "OGC upstream body read failed")
+			return
+		}
+		if len(body) > maxOGCProxyBodyBytes {
+			writeInertOGCError(w, r, http.StatusBadGateway, "OGC upstream response exceeds 16 MiB limit")
+			return
+		}
+	}
+
+	safeCT, ctErr := validateOGCUpstreamResponseMedia(src.manifest.Kind, resp.Header.Get("Content-Type"), body, isHead)
+	if ctErr != nil {
+		writeInertOGCError(w, r, http.StatusBadGateway, ctErr.Error())
+		return
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", safeCT)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Security-Policy", "default-src 'none'")
+	for _, hdr := range []string{"Cache-Control", "ETag", "Content-Range", "Accept-Ranges"} {
+		if val := resp.Header.Get(hdr); val != "" {
+			h.Set(hdr, val)
+		}
+	}
+	if isHead {
+		if resp.ContentLength >= 0 {
+			h.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
+		}
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(body)
 }
 
 func newGuardedOGCHTTPClient(allowLoopback bool) *http.Client {

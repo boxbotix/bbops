@@ -5,9 +5,12 @@ package host
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/color"
 	"image/png"
 	"io"
 	"math"
@@ -15,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -49,6 +53,17 @@ func testTileIDToZXY(tileID uint64) (int, int, int) {
 		y += ry
 	}
 	return z, int(x), int(y)
+}
+
+func tinyValidPNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 12, G: 24, B: 48, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode PNG: %v", err)
+	}
+	return buf.Bytes()
 }
 
 // spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
@@ -123,16 +138,45 @@ func TestPMTilesArchiveAndHilbertOracle(t *testing.T) {
 	if summary.SpecVersion != 3 || summary.Kind != "vector" || summary.TileType != "mvt" || summary.MinZoom != 0 || summary.MaxZoom != 2 {
 		t.Fatalf("unexpected coastline summary: %+v", summary)
 	}
-
-	metaOff := binary.LittleEndian.Uint64(coastline[24:32])
-	metaLen := binary.LittleEndian.Uint64(coastline[32:40])
-	var metaDoc map[string]any
-	if err := json.Unmarshal(coastline[metaOff:metaOff+metaLen], &metaDoc); err != nil {
-		t.Fatalf("unmarshal coastline metadata: %v", err)
+	if !slices.Equal(summary.VectorLayers, []string{"land", "coastline"}) {
+		t.Fatalf("coastline VectorLayers = %v, want [land coastline]", summary.VectorLayers)
 	}
-	layers, _ := metaDoc["vector_layers"].([]any)
-	if len(layers) != 2 {
-		t.Fatalf("coastline vector_layers = %v, want 2 layers (land, coastline)", metaDoc["vector_layers"])
+
+	// Verify custom operator vector archive metadata discovery (both uncompressed and gzip metadata).
+	roadsArchive, err := BuildSingleLayerVectorPMTiles("roads", 0, 1, [][][2]float64{
+		{{-122.43, 37.76}, {-122.41, 37.78}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSingleLayerVectorPMTiles: %v", err)
+	}
+	roadsSummary, err := InspectPMTilesHeader(bytes.NewReader(roadsArchive), int64(len(roadsArchive)), "survey.pmtiles")
+	if err != nil {
+		t.Fatalf("InspectPMTilesHeader(survey): %v", err)
+	}
+	if !slices.Equal(roadsSummary.VectorLayers, []string{"roads"}) {
+		t.Fatalf("roadsSummary.VectorLayers = %v, want [roads]", roadsSummary.VectorLayers)
+	}
+
+	// Build a PMTiles v3 header with gzip-compressed JSON metadata (internalComp == 2) and verify extraction.
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write([]byte(`{"vector_layers":[{"id":"harbors"},{"id":"lanes"},{"id":"harbors"}]}`))
+	_ = gzw.Close()
+	gzMeta := gzBuf.Bytes()
+	var gzArchive [PMTilesHeaderSize]byte
+	copy(gzArchive[:], roadsArchive[:PMTilesHeaderSize])
+	binary.LittleEndian.PutUint64(gzArchive[24:32], uint64(PMTilesHeaderSize))
+	binary.LittleEndian.PutUint64(gzArchive[32:40], uint64(len(gzMeta)))
+	binary.LittleEndian.PutUint64(gzArchive[56:64], uint64(PMTilesHeaderSize+len(gzMeta)))
+	binary.LittleEndian.PutUint64(gzArchive[64:72], 4)
+	gzArchive[97] = pmtilesCompGzip
+	fullGz := append(append(gzArchive[:], gzMeta...), []byte("tile")...)
+	gzSummary, err := InspectPMTilesHeader(bytes.NewReader(fullGz), int64(len(fullGz)), "harbor.pmtiles")
+	if err != nil {
+		t.Fatalf("InspectPMTilesHeader(gzip meta): %v", err)
+	}
+	if !slices.Equal(gzSummary.VectorLayers, []string{"harbors", "lanes"}) {
+		t.Fatalf("gzip VectorLayers = %v, want [harbors lanes]", gzSummary.VectorLayers)
 	}
 
 	demArchive, err := BuildTerrariumDEMPMTiles(0, 1, 125.5)
@@ -178,12 +222,12 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 	}))
 
 	// 1. Pre-ready /tiles/* returns 503 NOT READY; non-GET/HEAD returns 405.
-	for _, path := range []string{"/tiles/manifest.json", "/tiles/coastline.pmtiles"} {
+	for _, p := range []string{"/tiles/manifest.json", "/tiles/coastline.pmtiles"} {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req := httptest.NewRequest(http.MethodGet, p, nil)
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "NOT READY" {
-			t.Fatalf("pre-ready GET %s = %d %q, want 503 NOT READY", path, rec.Code, rec.Body.String())
+			t.Fatalf("pre-ready GET %s = %d %q, want 503 NOT READY", p, rec.Code, rec.Body.String())
 		}
 	}
 	postRec := httptest.NewRecorder()
@@ -194,6 +238,10 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 
 	// 2. Post-ready cold boot serves embedded coastline manifest and HTTP 206 Partial Content.
 	ready.Store(true)
+	bundledCoastBytes, err := BundledCoastlinePMTiles()
+	if err != nil {
+		t.Fatalf("BundledCoastlinePMTiles: %v", err)
+	}
 
 	manRec := httptest.NewRecorder()
 	handler.ServeHTTP(manRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
@@ -207,6 +255,9 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 	if len(manifest.PMTiles) != 1 || !manifest.PMTiles[0].Bundled || manifest.PMTiles[0].URL != "/tiles/coastline.pmtiles" {
 		t.Fatalf("unexpected default manifest PMTiles: %+v", manifest.PMTiles)
 	}
+	if !slices.Equal(manifest.PMTiles[0].VectorLayers, []string{"land", "coastline"}) {
+		t.Fatalf("default coastline VectorLayers = %v, want [land coastline]", manifest.PMTiles[0].VectorLayers)
+	}
 
 	rangeReq := httptest.NewRequest(http.MethodGet, "/tiles/coastline.pmtiles", nil)
 	rangeReq.Header.Set("Range", "bytes=0-126")
@@ -219,8 +270,8 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		t.Fatalf("Accept-Ranges = %q, want bytes", rangeRec.Header().Get("Accept-Ranges"))
 	}
 	body := rangeRec.Body.Bytes()
-	if len(body) != PMTilesHeaderSize || string(body[0:7]) != "PMTiles" || body[7] != 3 {
-		t.Fatalf("206 header slice len=%d magic=%q ver=%d, want 127 PMTiles v3", len(body), string(body[0:7]), body[7])
+	if !bytes.Equal(body, bundledCoastBytes[:PMTilesHeaderSize]) {
+		t.Fatalf("206 header slice mismatch against bundled coastline header")
 	}
 
 	// 3. Missing and traversal paths under /tiles/* never fall back to ui/build/index.html.
@@ -246,7 +297,7 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		}
 	}
 
-	// 4. ValidateTilesDir rejects missing/file paths and serves valid custom .pmtiles while refusing symlinks.
+	// 4. ValidateTilesDir rejects missing/file paths.
 	if err := ValidateTilesDir(filepath.Join(t.TempDir(), "does-not-exist"), nil); err == nil {
 		t.Fatal("ValidateTilesDir accepted nonexistent directory")
 	}
@@ -258,56 +309,159 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 		t.Fatal("ValidateTilesDir accepted regular file instead of directory")
 	}
 
-	customDir := t.TempDir()
+	// 5. Unusable local coastline.pmtiles (corrupt, symlink, directory) never shadows bundled 206 bytes,
+	// while ordinary symlinks/corrupt archives stay 404.
 	demBytes, err := BuildTerrariumDEMPMTiles(0, 1, 240.0)
 	if err != nil {
 		t.Fatalf("BuildTerrariumDEMPMTiles: %v", err)
 	}
-	demPath := filepath.Join(customDir, "hadr-dem.pmtiles")
-	if err := os.WriteFile(demPath, demBytes, 0o600); err != nil {
-		t.Fatalf("write hadr-dem.pmtiles: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(customDir, "corrupt.pmtiles"), []byte("not-a-pmtiles-header"), 0o600); err != nil {
-		t.Fatalf("write corrupt.pmtiles: %v", err)
-	}
-	_ = os.Symlink(demPath, filepath.Join(customDir, "symlink-dem.pmtiles"))
+	for _, shadowMode := range []string{"corrupt", "symlink", "directory"} {
+		shadowDir := t.TempDir()
+		demPath := filepath.Join(shadowDir, "hadr-dem.pmtiles")
+		if err := os.WriteFile(demPath, demBytes, 0o600); err != nil {
+			t.Fatalf("write hadr-dem.pmtiles: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(shadowDir, "corrupt.pmtiles"), []byte("not-a-pmtiles-header"), 0o600); err != nil {
+			t.Fatalf("write corrupt.pmtiles: %v", err)
+		}
+		_ = os.Symlink(demPath, filepath.Join(shadowDir, "symlink-dem.pmtiles"))
 
-	customMW, err := NewUIMiddleware(uiDir, ready.Load, WebSocketProxyRoutes{TilesDir: customDir})
+		coastShadowPath := filepath.Join(shadowDir, BundledCoastlineArchiveName)
+		switch shadowMode {
+		case "corrupt":
+			if err := os.WriteFile(coastShadowPath, []byte("damaged-local-coastline"), 0o600); err != nil {
+				t.Fatalf("write corrupt coastline: %v", err)
+			}
+		case "symlink":
+			if err := os.Symlink(demPath, coastShadowPath); err != nil {
+				t.Fatalf("symlink coastline: %v", err)
+			}
+		case "directory":
+			if err := os.Mkdir(coastShadowPath, 0o700); err != nil {
+				t.Fatalf("mkdir coastline: %v", err)
+			}
+		}
+
+		shadowMW, mwErr := NewUIMiddleware(uiDir, ready.Load, WebSocketProxyRoutes{TilesDir: shadowDir})
+		if mwErr != nil {
+			t.Fatalf("%s: NewUIMiddleware: %v", shadowMode, mwErr)
+		}
+		shadowHandler := shadowMW(http.NotFoundHandler())
+
+		mRec := httptest.NewRecorder()
+		shadowHandler.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+		var m TilesManifest
+		if err := json.Unmarshal(mRec.Body.Bytes(), &m); err != nil {
+			t.Fatalf("%s: unmarshal manifest: %v", shadowMode, err)
+		}
+		if len(m.PMTiles) != 2 || m.PMTiles[0].ID != "coastline" || !m.PMTiles[0].Bundled || m.PMTiles[1].ID != "hadr-dem" {
+			t.Fatalf("%s: manifest PMTiles = %+v, want [bundled coastline, hadr-dem]", shadowMode, m.PMTiles)
+		}
+
+		cReq := httptest.NewRequest(http.MethodGet, "/tiles/coastline.pmtiles", nil)
+		cReq.Header.Set("Range", "bytes=0-126")
+		cRec := httptest.NewRecorder()
+		shadowHandler.ServeHTTP(cRec, cReq)
+		if cRec.Code != http.StatusPartialContent || !bytes.Equal(cRec.Body.Bytes(), bundledCoastBytes[:PMTilesHeaderSize]) {
+			t.Fatalf("%s: Range /tiles/coastline.pmtiles = %d (match=%v), want 206 matching bundled header", shadowMode, cRec.Code, bytes.Equal(cRec.Body.Bytes(), bundledCoastBytes[:PMTilesHeaderSize]))
+		}
+
+		for _, refused := range []string{"/tiles/symlink-dem.pmtiles", "/tiles/corrupt.pmtiles"} {
+			rec := httptest.NewRecorder()
+			shadowHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, refused, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s: GET %s = %d, want 404 refusal", shadowMode, refused, rec.Code)
+			}
+		}
+	}
+
+	// 6. Public layer ID canonicalization & deduplication across mixed-case, leading-underscore,
+	// reserved "none", long stems, and PMTiles/OGC stem collisions while preserving exact URLs.
+	idDir := t.TempDir()
+	roadsBytes, err := BuildSingleLayerVectorPMTiles("roads", 0, 1, [][][2]float64{{{-122.42, 37.77}, {-122.41, 37.78}}})
 	if err != nil {
-		t.Fatalf("NewUIMiddleware(customDir): %v", err)
+		t.Fatalf("BuildSingleLayerVectorPMTiles: %v", err)
 	}
-	customHandler := customMW(http.NotFoundHandler())
+	longStem := strings.Repeat("harborsector", 6) // 72 chars > 64
+	testArchives := []string{
+		"NorthSea.pmtiles",
+		"_survey.pmtiles",
+		"survey.pmtiles",
+		"none.pmtiles",
+		"chart.pmtiles",
+		longStem + ".pmtiles",
+	}
+	for _, fn := range testArchives {
+		if err := os.WriteFile(filepath.Join(idDir, fn), roadsBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", fn, err)
+		}
+	}
+	idHandler, err := NewTilesHandler(TilesOptions{
+		TilesDir: idDir,
+		OGCSources: []OGCSourceConfig{
+			{
+				ID:          "chart",
+				Name:        "ENC Chart",
+				Protocol:    "wms",
+				Layers:      "enc",
+				UpstreamURL: "https://charts.example.org/wms",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTilesHandler(idDir): %v", err)
+	}
+	idManRec := httptest.NewRecorder()
+	idHandler.ServeHTTP(idManRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+	var idMan TilesManifest
+	if err := json.Unmarshal(idManRec.Body.Bytes(), &idMan); err != nil {
+		t.Fatalf("unmarshal idMan: %v", err)
+	}
 
-	customManRec := httptest.NewRecorder()
-	customHandler.ServeHTTP(customManRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
-	var customMan TilesManifest
-	if err := json.Unmarshal(customManRec.Body.Bytes(), &customMan); err != nil {
-		t.Fatalf("unmarshal custom manifest: %v", err)
+	seenAllIDs := make(map[string]struct{})
+	for _, ogc := range idMan.OGCSources {
+		if !isValidTileSlug(ogc.ID) {
+			t.Fatalf("OGC ID %q failed isValidTileSlug", ogc.ID)
+		}
+		seenAllIDs[ogc.ID] = struct{}{}
 	}
-	if len(customMan.PMTiles) != 2 || customMan.PMTiles[0].ID != "coastline" || customMan.PMTiles[1].ID != "hadr-dem" || customMan.PMTiles[1].Kind != "raster-dem" {
-		t.Fatalf("custom manifest PMTiles = %+v, want [coastline, hadr-dem(raster-dem)]", customMan.PMTiles)
+	urlByID := make(map[string]string)
+	for _, pm := range idMan.PMTiles {
+		if !isValidTileSlug(pm.ID) {
+			t.Fatalf("PMTiles ID %q (from %s) failed non-reserved lowercase slug check", pm.ID, pm.URL)
+		}
+		if _, dup := seenAllIDs[pm.ID]; dup {
+			t.Fatalf("duplicate public layer ID %q across PMTiles and OGC manifest", pm.ID)
+		}
+		seenAllIDs[pm.ID] = struct{}{}
+		urlByID[pm.ID] = pm.URL
 	}
-
-	demRangeReq := httptest.NewRequest(http.MethodGet, "/tiles/hadr-dem.pmtiles", nil)
-	demRangeReq.Header.Set("Range", "bytes=0-15")
-	demRangeRec := httptest.NewRecorder()
-	customHandler.ServeHTTP(demRangeRec, demRangeReq)
-	if demRangeRec.Code != http.StatusPartialContent || len(demRangeRec.Body.Bytes()) != 16 {
-		t.Fatalf("Range GET hadr-dem.pmtiles = %d len=%d, want 206 len=16", demRangeRec.Code, len(demRangeRec.Body.Bytes()))
+	if urlByID["northsea"] != "/tiles/NorthSea.pmtiles" {
+		t.Fatalf("northsea URL = %q, want /tiles/NorthSea.pmtiles", urlByID["northsea"])
 	}
-
-	for _, refused := range []string{"/tiles/symlink-dem.pmtiles", "/tiles/corrupt.pmtiles"} {
-		rec := httptest.NewRecorder()
-		customHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, refused, nil))
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("GET %s = %d, want 404 refusal", refused, rec.Code)
+	if urlByID["layer-none"] != "/tiles/none.pmtiles" {
+		t.Fatalf("layer-none URL = %q, want /tiles/none.pmtiles", urlByID["layer-none"])
+	}
+	if urlByID["chart-2"] != "/tiles/chart.pmtiles" {
+		t.Fatalf("chart-2 URL = %q, want /tiles/chart.pmtiles (deduplicated against OGC chart)", urlByID["chart-2"])
+	}
+	if urlByID["survey"] != "/tiles/_survey.pmtiles" || urlByID["survey-2"] != "/tiles/survey.pmtiles" {
+		t.Fatalf("survey IDs = (%q, %q), want /tiles/_survey.pmtiles and /tiles/survey.pmtiles", urlByID["survey"], urlByID["survey-2"])
+	}
+	// Verify actual mixed-case and underscore archive URLs serve 206 Partial Content.
+	for _, archiveURL := range []string{"/tiles/NorthSea.pmtiles", "/tiles/_survey.pmtiles", "/tiles/none.pmtiles"} {
+		rReq := httptest.NewRequest(http.MethodGet, archiveURL, nil)
+		rReq.Header.Set("Range", "bytes=0-126")
+		rRec := httptest.NewRecorder()
+		idHandler.ServeHTTP(rRec, rReq)
+		if rRec.Code != http.StatusPartialContent {
+			t.Fatalf("Range GET %s = %d, want 206", archiveURL, rRec.Code)
 		}
 	}
 }
 
 // spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
 func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
-	// Reject WorldCRS84Quad / EPSG:4326 WMTS & OGC Tiles and EPSG:4326-only WMS.
 	rejected := []struct {
 		name string
 		cfg  OGCSourceConfig
@@ -319,6 +473,7 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 				ID:            "coalition-wmts",
 				Protocol:      "wmts",
 				UpstreamURL:   "https://maps.example.mil/wmts",
+				Layers:        "chart",
 				TileMatrixSet: "WorldCRS84Quad",
 			},
 			want: "WorldCRS84Quad",
@@ -353,6 +508,33 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			},
 			want: "scheme",
 		},
+		{
+			name: "reserved 'none' source ID",
+			cfg: OGCSourceConfig{
+				ID:          "none",
+				Protocol:    "ogc-tiles",
+				UpstreamURL: "https://maps.example.mil/tiles",
+			},
+			want: "invalid OGC source id",
+		},
+		{
+			name: "WMTS KVP without layers",
+			cfg: OGCSourceConfig{
+				ID:          "wmts-nolayer",
+				Protocol:    "wmts",
+				UpstreamURL: "https://maps.example.mil/wmts",
+			},
+			want: "layers is required",
+		},
+		{
+			name: "partial tile template missing {x}",
+			cfg: OGCSourceConfig{
+				ID:          "partial-tpl",
+				Protocol:    "ogc-tiles",
+				UpstreamURL: "https://maps.example.mil/tiles/{z}/{y}.pbf",
+			},
+			want: "all three",
+		},
 	}
 	for _, tc := range rejected {
 		err := ValidateOGCSource(tc.cfg)
@@ -365,14 +547,58 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 		secretBearer = "Bearer secret_ogc_token_774411"
 		secretAPIKey = "apikey_secret_992200"
 	)
+	pngPayload := tinyValidPNGBytes(t)
 	var receivedAuth, receivedKey, receivedPath string
+	var receivedQuery string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuth = r.Header.Get("Authorization")
 		receivedKey = r.URL.Query().Get("apikey")
 		receivedPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("mvt-tile-payload"))
+		receivedQuery = r.URL.RawQuery
+
+		switch {
+		case r.URL.Path == "/wmts":
+			q := r.URL.Query()
+			if q.Get("SERVICE") != "WMTS" ||
+				q.Get("REQUEST") != "GetTile" ||
+				q.Get("VERSION") != "1.0.0" ||
+				q.Get("LAYER") != "chart" ||
+				q.Get("TILEMATRIXSET") != "GoogleMapsCompatible" ||
+				q.Get("TILEMATRIX") == "" ||
+				q.Get("TILEROW") == "" ||
+				q.Get("TILECOL") == "" {
+				http.Error(w, "<html>invalid WMTS GetTile request</html>", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pngPayload)
+
+		case strings.HasPrefix(r.URL.Path, "/wmts-rest/"):
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(pngPayload)
+
+		case strings.HasPrefix(r.URL.Path, "/collections/basemap/tiles/WebMercatorQuad/"):
+			w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("mvt-tile-payload"))
+
+		case strings.HasPrefix(r.URL.Path, "/custom-xyz/"):
+			w.Header().Set("Content-Type", "application/vnd.mapbox-vector-tile")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("xyz-mvt-payload"))
+
+		case r.URL.Path == "/collections/samplingFeatures/items":
+			w.Header().Set("Content-Type", "application/geo+json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[]}`))
+
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html>unexpected upstream path</html>"))
+		}
 	}))
 	defer upstream.Close()
 
@@ -386,6 +612,33 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			TileMatrixSet: "WebMercatorQuad",
 			CRS:           "EPSG:3857",
 			Headers:       map[string]string{"Authorization": secretBearer},
+		},
+		{
+			ID:            "custom-xyz-mvt",
+			Name:          "Custom XYZ OGC Tiles",
+			Protocol:      "ogc-tiles",
+			Kind:          "vector",
+			UpstreamURL:   upstream.URL + "/custom-xyz/{tileMatrixSetId}/{z}/{x}/{y}.pbf",
+			TileMatrixSet: "WebMercatorQuad",
+		},
+		{
+			ID:            "chart-wmts-kvp",
+			Name:          "Harbor WMTS KVP",
+			Protocol:      "wmts",
+			Kind:          "raster",
+			Layers:        "chart",
+			TileMatrixSet: "GoogleMapsCompatible",
+			Format:        "image/png",
+			UpstreamURL:   upstream.URL + "/wmts?apikey=" + secretAPIKey,
+			Headers:       map[string]string{"Authorization": secretBearer},
+		},
+		{
+			ID:            "chart-wmts-rest",
+			Name:          "Harbor WMTS REST",
+			Protocol:      "wmts",
+			Kind:          "raster",
+			UpstreamURL:   upstream.URL + "/wmts-rest/chart/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.png",
+			TileMatrixSet: "WebMercatorQuad",
 		},
 		{
 			ID:          "noaa-wms",
@@ -415,12 +668,11 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 		t.Fatalf("NewTilesHandler(blocked loopback): %v", err)
 	}
 	blockedRec := httptest.NewRecorder()
-	blockedHandler.ServeHTTP(blockedRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tiles/2/1/0", nil))
+	blockedHandler.ServeHTTP(blockedRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tile/2/1/0", nil))
 	if blockedRec.Code != http.StatusBadGateway {
 		t.Fatalf("loopback upstream with AllowLoopbackUpstream=false returned %d, want 502", blockedRec.Code)
 	}
 
-	// With AllowLoopbackUpstream=true, allowlisted source proxies cleanly while withholding secrets from manifest.
 	handler, err := NewTilesHandler(TilesOptions{
 		OGCSources:            validSources,
 		AllowLoopbackUpstream: true,
@@ -440,30 +692,230 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	if err := json.Unmarshal(manRec.Body.Bytes(), &man); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if len(man.OGCSources) != 3 || !strings.Contains(man.OGCSources[1].TileTemplate, "BBOX={bbox-epsg-3857}") {
-		t.Fatalf("unexpected OGC manifest entries: %+v", man.OGCSources)
+	if len(man.OGCSources) != 6 {
+		t.Fatalf("expected 6 OGC manifest entries, got %d", len(man.OGCSources))
 	}
 
+	// 1. Default OGC API - Tiles appends /tiles/{tileMatrixSetId}/{z}/{y}/{x}.
 	proxyRec := httptest.NewRecorder()
-	handler.ServeHTTP(proxyRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tiles/2/1/0", nil))
+	handler.ServeHTTP(proxyRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tile/2/1/0", nil))
 	if proxyRec.Code != http.StatusOK || proxyRec.Body.String() != "mvt-tile-payload" {
 		t.Fatalf("proxied OGC tile = %d %q, want 200 mvt-tile-payload", proxyRec.Code, proxyRec.Body.String())
 	}
-	if receivedAuth != secretBearer || receivedKey != secretAPIKey || receivedPath != "/collections/basemap/tiles/2/1/0" {
-		t.Fatalf("upstream received auth=%q key=%q path=%q", receivedAuth, receivedKey, receivedPath)
+	if receivedAuth != secretBearer || receivedKey != secretAPIKey || receivedPath != "/collections/basemap/tiles/WebMercatorQuad/2/1/0" {
+		t.Fatalf("OGC Tiles upstream received auth=%q key=%q path=%q", receivedAuth, receivedKey, receivedPath)
 	}
 
-	// Unlisted source ID and arbitrary ?url= SSRF parameters fail closed without dialing upstream.
+	// 2. Custom {z}/{x}/{y} OGC API - Tiles template maps /tile/{z}/{y}/{x} (z=2, y=3, x=1) -> /custom-xyz/WebMercatorQuad/2/1/3.pbf.
+	xyzRec := httptest.NewRecorder()
+	handler.ServeHTTP(xyzRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/custom-xyz-mvt/tile/2/3/1", nil))
+	if xyzRec.Code != http.StatusOK || xyzRec.Body.String() != "xyz-mvt-payload" || receivedPath != "/custom-xyz/WebMercatorQuad/2/1/3.pbf" {
+		t.Fatalf("custom XYZ OGC tile = %d %q path=%q, want 200 path=/custom-xyz/WebMercatorQuad/2/1/3.pbf", xyzRec.Code, xyzRec.Body.String(), receivedPath)
+	}
+
+	// 3. Strict WMTS KVP GetTile template discovered from manifest hits /wmts with full GetTile parameters.
+	wmtsKvpTpl := man.OGCSources[2].TileTemplate
+	if !strings.Contains(wmtsKvpTpl, "REQUEST=GetTile") || !strings.Contains(wmtsKvpTpl, "LAYER=chart") || !strings.Contains(wmtsKvpTpl, "TILEMATRIXSET=GoogleMapsCompatible") {
+		t.Fatalf("WMTS KVP manifest template missing GetTile params: %q", wmtsKvpTpl)
+	}
+	wmtsReqURL := strings.NewReplacer("{z}", "3", "{y}", "2", "{x}", "1").Replace(wmtsKvpTpl)
+	wmtsRec := httptest.NewRecorder()
+	handler.ServeHTTP(wmtsRec, httptest.NewRequest(http.MethodGet, wmtsReqURL, nil))
+	if wmtsRec.Code != http.StatusOK || !bytes.Equal(wmtsRec.Body.Bytes(), pngPayload) {
+		t.Fatalf("WMTS KVP GetTile = %d bodyLen=%d, want 200 PNG (query=%q)", wmtsRec.Code, wmtsRec.Body.Len(), receivedQuery)
+	}
+	if receivedPath != "/wmts" || receivedKey != secretAPIKey || receivedAuth != secretBearer {
+		t.Fatalf("WMTS KVP upstream path=%q key=%q auth=%q", receivedPath, receivedKey, receivedAuth)
+	}
+
+	// 4. WMTS RESTful template expands {TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.
+	wmtsRestRec := httptest.NewRecorder()
+	handler.ServeHTTP(wmtsRestRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/chart-wmts-rest/tile/3/2/1", nil))
+	if wmtsRestRec.Code != http.StatusOK || receivedPath != "/wmts-rest/chart/WebMercatorQuad/3/2/1.png" {
+		t.Fatalf("WMTS REST = %d path=%q, want 200 /wmts-rest/chart/WebMercatorQuad/3/2/1.png", wmtsRestRec.Code, receivedPath)
+	}
+
+	// 5. Out-of-bounds tile coordinate (x=5 at z=1) fails closed locally with 400.
 	receivedPath = ""
+	oobRec := httptest.NewRecorder()
+	handler.ServeHTTP(oobRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tile/1/0/5", nil))
+	if oobRec.Code != http.StatusBadRequest || receivedPath != "" {
+		t.Fatalf("out-of-bounds tile coord = %d receivedPath=%q, want 400 without upstream call", oobRec.Code, receivedPath)
+	}
+
+	// 6. Unlisted source ID and arbitrary ?url= SSRF parameters fail closed without dialing upstream.
 	unlistedRec := httptest.NewRecorder()
-	handler.ServeHTTP(unlistedRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/unlisted/tiles/0/0/0", nil))
+	handler.ServeHTTP(unlistedRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/unlisted/tile/0/0/0", nil))
 	if unlistedRec.Code != http.StatusNotFound || receivedPath != "" {
 		t.Fatalf("unlisted source = %d receivedPath=%q, want 404 with zero upstream calls", unlistedRec.Code, receivedPath)
 	}
 	ssrfRec := httptest.NewRecorder()
-	handler.ServeHTTP(ssrfRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tiles/0/0/0?url=http://169.254.169.254/latest", nil))
+	handler.ServeHTTP(ssrfRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/tactical-mvt/tile/0/0/0?url=http://169.254.169.254/latest", nil))
 	if ssrfRec.Code != http.StatusBadRequest || receivedPath != "" {
 		t.Fatalf("?url= injection = %d receivedPath=%q, want 400 with zero upstream calls", ssrfRec.Code, receivedPath)
+	}
+}
+
+// spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
+func TestOGCProxyResponseTrustBoundaryAndSizeCap(t *testing.T) {
+	pngBytes := tinyValidPNGBytes(t)
+	var mode atomic.Value
+	mode.Store("valid-png")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load().(string) {
+		case "valid-png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Content-Length", "69")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(pngBytes)
+			}
+		case "html-200":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!doctype html><html><body>SSO Sign In<script>evil()</script></body></html>"))
+		case "svg-200":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"/>`))
+		case "sniffed-html-octet":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("   <html><body>disguised portal</body></html>"))
+		case "auth-401-html":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("<html><body>401 Portal Login</body></html>"))
+		case "upstream-404-html":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html><body>404 Upstream HTML</body></html>"))
+		case "oversize-known":
+			w.Header().Set("Content-Type", "application/geo+json")
+			w.Header().Set("Content-Length", "16777217") // 16 MiB + 1
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[]}`))
+			}
+		case "oversize-chunked":
+			w.Header().Set("Content-Type", "application/geo+json")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(`{"type":"FeatureCollection","pad":"`))
+				chunk := bytes.Repeat([]byte("a"), 64*1024)
+				written := 0
+				for written <= maxOGCProxyBodyBytes {
+					n, err := w.Write(chunk)
+					written += n
+					if err != nil {
+						return
+					}
+				}
+			}
+		case "valid-geojson":
+			payload := `{"type":"FeatureCollection","features":[]}`
+			w.Header().Set("Content-Type", "application/geo+json")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, payload)
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := NewTilesHandler(TilesOptions{
+		AllowLoopbackUpstream: true,
+		ShutdownCtx:           context.Background(),
+		OGCSources: []OGCSourceConfig{
+			{
+				ID:          "ras",
+				Protocol:    "ogc-tiles",
+				Kind:        "raster",
+				UpstreamURL: upstream.URL + "/ras",
+			},
+			{
+				ID:          "vec",
+				Protocol:    "ogc-tiles",
+				Kind:        "vector",
+				UpstreamURL: upstream.URL + "/vec",
+			},
+			{
+				ID:          "feat",
+				Protocol:    "ogc-features",
+				Kind:        "geojson",
+				UpstreamURL: upstream.URL + "/feat",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTilesHandler: %v", err)
+	}
+
+	assertInertFailure := func(method, target string, wantStatus int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+		if rec.Code != wantStatus {
+			t.Fatalf("%s %s (mode=%s) status = %d, want %d (body=%q)", method, target, mode.Load(), rec.Code, wantStatus, rec.Body.String())
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "text/plain; charset=utf-8" {
+			t.Fatalf("%s %s Content-Type = %q, want text/plain; charset=utf-8", method, target, ct)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("%s %s missing X-Content-Type-Options: nosniff", method, target)
+		}
+		lowerBody := strings.ToLower(rec.Body.String())
+		if strings.Contains(lowerBody, "<html") || strings.Contains(lowerBody, "<svg") || strings.Contains(lowerBody, "<script") {
+			t.Fatalf("%s %s reflected active upstream markup: %q", method, target, rec.Body.String())
+		}
+		if method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s emitted non-empty body (%d bytes)", target, rec.Body.Len())
+		}
+	}
+
+	// 1. Active HTML, SVG, disguised octet-stream HTML, and upstream 401/404 HTML never publish onto application origin.
+	mode.Store("html-200")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/ras/tile/0/0/0", http.StatusBadGateway)
+	assertInertFailure(http.MethodHead, "/tiles/ogc/ras/tile/0/0/0", http.StatusBadGateway)
+	assertInertFailure(http.MethodGet, "/tiles/ogc/feat", http.StatusBadGateway)
+
+	mode.Store("svg-200")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/ras/tile/0/0/0", http.StatusBadGateway)
+
+	mode.Store("sniffed-html-octet")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/vec/tile/0/0/0", http.StatusBadGateway)
+
+	mode.Store("auth-401-html")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/ras/tile/0/0/0", http.StatusBadGateway)
+	assertInertFailure(http.MethodHead, "/tiles/ogc/ras/tile/0/0/0", http.StatusBadGateway)
+
+	mode.Store("upstream-404-html")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/ras/tile/0/0/0", http.StatusNotFound)
+
+	// 2. Known and unknown/chunked responses exceeding 16 MiB fail explicitly with 502 instead of truncating 200.
+	mode.Store("oversize-known")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/feat", http.StatusBadGateway)
+	assertInertFailure(http.MethodHead, "/tiles/ogc/feat", http.StatusBadGateway)
+
+	mode.Store("oversize-chunked")
+	assertInertFailure(http.MethodGet, "/tiles/ogc/feat", http.StatusBadGateway)
+
+	// 3. Valid GeoJSON and PNG GET/HEAD responses succeed with nosniff and exact payloads.
+	mode.Store("valid-geojson")
+	getFeatRec := httptest.NewRecorder()
+	handler.ServeHTTP(getFeatRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/feat", nil))
+	if getFeatRec.Code != http.StatusOK || getFeatRec.Body.String() != `{"type":"FeatureCollection","features":[]}` {
+		t.Fatalf("GET valid-geojson = %d %q", getFeatRec.Code, getFeatRec.Body.String())
+	}
+	if getFeatRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("valid-geojson missing nosniff")
+	}
+
+	headFeatRec := httptest.NewRecorder()
+	handler.ServeHTTP(headFeatRec, httptest.NewRequest(http.MethodHead, "/tiles/ogc/feat", nil))
+	if headFeatRec.Code != http.StatusOK || headFeatRec.Body.Len() != 0 {
+		t.Fatalf("HEAD valid-geojson = %d bodyLen=%d, want 200 len=0", headFeatRec.Code, headFeatRec.Body.Len())
 	}
 }
 

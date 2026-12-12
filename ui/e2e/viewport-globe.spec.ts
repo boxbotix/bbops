@@ -291,4 +291,224 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       await fallbackContext.close();
     }
   });
+
+  // spec: cop-ui / MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  // spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
+  test("loads custom Terrarium DEM AGL and non-coastline vector_layers in Chromium, preserves tethered wheel-zoom across reload, and honors hash changes during delayed manifest loading", async ({
+    copStackCustomTiles,
+  }) => {
+    const { page, info } = copStackCustomTiles;
+
+    const manifestResp = await page.request.get(
+      `${info.baseURL}/tiles/manifest.json`,
+    );
+    expect(manifestResp.status()).toBe(200);
+    const manifest = (await manifestResp.json()) as {
+      pmtiles: Array<{
+        id: string;
+        url: string;
+        kind: string;
+        vector_layers?: string[];
+      }>;
+    };
+    const surveyEntry = manifest.pmtiles.find((p) => p.id === "northsurvey");
+    expect(surveyEntry).toBeDefined();
+    expect(surveyEntry!.url).toBe("/tiles/_NorthSurvey.pmtiles");
+    expect(surveyEntry!.vector_layers).toEqual(["roads"]);
+    const demEntry = manifest.pmtiles.find((p) => p.id === "local-dem");
+    expect(demEntry).toBeDefined();
+    expect(demEntry!.kind).toBe("raster-dem");
+
+    // 1. Live Terrarium DEM loads over pmtiles:// and produces verified dem-agl clearance (138.5 m MSL - 18.5 m DEM = 120.0 m AGL).
+    await page.goto(info.baseURL);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    const mapHost = page.getByTestId("maplibre-surface-host");
+    await expect(mapHost).toHaveAttribute("data-webgl-active", "true", {
+      timeout: 15_000,
+    });
+    await expect(mapHost).toHaveAttribute("data-geo-visible", "true", {
+      timeout: 15_000,
+    });
+
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+      )
+      .click();
+    const clearancePill = page.getByTestId("terrain-clearance-pill");
+    await expect(clearancePill).toHaveAttribute(
+      "data-clearance-kind",
+      "dem-agl",
+      { timeout: 15_000 },
+    );
+    await expect(clearancePill).toHaveText(/AGL 120\.\dm/);
+
+    // Toggling local-dem off immediately invalidates DEM clearance back to relative-only (AGL N/A).
+    const layersGroup = page.getByTestId("map-layers-group");
+    const demChip = layersGroup.getByRole("button", { name: /^local-dem$/i });
+    const surveyChip = layersGroup.getByRole("button", {
+      name: /^northsurvey$/i,
+    });
+    const coastlineChip = layersGroup.getByRole("button", {
+      name: /^coastline$/i,
+    });
+
+    await demChip.click();
+    await expect(demChip).toHaveAttribute("aria-pressed", "false");
+    await expect(clearancePill).toHaveAttribute(
+      "data-clearance-kind",
+      "relative-only",
+    );
+    await expect(clearancePill).toContainText("AGL N/A");
+
+    // 2. Verify custom _NorthSurvey.pmtiles ("roads" vector_layers) actually paints blue (#3b82f6) road pixels on the WebGL2 globe.
+    await coastlineChip.click();
+    await expect(coastlineChip).toHaveAttribute("aria-pressed", "false");
+    // Hide 2D HUD overlays temporarily so screenshot samples purely the MapLibre surface.
+    for (const copLayer of [
+      "vehicles",
+      "contacts",
+      "trails",
+      "grid",
+      "alerts",
+    ]) {
+      await page
+        .getByTestId("viewport-toolbar")
+        .getByRole("button", { name: new RegExp(`^${copLayer}$`, "i") })
+        .click();
+    }
+
+    const countBlueRoadPixels = async (): Promise<number> => {
+      const pngBuf = await page.getByTestId("tactical-viewport").screenshot();
+      const b64 = pngBuf.toString("base64");
+      return await page.evaluate(async (rawB64) => {
+        const res = await fetch(`data:image/png;base64,${rawB64}`);
+        const bmp = await createImageBitmap(await res.blob());
+        const c = document.createElement("canvas");
+        c.width = bmp.width;
+        c.height = bmp.height;
+        const ctx = c.getContext("2d")!;
+        ctx.drawImage(bmp, 0, 0);
+        // Sample center 50% band below toolbar so toolbar chips are excluded.
+        const x0 = Math.floor(bmp.width * 0.25);
+        const x1 = Math.floor(bmp.width * 0.75);
+        const y0 = Math.floor(bmp.height * 0.25);
+        const y1 = Math.floor(bmp.height * 0.75);
+        const img = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+        let blueCount = 0;
+        for (let i = 0; i < img.length; i += 4) {
+          const r = img[i]!;
+          const g = img[i + 1]!;
+          const b = img[i + 2]!;
+          // #3b82f6 (59, 130, 246) blended at 0.72 opacity over #090d16 (9, 13, 22) -> ~(45, 97, 183)
+          if (b >= 110 && g >= 60 && b > r + 45) {
+            blueCount += 1;
+          }
+        }
+        return blueCount;
+      }, b64);
+    };
+
+    await expect
+      .poll(countBlueRoadPixels, { timeout: 10_000 })
+      .toBeGreaterThan(30);
+
+    await surveyChip.click();
+    await expect(surveyChip).toHaveAttribute("aria-pressed", "false");
+    await expect.poll(countBlueRoadPixels, { timeout: 10_000 }).toBe(0);
+
+    // Re-enable grid + coastline for tethered wheel-zoom scale check.
+    await page
+      .getByTestId("viewport-toolbar")
+      .getByRole("button", { name: /^grid$/i })
+      .click();
+    await coastlineChip.click();
+
+    // 3. Wheel-zoom WHILE tethered in Cockpit lock, reload the shared link, and verify displayed scale persists.
+    const cockpitBtn = page.getByTestId("cockpit-lock-btn");
+    await cockpitBtn.click();
+    await expect(cockpitBtn).toHaveAttribute("aria-pressed", "true");
+
+    const hudBox = await page.locator(".safety-hud-canvas").boundingBox();
+    expect(hudBox).not.toBeNull();
+    await page.mouse.move(
+      hudBox!.x + hudBox!.width * 0.5,
+      hudBox!.y + hudBox!.height * 0.5,
+    );
+    // Four zoom-in wheel ticks while tethered (4 * 1.15^4 ≈ 6.996 px/m -> ring step shifts from 20m to 10m).
+    for (let i = 0; i < 4; i += 1) {
+      await page.mouse.wheel(0, -120);
+    }
+    await expect
+      .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
+      .toContain("ned=0%2C0%2C6.996%2C0");
+
+    const tetheredShareUrl = page.url();
+    expect(tetheredShareUrl).toContain("cockpit=1");
+    expect(tetheredShareUrl).toContain(`tether=${info.vehicles.quadcopter}`);
+
+    await page.goto("about:blank");
+    await page.goto(tetheredShareUrl);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(cockpitBtn).toHaveAttribute("aria-pressed", "true");
+    expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996%2C0");
+
+    // 4. Hash change during delayed /tiles/manifest.json loading applies the updated layer selection when manifest arrives.
+    let releaseDelayedManifest: (() => void) | null = null;
+    let markManifestContinued: (() => void) | null = null;
+    const manifestContinued = new Promise<void>((resolve) => {
+      markManifestContinued = resolve;
+    });
+    const manifestIntercepted = new Promise<void>((resolve) => {
+      void page.route(
+        "**/tiles/manifest.json",
+        async (route) => {
+          resolve();
+          await new Promise<void>((r) => {
+            releaseDelayedManifest = r;
+          });
+          await route.continue();
+          markManifestContinued?.();
+        },
+        { times: 1 },
+      );
+    });
+
+    await page.goto("about:blank");
+    const gotoPromise = page.goto(
+      `${info.baseURL}/#sel=${info.vehicles.quadcopter}&maplayers=coastline,local-dem,northsurvey`,
+    );
+    await manifestIntercepted;
+    await gotoPromise;
+
+    // Mutate hash while manifest.json is still in flight!
+    await page.evaluate((quadId) => {
+      window.location.hash = `#sel=${quadId}&maplayers=coastline`;
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }, info.vehicles.quadcopter);
+
+    releaseDelayedManifest!();
+    await manifestContinued;
+
+    await expect(coastlineChip).toHaveAttribute("aria-pressed", "true", {
+      timeout: 10_000,
+    });
+    await expect(demChip).toHaveAttribute("aria-pressed", "false");
+    await expect(surveyChip).toHaveAttribute("aria-pressed", "false");
+    await expect(clearancePill).toHaveAttribute(
+      "data-clearance-kind",
+      "relative-only",
+    );
+
+    expect(copStackCustomTiles.pageErrors).toEqual([]);
+    expect(copStackCustomTiles.consoleErrors).toEqual([]);
+  });
 });

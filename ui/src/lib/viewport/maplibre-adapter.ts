@@ -2,7 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import type { StyleSpecification } from "maplibre-gl";
-import { Protocol } from "pmtiles";
+import { PMTiles, Protocol } from "pmtiles";
 import { isFiniteNumber, isValidLatLon } from "../uxs";
 import type {
   ScreenProjection,
@@ -24,6 +24,7 @@ import {
 } from "./ned-grid";
 import {
   type HostTilesManifest,
+  type PMTilesManifestDescriptor,
   buildOfflineStyleFromManifest,
 } from "./ogc-sources";
 
@@ -44,6 +45,26 @@ export interface MapLibreLngLatLike {
   readonly lat: number;
 }
 
+export type TerrainDemSampleState = "loaded" | "loading" | "none";
+
+export interface TerrainElevationSample {
+  readonly elevation: number;
+  readonly demState: TerrainDemSampleState;
+}
+
+export interface MapLibreLngLatInputLike {
+  readonly lng: number;
+  readonly lat: number;
+  wrap(): MapLibreLngLatInputLike;
+}
+
+export interface MapLibreTerrainInternalLike {
+  getElevationAndDEMStateForLngLat?(
+    lnglat: MapLibreLngLatInputLike,
+    tileZoom: number,
+  ): TerrainElevationSample;
+}
+
 export interface MapLibreMapLike {
   project(lnglat: [number, number]): MapLibrePointLike;
   unproject(point: [number, number]): MapLibreLngLatLike;
@@ -55,8 +76,16 @@ export interface MapLibreMapLike {
   }): unknown;
   resize(): unknown;
   setStyle(style: StyleSpecification, options?: { diff?: boolean }): unknown;
+  queryTerrainSample?(lngLat: [number, number]): TerrainElevationSample | null;
   queryTerrainElevation?(lngLat: [number, number]): number | null;
   getTerrain?(): unknown;
+  getZoom?(): number;
+  readonly terrain?: MapLibreTerrainInternalLike | null;
+  readonly _camera?: {
+    readonly projectedCamera?: {
+      readonly tileZoom?: number;
+    };
+  };
   remove(): void;
 }
 
@@ -131,7 +160,7 @@ export interface MapLibreAdapterOptions extends NedGridAdapterOptions {
 /**
  * MapLibre GL JS + PMTiles ViewportAdapter mounting inside `.viewport-surface`
  * strictly beneath `.safety-hud-canvas` with zero optics hooks on ViewportAdapter.
- * Delegates smoothly to NedGridAdapter kinematics whenever detached or before a
+ * Delegates smoothly to NedGridAdapter kinematics whenever detached or whenever no
  * verified geographic `(NED, LLA)` origin is anchored.
  */
 export class MapLibreAdapter implements ViewportAdapter {
@@ -154,12 +183,20 @@ export class MapLibreAdapter implements ViewportAdapter {
     return this.map !== null;
   }
 
+  hasGeographicOrigin(): boolean {
+    return this.fallback.getCamera().originLla !== null;
+  }
+
   hasTerrainDemLoaded(): boolean {
     return this.hasDemTerrain && this.map !== null;
   }
 
   getAvailableLayerIds(): readonly string[] {
     return this.availableLayerIds;
+  }
+
+  getActiveLayerFilter(): ReadonlySet<string> | null {
+    return this.activeLayerFilter;
   }
 
   attachMap(map: MapLibreMapLike | null): void {
@@ -175,7 +212,9 @@ export class MapLibreAdapter implements ViewportAdapter {
     baseOrigin?: string,
   ): StyleSpecification {
     this.activeManifest = manifest;
-    this.activeLayerFilter = activeLayers ?? null;
+    if (activeLayers !== undefined) {
+      this.activeLayerFilter = activeLayers;
+    }
     const built = buildOfflineStyleFromManifest(manifest, {
       baseOrigin,
       activeMapLayers: this.activeLayerFilter,
@@ -201,22 +240,70 @@ export class MapLibreAdapter implements ViewportAdapter {
 
   /**
    * Queries DEM terrain elevation (meters MSL) at `point` strictly when a
-   * Raster-DEM terrain source is active on the mounted MapLibre instance.
-   * Returns `null` when no DEM is loaded or elevation tiles are unavailable.
+   * Raster-DEM terrain source is active AND positive DEM tile coverage (`demState === "loaded"`)
+   * is confirmed at that `(lng, lat)` location.
+   * Never treats MapLibre's unloaded `0` fallback as `0 m` ground elevation, while
+   * preserving genuine `0 m` sea-level DEM tiles (`demState === "loaded"`).
    */
   queryTerrainElevationM(point: WorldPoint): number | null {
-    if (!this.map || !this.hasDemTerrain || !this.map.queryTerrainElevation) {
+    if (!this.map || !this.hasDemTerrain) {
       return null;
     }
     const resolved = this.resolvePointLlaAndNed(point);
     if (!resolved) {
       return null;
     }
-    const elev = this.map.queryTerrainElevation([
-      resolved.lla[1],
-      resolved.lla[0],
-    ]);
-    return elev !== null && isFiniteNumber(elev) ? elev : null;
+    const lng = resolved.lla[1];
+    const lat = resolved.lla[0];
+
+    if (typeof this.map.queryTerrainSample === "function") {
+      const sample = this.map.queryTerrainSample([lng, lat]);
+      if (
+        sample !== null &&
+        sample.demState === "loaded" &&
+        isFiniteNumber(sample.elevation)
+      ) {
+        return sample.elevation;
+      }
+      return null;
+    }
+
+    const terrainObj = this.map.terrain;
+    if (
+      terrainObj &&
+      typeof terrainObj.getElevationAndDEMStateForLngLat === "function"
+    ) {
+      const camTileZoom = this.map._camera?.projectedCamera?.tileZoom;
+      const fallbackZoom =
+        typeof this.map.getZoom === "function"
+          ? Math.floor(this.map.getZoom())
+          : Math.floor(
+              zoomLevelFromPxPerM(
+                this.fallback.getCamera().zoomPxPerM,
+                resolved.lla[0],
+              ),
+            );
+      const tileZoom = isFiniteNumber(camTileZoom) ? camTileZoom : fallbackZoom;
+      const wrappedLng = ((((lng + 180) % 360) + 360) % 360) - 180;
+      const makeLngLat = (lonVal: number): MapLibreLngLatInputLike => ({
+        lng: lonVal,
+        lat,
+        wrap: () => makeLngLat(wrappedLng),
+      });
+      const sample = terrainObj.getElevationAndDEMStateForLngLat(
+        makeLngLat(lng),
+        tileZoom,
+      );
+      if (
+        sample &&
+        sample.demState === "loaded" &&
+        isFiniteNumber(sample.elevation)
+      ) {
+        return sample.elevation;
+      }
+    }
+
+    return null;
   }
 
   private resolvePointLlaAndNed(point: WorldPoint): {
@@ -264,18 +351,12 @@ export class MapLibreAdapter implements ViewportAdapter {
       return;
     }
     const cam = this.fallback.getCamera();
-    const pitch = clampCameraPitchDeg(cam.pitchDeg ?? 0);
-    const bearingDeg = cam.bearingRad * RAD_TO_DEG;
-
     if (!cam.originLla) {
-      this.map.jumpTo({
-        center: [0, 15],
-        zoom: 1.5,
-        bearing: bearingDeg,
-        pitch,
-      });
+      // Never center an unreferenced local-only frame over an arbitrary geographic coordinate.
       return;
     }
+    const pitch = clampCameraPitchDeg(cam.pitchDeg ?? 0);
+    const bearingDeg = cam.bearingRad * RAD_TO_DEG;
 
     const centerLla = localNedToLla(
       [cam.centerNed[0], cam.centerNed[1], 0],
@@ -443,15 +524,57 @@ export interface MountMapLibreSurfaceOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+async function hydrateMissingVectorLayers(
+  entries: readonly PMTilesManifestDescriptor[],
+): Promise<readonly PMTilesManifestDescriptor[]> {
+  const origin =
+    typeof window !== "undefined" && window.location?.origin
+      ? window.location.origin
+      : "http://127.0.0.1:8080";
+  const out: PMTilesManifestDescriptor[] = [];
+  for (const pm of entries) {
+    if (
+      pm.kind !== "vector" ||
+      pm.bundled ||
+      (Array.isArray(pm.vector_layers) && pm.vector_layers.length > 0)
+    ) {
+      out.push(pm);
+      continue;
+    }
+    try {
+      const httpUrl = /^https?:\/\//i.test(pm.url)
+        ? pm.url
+        : `${origin}${pm.url.startsWith("/") ? pm.url : `/${pm.url}`}`;
+      const archive = new PMTiles(httpUrl);
+      const meta = (await archive.getMetadata()) as {
+        vector_layers?: Array<{ id?: unknown }>;
+      } | null;
+      const ids = Array.isArray(meta?.vector_layers)
+        ? meta.vector_layers
+            .map((item) => (typeof item?.id === "string" ? item.id.trim() : ""))
+            .filter((s) => s.length > 0)
+        : [];
+      out.push(ids.length > 0 ? { ...pm, vector_layers: ids } : pm);
+    } catch {
+      out.push(pm);
+    }
+  }
+  return out;
+}
+
 /**
  * Dynamically imports `maplibre-gl`, registers the `pmtiles://` byte-range protocol,
  * fetches `/tiles/manifest.json` offline, and mounts the WebGL2 globe surface inside
  * `.viewport-surface` strictly beneath `.safety-hud-canvas`.
- * Falls back cleanly to `NedGridAdapter` whenever WebGL2 is unavailable.
+ * Preserves any active-layer filter changes that occur while the manifest fetch is in flight,
+ * and falls back cleanly to `NedGridAdapter` whenever WebGL2 is unavailable.
  */
 export async function mountMapLibreSurface(
   options: MountMapLibreSurfaceOptions,
 ): Promise<(() => void) | null> {
+  if (options.activeMapLayers !== undefined) {
+    options.adapter.setActiveLayers(options.activeMapLayers);
+  }
   if (!probeWebGL2Support()) {
     return null;
   }
@@ -483,8 +606,10 @@ export async function mountMapLibreSurface(
     const res = await fetchFn(options.manifestUrl ?? "/tiles/manifest.json");
     if (res.ok) {
       const parsed = (await res.json()) as Partial<HostTilesManifest>;
+      const rawPmtiles = Array.isArray(parsed.pmtiles) ? parsed.pmtiles : [];
+      const hydratedPmtiles = await hydrateMissingVectorLayers(rawPmtiles);
       manifest = {
-        pmtiles: Array.isArray(parsed.pmtiles) ? parsed.pmtiles : [],
+        pmtiles: hydratedPmtiles,
         ogc_sources: Array.isArray(parsed.ogc_sources)
           ? parsed.ogc_sources
           : [],
@@ -494,10 +619,9 @@ export async function mountMapLibreSurface(
     // Offline fallback with empty manifest still renders dark globe background cleanly.
   }
 
-  const style = options.adapter.applyManifest(
-    manifest,
-    options.activeMapLayers ?? null,
-  );
+  // Pass undefined for activeLayers so any setActiveLayers() call triggered by a
+  // hash change while manifest.json was loading is preserved rather than overwritten.
+  const style = options.adapter.applyManifest(manifest);
 
   const map = new maplibregl.Map({
     container: options.container,

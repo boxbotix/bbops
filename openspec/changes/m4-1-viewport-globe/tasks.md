@@ -14,6 +14,13 @@
 - [x] 2.4 Add full-stack offline Playwright E2E coverage in `ui/e2e/` exercising zero-internet cold start with `/tiles/*.pmtiles`, `.viewport-surface` layering beneath `.safety-hud-canvas`, Chase / Cockpit / Oblique / North-Up controls, and shareable `#...` URL reload handoff, and run full `task verify`.
   Premises: `Taskfile.yml:48-57,112-130`, `openspec/specs/cop-ui/spec.md:88-118`. Acceptance: `task verify` (`fmt:check`, `lint`, `test`, `test:e2e`, `spec:check`, `test:spec`, `doctor`) exits `0` on a clean tree with `0` console/`pageerror` faults.
 
+## Round 1 review fixes
+
+- [x] 2.5 Harden host OGC/PMTiles trust boundaries and protocol addressing in `internal/host/{tiles.go,pmtiles.go}` (review findings 3, 4, 5, 6, 7): preserve WMTS KVP/RESTful and OGC API – Tiles matrix-set addressing, assign canonical unique non-reserved public layer IDs across PMTiles and OGC sources, unify `coastline.pmtiles` fallback eligibility across discovery and serving, enforce inert non-`2xx` errors + media-type allowlists + pre-commit `16 MiB` response caps on `/tiles/ogc/*`, and extract PMTiles v3 `vector_layers` metadata (uncompressed and gzip).
+  Premises: `internal/host/tiles.go:178-307,479-697`, `internal/host/pmtiles.go:244-324`. Acceptance: `go test -race -count=1 ./internal/host ./cmd/bbops` and `ateam mutate` prove protocol-accurate WMTS/OGC Tiles upstream requests, collision-free public IDs, `206` bundled coastline fallback under corrupt/symlink/directory local entries, inert `502` refusal of HTML/SVG/oversized upstream responses, and custom `vector_layers` manifest discovery.
+- [x] 2.6 Fix DEM positive-evidence gating, unreferenced local-frame map withholding, custom vector archive rendering, tethered zoom & delayed-manifest layer sync, independent history reference modeling, and `BSD-2-Clause` / package notice fidelity across `ui/` and `THIRD_PARTY_NOTICES` (review findings 1, 2, 4, 7, 8, 9, 10).
+  Premises: `ui/src/lib/viewport/{maplibre-adapter.ts,ogc-sources.ts}`, `ui/src/lib/components/TacticalCanvas.svelte`, `ui/src/lib/stores/{viewport.svelte.ts,viewport.test.ts}`, `ui/e2e/viewport-globe.spec.ts`, `THIRD_PARTY_NOTICES:52-102`. Acceptance: Vitest unit/property tests (with independent state reference model, non-vacuous reach assertions, and license-text parity check), UI copy-typecheck-test-restore mutation checks, and full-stack Playwright E2E journeys (`task verify`) pass with `0` console/`pageerror` faults.
+
 ## Close
 
 - [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/{cop-ui,host-runtime}/spec.md` and archive `openspec/changes/m4-1-viewport-globe` in one docs-only commit, and arm squash auto-merge only after coordinator release.

@@ -888,10 +888,17 @@ export function createViewportStore(
         return;
       }
       const canonicalAll = canonicalizeMapLayers(allKnownLayerIds);
-      const currentSet =
+      const rawCurrent =
         activeMapLayers !== null
           ? canonicalizeMapLayers(activeMapLayers)
           : canonicalAll;
+      const currentSet =
+        canonicalAll.length > 0
+          ? rawCurrent.filter((item) => canonicalAll.includes(item))
+          : rawCurrent;
+      if (!canonicalAll.includes(cleanId) && canonicalAll.length > 0) {
+        return;
+      }
       const currentlyEnabled = currentSet.includes(cleanId);
       const shouldEnable =
         enabled !== undefined ? Boolean(enabled) : !currentlyEnabled;

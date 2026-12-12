@@ -19,6 +19,8 @@ export interface PMTilesManifestDescriptor {
   readonly size_bytes: number;
   readonly min_zoom: number;
   readonly max_zoom: number;
+  readonly vector_layers?: readonly string[];
+  readonly layers?: readonly string[];
 }
 
 export type OgcEdgeProtocol = "ogc-tiles" | "wmts" | "wms" | "ogc-features";
@@ -82,10 +84,68 @@ const VALID_SOURCE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 function assertValidSourceId(id: string): string {
   const trimmed = typeof id === "string" ? id.trim() : "";
-  if (!VALID_SOURCE_ID_RE.test(trimmed)) {
+  if (!VALID_SOURCE_ID_RE.test(trimmed) || trimmed.toLowerCase() === "none") {
     throw new Error(`Invalid OGC/map source id "${id}"`);
   }
   return trimmed;
+}
+
+/**
+ * Normalizes any raw filename stem or manifest layer identifier into a lowercase,
+ * non-reserved slug `[a-z0-9][a-z0-9_-]{0,55}` matching the Go host's
+ * `CanonicalizeLayerSlug` across MapLibre styles, Svelte keyed toolbars, and `#maplayers=...` URLs.
+ */
+export function canonicalizeManifestLayerSlug(raw: string): string {
+  const lower = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  let out = "";
+  let lastDash = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const c = lower[i]!;
+    const code = c.charCodeAt(0);
+    const isAlphaNum =
+      (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+    if (isAlphaNum) {
+      out += c;
+      lastDash = false;
+    } else if (c === "_") {
+      if (out.length > 0) {
+        out += "_";
+        lastDash = false;
+      }
+    } else if (out.length > 0 && !lastDash) {
+      out += "-";
+      lastDash = true;
+    }
+  }
+  out = out.replace(/[-_]+$/g, "");
+  if (out.length > 56) {
+    out = out.slice(0, 56).replace(/[-_]+$/g, "");
+  }
+  if (out.length === 0) {
+    return "layer";
+  }
+  if (out === "none") {
+    return "layer-none";
+  }
+  return out;
+}
+
+export function allocateUniqueManifestLayerId(
+  rawStem: string,
+  used: Set<string>,
+): string {
+  const base = canonicalizeManifestLayerSlug(rawStem);
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${base}-${suffix}`;
+    if (!used.has(candidate)) {
+      used.add(candidate);
+      return candidate;
+    }
+  }
 }
 
 /**
@@ -134,29 +194,42 @@ export function llaToCrs84(
   return [lonDeg, latDeg];
 }
 
+export type SupportedWebMercatorTileMatrixSet =
+  "WebMercatorQuad" | "GoogleMapsCompatible" | "EPSG:3857";
+
 /**
- * Validates tile-matrix and CRS identifiers for OGC API - Tiles and WMTS at the viewport boundary.
+ * Validates tile-matrix and CRS identifiers for OGC API - Tiles and WMTS at the viewport boundary,
+ * preserving the configured WebMercator matrix identifier while rejecting WorldCRS84Quad / EPSG:4326.
  */
 export function validateWebMercatorTileMatrix(
   tileMatrixSet?: string,
   crs?: string,
-): { readonly tileMatrixSet: "WebMercatorQuad"; readonly crs: "EPSG:3857" } {
+): {
+  readonly tileMatrixSet: SupportedWebMercatorTileMatrixSet;
+  readonly crs: "EPSG:3857";
+} {
   const tms = (tileMatrixSet ?? "").trim();
   const rawCrs = (crs ?? "").trim();
 
   // shortcut: reject WorldCRS84Quad (EPSG:4326)-only WMTS/Tiles at the viewport boundary, add edge raster reprojection only if an operator supplies an endpoint lacking EPSG:3857 and WMS {bbox-epsg-3857}
-  const allowedTms = new Set([
-    "",
-    "webmercatorquad",
-    "googlemapscompatible",
-    "epsg:3857",
-    "http://www.opengis.net/def/tilematrixset/ogc/1.0/webmercatorquad",
-    "urn:ogc:def:wkss:ogc:1.0:googlemapscompatible",
-  ]);
-  if (!allowedTms.has(tms.toLowerCase())) {
-    throw new UnsupportedOgcCrsError(
-      `Unsupported OGC tileMatrixSet "${tms}"; WebMercatorQuad (EPSG:3857) or WMS {bbox-epsg-3857} is required`,
-    );
+  let effectiveTms: SupportedWebMercatorTileMatrixSet = "WebMercatorQuad";
+  switch (tms.toLowerCase()) {
+    case "":
+    case "webmercatorquad":
+    case "http://www.opengis.net/def/tilematrixset/ogc/1.0/webmercatorquad":
+      effectiveTms = "WebMercatorQuad";
+      break;
+    case "googlemapscompatible":
+    case "urn:ogc:def:wkss:ogc:1.0:googlemapscompatible":
+      effectiveTms = "GoogleMapsCompatible";
+      break;
+    case "epsg:3857":
+      effectiveTms = "EPSG:3857";
+      break;
+    default:
+      throw new UnsupportedOgcCrsError(
+        `Unsupported OGC tileMatrixSet "${tms}"; WebMercatorQuad (EPSG:3857) or WMS {bbox-epsg-3857} is required`,
+      );
   }
 
   const allowedCrs = new Set([
@@ -171,7 +244,7 @@ export function validateWebMercatorTileMatrix(
     );
   }
 
-  return { tileMatrixSet: "WebMercatorQuad", crs: "EPSG:3857" };
+  return { tileMatrixSet: effectiveTms, crs: "EPSG:3857" };
 }
 
 export function validateWmsCrs(crs?: string): "EPSG:3857" {
@@ -326,6 +399,121 @@ export interface BuiltMapLibreSource {
   readonly isTerrainDem: boolean;
 }
 
+function buildCustomVectorStyleLayers(
+  sourceId: string,
+  sourceLayers: readonly string[],
+): LayerSpecification[] {
+  const out: LayerSpecification[] = [];
+  for (let idx = 0; idx < sourceLayers.length; idx += 1) {
+    const sourceLayer = sourceLayers[idx]!;
+    const layerSlug = `${sourceId}-v${idx}-${canonicalizeManifestLayerSlug(sourceLayer)}`;
+    out.push(
+      {
+        id: `${layerSlug}-fill`,
+        type: "fill",
+        source: sourceId,
+        "source-layer": sourceLayer,
+        filter: ["==", ["geometry-type"], "Polygon"],
+        paint: {
+          "fill-color": "#162338",
+          "fill-opacity": 0.42,
+        },
+      },
+      {
+        id: `${layerSlug}-line`,
+        type: "line",
+        source: sourceId,
+        "source-layer": sourceLayer,
+        paint: {
+          "line-color": "#3b82f6",
+          "line-width": 1.3,
+          "line-opacity": 0.72,
+        },
+      },
+      {
+        id: `${layerSlug}-point`,
+        type: "circle",
+        source: sourceId,
+        "source-layer": sourceLayer,
+        filter: ["==", ["geometry-type"], "Point"],
+        paint: {
+          "circle-color": "#60a5fa",
+          "circle-radius": 3.5,
+          "circle-opacity": 0.78,
+        },
+      },
+    );
+  }
+  return out;
+}
+
+function resolveTileUrlForOgcProtocol(
+  desc: OgcSourceDescriptor,
+  id: string,
+  effectiveTms: SupportedWebMercatorTileMatrixSet,
+): string {
+  const rawCandidate = (
+    desc.tile_url_template ??
+    desc.urlTemplate ??
+    (desc.proxy_url
+      ? desc.protocol === "wmts"
+        ? `${desc.proxy_url}/wmts`
+        : `${desc.proxy_url}/tile/{z}/{y}/{x}`
+      : "")
+  ).trim();
+
+  if (!rawCandidate) {
+    throw new Error(
+      `OGC source "${id}" requires tile_url_template, urlTemplate, or proxy_url`,
+    );
+  }
+
+  const hasZ = /\{(?:z|tilematrix)\}/i.test(rawCandidate);
+  if (desc.protocol === "wmts") {
+    if (!hasZ) {
+      const layerName = (desc.layers ?? "").trim() || id;
+      const format = (desc.format ?? "").trim() || "image/png";
+      const sep = rawCandidate.includes("?") ? "&" : "?";
+      return `${rawCandidate}${sep}SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${encodeURIComponent(layerName)}&STYLE=default&TILEMATRIXSET=${encodeURIComponent(effectiveTms)}&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=${encodeURIComponent(format)}`;
+    }
+    return rawCandidate
+      .replace(
+        /\{TileMatrixSet\}|\{tileMatrixSetId\}/gi,
+        encodeURIComponent(effectiveTms),
+      )
+      .replace(/\{TileMatrix\}/gi, "{z}")
+      .replace(/\{TileRow\}/gi, "{y}")
+      .replace(/\{TileCol\}/gi, "{x}");
+  }
+
+  // protocol === "ogc-tiles"
+  if (!hasZ) {
+    const [pathPart, queryPart] = rawCandidate.split("?", 2);
+    const trimmedPath = (pathPart ?? "").replace(/\/+$/g, "");
+    const lowerPath = trimmedPath.toLowerCase();
+    const lowerTms = effectiveTms.toLowerCase();
+    const escapedTms = encodeURIComponent(effectiveTms);
+    let suffix = `/tiles/${escapedTms}/{z}/{y}/{x}`;
+    if (lowerPath.endsWith(`/tiles/${lowerTms}`)) {
+      suffix = "/{z}/{y}/{x}";
+    } else if (lowerPath.endsWith("/tiles")) {
+      suffix = `/${escapedTms}/{z}/{y}/{x}`;
+    }
+    return queryPart
+      ? `${trimmedPath}${suffix}?${queryPart}`
+      : `${trimmedPath}${suffix}`;
+  }
+
+  return rawCandidate
+    .replace(
+      /\{TileMatrixSet\}|\{tileMatrixSetId\}/gi,
+      encodeURIComponent(effectiveTms),
+    )
+    .replace(/\{TileMatrix\}/gi, "{z}")
+    .replace(/\{TileRow\}/gi, "{y}")
+    .replace(/\{TileCol\}/gi, "{x}");
+}
+
 /**
  * Builds a validated MapLibre source + non-safety-palette layer set from an
  * OGC API - Tiles, WMTS, WMS, or OGC API - Features / CS API Part 1 GeoJSON descriptor.
@@ -342,26 +530,11 @@ export function buildOgcMapLibreSource(
   );
 
   if (desc.protocol === "ogc-tiles" || desc.protocol === "wmts") {
-    validateWebMercatorTileMatrix(desc.tile_matrix_set, desc.crs);
-    const baseTemplate = (
-      desc.tile_url_template ??
-      desc.urlTemplate ??
-      (desc.proxy_url ? `${desc.proxy_url}/tiles/{z}/{y}/{x}` : "")
-    ).trim();
-    if (!baseTemplate) {
-      throw new Error(
-        `OGC source "${id}" requires tile_url_template or urlTemplate`,
-      );
-    }
-    const tileUrl =
-      desc.protocol === "wmts" &&
-      !baseTemplate.includes("{z}") &&
-      !baseTemplate.includes("{TileMatrix}")
-        ? `${baseTemplate}${baseTemplate.includes("?") ? "&" : "?"}SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=${encodeURIComponent(desc.layers ?? id)}&STYLE=default&TILEMATRIXSET=WebMercatorQuad&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}&FORMAT=${encodeURIComponent(desc.format ?? "image/png")}`
-        : baseTemplate
-            .replace(/\{TileMatrix\}/gi, "{z}")
-            .replace(/\{TileRow\}/gi, "{y}")
-            .replace(/\{TileCol\}/gi, "{x}");
+    const { tileMatrixSet: effectiveTms } = validateWebMercatorTileMatrix(
+      desc.tile_matrix_set,
+      desc.crs,
+    );
+    const tileUrl = resolveTileUrlForOgcProtocol(desc, id, effectiveTms);
 
     const kind = desc.kind ?? "raster";
     if (kind === "raster-dem") {
@@ -380,7 +553,12 @@ export function buildOgcMapLibreSource(
       };
     }
     if (kind === "vector") {
-      const sourceLayer = (desc.layers ?? "default").trim() || "default";
+      const configuredLayers = (desc.layers ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const vectorLayers =
+        configuredLayers.length > 0 ? configuredLayers : ["default"];
       return {
         sourceId,
         source: {
@@ -389,19 +567,7 @@ export function buildOgcMapLibreSource(
           minzoom,
           maxzoom,
         },
-        layers: [
-          {
-            id: `${sourceId}-line`,
-            type: "line",
-            source: sourceId,
-            "source-layer": sourceLayer,
-            paint: {
-              "line-color": "#3b82f6",
-              "line-width": 1.2,
-              "line-opacity": 0.65,
-            },
-          },
-        ],
+        layers: buildCustomVectorStyleLayers(sourceId, vectorLayers),
         isTerrainDem: false,
       };
     }
@@ -540,10 +706,89 @@ function resolvePmtilesProtocolUrl(
   return `pmtiles://${origin}${pathPart}`;
 }
 
+function resolvePmtilesVectorStyleLayers(
+  sourceId: string,
+  pm: PMTilesManifestDescriptor,
+  cleanId: string,
+): LayerSpecification[] {
+  const rawLayers = pm.vector_layers ?? pm.layers ?? [];
+  const discovered = rawLayers
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter((item) => item.length > 0);
+
+  if (discovered.length === 0) {
+    if (pm.bundled || cleanId === "coastline") {
+      return [
+        {
+          id: `${sourceId}-land`,
+          type: "fill",
+          source: sourceId,
+          "source-layer": "land",
+          paint: {
+            "fill-color": "#0d1524",
+            "fill-opacity": 0.95,
+          },
+        },
+        {
+          id: `${sourceId}-coastline`,
+          type: "line",
+          source: sourceId,
+          "source-layer": "coastline",
+          paint: {
+            "line-color": "#1e3a5f",
+            "line-width": 1.3,
+            "line-opacity": 0.85,
+          },
+        },
+      ];
+    }
+    return buildCustomVectorStyleLayers(sourceId, [cleanId]);
+  }
+
+  const out: LayerSpecification[] = [];
+  const customLayers: string[] = [];
+  for (const layerName of discovered) {
+    if (layerName === "land" && (pm.bundled || cleanId === "coastline")) {
+      out.push({
+        id: `${sourceId}-land`,
+        type: "fill",
+        source: sourceId,
+        "source-layer": "land",
+        paint: {
+          "fill-color": "#0d1524",
+          "fill-opacity": 0.95,
+        },
+      });
+    } else if (
+      layerName === "coastline" &&
+      (pm.bundled || cleanId === "coastline")
+    ) {
+      out.push({
+        id: `${sourceId}-coastline`,
+        type: "line",
+        source: sourceId,
+        "source-layer": "coastline",
+        paint: {
+          "line-color": "#1e3a5f",
+          "line-width": 1.3,
+          "line-opacity": 0.85,
+        },
+      });
+    } else {
+      customLayers.push(layerName);
+    }
+  }
+  if (customLayers.length > 0) {
+    out.push(...buildCustomVectorStyleLayers(sourceId, customLayers));
+  }
+  return out;
+}
+
 /**
  * Builds a zero-external-network MapLibre v8 style (`projection: { type: "globe" }`)
  * from `/tiles/manifest.json` `.pmtiles` archives and validated OGC sources.
- * Uses dark tactical ocean/land tones (`< rgb(70,80,*)`) and omits remote glyphs/sprites.
+ * Canonicalizes and deduplicates layer IDs identically across style, toolbar, and URL hash,
+ * uses dark tactical ocean/land tones (`< rgb(70,80,*)`), and omits remote glyphs/sprites.
  */
 export function buildOfflineStyleFromManifest(
   manifest: HostTilesManifest,
@@ -564,15 +809,41 @@ export function buildOfflineStyleFromManifest(
     },
   ];
 
+  let normalizedActiveSet: Set<string> | null = null;
+  if (
+    options.activeMapLayers !== undefined &&
+    options.activeMapLayers !== null
+  ) {
+    normalizedActiveSet = new Set<string>();
+    for (const token of options.activeMapLayers) {
+      if (typeof token === "string") {
+        const lower = token.trim().toLowerCase();
+        if (lower.length > 0 && lower !== "none") {
+          normalizedActiveSet.add(lower);
+        }
+      }
+    }
+  }
+
+  const isLayerActive = (id: string): boolean =>
+    normalizedActiveSet === null || normalizedActiveSet.has(id);
+
+  // Allocate canonical unique IDs across OGC sources first, then PMTiles archives,
+  // matching the Go host manifest allocator so OGC /tiles/ogc/<id> slugs keep priority.
+  const usedPublicIds = new Set<string>();
+  const resolvedOgcEntries = manifest.ogc_sources.map((ogc) => ({
+    ogc,
+    cleanId: allocateUniqueManifestLayerId(ogc.id, usedPublicIds),
+  }));
+  const resolvedPmEntries = manifest.pmtiles.map((pm) => ({
+    pm,
+    cleanId: allocateUniqueManifestLayerId(pm.id, usedPublicIds),
+  }));
+
   const availableLayerIds: string[] = [];
   let terrainSourceId: string | null = null;
-  const isLayerActive = (id: string): boolean =>
-    options.activeMapLayers === undefined ||
-    options.activeMapLayers === null ||
-    options.activeMapLayers.has(id);
 
-  for (const pm of manifest.pmtiles) {
-    const cleanId = assertValidSourceId(pm.id);
+  for (const { pm, cleanId } of resolvedPmEntries) {
     availableLayerIds.push(cleanId);
     if (!isLayerActive(cleanId)) {
       continue;
@@ -612,39 +883,16 @@ export function buildOfflineStyleFromManifest(
         minzoom: pm.min_zoom,
         maxzoom: pm.max_zoom,
       };
-      layers.push(
-        {
-          id: `${sourceId}-land`,
-          type: "fill",
-          source: sourceId,
-          "source-layer": "land",
-          paint: {
-            "fill-color": "#0d1524",
-            "fill-opacity": 0.95,
-          },
-        },
-        {
-          id: `${sourceId}-coastline`,
-          type: "line",
-          source: sourceId,
-          "source-layer": "coastline",
-          paint: {
-            "line-color": "#1e3a5f",
-            "line-width": 1.3,
-            "line-opacity": 0.85,
-          },
-        },
-      );
+      layers.push(...resolvePmtilesVectorStyleLayers(sourceId, pm, cleanId));
     }
   }
 
-  for (const ogc of manifest.ogc_sources) {
-    const cleanId = assertValidSourceId(ogc.id);
+  for (const { ogc, cleanId } of resolvedOgcEntries) {
     availableLayerIds.push(cleanId);
     if (!isLayerActive(cleanId)) {
       continue;
     }
-    const built = buildOgcMapLibreSource(ogc);
+    const built = buildOgcMapLibreSource({ ...ogc, id: cleanId });
     sources[built.sourceId] = built.source;
     layers.push(...built.layers);
     if (built.isTerrainDem && terrainSourceId === null) {

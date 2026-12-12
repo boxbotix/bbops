@@ -96,15 +96,24 @@ class HarnessProcess {
     });
   }
 
-  static async start(uiDir: string): Promise<{
+  static async start(
+    uiDir: string,
+    extraFlags: readonly string[] = [],
+  ): Promise<{
     harness: HarnessProcess;
     info: StackInfo;
   }> {
     const prebuiltBin = process.env.BBOPS_E2E_BIN?.trim();
     const cmd = prebuiltBin || "go";
     const args = prebuiltBin
-      ? ["-ui-dir", uiDir]
-      : ["run", "./internal/e2eharness/cmd/e2eharness", "-ui-dir", uiDir];
+      ? ["-ui-dir", uiDir, ...extraFlags]
+      : [
+          "run",
+          "./internal/e2eharness/cmd/e2eharness",
+          "-ui-dir",
+          uiDir,
+          ...extraFlags,
+        ];
 
     const proc = spawn(cmd, args, {
       cwd: repoRoot,
@@ -226,49 +235,63 @@ class HarnessProcess {
   }
 }
 
-export const test = base.extend<{ copStack: CopStackFixture }>({
-  copStack: async ({ page }, use) => {
-    const uiDir = ensureCompiledUiBuild();
-    const { harness, info } = await HarnessProcess.start(uiDir);
-    const pageErrors: string[] = [];
-    const consoleErrors: string[] = [];
+async function runWithStackFixture(
+  page: Page,
+  extraFlags: readonly string[],
+  use: (fixture: CopStackFixture) => Promise<void>,
+): Promise<void> {
+  const uiDir = ensureCompiledUiBuild();
+  const { harness, info } = await HarnessProcess.start(uiDir, extraFlags);
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
 
-    page.on("pageerror", (err) => {
-      pageErrors.push(err.stack ?? err.message);
-    });
-    page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        consoleErrors.push(msg.text());
-      }
-    });
-
-    try {
-      await use({
-        page,
-        info,
-        pageErrors,
-        consoleErrors,
-        pulseCrsfOverride: (sysid) =>
-          harness.sendCommand({ action: "pulseCrsfOverride", sysid }),
-        restoreCompanionTeleop: (sysid) =>
-          harness.sendCommand({ action: "restoreCompanionTeleop", sysid }),
-        setLinkTier: (sysid, tier) =>
-          harness.sendCommand({ action: "setLinkTier", sysid, tier }),
-        setDropCommandAck: (sysid, count) =>
-          harness.sendCommand({ action: "setDropCommandAck", sysid, count }),
-        emitStatusText: (sysid, severity, text) =>
-          harness.sendCommand({
-            action: "emitStatusText",
-            sysid,
-            severity,
-            text,
-          }),
-        upsertExternalContact: (contact) =>
-          harness.sendCommand({ action: "upsertExternalContact", contact }),
-      });
-    } finally {
-      await harness.stop();
+  page.on("pageerror", (err) => {
+    pageErrors.push(err.stack ?? err.message);
+  });
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      consoleErrors.push(msg.text());
     }
+  });
+
+  try {
+    await use({
+      page,
+      info,
+      pageErrors,
+      consoleErrors,
+      pulseCrsfOverride: (sysid) =>
+        harness.sendCommand({ action: "pulseCrsfOverride", sysid }),
+      restoreCompanionTeleop: (sysid) =>
+        harness.sendCommand({ action: "restoreCompanionTeleop", sysid }),
+      setLinkTier: (sysid, tier) =>
+        harness.sendCommand({ action: "setLinkTier", sysid, tier }),
+      setDropCommandAck: (sysid, count) =>
+        harness.sendCommand({ action: "setDropCommandAck", sysid, count }),
+      emitStatusText: (sysid, severity, text) =>
+        harness.sendCommand({
+          action: "emitStatusText",
+          sysid,
+          severity,
+          text,
+        }),
+      upsertExternalContact: (contact) =>
+        harness.sendCommand({ action: "upsertExternalContact", contact }),
+    });
+  } finally {
+    await harness.stop();
+  }
+}
+
+export const test = base.extend<{
+  copStack: CopStackFixture;
+  copStackCustomTiles: CopStackFixture;
+}>({
+  copStack: async ({ page }, use) => {
+    await runWithStackFixture(page, [], use);
+  },
+  copStackCustomTiles: async ({ page }, use) => {
+    await runWithStackFixture(page, ["-seed-demo-tiles"], use);
   },
 });
 
