@@ -285,7 +285,7 @@ func InspectPMTilesHeader(r io.ReaderAt, size int64, filenameHint string) (PMTil
 
 	internalComp := hdr[97]
 	tileComp := hdr[98]
-	if internalComp < 1 || internalComp > 4 || tileComp < 1 || tileComp > 4 {
+	if internalComp > 4 || tileComp > 4 {
 		return PMTilesHeaderSummary{}, fmt.Errorf("pmtiles: invalid compression codes (%d, %d)", internalComp, tileComp)
 	}
 	rawType := hdr[99]
@@ -362,7 +362,7 @@ func readPMTilesJSONMetadata(r io.ReaderAt, size int64, metaOff, metaLen uint64,
 	}
 	var jsonBytes []byte
 	switch internalComp {
-	case pmtilesCompNone:
+	case 0, pmtilesCompNone:
 		jsonBytes = rawBuf
 	case pmtilesCompGzip:
 		gz, err := gzip.NewReader(bytes.NewReader(rawBuf))

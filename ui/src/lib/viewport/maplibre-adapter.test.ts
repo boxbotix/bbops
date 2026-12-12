@@ -329,9 +329,10 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
           id: "tactical-mvt",
           protocol: "ogc-tiles",
           kind: "vector",
+          encoding: "mvt",
           crs: "EPSG:3857",
           tile_matrix_set: "WebMercatorQuad",
-          layers: "roads",
+          vector_layers: ["roads"],
           tile_url_template: "/tiles/ogc/tactical-mvt/tiles/{z}/{y}/{x}",
         },
         {
@@ -1240,9 +1241,10 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
           id: "basemap",
           protocol: "ogc-tiles",
           kind: "vector",
+          encoding: "mvt",
           crs: "EPSG:3857",
           tile_matrix_set: "WebMercatorQuad",
-          layers: "roads",
+          vector_layers: ["roads"],
           urlTemplate: "/tiles/ogc/basemap",
         },
       ],
@@ -1711,22 +1713,27 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       "ogc-chart-",
     ]);
 
-    // 4. Vector WMTS default FORMAT (MVT & MLT), MLT encoding: "mlt", and verbatim source-layer IDs ("roads" vs "roads ").
+    // 4. Vector WMTS default FORMAT (MVT & MLT), MLT encoding: "mlt", and verbatim vector_layers ("roads" vs "roads ") independent of WMTS LAYER.
     const vecWmtsDefault = buildOgcMapLibreSource({
       id: "vec-wmts",
       protocol: "wmts",
       kind: "vector",
-      layers: "roads ",
+      encoding: "mvt",
+      layers: "service_layer ",
+      vector_layers: ["roads", "roads "],
       proxy_url: "/tiles/ogc/vec-wmts",
     });
     const vecWmtsUrl = (vecWmtsDefault.source as { tiles: string[] }).tiles[0]!;
     expect(vecWmtsUrl).toContain("FORMAT=application%2Fvnd.mapbox-vector-tile");
-    expect(vecWmtsUrl).toContain("LAYER=roads%20");
+    expect(vecWmtsUrl).toContain("LAYER=service_layer%20");
+    expect((vecWmtsDefault.source as { encoding?: string }).encoding).toBe(
+      "mvt",
+    );
     expect(
       vecWmtsDefault.layers.map(
         (l) => (l as { "source-layer": string })["source-layer"],
       ),
-    ).toEqual(["roads ", "roads ", "roads "]);
+    ).toEqual(["roads", "roads", "roads", "roads ", "roads ", "roads "]);
 
     const vecWmtsMlt = buildOgcMapLibreSource({
       id: "mlt-wmts",
@@ -1759,8 +1766,10 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
         id: "bad-vec-png",
         protocol: "wmts",
         kind: "vector",
+        encoding: "mvt",
         format: "image/png",
         layers: "roads",
+        vector_layers: ["roads"],
         proxy_url: "/tiles/ogc/bad-vec-png",
       }),
     ).toThrow(/incompatible format/i);
@@ -1840,5 +1849,578 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       rangeFetch,
     );
     expect(hydrated[0]?.vector_layers).toEqual(["roads", "roads "]);
+  });
+
+  // spec: cop-ui / MapLibre GL and PMTiles ViewportAdapter, OGC edge source builders, and zero-WebGL fallback
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("preserves wheel -> rAF -> settle -> origin arrival across vehicle, contact, and free-camera views (keeping pending cam= across zoom/pitch/bearing and clearing on pan), consumes host-resolved OGC vector_layers + MLT encoding verbatim, and decodes (0,0) PMTiles archives", async () => {
+    // 1. Pinned pmtiles v4.5.0 reads (0,0) Unknown compression headers, metadata, and tile payloads.
+    const unknownCompArchive = buildTestPMTilesV3Bytes(
+      '{"vector_layers":[{"id":"roads"},{"id":"roads "}]}',
+    );
+    unknownCompArchive[97] = 0;
+    unknownCompArchive[98] = 0;
+    const unknownCompReader = new PMTiles({
+      getKey: () => "mem://comp-0-0.pmtiles",
+      getBytes: async (
+        offset: number,
+        length: number,
+      ): Promise<RangeResponse> => ({
+        data: unknownCompArchive.slice(offset, offset + length).buffer,
+      }),
+    });
+    const unknownMeta = (await unknownCompReader.getMetadata()) as {
+      vector_layers?: Array<{ id: string }>;
+    };
+    expect(unknownMeta.vector_layers?.map((v) => v.id)).toEqual([
+      "roads",
+      "roads ",
+    ]);
+    const unknownTile = await unknownCompReader.getZxy(0, 0, 0);
+    expect(new TextDecoder().decode(unknownTile!.data)).toBe(
+      "mvt-coastline-z0",
+    );
+
+    // 2. Host-resolved /tiles/manifest.json OGC Tiles & RESTful WMTS .mlt entries (extensionless proxy URLs)
+    // select encoding: "mlt" and verbatim vector_layers, while vector sources without vector_layers fail closed.
+    const hostPublishedManifest: HostTilesManifest = {
+      pmtiles: [],
+      ogc_sources: [
+        {
+          id: "contours-ogc-mlt",
+          name: "Contours OGC Tiles MLT by Extension",
+          protocol: "ogc-tiles",
+          kind: "vector",
+          crs: "EPSG:3857",
+          tile_matrix_set: "WebMercatorQuad",
+          vector_layers: ["contours", "contours "],
+          format: "application/vnd.maplibre-tile",
+          encoding: "mlt",
+          min_zoom: 0,
+          max_zoom: 18,
+          proxy_url: "/tiles/ogc/contours-ogc-mlt",
+          tile_url_template: "/tiles/ogc/contours-ogc-mlt/tile/{z}/{y}/{x}",
+        },
+        {
+          id: "contours-wmts-rest-mlt",
+          name: "Contours RESTful WMTS MLT by Extension",
+          protocol: "wmts",
+          kind: "vector",
+          crs: "EPSG:3857",
+          tile_matrix_set: "WebMercatorQuad",
+          vector_layers: ["contours"],
+          format: "application/vnd.maplibre-tile",
+          encoding: "mlt",
+          min_zoom: 0,
+          max_zoom: 18,
+          proxy_url: "/tiles/ogc/contours-wmts-rest-mlt",
+          tile_url_template:
+            "/tiles/ogc/contours-wmts-rest-mlt/tile/{z}/{y}/{x}",
+        },
+        {
+          id: "vec-wmts-mvt",
+          name: "Vector WMTS KVP MVT",
+          protocol: "wmts",
+          kind: "vector",
+          crs: "EPSG:3857",
+          tile_matrix_set: "WebMercatorQuad",
+          layers: "wmts_service_layer ",
+          vector_layers: ["roads", "roads "],
+          encoding: "mvt",
+          min_zoom: 0,
+          max_zoom: 18,
+          proxy_url: "/tiles/ogc/vec-wmts-mvt",
+          tile_url_template:
+            "/tiles/ogc/vec-wmts-mvt/wmts?FORMAT=application%2Fvnd.mapbox-vector-tile&LAYER=wmts_service_layer+&REQUEST=GetTile&SERVICE=WMTS&STYLE=default&TILEMATRIXSET=WebMercatorQuad&VERSION=1.0.0&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}",
+        },
+      ],
+    };
+
+    const hostBuilt = buildOfflineStyleFromManifest(hostPublishedManifest);
+    expect(
+      (
+        hostBuilt.style.sources["ogc-contours-ogc-mlt"] as {
+          encoding?: string;
+          tiles: string[];
+        }
+      ).encoding,
+    ).toBe("mlt");
+    expect(
+      (
+        hostBuilt.style.sources["ogc-contours-wmts-rest-mlt"] as {
+          encoding?: string;
+          tiles: string[];
+        }
+      ).encoding,
+    ).toBe("mlt");
+    expect(
+      (
+        hostBuilt.style.sources["ogc-vec-wmts-mvt"] as {
+          encoding?: string;
+          tiles: string[];
+        }
+      ).encoding,
+    ).toBe("mvt");
+    expect(
+      hostBuilt.style.layers
+        .filter((l) => "source" in l && l.source === "ogc-contours-ogc-mlt")
+        .map((l) => (l as { "source-layer": string })["source-layer"]),
+    ).toEqual([
+      "contours",
+      "contours",
+      "contours",
+      "contours ",
+      "contours ",
+      "contours ",
+    ]);
+    expect(
+      hostBuilt.style.layers
+        .filter((l) => "source" in l && l.source === "ogc-vec-wmts-mvt")
+        .map((l) => (l as { "source-layer": string })["source-layer"]),
+    ).toEqual(["roads", "roads", "roads", "roads ", "roads ", "roads "]);
+
+    // Browser never splits desc.layers into source-layers or falls back to ["default"] when vector_layers is missing.
+    expect(() =>
+      buildOgcMapLibreSource({
+        id: "no-vec-layers",
+        protocol: "ogc-tiles",
+        kind: "vector",
+        encoding: "mvt",
+        layers: "roads, buildings",
+        proxy_url: "/tiles/ogc/no-vec-layers",
+      }),
+    ).toThrow(/vector_layers/i);
+
+    // 3. Verify wheel -> animation frame -> settle -> origin arrival across free-camera, vehicle, and contact branches.
+    vi.useFakeTimers();
+    try {
+      const nowMs = Date.parse("2026-12-12T17:00:00.000Z");
+      vi.setSystemTime(nowMs);
+      const isoNow = new Date(nowMs).toISOString();
+
+      const makeLiveSkg = () => {
+        const rig = new MockWebSocketRig();
+        const store = createSkgStore({
+          url: "ws://127.0.0.1:8080/ws/graph",
+          createSocket: rig.createSocket,
+          now: () => nowMs,
+        });
+        store.connect();
+        rig.latest.serverOpen();
+        return store;
+      };
+
+      const attachSurfaceRingRecorder = (
+        hostEl: HTMLElement,
+      ): { firstRingRadiusPx: () => number | null } => {
+        const surfaceCanvas = hostEl.querySelector<HTMLCanvasElement>(
+          ".surface-grid-canvas",
+        )!;
+        let frameRadii: number[] = [];
+        const stubCtx = {
+          clearRect: () => {
+            frameRadii = [];
+          },
+          fillRect: () => {},
+          save: () => {},
+          restore: () => {},
+          beginPath: () => {},
+          arc: (_x: number, _y: number, r: number) => {
+            frameRadii.push(r);
+          },
+          stroke: () => {},
+          fillText: () => {},
+          moveTo: () => {},
+          lineTo: () => {},
+          setTransform: () => {},
+          strokeStyle: "",
+          fillStyle: "",
+          lineWidth: 1,
+          font: "",
+        } as unknown as CanvasRenderingContext2D;
+        vi.spyOn(surfaceCanvas, "getContext").mockReturnValue(stubCtx as never);
+        return {
+          firstRingRadiusPx: () => frameRadii[0] ?? null,
+        };
+      };
+
+      const quad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 160.0,
+          "uxs.kinematics.ned": [25, -15, -60],
+          "uxs.kinematics.headingdeg": 90,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+
+      // (a) Free-camera branch with pending geographic cam= center:
+      // wheel -> rAF -> pitch/bearing edits -> settle (writes pending cam=, never ned=0,0,...) -> origin arrival.
+      const freeSkg = makeLiveSkg();
+      const freeViewport = createViewportStore({
+        skgStore: freeSkg,
+        initialHash: "#cam=37.78%2C-122.41%2C6.996%2C45&pitch=35",
+      });
+      const freeAdapter = new MapLibreAdapter();
+      const freeHashes: string[] = [];
+      const freeHost = document.createElement("div");
+      document.body.appendChild(freeHost);
+      const freeApp = mount(TacticalCanvas, {
+        target: freeHost,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: freeSkg,
+          viewportStore: freeViewport,
+          adapter: freeAdapter,
+          now: () => nowMs,
+          onSyncHash: (h: string) => freeHashes.push(h),
+        },
+      });
+      flushSync();
+      const freeRings = attachSurfaceRingRecorder(freeHost);
+      vi.advanceTimersByTime(32);
+      expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+      expect(freeRings.firstRingRadiusPx()!).toBeCloseTo(69.96, 2);
+      expect(freeAdapter.getCamera().bearingRad).toBeCloseTo(Math.PI / 4, 6);
+      expect(freeAdapter.getCamera().pitchDeg).toBe(OBLIQUE_CAMERA_PITCH_DEG);
+
+      const freeHud =
+        freeHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      freeHud.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: -120,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+
+      // Advance animation frames BEFORE settle and BEFORE originLla arrives: displayed ring scale MUST remain 80.454 px (8.0454 px/m)!
+      vi.advanceTimersByTime(48);
+      flushSync();
+      expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(freeRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+
+      // Pitch edit and North-Up bearing edit also preserve the pending geographic center!
+      freeViewport.toggleObliquePitch();
+      flushSync();
+      expect(freeAdapter.getCamera().pitchDeg).toBe(0);
+      freeViewport.toggleObliquePitch();
+      flushSync();
+      expect(freeAdapter.getCamera().pitchDeg).toBe(OBLIQUE_CAMERA_PITCH_DEG);
+
+      // Advance past 180ms settle while originLla is STILL null: hash writes pending cam=37.78,-122.41,8.045,45, never ned=0,0,...!
+      vi.advanceTimersByTime(200);
+      flushSync();
+      expect(freeAdapter.getCamera().originLla).toBeNull();
+      expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(freeViewport.toUrlHash()).toBe(
+        "#pitch=35&cam=37.78%2C-122.41%2C8.045%2C45",
+      );
+      expect(freeHashes.at(-1)).toBe(
+        "#pitch=35&cam=37.78%2C-122.41%2C8.045%2C45",
+      );
+
+      // North-Up bearing edit also preserves pending geographic center before originLla arrives!
+      freeViewport.resetNorthUp();
+      flushSync();
+      expect(freeAdapter.getCamera().bearingRad).toBe(0);
+      expect(freeAdapter.getCamera().pitchDeg).toBe(0);
+      expect(freeViewport.toUrlHash()).toBe("#cam=37.78%2C-122.41%2C8.045%2C0");
+
+      // Now verified originLla arrives: pending cam= center resolves once while zoom (8.0454), bearing (0°), and hash persist!
+      freeSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: 1,
+          payload: quad,
+        }),
+      );
+      freeSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+      vi.advanceTimersByTime(32);
+      flushSync();
+      expect(freeAdapter.getCamera().originLla).not.toBeNull();
+      expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(freeRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+      expect(freeAdapter.getCamera().bearingRad).toBe(0);
+      const expectedFreeNed = llaToLocalNed(
+        [37.78, -122.41, freeAdapter.getCamera().originLla![2]],
+        freeAdapter.getCamera().originLla!,
+      )!;
+      expect(freeAdapter.getCamera().centerNed[0]).toBeCloseTo(
+        expectedFreeNed[0],
+        4,
+      );
+      expect(freeAdapter.getCamera().centerNed[1]).toBeCloseTo(
+        expectedFreeNed[1],
+        4,
+      );
+      expect(freeViewport.toUrlHash()).toBe("#cam=37.78%2C-122.41%2C8.045%2C0");
+      unmount(freeApp);
+      freeHost.remove();
+
+      // (a2) Panning while pendingGeoCenter is held clears pendingGeoCenter so settle writes panned ned= and later origin arrival never snaps back.
+      const panSkg = makeLiveSkg();
+      const panViewport = createViewportStore({
+        skgStore: panSkg,
+        initialHash: "#cam=37.78%2C-122.41%2C6.996%2C0",
+      });
+      const panAdapter = new MapLibreAdapter();
+      const panHost = document.createElement("div");
+      document.body.appendChild(panHost);
+      const panApp = mount(TacticalCanvas, {
+        target: panHost,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: panSkg,
+          viewportStore: panViewport,
+          adapter: panAdapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+      const panHud =
+        panHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      panHud.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: 200,
+          clientY: 200,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      panHud.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: 240,
+          clientY: 165,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      panHud.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          clientX: 240,
+          clientY: 165,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      const pannedNedBeforeOrigin = [...panAdapter.getCamera().centerNed];
+      expect(panViewport.toUrlHash()).toContain("ned=");
+      expect(panViewport.toUrlHash()).not.toContain("cam=");
+
+      panSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: 1,
+          payload: quad,
+        }),
+      );
+      panSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+      expect(panAdapter.getCamera().centerNed).toEqual(pannedNedBeforeOrigin);
+      unmount(panApp);
+      panHost.remove();
+
+      // (b) Tethered vehicle branch: wheel -> rAF -> settle -> vehicle/origin arrival preserves 8.0454 px/m and hash.
+      const vehSkg = makeLiveSkg();
+      const vehViewport = createViewportStore({
+        skgStore: vehSkg,
+        initialHash: `#sel=${quad.id}&tether=${quad.id}&cockpit=1&ned=0%2C0%2C6.996%2C0`,
+      });
+      const vehAdapter = new MapLibreAdapter();
+      const vehHost = document.createElement("div");
+      document.body.appendChild(vehHost);
+      const vehApp = mount(TacticalCanvas, {
+        target: vehHost,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: vehSkg,
+          viewportStore: vehViewport,
+          adapter: vehAdapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+      const vehRings = attachSurfaceRingRecorder(vehHost);
+      vi.advanceTimersByTime(32);
+      expect(vehAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+      expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96, 2);
+
+      const vehHud =
+        vehHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      vehHud.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: -120,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      vi.advanceTimersByTime(48);
+      flushSync();
+      expect(vehAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+
+      vi.advanceTimersByTime(200);
+      flushSync();
+      expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+
+      vehSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: 1,
+          payload: quad,
+        }),
+      );
+      vehSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+      vi.advanceTimersByTime(32);
+      flushSync();
+      expect(vehAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+      expect(vehAdapter.getCamera().centerNed).toEqual([25, -15]);
+      expect(vehAdapter.getCamera().bearingRad).toBeCloseTo(Math.PI / 2, 6);
+      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      unmount(vehApp);
+      vehHost.remove();
+
+      // (c) Tethered external contact branch: wheel -> rAF -> settle -> origin arrival preserves 8.0454 px/m and hash.
+      const contactId = "boxbotix.local.maritime.cop.contact.366999222";
+      const ctSkg = makeLiveSkg();
+      ctSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: contactId,
+          revision: 1,
+          payload: {
+            id: contactId,
+            triples: [
+              makeTriple(contactId, "cop.contact.type", "ais", {
+                source: "ais",
+                timestamp: isoNow,
+              }),
+              makeTriple(contactId, "geo.location.latitude", 37.78, {
+                source: "ais",
+                timestamp: isoNow,
+              }),
+              makeTriple(contactId, "geo.location.longitude", -122.41, {
+                source: "ais",
+                timestamp: isoNow,
+              }),
+            ],
+            updated_at: isoNow,
+          },
+        }),
+      );
+      ctSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const ctViewport = createViewportStore({
+        skgStore: ctSkg,
+        initialHash: `#tether=${contactId}&ned=0%2C0%2C6.996%2C0`,
+      });
+      const ctAdapter = new MapLibreAdapter();
+      const ctHost = document.createElement("div");
+      document.body.appendChild(ctHost);
+      const ctApp = mount(TacticalCanvas, {
+        target: ctHost,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: ctSkg,
+          viewportStore: ctViewport,
+          adapter: ctAdapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+      const ctRings = attachSurfaceRingRecorder(ctHost);
+      vi.advanceTimersByTime(32);
+      expect(ctAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996, 3);
+      expect(ctRings.firstRingRadiusPx()!).toBeCloseTo(69.96, 2);
+
+      const ctHud =
+        ctHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      ctHud.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: -120,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      vi.advanceTimersByTime(48);
+      flushSync();
+      expect(ctAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(ctRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+
+      vi.advanceTimersByTime(200);
+      flushSync();
+      expect(ctRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+
+      ctSkg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: 2,
+          payload: quad,
+        }),
+      );
+      flushSync();
+      vi.advanceTimersByTime(32);
+      flushSync();
+      expect(ctAdapter.getCamera().originLla).not.toBeNull();
+      expect(ctAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
+      expect(ctRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
+      expect(
+        Math.hypot(
+          ctAdapter.getCamera().centerNed[0],
+          ctAdapter.getCamera().centerNed[1],
+        ),
+      ).toBeGreaterThan(100);
+      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      unmount(ctApp);
+      ctHost.remove();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

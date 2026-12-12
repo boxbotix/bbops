@@ -544,6 +544,76 @@ func TestTilesMiddlewareOfflineRangeAndDirectoryValidation(t *testing.T) {
 			t.Fatalf("Range GET %s = %d, want 206", archiveURL, rRec.Code)
 		}
 	}
+
+	// 7. PMTiles v3 §3.3 compression codes 0 (Unknown) and 1 (None) across (0,0), (0,1), (1,0), and (1,1)
+	// are discovered in /tiles/manifest.json and served via 206 Partial Content, while undefined > 4 stays 404.
+	compDir := t.TempDir()
+	trailingRoadsBytes, err := BuildSingleLayerVectorPMTiles("roads ", 0, 1, [][][2]float64{{{-122.42, 37.77}, {-122.41, 37.78}}})
+	if err != nil {
+		t.Fatalf("BuildSingleLayerVectorPMTiles(trailing): %v", err)
+	}
+	compPairs := []struct {
+		name         string
+		internalComp uint8
+		tileComp     uint8
+		valid        bool
+	}{
+		{"comp-0-0", 0, 0, true},
+		{"comp-0-1", 0, 1, true},
+		{"comp-1-0", 1, 0, true},
+		{"comp-1-1", 1, 1, true},
+		{"comp-0-5", 0, 5, false},
+		{"comp-5-1", 5, 1, false},
+	}
+	expectedHeadersByName := make(map[string][]byte, len(compPairs))
+	for _, cp := range compPairs {
+		archiveCopy := slices.Clone(trailingRoadsBytes)
+		archiveCopy[97] = cp.internalComp
+		archiveCopy[98] = cp.tileComp
+		expectedHeadersByName[cp.name] = slices.Clone(archiveCopy[:PMTilesHeaderSize])
+		if err := os.WriteFile(filepath.Join(compDir, cp.name+".pmtiles"), archiveCopy, 0o600); err != nil {
+			t.Fatalf("write %s.pmtiles: %v", cp.name, err)
+		}
+	}
+	compHandler, err := NewTilesHandler(TilesOptions{TilesDir: compDir})
+	if err != nil {
+		t.Fatalf("NewTilesHandler(compDir): %v", err)
+	}
+	compManRec := httptest.NewRecorder()
+	compHandler.ServeHTTP(compManRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+	var compMan TilesManifest
+	if err := json.Unmarshal(compManRec.Body.Bytes(), &compMan); err != nil {
+		t.Fatalf("unmarshal compMan: %v", err)
+	}
+	manifestByID := make(map[string]PMTilesManifestEntry, len(compMan.PMTiles))
+	for _, pm := range compMan.PMTiles {
+		manifestByID[pm.ID] = pm
+	}
+	for _, cp := range compPairs {
+		pmEntry, listed := manifestByID[cp.name]
+		rReq := httptest.NewRequest(http.MethodGet, "/tiles/"+cp.name+".pmtiles", nil)
+		rReq.Header.Set("Range", "bytes=0-126")
+		rRec := httptest.NewRecorder()
+		compHandler.ServeHTTP(rRec, rReq)
+		if cp.valid {
+			if !listed {
+				t.Fatalf("%s (%d,%d) missing from /tiles/manifest.json", cp.name, cp.internalComp, cp.tileComp)
+			}
+			if !slices.Equal(pmEntry.VectorLayers, []string{"roads "}) {
+				t.Fatalf("%s VectorLayers = %q, want [\"roads \"]", cp.name, pmEntry.VectorLayers)
+			}
+			if rRec.Code != http.StatusPartialContent || !bytes.Equal(rRec.Body.Bytes(), expectedHeadersByName[cp.name]) {
+				t.Fatalf("Range GET /tiles/%s.pmtiles = %d (headerMatch=%v), want 206 matching header", cp.name, rRec.Code, bytes.Equal(rRec.Body.Bytes(), expectedHeadersByName[cp.name]))
+			}
+		} else {
+			if listed {
+				t.Fatalf("invalid compression archive %s (%d,%d) was listed in manifest", cp.name, cp.internalComp, cp.tileComp)
+			}
+			if rRec.Code != http.StatusNotFound {
+				t.Fatalf("Range GET /tiles/%s.pmtiles = %d, want 404", cp.name, rRec.Code)
+			}
+		}
+	}
 }
 
 // spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
@@ -624,26 +694,61 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 		{
 			name: "vector WMTS with raster image/png format",
 			cfg: OGCSourceConfig{
-				ID:          "vec-png-wmts",
-				Protocol:    "wmts",
-				Kind:        "vector",
-				Layers:      "roads",
-				Format:      "image/png",
-				UpstreamURL: "https://maps.example.mil/wmts",
+				ID:           "vec-png-wmts",
+				Protocol:     "wmts",
+				Kind:         "vector",
+				Layers:       "roads",
+				VectorLayers: []string{"roads"},
+				Format:       "image/png",
+				UpstreamURL:  "https://maps.example.mil/wmts",
 			},
 			want: "incompatible format",
 		},
 		{
 			name: "vector OGC Tiles with conflicting mlt encoding and mvt format",
 			cfg: OGCSourceConfig{
-				ID:          "vec-conflict",
-				Protocol:    "ogc-tiles",
-				Kind:        "vector",
-				Encoding:    "mlt",
-				Format:      "application/vnd.mapbox-vector-tile",
-				UpstreamURL: "https://maps.example.mil/tiles",
+				ID:           "vec-conflict",
+				Protocol:     "ogc-tiles",
+				Kind:         "vector",
+				VectorLayers: []string{"roads"},
+				Encoding:     "mlt",
+				Format:       "application/vnd.mapbox-vector-tile",
+				UpstreamURL:  "https://maps.example.mil/tiles",
 			},
 			want: "conflicts",
+		},
+		{
+			name: "vector OGC Tiles without vector_layers",
+			cfg: OGCSourceConfig{
+				ID:          "vec-missing-layers",
+				Protocol:    "ogc-tiles",
+				Kind:        "vector",
+				UpstreamURL: "https://maps.example.mil/tiles",
+			},
+			want: "non-empty vector_layers is required",
+		},
+		{
+			name: "vector WMTS with empty vector_layers string",
+			cfg: OGCSourceConfig{
+				ID:           "vec-empty-layer-entry",
+				Protocol:     "wmts",
+				Kind:         "vector",
+				Layers:       "service_layer",
+				VectorLayers: []string{"roads", ""},
+				UpstreamURL:  "https://maps.example.mil/wmts",
+			},
+			want: "vector_layers entries must be non-empty",
+		},
+		{
+			name: "raster OGC Tiles with vector_layers",
+			cfg: OGCSourceConfig{
+				ID:           "ras-with-veclayers",
+				Protocol:     "ogc-tiles",
+				Kind:         "raster",
+				VectorLayers: []string{"roads"},
+				UpstreamURL:  "https://maps.example.mil/tiles",
+			},
+			want: "vector_layers is only supported for kind \"vector\"",
 		},
 		{
 			name: "raster WMTS with vector MVT format",
@@ -752,6 +857,16 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("xyz-mvt-payload"))
 
+		case strings.HasPrefix(r.URL.Path, "/mlt-xyz/") && strings.HasSuffix(r.URL.Path, ".mlt"):
+			w.Header().Set("Content-Type", "application/vnd.maplibre-tile")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("xyz-mlt-payload"))
+
+		case strings.HasPrefix(r.URL.Path, "/wmts-rest-mlt/") && strings.HasSuffix(r.URL.Path, ".mlt"):
+			w.Header().Set("Content-Type", "application/vnd.maplibre-tile")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("wmts-rest-mlt-payload"))
+
 		case r.URL.Path == "/collections/samplingFeatures/items":
 			w.Header().Set("Content-Type", "application/geo+json")
 			w.WriteHeader(http.StatusOK)
@@ -771,6 +886,7 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			Name:          "Tactical Vector Tiles",
 			Protocol:      "ogc-tiles",
 			Kind:          "vector",
+			VectorLayers:  []string{"roads", "roads "},
 			UpstreamURL:   upstream.URL + "/collections/basemap?apikey=" + secretAPIKey,
 			TileMatrixSet: "WebMercatorQuad",
 			CRS:           "EPSG:3857",
@@ -781,6 +897,7 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			Name:          "Custom XYZ OGC Tiles",
 			Protocol:      "ogc-tiles",
 			Kind:          "vector",
+			VectorLayers:  []string{"tracks"},
 			UpstreamURL:   upstream.URL + "/custom-xyz/{tileMatrixSetId}/{z}/{x}/{y}.pbf",
 			TileMatrixSet: "WebMercatorQuad",
 		},
@@ -824,6 +941,7 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			Name:          "Escaped Collection MLT Tiles",
 			Protocol:      "ogc-tiles",
 			Kind:          "vector",
+			VectorLayers:  []string{"survey"},
 			Encoding:      "mlt",
 			UpstreamURL:   upstream.URL + "/collections/north%23survey?apikey=" + secretAPIKey,
 			TileMatrixSet: "WebMercatorQuad",
@@ -841,6 +959,7 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			Protocol:      "wmts",
 			Kind:          "vector",
 			Layers:        "roads ",
+			VectorLayers:  []string{"roads", "roads "},
 			TileMatrixSet: "WebMercatorQuad",
 			UpstreamURL:   upstream.URL + "/wmts?apikey=" + secretAPIKey,
 		},
@@ -851,8 +970,27 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 			Kind:          "vector",
 			Encoding:      "mlt",
 			Layers:        "tracks",
+			VectorLayers:  []string{"tracks"},
 			TileMatrixSet: "WebMercatorQuad",
 			UpstreamURL:   upstream.URL + "/wmts?apikey=" + secretAPIKey,
+		},
+		{
+			ID:            "contours-ogc-mlt",
+			Name:          "Contours OGC Tiles MLT by Extension",
+			Protocol:      "ogc-tiles",
+			Kind:          "vector",
+			VectorLayers:  []string{"contours", "contours "},
+			UpstreamURL:   upstream.URL + "/mlt-xyz/{z}/{x}/{y}.mlt?apikey=" + secretAPIKey,
+			TileMatrixSet: "WebMercatorQuad",
+		},
+		{
+			ID:            "contours-wmts-rest-mlt",
+			Name:          "Contours RESTful WMTS MLT by Extension",
+			Protocol:      "wmts",
+			Kind:          "vector",
+			VectorLayers:  []string{"contours"},
+			UpstreamURL:   upstream.URL + "/wmts-rest-mlt/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.mlt?apikey=" + secretAPIKey,
+			TileMatrixSet: "WebMercatorQuad",
 		},
 	}
 
@@ -890,8 +1028,11 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	if err := json.Unmarshal(manRec.Body.Bytes(), &man); err != nil {
 		t.Fatalf("unmarshal manifest: %v", err)
 	}
-	if len(man.OGCSources) != 10 {
-		t.Fatalf("expected 10 OGC manifest entries, got %d", len(man.OGCSources))
+	if len(man.OGCSources) != 12 {
+		t.Fatalf("expected 12 OGC manifest entries, got %d", len(man.OGCSources))
+	}
+	if man.OGCSources[0].Encoding != "mvt" || !slices.Equal(man.OGCSources[0].VectorLayers, []string{"roads", "roads "}) {
+		t.Fatalf("tactical-mvt manifest = %+v, want encoding=mvt vector_layers=[roads, \"roads \"]", man.OGCSources[0])
 	}
 
 	// 1. Default OGC API - Tiles appends /tiles/{tileMatrixSetId}/{z}/{y}/{x}.
@@ -954,8 +1095,8 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	}
 
 	vecWmtsMvtEntry := man.OGCSources[8]
-	if vecWmtsMvtEntry.Layers != "roads " || !strings.Contains(vecWmtsMvtEntry.TileTemplate, "FORMAT=application%2Fvnd.mapbox-vector-tile") {
-		t.Fatalf("vec-wmts-mvt manifest = %+v, want Layers=%q and MVT FORMAT", vecWmtsMvtEntry, "roads ")
+	if vecWmtsMvtEntry.Layers != "roads " || vecWmtsMvtEntry.Encoding != "mvt" || !slices.Equal(vecWmtsMvtEntry.VectorLayers, []string{"roads", "roads "}) || !strings.Contains(vecWmtsMvtEntry.TileTemplate, "FORMAT=application%2Fvnd.mapbox-vector-tile") {
+		t.Fatalf("vec-wmts-mvt manifest = %+v, want Layers=%q encoding=mvt vector_layers=[roads, \"roads \"] and MVT FORMAT", vecWmtsMvtEntry, "roads ")
 	}
 	vecWmtsMvtURL := strings.NewReplacer("{z}", "2", "{y}", "1", "{x}", "0").Replace(vecWmtsMvtEntry.TileTemplate)
 	vecWmtsMvtRec := httptest.NewRecorder()
@@ -965,8 +1106,8 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	}
 
 	vecWmtsMltEntry := man.OGCSources[9]
-	if vecWmtsMltEntry.Encoding != "mlt" || vecWmtsMltEntry.Format != "application/vnd.maplibre-tile" || !strings.Contains(vecWmtsMltEntry.TileTemplate, "FORMAT=application%2Fvnd.maplibre-tile") {
-		t.Fatalf("vec-wmts-mlt manifest = %+v, want encoding=mlt and MLT FORMAT", vecWmtsMltEntry)
+	if vecWmtsMltEntry.Encoding != "mlt" || vecWmtsMltEntry.Format != "application/vnd.maplibre-tile" || !slices.Equal(vecWmtsMltEntry.VectorLayers, []string{"tracks"}) || !strings.Contains(vecWmtsMltEntry.TileTemplate, "FORMAT=application%2Fvnd.maplibre-tile") {
+		t.Fatalf("vec-wmts-mlt manifest = %+v, want encoding=mlt vector_layers=[tracks] and MLT FORMAT", vecWmtsMltEntry)
 	}
 	vecWmtsMltURL := strings.NewReplacer("{z}", "2", "{y}", "1", "{x}", "0").Replace(vecWmtsMltEntry.TileTemplate)
 	vecWmtsMltRec := httptest.NewRecorder()
@@ -978,6 +1119,27 @@ func TestOGCEdgeValidationAndAllowlistedProxy(t *testing.T) {
 	handler.ServeHTTP(vecWmtsMltHeadRec, httptest.NewRequest(http.MethodHead, vecWmtsMltURL, nil))
 	if vecWmtsMltHeadRec.Code != http.StatusOK || vecWmtsMltHeadRec.Body.Len() != 0 || vecWmtsMltHeadRec.Header().Get("Content-Type") != "application/vnd.maplibre-tile" {
 		t.Fatalf("vec-wmts-mlt HEAD GetTile = %d ct=%q len=%d", vecWmtsMltHeadRec.Code, vecWmtsMltHeadRec.Header().Get("Content-Type"), vecWmtsMltHeadRec.Body.Len())
+	}
+
+	// 4c. Upstream .mlt path suffix resolves encoding="mlt" before proxy URL replacement across OGC Tiles and RESTful WMTS.
+	ogcMltExtEntry := man.OGCSources[10]
+	if ogcMltExtEntry.Encoding != "mlt" || ogcMltExtEntry.Format != "application/vnd.maplibre-tile" || ogcMltExtEntry.TileTemplate != "/tiles/ogc/contours-ogc-mlt/tile/{z}/{y}/{x}" || !slices.Equal(ogcMltExtEntry.VectorLayers, []string{"contours", "contours "}) {
+		t.Fatalf("contours-ogc-mlt manifest = %+v, want encoding=mlt extensionless proxy template and verbatim vector_layers", ogcMltExtEntry)
+	}
+	ogcMltExtRec := httptest.NewRecorder()
+	handler.ServeHTTP(ogcMltExtRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/contours-ogc-mlt/tile/2/3/1", nil))
+	if ogcMltExtRec.Code != http.StatusOK || ogcMltExtRec.Body.String() != "xyz-mlt-payload" || receivedPath != "/mlt-xyz/2/1/3.mlt" {
+		t.Fatalf("contours-ogc-mlt proxy = %d %q path=%q", ogcMltExtRec.Code, ogcMltExtRec.Body.String(), receivedPath)
+	}
+
+	wmtsRestMltEntry := man.OGCSources[11]
+	if wmtsRestMltEntry.Encoding != "mlt" || wmtsRestMltEntry.Format != "application/vnd.maplibre-tile" || wmtsRestMltEntry.TileTemplate != "/tiles/ogc/contours-wmts-rest-mlt/tile/{z}/{y}/{x}" || !slices.Equal(wmtsRestMltEntry.VectorLayers, []string{"contours"}) {
+		t.Fatalf("contours-wmts-rest-mlt manifest = %+v, want encoding=mlt extensionless proxy template and vector_layers=[contours]", wmtsRestMltEntry)
+	}
+	wmtsRestMltRec := httptest.NewRecorder()
+	handler.ServeHTTP(wmtsRestMltRec, httptest.NewRequest(http.MethodGet, "/tiles/ogc/contours-wmts-rest-mlt/tile/2/3/1", nil))
+	if wmtsRestMltRec.Code != http.StatusOK || wmtsRestMltRec.Body.String() != "wmts-rest-mlt-payload" || receivedPath != "/wmts-rest-mlt/WebMercatorQuad/2/3/1.mlt" {
+		t.Fatalf("contours-wmts-rest-mlt proxy = %d %q path=%q", wmtsRestMltRec.Code, wmtsRestMltRec.Body.String(), receivedPath)
 	}
 
 	// 5. Out-of-bounds tile coordinate (x=5 at z=1) fails closed locally with 400.
@@ -1080,10 +1242,11 @@ func TestOGCProxyResponseTrustBoundaryAndSizeCap(t *testing.T) {
 				UpstreamURL: upstream.URL + "/ras",
 			},
 			{
-				ID:          "vec",
-				Protocol:    "ogc-tiles",
-				Kind:        "vector",
-				UpstreamURL: upstream.URL + "/vec",
+				ID:           "vec",
+				Protocol:     "ogc-tiles",
+				Kind:         "vector",
+				VectorLayers: []string{"roads"},
+				UpstreamURL:  upstream.URL + "/vec",
 			},
 			{
 				ID:          "feat",

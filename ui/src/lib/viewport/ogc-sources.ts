@@ -81,7 +81,6 @@ export class UnsupportedOgcCrsError extends Error {
   }
 }
 
-const VALID_SOURCE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const VALID_PUBLIC_LAYER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 export function isValidPublicLayerId(id: string): boolean {
@@ -103,11 +102,10 @@ function deduplicateExactNonEmptyStrings(items: readonly unknown[]): string[] {
 }
 
 function assertValidSourceId(id: string): string {
-  const trimmed = typeof id === "string" ? id.trim() : "";
-  if (!VALID_SOURCE_ID_RE.test(trimmed) || trimmed.toLowerCase() === "none") {
-    throw new Error(`Invalid OGC/map source id "${id}"`);
+  if (!isValidPublicLayerId(id)) {
+    throw new Error(`Invalid OGC/map source id "${String(id)}"`);
   }
-  return trimmed;
+  return id;
 }
 
 /**
@@ -694,29 +692,27 @@ export function buildOgcMapLibreSource(
       };
     }
     if (rawKind === "vector") {
-      const explicitVecLayers = Array.isArray(desc.vector_layers)
-        ? deduplicateExactNonEmptyStrings(desc.vector_layers)
-        : [];
-      const csvLayers =
-        explicitVecLayers.length === 0 &&
-        typeof desc.layers === "string" &&
-        desc.layers.trim().length > 0
-          ? deduplicateExactNonEmptyStrings(desc.layers.split(","))
-          : [];
-      const vectorLayers =
-        explicitVecLayers.length > 0
-          ? explicitVecLayers
-          : csvLayers.length > 0
-            ? csvLayers
-            : ["default"];
-      const vectorEncoding: "mvt" | "mlt" | undefined =
-        rawEnc === "mlt" ||
-        lowerFormat === "application/vnd.maplibre-tile" ||
-        /\.mlt(?:$|\?)/i.test(tileUrl)
-          ? "mlt"
-          : rawEnc === "mvt"
-            ? "mvt"
-            : undefined;
+      if (
+        !Array.isArray(desc.vector_layers) ||
+        desc.vector_layers.length === 0 ||
+        desc.vector_layers.some(
+          (item) => typeof item !== "string" || item.length === 0,
+        )
+      ) {
+        throw new Error(
+          `OGC vector source "${id}" requires non-empty vector_layers`,
+        );
+      }
+      if (
+        desc.encoding !== undefined &&
+        desc.encoding !== "mvt" &&
+        desc.encoding !== "mlt"
+      ) {
+        throw new Error(
+          `OGC vector source "${id}" has unsupported encoding "${String(desc.encoding)}" (want "mvt" or "mlt")`,
+        );
+      }
+      const vectorLayers = deduplicateExactNonEmptyStrings(desc.vector_layers);
       return {
         sourceId,
         source: {
@@ -724,7 +720,7 @@ export function buildOgcMapLibreSource(
           tiles: [tileUrl],
           minzoom,
           maxzoom,
-          ...(vectorEncoding ? { encoding: vectorEncoding } : {}),
+          ...(desc.encoding !== undefined ? { encoding: desc.encoding } : {}),
         },
         layers: buildCustomVectorStyleLayers(sourceId, vectorLayers),
         isTerrainDem: false,
@@ -985,35 +981,25 @@ export function buildOfflineStyleFromManifest(
   const isLayerActive = (id: string): boolean =>
     normalizedActiveSet === null || normalizedActiveSet.has(id);
 
-  // Two-pass public layer ID reservation:
-  // Pass 1 preserves every already-valid, unique public ID published by /tiles/manifest.json
-  // verbatim (including trailing dashes, double hyphens, and 64-char OGC slugs) so #maplayers=...
-  // never shifts onto a sibling source. Pass 2 canonicalizes and deduplicates any non-canonical
-  // or colliding stems in Go-host priority order (OGC sources first, then PMTiles archives).
+  // OGC sources use their host-validated public IDs verbatim (no browser slug re-normalization).
+  // PMTiles archives preserve any already-valid unique public ID verbatim and canonicalize only
+  // non-canonical or colliding local filename stems.
   const usedPublicIds = new Set<string>();
-  const preclaimedOgcIds = manifest.ogc_sources.map((ogc) => {
-    const raw = typeof ogc.id === "string" ? ogc.id.trim() : "";
-    if (isValidPublicLayerId(raw) && !usedPublicIds.has(raw)) {
-      usedPublicIds.add(raw);
-      return raw;
+  const resolvedOgcEntries = manifest.ogc_sources.map((ogc) => {
+    const cleanId = assertValidSourceId(ogc.id);
+    if (usedPublicIds.has(cleanId)) {
+      throw new Error(`Duplicate OGC manifest source id "${cleanId}"`);
     }
-    return null;
+    usedPublicIds.add(cleanId);
+    return { ogc, cleanId };
   });
   const preclaimedPmIds = manifest.pmtiles.map((pm) => {
-    const raw = typeof pm.id === "string" ? pm.id.trim() : "";
-    if (isValidPublicLayerId(raw) && !usedPublicIds.has(raw)) {
-      usedPublicIds.add(raw);
-      return raw;
+    if (isValidPublicLayerId(pm.id) && !usedPublicIds.has(pm.id)) {
+      usedPublicIds.add(pm.id);
+      return pm.id;
     }
     return null;
   });
-
-  const resolvedOgcEntries = manifest.ogc_sources.map((ogc, idx) => ({
-    ogc,
-    cleanId:
-      preclaimedOgcIds[idx] ??
-      allocateUniqueManifestLayerId(ogc.id, usedPublicIds),
-  }));
   const resolvedPmEntries = manifest.pmtiles.map((pm, idx) => ({
     pm,
     cleanId:
@@ -1075,7 +1061,7 @@ export function buildOfflineStyleFromManifest(
     if (!isLayerActive(cleanId)) {
       continue;
     }
-    const built = buildOgcMapLibreSource({ ...ogc, id: cleanId });
+    const built = buildOgcMapLibreSource(ogc);
     sources[built.sourceId] = built.source;
     layers.push(...built.layers);
     if (built.isTerrainDem && terrainSourceId === null) {

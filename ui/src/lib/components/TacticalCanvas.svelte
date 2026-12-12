@@ -80,8 +80,14 @@
   let availableMapLayers = $state.raw<readonly string[]>([]);
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
   let wheelSettleTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastHydratedPoseSig = "";
-  let lastHydratedZoomSig = "";
+  let appliedHashRevision = 0;
+  let appliedNorthUpRevision = 0;
+  let lastHydratedAdapter: ViewportAdapter | null = null;
+  let pendingGeoCenter: {
+    readonly latDeg: number;
+    readonly lonDeg: number;
+  } | null = null;
+  let wasHeadingLocked = false;
 
   const wakeTrails = new WakeTrailBook();
 
@@ -159,16 +165,6 @@
     return viewportStore.pitchDeg;
   }
 
-  function currentPoseHydrationSig(): string {
-    return `${originAnchored ? "1" : "0"}|${JSON.stringify(viewportStore.cameraPose)}`;
-  }
-
-  function currentZoomHydrationSig(): string {
-    return viewportStore.cameraPose !== null
-      ? String(viewportStore.cameraPose.zoomPxPerM)
-      : "default";
-  }
-
   function syncSettledCameraPose(): void {
     const cam = adapter.getCamera();
     if (viewportStore.tetheredEntityId !== null) {
@@ -179,8 +175,6 @@
         zoomPxPerM: cam.zoomPxPerM,
         bearingDeg: 0,
       });
-      lastHydratedPoseSig = currentPoseHydrationSig();
-      lastHydratedZoomSig = currentZoomHydrationSig();
       onSyncHash?.(viewportStore.toUrlHash());
       return;
     }
@@ -197,11 +191,19 @@
           zoomPxPerM: cam.zoomPxPerM,
           bearingDeg,
         });
-        lastHydratedPoseSig = currentPoseHydrationSig();
-        lastHydratedZoomSig = currentZoomHydrationSig();
         onSyncHash?.(viewportStore.toUrlHash());
         return;
       }
+    }
+    if (pendingGeoCenter !== null) {
+      viewportStore.setCameraPose({
+        latDeg: pendingGeoCenter.latDeg,
+        lonDeg: pendingGeoCenter.lonDeg,
+        zoomPxPerM: cam.zoomPxPerM,
+        bearingDeg,
+      });
+      onSyncHash?.(viewportStore.toUrlHash());
+      return;
     }
     viewportStore.setCameraPose({
       northM: cam.centerNed[0],
@@ -209,8 +211,6 @@
       zoomPxPerM: cam.zoomPxPerM,
       bearingDeg,
     });
-    lastHydratedPoseSig = currentPoseHydrationSig();
-    lastHydratedZoomSig = currentZoomHydrationSig();
     onSyncHash?.(viewportStore.toUrlHash());
   }
 
@@ -254,99 +254,132 @@
     }
   }
 
+  function hydrateParsedHashOnce(): void {
+    const rev = viewportStore.hashRevision;
+    if (rev === appliedHashRevision && adapter === lastHydratedAdapter) {
+      return;
+    }
+    appliedHashRevision = rev;
+    lastHydratedAdapter = adapter;
+    if (rev === 0) {
+      return;
+    }
+    if (wheelSettleTimer !== null) {
+      clearTimeout(wheelSettleTimer);
+      wheelSettleTimer = null;
+    }
+
+    const targetPose = viewportStore.cameraPose;
+    const tetherId = viewportStore.tetheredEntityId;
+    const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
+    const effectivePitchDeg = resolveEffectivePitchDeg();
+    const zoomPxPerM =
+      targetPose !== null ? targetPose.zoomPxPerM : DEFAULT_ZOOM_PX_PER_M;
+
+    if (tetherId !== null) {
+      pendingGeoCenter = null;
+      adapter.setCamera({
+        zoomPxPerM,
+        pitchDeg: effectivePitchDeg,
+        ...(!headingLocked ? { bearingRad: 0 } : {}),
+      });
+      return;
+    }
+
+    const bearingRad =
+      targetPose !== null ? (targetPose.bearingDeg * Math.PI) / 180 : 0;
+    const cam = adapter.getCamera();
+    if (
+      targetPose !== null &&
+      targetPose.latDeg !== null &&
+      targetPose.lonDeg !== null
+    ) {
+      if (cam.originLla !== null) {
+        const ned = llaToLocalNed(
+          [targetPose.latDeg, targetPose.lonDeg, cam.originLla[2]],
+          cam.originLla,
+        );
+        pendingGeoCenter = null;
+        adapter.setCamera({
+          ...(ned ? { centerNed: [ned[0], ned[1]] } : {}),
+          zoomPxPerM,
+          bearingRad,
+          pitchDeg: effectivePitchDeg,
+        });
+      } else {
+        pendingGeoCenter = {
+          latDeg: targetPose.latDeg,
+          lonDeg: targetPose.lonDeg,
+        };
+        adapter.setCamera({
+          zoomPxPerM,
+          bearingRad,
+          pitchDeg: effectivePitchDeg,
+        });
+      }
+      return;
+    }
+
+    pendingGeoCenter = null;
+    adapter.setCamera({
+      centerNed:
+        targetPose !== null ? [targetPose.northM, targetPose.eastM] : [0, 0],
+      zoomPxPerM,
+      bearingRad,
+      pitchDeg: effectivePitchDeg,
+    });
+  }
+
   function applyTetherAndChase(
     vehicles: readonly VehicleEntityState[],
     poses: ReadonlyMap<string, ResolvedVehiclePose>,
   ): void {
+    hydrateParsedHashOnce();
+
+    const northUpRev = viewportStore.northUpRevision;
+    if (northUpRev !== appliedNorthUpRevision) {
+      appliedNorthUpRevision = northUpRev;
+      wasHeadingLocked = false;
+      adapter.setCamera({ bearingRad: 0, pitchDeg: 0 });
+    }
+
     const effectivePitchDeg = resolveEffectivePitchDeg();
     const tetherId = viewportStore.tetheredEntityId;
-    const targetPose = viewportStore.cameraPose;
-    const zoomSig = currentZoomHydrationSig();
+    const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
+    const exitedHeadingLock = wasHeadingLocked && !headingLocked;
+    wasHeadingLocked = headingLocked;
+
     if (!tetherId) {
-      const poseSig = currentPoseHydrationSig();
-      if (targetPose !== null && poseSig !== lastHydratedPoseSig) {
-        const cam = adapter.getCamera();
-        const bearingRad = (targetPose.bearingDeg * Math.PI) / 180;
-        if (
-          targetPose.latDeg !== null &&
-          targetPose.lonDeg !== null &&
-          cam.originLla !== null
-        ) {
-          const ned = llaToLocalNed(
-            [targetPose.latDeg, targetPose.lonDeg, cam.originLla[2]],
-            cam.originLla,
-          );
-          if (ned) {
-            adapter.setCamera({
-              centerNed: [ned[0], ned[1]],
-              zoomPxPerM: targetPose.zoomPxPerM,
-              bearingRad,
-              pitchDeg: effectivePitchDeg,
-            });
-            lastHydratedPoseSig = poseSig;
-            lastHydratedZoomSig = zoomSig;
-          }
-        } else if (targetPose.latDeg === null) {
-          adapter.setCamera({
-            centerNed: [targetPose.northM, targetPose.eastM],
-            zoomPxPerM: targetPose.zoomPxPerM,
-            bearingRad,
-            pitchDeg: effectivePitchDeg,
-          });
-          lastHydratedPoseSig = poseSig;
-          lastHydratedZoomSig = zoomSig;
-        } else {
-          // Geographic cam= awaiting originLla: apply zoom, bearing, and pitch immediately while keeping centerNed pending.
-          adapter.setCamera({
-            zoomPxPerM: targetPose.zoomPxPerM,
-            bearingRad,
-            pitchDeg: effectivePitchDeg,
-          });
-          lastHydratedZoomSig = zoomSig;
+      const cam = adapter.getCamera();
+      let resolvedCenterNed: [number, number] | undefined;
+      if (pendingGeoCenter !== null && cam.originLla !== null) {
+        const target = pendingGeoCenter;
+        pendingGeoCenter = null;
+        const ned = llaToLocalNed(
+          [target.latDeg, target.lonDeg, cam.originLla[2]],
+          cam.originLla,
+        );
+        if (ned) {
+          resolvedCenterNed = [ned[0], ned[1]];
         }
-      } else {
-        const cam = adapter.getCamera();
-        const resetDefaultScale =
-          targetPose === null &&
-          lastHydratedZoomSig !== "" &&
-          lastHydratedZoomSig !== "default";
-        const shouldZeroBearing =
-          !viewportStore.chaseLock &&
-          !viewportStore.cockpitLock &&
-          targetPose === null &&
-          cam.bearingRad !== 0;
-        if (
-          resetDefaultScale ||
-          shouldZeroBearing ||
-          (cam.pitchDeg ?? 0) !== effectivePitchDeg
-        ) {
-          adapter.setCamera({
-            ...(resetDefaultScale ? { zoomPxPerM: DEFAULT_ZOOM_PX_PER_M } : {}),
-            ...(shouldZeroBearing ? { bearingRad: 0 } : {}),
-            pitchDeg: effectivePitchDeg,
-          });
-          if (resetDefaultScale) {
-            lastHydratedZoomSig = "default";
-            lastHydratedPoseSig = poseSig;
-          }
-        }
+      }
+      const pitchChanged = (cam.pitchDeg ?? 0) !== effectivePitchDeg;
+      if (
+        resolvedCenterNed !== undefined ||
+        exitedHeadingLock ||
+        pitchChanged
+      ) {
+        adapter.setCamera({
+          ...(resolvedCenterNed ? { centerNed: resolvedCenterNed } : {}),
+          ...(exitedHeadingLock ? { bearingRad: 0 } : {}),
+          pitchDeg: effectivePitchDeg,
+        });
       }
       updateTrackedClearance(vehicles, poses);
       return;
     }
 
-    const hydratedZoomPatch: { zoomPxPerM?: number } = {};
-    let shouldMarkZoomHydrated = false;
-    if (zoomSig !== lastHydratedZoomSig) {
-      if (targetPose !== null) {
-        hydratedZoomPatch.zoomPxPerM = targetPose.zoomPxPerM;
-      } else if (lastHydratedZoomSig !== "") {
-        hydratedZoomPatch.zoomPxPerM = DEFAULT_ZOOM_PX_PER_M;
-      }
-      shouldMarkZoomHydrated = true;
-    }
-
-    const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
+    pendingGeoCenter = null;
     const vehicle = vehicles.find((item) => item.id === tetherId);
     if (vehicle) {
       const snap = poses.get(vehicle.id) ?? resolveVehiclePose(vehicle);
@@ -355,17 +388,12 @@
           centerNed: [snap.ned[0], snap.ned[1]],
           bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
           pitchDeg: effectivePitchDeg,
-          ...hydratedZoomPatch,
         });
       } else {
         adapter.setCamera({
           bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
           pitchDeg: effectivePitchDeg,
-          ...hydratedZoomPatch,
         });
-      }
-      if (shouldMarkZoomHydrated) {
-        lastHydratedZoomSig = zoomSig;
       }
       updateTrackedClearance(vehicles, poses);
       return;
@@ -383,27 +411,25 @@
         ],
         clampToGround: contact.location.altitude === null,
       };
-      const flew = adapter.flyTo(worldPt, hydratedZoomPatch.zoomPxPerM);
+      adapter.flyTo(worldPt);
       adapter.setCamera({
         ...(!headingLocked ? { bearingRad: 0 } : {}),
         pitchDeg: effectivePitchDeg,
-        ...(!flew ? hydratedZoomPatch : {}),
       });
-      if (shouldMarkZoomHydrated) {
-        lastHydratedZoomSig = zoomSig;
-      }
       updateTrackedClearance(vehicles, poses);
       return;
     }
 
-    // Tethered entity has not arrived in SKG yet: apply pitch, unlocked bearing, and hydrated zoom scale immediately.
-    adapter.setCamera({
-      ...(!headingLocked ? { bearingRad: 0 } : {}),
-      pitchDeg: effectivePitchDeg,
-      ...hydratedZoomPatch,
-    });
-    if (shouldMarkZoomHydrated) {
-      lastHydratedZoomSig = zoomSig;
+    const cam = adapter.getCamera();
+    if (
+      exitedHeadingLock ||
+      (!headingLocked && cam.bearingRad !== 0) ||
+      (cam.pitchDeg ?? 0) !== effectivePitchDeg
+    ) {
+      adapter.setCamera({
+        ...(!headingLocked ? { bearingRad: 0 } : {}),
+        pitchDeg: effectivePitchDeg,
+      });
     }
     updateTrackedClearance(vehicles, poses);
   }
@@ -413,12 +439,13 @@
     void telemetryStore.status;
     void skgStore.status;
     void skgStore.externalContacts.length;
+    void viewportStore.hashRevision;
+    void viewportStore.northUpRevision;
     void viewportStore.selectedEntityId;
     void viewportStore.tetheredEntityId;
     void viewportStore.chaseLock;
     void viewportStore.pitchDeg;
     void viewportStore.cockpitLock;
-    void viewportStore.cameraPose;
     const poses = reconcileSharedOriginAndStatuses(vehicles);
     applyTetherAndChase(vehicles, poses);
   });
@@ -1093,8 +1120,12 @@
     }
     const dx = ev.clientX - lastPointerX;
     const dy = ev.clientY - lastPointerY;
-    if (Math.hypot(dx, dy) > 3) {
+    if (!dragMoved) {
+      if (Math.hypot(dx, dy) <= 3) {
+        return;
+      }
       dragMoved = true;
+      pendingGeoCenter = null;
       if (viewportStore.tetheredEntityId !== null) {
         viewportStore.tetherEntity(null);
         onSyncHash?.(viewportStore.toUrlHash());

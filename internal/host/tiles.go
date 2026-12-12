@@ -48,6 +48,7 @@ type OGCSourceConfig struct {
 	CRS           string            `json:"crs,omitempty"`
 	TileMatrixSet string            `json:"tile_matrix_set,omitempty"`
 	Layers        string            `json:"layers,omitempty"`
+	VectorLayers  []string          `json:"vector_layers,omitempty"`
 	Format        string            `json:"format,omitempty"`
 	Encoding      string            `json:"encoding,omitempty"`
 	Attribution   string            `json:"attribution,omitempty"`
@@ -73,20 +74,21 @@ type PMTilesManifestEntry struct {
 // OGCSourceManifestEntry describes one public OGC layer entry in /tiles/manifest.json
 // with upstream URLs and auth headers strictly omitted.
 type OGCSourceManifestEntry struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Protocol      string `json:"protocol"`
-	Kind          string `json:"kind"`
-	CRS           string `json:"crs"`
-	TileMatrixSet string `json:"tile_matrix_set,omitempty"`
-	Layers        string `json:"layers,omitempty"`
-	Format        string `json:"format,omitempty"`
-	Encoding      string `json:"encoding,omitempty"`
-	Attribution   string `json:"attribution,omitempty"`
-	MinZoom       int    `json:"min_zoom"`
-	MaxZoom       int    `json:"max_zoom"`
-	ProxyURL      string `json:"proxy_url"`
-	TileTemplate  string `json:"tile_url_template,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Protocol      string   `json:"protocol"`
+	Kind          string   `json:"kind"`
+	CRS           string   `json:"crs"`
+	TileMatrixSet string   `json:"tile_matrix_set,omitempty"`
+	Layers        string   `json:"layers,omitempty"`
+	VectorLayers  []string `json:"vector_layers,omitempty"`
+	Format        string   `json:"format,omitempty"`
+	Encoding      string   `json:"encoding,omitempty"`
+	Attribution   string   `json:"attribution,omitempty"`
+	MinZoom       int      `json:"min_zoom"`
+	MaxZoom       int      `json:"max_zoom"`
+	ProxyURL      string   `json:"proxy_url"`
+	TileTemplate  string   `json:"tile_url_template,omitempty"`
 }
 
 // TilesManifest is the JSON payload returned by GET /tiles/manifest.json.
@@ -243,7 +245,32 @@ func containsAnyFold(haystack string, needles ...string) bool {
 	return false
 }
 
-func resolveOGCFormatAndEncoding(id, kind, rawFormat, rawEncoding string) (string, string, string, error) {
+func validateOGCVectorLayers(id, kind string, raw []string) ([]string, error) {
+	if kind != "vector" {
+		if len(raw) > 0 {
+			return nil, fmt.Errorf("OGC source %q (%s): vector_layers is only supported for kind \"vector\"", id, kind)
+		}
+		return nil, nil
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("OGC source %q (vector): non-empty vector_layers is required", id)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if item == "" {
+			return nil, fmt.Errorf("OGC source %q (vector): vector_layers entries must be non-empty", id)
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func resolveOGCFormatAndEncoding(id, kind, rawFormat, rawEncoding, upstreamPath string) (string, string, string, error) {
 	enc := strings.ToLower(strings.TrimSpace(rawEncoding))
 	fmtTrim := strings.TrimSpace(rawFormat)
 	fmtMedia := ""
@@ -262,9 +289,6 @@ func resolveOGCFormatAndEncoding(id, kind, rawFormat, rawEncoding string) (strin
 		default:
 			return "", "", "", fmt.Errorf("OGC source %q (vector): unsupported encoding %q (want mvt or mlt)", id, rawEncoding)
 		}
-		if enc == "" && fmtMedia == "application/vnd.maplibre-tile" {
-			enc = "mlt"
-		}
 		if fmtTrim != "" {
 			switch fmtMedia {
 			case "application/vnd.mapbox-vector-tile", "application/vnd.maplibre-tile",
@@ -277,6 +301,18 @@ func resolveOGCFormatAndEncoding(id, kind, rawFormat, rawEncoding string) (strin
 			}
 			if enc == "mvt" && fmtMedia == "application/vnd.maplibre-tile" {
 				return "", "", "", fmt.Errorf("OGC source %q (vector): encoding mvt conflicts with MLT format %q", id, rawFormat)
+			}
+		}
+		if enc == "" {
+			switch {
+			case fmtMedia == "application/vnd.maplibre-tile":
+				enc = "mlt"
+			case fmtMedia == "application/vnd.mapbox-vector-tile" || fmtMedia == "application/x-protobuf" || fmtMedia == "application/protobuf":
+				enc = "mvt"
+			case strings.HasSuffix(strings.ToLower(upstreamPath), ".mlt"):
+				enc = "mlt"
+			default:
+				enc = "mvt"
 			}
 		}
 		defaultReqFmt := fmtTrim
@@ -368,6 +404,7 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 	proxyBase := "/tiles/ogc/" + id
 	var canonicalCRS, effectiveTMS, tileTemplate, upstreamTileTemplate string
 	var reqFormat, manifestFormat, normalizedEnc string
+	var vectorLayers []string
 
 	switch protocol {
 	case "wmts":
@@ -377,8 +414,13 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wmts): unsupported kind %q", id, src.Kind)
 		}
+		var vlErr error
+		vectorLayers, vlErr = validateOGCVectorLayers(id, kind, src.VectorLayers)
+		if vlErr != nil {
+			return validatedOGCSource{}, vlErr
+		}
 		var fmtErr error
-		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding, parsedURL.Path)
 		if fmtErr != nil {
 			return validatedOGCSource{}, fmtErr
 		}
@@ -412,8 +454,13 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		if kind != "vector" && kind != "raster" && kind != "raster-dem" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-tiles): unsupported kind %q", id, src.Kind)
 		}
+		var vlErr error
+		vectorLayers, vlErr = validateOGCVectorLayers(id, kind, src.VectorLayers)
+		if vlErr != nil {
+			return validatedOGCSource{}, vlErr
+		}
 		var fmtErr error
-		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding, parsedURL.Path)
 		if fmtErr != nil {
 			return validatedOGCSource{}, fmtErr
 		}
@@ -442,8 +489,11 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		if !hasLayers {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (wms): layers is required", id)
 		}
+		if _, vlErr := validateOGCVectorLayers(id, kind, src.VectorLayers); vlErr != nil {
+			return validatedOGCSource{}, vlErr
+		}
 		var fmtErr error
-		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		reqFormat, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding, parsedURL.Path)
 		if fmtErr != nil {
 			return validatedOGCSource{}, fmtErr
 		}
@@ -474,8 +524,11 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 		if kind != "geojson" {
 			return validatedOGCSource{}, fmt.Errorf("OGC source %q (ogc-features): unsupported kind %q (want geojson)", id, src.Kind)
 		}
+		if _, vlErr := validateOGCVectorLayers(id, kind, src.VectorLayers); vlErr != nil {
+			return validatedOGCSource{}, vlErr
+		}
 		var fmtErr error
-		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding)
+		_, manifestFormat, normalizedEnc, fmtErr = resolveOGCFormatAndEncoding(id, kind, src.Format, src.Encoding, parsedURL.Path)
 		if fmtErr != nil {
 			return validatedOGCSource{}, fmtErr
 		}
@@ -505,6 +558,7 @@ func validateSingleOGCSource(src OGCSourceConfig) (validatedOGCSource, error) {
 			CRS:           canonicalCRS,
 			TileMatrixSet: effectiveTMS,
 			Layers:        layers,
+			VectorLayers:  vectorLayers,
 			Format:        manifestFormat,
 			Encoding:      normalizedEnc,
 			Attribution:   strings.TrimSpace(src.Attribution),
