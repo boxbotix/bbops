@@ -12,7 +12,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (touches `cmd/bbops` boot flags and `internal/host` HTTP routes, adds `BSD-3-Clause` UI runtime dependencies, and adds requirements across `openspec/specs/cop-ui/` and `openspec/specs/host-runtime/`).
 Issue: #16
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-12) sha256:7eb498c6dcbd
 
 ## Why
 
