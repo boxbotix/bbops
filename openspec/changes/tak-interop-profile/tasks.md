@@ -1,7 +1,7 @@
 ## 1. Interoperability profile approval (#20)
 
-- [ ] 1.1 Owner or Hold-my-beer judge approves the updated candidate TAK client interoperability profile, clean-room provenance inventory, exact candidate build matrix, and deferred live OTS lab qualification disclosure citing `#98` (`proposal.md`, `design.md`, and `specs/{tak-interop,host-runtime,cop-ui}/spec.md`).
-  Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `.agents/contracts/judge.md:11`, `PROVENANCE.md:7-33`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/tak-interop-profile/proposal.md` carries `Approved-by:` or `Judged-by:` matching the `ateam state spec-queue` digest with `Hold: OPEN-Q proposal awaits owner approval` removed in the same edit. Gate files this change will modify: none.
+- [x] 1.1 Owner or Hold-my-beer judge approves the updated candidate TAK client interoperability profile, clean-room provenance inventory, exact candidate build matrix, and deferred live OTS lab qualification disclosure citing `#98` (`proposal.md`, `design.md`, and `specs/{tak-interop,host-runtime,cop-ui}/spec.md`).
+  Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `.agents/contracts/judge.md:11`, `PROVENANCE.md:7-33`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/tak-interop-profile/proposal.md` carries `Approved-by:` or `Judged-by:` matching the `ateam state spec-queue` digest with the proposal approval hold removed in the same edit. Gate files this change will modify: none.
 
 ## 2. Shared COP vocabulary, identity, and freshness foundation (#17, depends on #20, #16)
 
