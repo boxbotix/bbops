@@ -17,6 +17,7 @@ import (
 
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/control"
+	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
@@ -313,6 +314,9 @@ func ValidateOffline(cfg *config.Config) (*composition.Result, error) {
 	}
 	if err := control.RegisterVocab(); err != nil {
 		return nil, fmt.Errorf("register control vocabulary pack: %w", err)
+	}
+	if err := copvocab.Register(); err != nil {
+		return nil, fmt.Errorf("register cop vocabulary pack: %w", err)
 	}
 	entityStream, ok := cfg.Streams[EntityStreamName]
 	if !ok {

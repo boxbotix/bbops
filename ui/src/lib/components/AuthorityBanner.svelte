@@ -125,6 +125,7 @@
     class="banner contact-banner"
     class:compact
     data-testid="external-contact-banner"
+    data-contact-stale={presentation.stale ? "true" : "false"}
     aria-label="External COP contact provenance"
   >
     <div class="banner-primary">
@@ -136,11 +137,20 @@
         >type: {presentation.contactType}</span
       >
       <span class="contact-pill">feed: {presentation.feedStatus}</span>
+      {#if presentation.stale}
+        <span
+          class="contact-pill contact-stale-pill"
+          data-testid="contact-stale-badge">STALE</span
+        >
+      {/if}
       {#if compact}
         <span class="contact-pill" title={`source: ${presentation.source}`}
           >source: {presentation.source}</span
         >
         <span class="contact-pill">observed: {presentation.observedAt}</span>
+        {#if presentation.resultTime}
+          <span class="contact-pill">result: {presentation.resultTime}</span>
+        {/if}
         <span class="contact-pill">received: {presentation.receivedAt}</span>
         <span class="contact-pill">expires: {presentation.expiresAt}</span>
         <span class="contact-pill"
@@ -153,8 +163,14 @@
       <div class="contact-meta">
         <span>source: <strong>{presentation.source}</strong></span>
         <span>observed: <strong>{presentation.observedAt}</strong></span>
+        {#if presentation.resultTime}
+          <span>result: <strong>{presentation.resultTime}</strong></span>
+        {/if}
         <span>received: <strong>{presentation.receivedAt}</strong></span>
         <span>expires: <strong>{presentation.expiresAt}</strong></span>
+        {#if presentation.ttlSec !== undefined}
+          <span>ttl: <strong>{presentation.ttlSec}s</strong></span>
+        {/if}
         <span
           >uncertainty: <strong>{presentation.uncertaintyLabel}</strong></span
         >
@@ -258,6 +274,13 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .contact-stale-pill {
+    color: var(--ui-text-secondary, #94a3b8);
+    border: 1px dashed rgba(148, 163, 184, 0.55);
+    background: rgba(51, 65, 85, 0.3);
+    font-weight: 700;
   }
 
   .health-chip {

@@ -2030,7 +2030,7 @@ type testExternalContactPayload struct {
 }
 
 func (p *testExternalContactPayload) Schema() message.Type {
-	return message.Type{Domain: "cop", Category: "contact", Version: "v1"}
+	return message.Type{Domain: "test", Category: "contact", Version: "v1"}
 }
 
 func (p *testExternalContactPayload) Validate() error {
@@ -2099,7 +2099,7 @@ func TestRuntimeGraphGatewaySearchBridge(t *testing.T) {
 		RegisterPayloads: func(reg *payloadregistry.Registry) error {
 			return reg.Register(&payloadregistry.Registration{
 				Factory:     func() any { return &testExternalContactPayload{} },
-				Domain:      "cop",
+				Domain:      "test",
 				Category:    "contact",
 				Version:     "v1",
 				Description: "In-process COP external contact test payload",

@@ -39,7 +39,7 @@ const (
 )
 
 var (
-	externalContactPayloadType = message.Type{Domain: "cop", Category: "contact", Version: "v1"}
+	externalContactPayloadType = message.Type{Domain: "e2e", Category: "contact", Version: "v1"}
 	missionNodePayloadType     = message.Type{Domain: "ops", Category: "mission", Version: "v1"}
 )
 

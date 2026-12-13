@@ -1,0 +1,71 @@
+{
+  "name": "bbops-cop",
+  "version": "0.1.0",
+  "predicates": [
+    {
+      "name": "cop.contact.category",
+      "description": "Canonical external COP contact category (csapi-system, air-traffic, maritime-ais, weather-cell, geofence, camera-sensor, infrastructure)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.source.observedat",
+      "description": "Source phenomenon observation timestamp (sosa:phenomenonTime, RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.source.resulttime",
+      "description": "Upstream broker result generation timestamp (sosa:resultTime, RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.source.ttlsec",
+      "description": "Contact freshness time-to-live in seconds relative to observedat",
+      "data_type": "int",
+      "units": "s"
+    },
+    {
+      "name": "cop.source.stale",
+      "description": "Explicit upstream or edge-asserted staleness indicator",
+      "data_type": "bool"
+    },
+    {
+      "name": "cop.source.provider",
+      "description": "Normalized external feed provider identifier",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.source.externalid",
+      "description": "Raw upstream external track or system identifier (e.g., CS API uid, ICAO hex, MMSI)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.source.uri",
+      "description": "Credential-scrubbed upstream resource URI or local pack reference",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.kinematics.course",
+      "description": "Contact true course over ground in degrees [0, 360]",
+      "data_type": "float",
+      "units": "deg",
+      "range": "0-360"
+    },
+    {
+      "name": "cop.kinematics.speedmps",
+      "description": "Contact horizontal groundspeed in meters per second",
+      "data_type": "float",
+      "units": "m/s"
+    },
+    {
+      "name": "cop.sensor.viewshed",
+      "description": "GeoJSON CRS84 sensor viewing-frustum, viewing-sector, or advisory geometry",
+      "data_type": "json"
+    }
+  ],
+  "entity_types": [
+    {
+      "domain_type": "cop.contact",
+      "description": "External multi-source situational awareness COP contact ingested by bbops"
+    }
+  ]
+}

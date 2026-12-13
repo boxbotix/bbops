@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 boxbotix
+
+package copfeeds
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/boxbotix/bbops/internal/copvocab"
+	semtypes "github.com/c360studio/semengine/pkg/types"
+)
+
+// spec: cop-ingest / OGC API - Connected Systems (Parts 1 & 2) edge adapter
+func TestCSAPIParts1And2CRS84DualTimestampsAndViewshed(t *testing.T) {
+	var authHeaderSeen string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/systems", func(w http.ResponseWriter, r *http.Request) {
+		authHeaderSeen = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/geo+json")
+		_, _ = w.Write([]byte(`{
+			"type": "FeatureCollection",
+			"features": [
+				{
+					"type": "Feature",
+					"id": "sys-eo-1",
+					"geometry": { "type": "Point", "coordinates": [-122.4194, 37.7749, 125.5] },
+					"properties": {
+						"uid": "urn:ogc:semconnect:eo-cam-01",
+						"name": "Harbor EO/IR Mast",
+						"systemType": "camera-optic"
+					}
+				},
+				{
+					"type": "Feature",
+					"id": "sys-buoy-2d",
+					"geometry": { "type": "Point", "coordinates": [-122.5000, 37.8000] },
+					"properties": {
+						"uid": "foreign.remote.buoy.02",
+						"name": "2D Surface Buoy"
+					}
+				}
+			]
+		}`))
+	})
+	mux.HandleFunc("/deployments", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/geo+json")
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[]}`))
+	})
+	mux.HandleFunc("/samplingFeatures", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/geo+json")
+		_, _ = w.Write([]byte(`{
+			"type": "FeatureCollection",
+			"features": [
+				{
+					"type": "Feature",
+					"id": "sf-frustum-1",
+					"geometry": {
+						"type": "Polygon",
+						"coordinates": [[
+							[-122.4194, 37.7749],
+							[-122.4100, 37.7820],
+							[-122.4050, 37.7760],
+							[-122.4194, 37.7749]
+						]]
+					},
+					"properties": {
+						"featureType": "viewing-frustum",
+						"system@link": { "href": "/systems/sys-eo-1" }
+					}
+				}
+			]
+		}`))
+	})
+	mux.HandleFunc("/datastreams", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"items": [
+				{ "id": "ds-eo-pos", "system@link": { "href": "/systems/sys-eo-1" } },
+				{ "id": "ds-buoy-pos", "system@id": "sys-buoy-2d" }
+			]
+		}`))
+	})
+	mux.HandleFunc("/observations", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/om+json")
+		_, _ = w.Write([]byte(`{
+			"items": [
+				{
+					"id": "obs-old",
+					"datastream@id": "ds-eo-pos",
+					"phenomenonTime": "2026-12-13T12:00:00Z",
+					"resultTime": "2026-12-13T12:00:01Z",
+					"result": { "course": 45.0, "speed_mps": 1.0 }
+				},
+				{
+					"id": "obs-new",
+					"datastream@id": "ds-eo-pos",
+					"phenomenonTime": "2026-12-13T12:00:10Z",
+					"resultTime": "2026-12-13T12:00:14Z",
+					"result": { "course": 92.5, "speed_mps": 0.0, "ttl_sec": 20 }
+				},
+				{
+					"id": "obs-buoy",
+					"datastream@id": "ds-buoy-pos",
+					"phenomenonTime": "2026-12-13T12:00:05Z",
+					"result": { "location": [-122.5010, 37.8010] }
+				}
+			]
+		}`))
+	})
+	mux.HandleFunc("/systemEvents", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"system@id":"sys-eo-1","time":"2026-12-13T12:00:10Z","stale":false}]}`))
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Embed credentials in URL + Authorization header to verify strict scrubbing.
+	credURL := strings.Replace(srv.URL, "http://", "http://operator:topsecret@", 1) + "?api_key=leakme"
+
+	var (
+		mu       sync.Mutex
+		subjects []string
+		payloads [][]byte
+	)
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds: []FeedConfig{
+			{
+				ID:           "semconnect-local",
+				Type:         FeedTypeCSAPI,
+				URL:          credURL,
+				PollInterval: "500ms",
+				Headers:      map[string]string{"Authorization": "Bearer secret-jwt"},
+			},
+		},
+		PublishBatch: func(_ context.Context, subject string, msgs [][]byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			subjects = append(subjects, subject)
+			payloads = append(payloads, msgs...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if authHeaderSeen != "Bearer secret-jwt" {
+		t.Fatalf("upstream Authorization header = %q, want Bearer secret-jwt", authHeaderSeen)
+	}
+	if len(subjects) != 1 || subjects[0] != EntityUpsertSubject {
+		t.Fatalf("published subjects = %v, want [%s]", subjects, EntityUpsertSubject)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("published message count = %d, want 2", len(payloads))
+	}
+
+	// Verify zero credentials leaked anywhere in serialized SKG messages.
+	for _, raw := range payloads {
+		text := string(raw)
+		for _, secret := range []string{"topsecret", "leakme", "secret-jwt", "operator:"} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("serialized message leaked credential %q: %s", secret, text)
+			}
+		}
+	}
+
+	// Decode snapshots from published BaseMessages and assert CRS84 swap, dual timestamps, viewshed, and 2D omitted altitude.
+	snaps := make(map[string]*copvocab.ContactSnapshot, 2)
+	for _, raw := range payloads {
+		var env struct {
+			Payload copvocab.ContactSnapshot `json:"payload"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal BaseMessage: %v", err)
+		}
+		cp := env.Payload
+		if err := semtypes.ValidateEntityID(cp.EntityID()); err != nil {
+			t.Fatalf("invalid local entity ID %q: %v", cp.EntityID(), err)
+		}
+		if !strings.HasPrefix(cp.EntityID(), "boxbotix.bbops.situational.cop.contact.semconnect-local-") {
+			t.Fatalf("unexpected local entity ID %q", cp.EntityID())
+		}
+		snaps[cp.ExternalID] = &cp
+	}
+
+	eo := snaps["urn:ogc:semconnect:eo-cam-01"]
+	if eo == nil {
+		t.Fatal("missing EO camera system snapshot")
+	}
+	if eo.Category != copvocab.CategoryCameraSensor {
+		t.Fatalf("eo.Category = %q, want %q", eo.Category, copvocab.CategoryCameraSensor)
+	}
+	if eo.Latitude == nil || *eo.Latitude != 37.7749 || eo.Longitude == nil || *eo.Longitude != -122.4194 {
+		t.Fatalf("CRS84 swap wrong: lat=%v lon=%v", eo.Latitude, eo.Longitude)
+	}
+	if eo.Altitude == nil || *eo.Altitude != 125.5 {
+		t.Fatalf("eo.Altitude = %v, want 125.5", eo.Altitude)
+	}
+	if eo.ObservedAt == nil || eo.ObservedAt.Format(time.RFC3339) != "2026-12-13T12:00:10Z" {
+		t.Fatalf("eo.ObservedAt = %v, want 2026-12-13T12:00:10Z", eo.ObservedAt)
+	}
+	if eo.ResultTime == nil || eo.ResultTime.Format(time.RFC3339) != "2026-12-13T12:00:14Z" {
+		t.Fatalf("eo.ResultTime = %v, want 2026-12-13T12:00:14Z", eo.ResultTime)
+	}
+	if eo.CourseDeg == nil || *eo.CourseDeg != 92.5 || eo.SpeedMps == nil || *eo.SpeedMps != 0.0 {
+		t.Fatalf("eo kinematics = (%v, %v), want (92.5, 0.0)", eo.CourseDeg, eo.SpeedMps)
+	}
+	if eo.Stale == nil || *eo.Stale != false {
+		t.Fatalf("eo.Stale = %v, want false", eo.Stale)
+	}
+	if len(eo.Viewshed) == 0 {
+		t.Fatal("eo.Viewshed empty, want SamplingFeature Polygon")
+	}
+
+	buoy := snaps["foreign.remote.buoy.02"]
+	if buoy == nil {
+		t.Fatal("missing 2D buoy snapshot")
+	}
+	if buoy.Latitude == nil || *buoy.Latitude != 37.8010 || buoy.Longitude == nil || *buoy.Longitude != -122.5010 {
+		t.Fatalf("buoy CRS84 = (%v, %v), want (37.8010, -122.5010)", buoy.Latitude, buoy.Longitude)
+	}
+	if buoy.Altitude != nil {
+		t.Fatalf("2D buoy fabricated Altitude = %v, want nil", *buoy.Altitude)
+	}
+	if buoy.ResultTime != nil {
+		t.Fatalf("buoy without resultTime fabricated ResultTime = %v, want nil", *buoy.ResultTime)
+	}
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+func TestMultiSourceAdaptersAndOver512StaticGeoJSON(t *testing.T) {
+	// 1. dump1090 ADS-B: feet -> meters, knots -> m/s, "ground" -> 0.0 m, 2D omits altitude.
+	dumpBody := []byte(`{
+		"now": 1765630000.0,
+		"aircraft": [
+			{"hex":"a1b2c3","flight":"N12345 ","lat":37.62,"lon":-122.38,"alt_baro":10000,"gs":200,"track":270.0,"seen_pos":2.0},
+			{"hex":"d4e5f6","lat":37.61,"lon":-122.37,"alt_baro":"ground","gs":0,"track":0},
+			{"hex":"000001","lat":37.60,"lon":-122.36}
+		]
+	}`)
+	adsbSnaps, err := ParseADSBDump1090("boxbotix", "bbops", "adsb-local", "http://127.0.0.1:8080/data/aircraft.json", intPtr(30), dumpBody)
+	if err != nil {
+		t.Fatalf("ParseADSBDump1090: %v", err)
+	}
+	if len(adsbSnaps) != 3 {
+		t.Fatalf("len(adsbSnaps) = %d, want 3", len(adsbSnaps))
+	}
+	if adsbSnaps[0].Title != "N12345" || math.Abs(*adsbSnaps[0].Altitude-3048.0) > 1e-6 || math.Abs(*adsbSnaps[0].SpeedMps-102.8888) > 1e-4 {
+		t.Fatalf("adsb[0] = %+v", adsbSnaps[0])
+	}
+	if adsbSnaps[0].ObservedAt.Unix() != 1765629998 || adsbSnaps[0].ResultTime.Unix() != 1765630000 {
+		t.Fatalf("adsb[0] timestamps obs=%v res=%v", adsbSnaps[0].ObservedAt, adsbSnaps[0].ResultTime)
+	}
+	if adsbSnaps[1].Altitude == nil || *adsbSnaps[1].Altitude != 0.0 {
+		t.Fatalf("ground aircraft alt = %v, want 0.0", adsbSnaps[1].Altitude)
+	}
+	if adsbSnaps[2].Altitude != nil {
+		t.Fatalf("aircraft without alt fabricated %v", *adsbSnaps[2].Altitude)
+	}
+
+	// 2. OpenSky ADS-B.
+	openSkyBody := []byte(`{"time":1765630010,"states":[["ab12cd","UAL100  ","US",1765630005,1765630008,-122.4,37.7,3000.0,false,150.5,180.0,0,null,3100.0]]}`)
+	osSnaps, err := ParseADSBOpenSky("boxbotix", "bbops", "opensky", "https://opensky.local/api/states/all", intPtr(30), openSkyBody)
+	if err != nil || len(osSnaps) != 1 {
+		t.Fatalf("ParseADSBOpenSky: len=%d err=%v", len(osSnaps), err)
+	}
+	if *osSnaps[0].Altitude != 3100.0 || *osSnaps[0].SpeedMps != 150.5 || *osSnaps[0].CourseDeg != 180.0 {
+		t.Fatalf("opensky snap = %+v", osSnaps[0])
+	}
+
+	// 3. AIS vessel JSON.
+	aisBody := []byte(`{"vessels":[{"mmsi":366999111,"name":"USCG CUTTER","lat":37.81,"lon":-122.48,"cog":115.0,"sog":12.0,"timestamp":"2026-12-13T12:05:00Z"}]}`)
+	aisSnaps, err := ParseAISJSON("boxbotix", "bbops", "ais-local", "http://127.0.0.1:9001/vessels", intPtr(60), aisBody)
+	if err != nil || len(aisSnaps) != 1 {
+		t.Fatalf("ParseAISJSON: len=%d err=%v", len(aisSnaps), err)
+	}
+	if aisSnaps[0].Category != copvocab.CategoryMaritimeAIS || aisSnaps[0].ExternalID != "366999111" || math.Abs(*aisSnaps[0].SpeedMps-(12.0*knotsToMps)) > 1e-6 {
+		t.Fatalf("ais snap = %+v", aisSnaps[0])
+	}
+
+	// 4. Weather cell GeoJSON.
+	wxBody := []byte(`{
+		"type":"FeatureCollection",
+		"features":[{
+			"type":"Feature",
+			"id":"wx-cell-7",
+			"geometry":{"type":"Polygon","coordinates":[[[-122.5,37.7],[-122.3,37.7],[-122.3,37.9],[-122.5,37.9],[-122.5,37.7]]]},
+			"properties":{
+				"headline":"Gale Warning",
+				"onset":"2026-12-13T12:00:00Z",
+				"sent":"2026-12-13T12:01:00Z",
+				"expires":"2026-12-13T12:30:00Z"
+			}
+		}]
+	}`)
+	wxSnaps, err := ParseWeatherGeoJSON("boxbotix", "bbops", "nws-local", "http://127.0.0.1:9002/alerts", intPtr(300), wxBody)
+	if err != nil || len(wxSnaps) != 1 {
+		t.Fatalf("ParseWeatherGeoJSON: len=%d err=%v", len(wxSnaps), err)
+	}
+	if wxSnaps[0].Category != copvocab.CategoryWeatherCell || *wxSnaps[0].TTLSec != 1800 || len(wxSnaps[0].Viewshed) == 0 {
+		t.Fatalf("wx snap = %+v", wxSnaps[0])
+	}
+	if math.Abs(*wxSnaps[0].Latitude-37.8) > 1e-6 || math.Abs(*wxSnaps[0].Longitude-(-122.4)) > 1e-6 {
+		t.Fatalf("wx centroid = (%v, %v), want (37.8, -122.4)", *wxSnaps[0].Latitude, *wxSnaps[0].Longitude)
+	}
+
+	// 5. Static local GeoJSON with 600 (> 512) small valid features within 8 MiB cap:
+	// proves EVERY valid contact in an accepted payload is processed (no arbitrary 512 cutoff).
+	var b strings.Builder
+	b.WriteString(`{"type":"FeatureCollection","features":[`)
+	for i := 0; i < 600; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"type":"Feature","id":"zone-%d","geometry":{"type":"Point","coordinates":[%.4f,%.4f]},"properties":{"title":"Infra %d","category":"infrastructure"}}`, i+1, -122.4+float64(i)*0.0001, 37.7+float64(i)*0.0001, i+1)
+	}
+	b.WriteString(`]}`)
+
+	dir := t.TempDir()
+	packPath := filepath.Join(dir, "infra600.geojson")
+	if err := os.WriteFile(packPath, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write geojson: %v", err)
+	}
+
+	var publishedCount int
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds: []FeedConfig{
+			{ID: "infra-pack", Type: FeedTypeStaticGeoJSON, FilePath: packPath, PollInterval: "5s"},
+		},
+		PublishBatch: func(_ context.Context, subject string, msgs [][]byte) error {
+			if subject != EntityUpsertSubject {
+				t.Fatalf("unexpected subject %q", subject)
+			}
+			publishedCount += len(msgs)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService(static): %v", err)
+	}
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce(static): %v", err)
+	}
+	if publishedCount != 600 {
+		t.Fatalf("publishedCount = %d, want all 600 features without 512 cutoff", publishedCount)
+	}
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+func TestSSRFByteCapRateGovernorRedirectAndSymlinkGuards(t *testing.T) {
+	// 1. Unlisted non-loopback host rejected offline.
+	if err := ValidateConfig(Config{Feeds: []FeedConfig{
+		{ID: "remote", Type: FeedTypeCSAPI, URL: "https://coalition.example/csapi"},
+	}}); err == nil {
+		t.Fatal("unlisted remote host accepted, want error")
+	}
+	// Explicitly allowlisted remote host passes config validation.
+	if err := ValidateConfig(Config{Feeds: []FeedConfig{
+		{ID: "remote-ok", Type: FeedTypeCSAPI, URL: "https://coalition.example/csapi", AllowedHosts: []string{"coalition.example"}},
+	}}); err != nil {
+		t.Fatalf("allowlisted remote host rejected: %v", err)
+	}
+	// 2. Link-local cloud metadata IP rejected EVEN when listed in allowed_hosts.
+	if err := ValidateConfig(Config{Feeds: []FeedConfig{
+		{ID: "meta", Type: FeedTypeADSBDump1090, URL: "http://169.254.169.254/latest", AllowedHosts: []string{"169.254.169.254"}},
+	}}); err == nil {
+		t.Fatal("link-local metadata IP accepted, want error")
+	}
+	// 3. Rate governor floor < 250ms rejected.
+	if err := ValidateConfig(Config{Feeds: []FeedConfig{
+		{ID: "fast", Type: FeedTypeADSBDump1090, URL: "http://127.0.0.1:8080/aircraft.json", PollInterval: "100ms"},
+	}}); err == nil {
+		t.Fatal("100ms poll_interval accepted, want <= 4 Hz floor error")
+	}
+	// 4. Symlink static GeoJSON file rejected via os.OpenRoot Lstat.
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.geojson")
+	linkFile := filepath.Join(dir, "link.geojson")
+	if err := os.WriteFile(realFile, []byte(`{"type":"FeatureCollection","features":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realFile, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfig(Config{Feeds: []FeedConfig{
+		{ID: "sym", Type: FeedTypeStaticGeoJSON, FilePath: linkFile},
+	}}); err == nil {
+		t.Fatal("symlink static-geojson accepted, want refusal")
+	}
+
+	// 5. HTTP redirect refused at runtime.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/elsewhere", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	svcRedir, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds: []FeedConfig{
+			{ID: "redir", Type: FeedTypeADSBDump1090, URL: redirSrv.URL},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService(redir): %v", err)
+	}
+	if err := svcRedir.PollOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "redirect") {
+		t.Fatalf("PollOnce(redirect) err = %v, want redirect refusal", err)
+	}
+
+	// 6. Oversized HTTP body (> configured/4 MiB cap) refused.
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.Repeat(" ", 2048)))
+	}))
+	defer bigSrv.Close()
+
+	svcBig, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds: []FeedConfig{
+			{ID: "oversize", Type: FeedTypeADSBDump1090, URL: bigSrv.URL, MaxBodyBytes: 1024},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewService(big): %v", err)
+	}
+	if err := svcBig.PollOnce(context.Background()); err == nil || !strings.Contains(err.Error(), "byte cap") {
+		t.Fatalf("PollOnce(oversize) err = %v, want byte cap refusal", err)
+	}
+
+	// 7. Unknown fields in config file fail closed.
+	badCfgPath := filepath.Join(dir, "bad_feeds.json")
+	if err := os.WriteFile(badCfgPath, []byte(`{"feeds":[],"unknown_field":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(badCfgPath); err == nil {
+		t.Fatal("LoadConfigFile accepted unknown field, want error")
+	}
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+func FuzzCopFeedParsers(f *testing.F) {
+	f.Add([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"s1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"name":"S1"}}]}`))
+	f.Add([]byte(`{"now":1765630000,"aircraft":[{"hex":"abc","lat":37.7,"lon":-122.4,"alt_baro":1000}]}`))
+	f.Add([]byte(`{"time":1765630000,"states":[["abc","CALL","US",1765630000,1765630000,-122.4,37.7,100,false,20,90]]}`))
+	f.Add([]byte(`{"vessels":[{"mmsi":"123456","lat":37.7,"lon":-122.4,"sog":5,"cog":45}]}`))
+	f.Add([]byte(`not-json`))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ttl := intPtr(30)
+		check := func(snaps []*copvocab.ContactSnapshot) {
+			for _, s := range snaps {
+				if err := s.Validate(); err != nil {
+					t.Fatalf("parser returned invalid ContactSnapshot: %v", err)
+				}
+			}
+		}
+		if snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "fuzz", "http://127.0.0.1", ttl, CSAPIBundle{Systems: data}); err == nil {
+			check(snaps)
+		}
+		if snaps, err := ParseADSBDump1090("boxbotix", "bbops", "fuzz", "http://127.0.0.1", ttl, data); err == nil {
+			check(snaps)
+		}
+		if snaps, err := ParseADSBOpenSky("boxbotix", "bbops", "fuzz", "http://127.0.0.1", ttl, data); err == nil {
+			check(snaps)
+		}
+		if snaps, err := ParseAISJSON("boxbotix", "bbops", "fuzz", "http://127.0.0.1", ttl, data); err == nil {
+			check(snaps)
+		}
+		if snaps, err := ParseWeatherGeoJSON("boxbotix", "bbops", "fuzz", "http://127.0.0.1", ttl, data); err == nil {
+			check(snaps)
+		}
+		if snaps, err := ParseStaticGeoJSON("boxbotix", "bbops", "fuzz", "file://fuzz.geojson", copvocab.CategoryGeofence, ttl, data); err == nil {
+			check(snaps)
+		}
+	})
+}

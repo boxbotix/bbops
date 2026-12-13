@@ -8,14 +8,15 @@ import {
   isFiniteNumber,
   parseVehicleEntityId,
 } from "../uxs";
-import type {
-  CopEntityState,
-  CopFeedStatus,
-  ExternalContactEntityState,
-  GeoLocation,
-  SkgStore,
-  VehicleEntityState,
-  VehicleSysStatus,
+import {
+  type CopEntityState,
+  type CopFeedStatus,
+  type ExternalContactEntityState,
+  type GeoLocation,
+  type SkgStore,
+  type VehicleEntityState,
+  type VehicleSysStatus,
+  evaluateExternalContactFreshness,
 } from "../stores/skg.svelte";
 import type { VehicleTelemetryLinkState } from "../stores/telemetry.svelte";
 import type { WsConnectionStatus } from "../stores/ws-client";
@@ -122,6 +123,9 @@ export interface ExternalContactSummaryView {
   readonly uncertaintyLabel: string;
   readonly feedStatus: CopFeedStatus;
   readonly location: GeoLocation | null;
+  readonly resultTime?: string;
+  readonly ttlSec?: number;
+  readonly stale?: boolean;
 }
 
 function cleanZero(value: number): number {
@@ -1164,12 +1168,21 @@ export function buildVehicleBannerView(
 
 export function buildExternalContactSummary(
   contact: ExternalContactEntityState,
+  nowMs?: number,
 ): ExternalContactSummaryView {
   const uncertaintyMeters =
     contact.uncertaintyMeters !== null &&
     isFiniteNumber(contact.uncertaintyMeters)
       ? contact.uncertaintyMeters
       : null;
+  const freshness =
+    nowMs !== undefined && isFiniteNumber(nowMs)
+      ? evaluateExternalContactFreshness(contact, nowMs)
+      : null;
+  const feedStatus = freshness ? freshness.status : contact.feedStatus;
+  const isStale = freshness
+    ? freshness.stale
+    : contact.staleFlag === true || contact.feedStatus === "stale";
   return {
     kind: "external-contact",
     entityId: contact.id,
@@ -1184,7 +1197,7 @@ export function buildExternalContactSummary(
       uncertaintyMeters !== null
         ? `±${uncertaintyMeters.toFixed(1)} m`
         : "unknown",
-    feedStatus: contact.feedStatus,
+    feedStatus,
     location: contact.location
       ? {
           latitude: contact.location.latitude,
@@ -1192,6 +1205,11 @@ export function buildExternalContactSummary(
           altitude: contact.location.altitude,
         }
       : null,
+    ...(contact.resultTime ? { resultTime: contact.resultTime } : {}),
+    ...(contact.ttlSec !== undefined && contact.ttlSec !== null
+      ? { ttlSec: contact.ttlSec }
+      : {}),
+    ...(isStale ? { stale: true } : {}),
   };
 }
 
@@ -1213,7 +1231,7 @@ export function selectBannerPresentation(
     return buildVehicleBannerView(entity, freshness);
   }
   if (entity.kind === "external-contact") {
-    return buildExternalContactSummary(entity);
+    return buildExternalContactSummary(entity, freshnessContext?.nowMs);
   }
   if (entity.poisoned) {
     const parsed = parseVehicleEntityId(entity.id);

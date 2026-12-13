@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 boxbotix
+
+package copvocab
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/message"
+	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/vocabulary"
+)
+
+const (
+	// PayloadDomain is the message.Type domain for external COP contact SKG snapshots.
+	PayloadDomain = "cop"
+	// PayloadCategory is the message.Type category for external COP contact SKG snapshots.
+	PayloadCategory = "contact"
+	// PayloadVersion is the message.Type schema version for external COP contact SKG snapshots.
+	PayloadVersion = "v1"
+	// TripleSource identifies bbops's multi-source COP ingest pipeline as the default triple producer.
+	TripleSource = "bbops-cop-ingest"
+
+	maxViewshedBytes = 1 << 20 // 1 MiB cap on single contact viewshed GeoJSON geometry
+)
+
+// ContactPayloadType is the canonical `cop.contact.v1` message schema registered
+// in SemEngine's PayloadRegistry.
+var ContactPayloadType = message.Type{
+	Domain:   PayloadDomain,
+	Category: PayloadCategory,
+	Version:  PayloadVersion,
+}
+
+// ContactSnapshot is the honest-presence Graphable SKG entity payload for an
+// external COP contact. Required predicates plus only supplied optional values
+// are emitted: genuine measured zero values (e.g. altitude == 0, course == 0,
+// speed == 0, stale == false) are preserved, while unknown/absent optional
+// fields (such as altitude on a 2D [lon, lat] GeoJSON point or an absent
+// resultTime) are omitted rather than fabricated.
+type ContactSnapshot struct {
+	Org        string `json:"org"`
+	Platform   string `json:"platform"`
+	Provider   string `json:"provider"`
+	ExternalID string `json:"external_id"`
+	Category   string `json:"category"`
+	Title      string `json:"title,omitempty"`
+	SourceURI  string `json:"source_uri,omitempty"`
+
+	ObservedAt *time.Time `json:"observed_at,omitempty"`
+	ResultTime *time.Time `json:"result_time,omitempty"`
+	TTLSec     *int       `json:"ttl_sec,omitempty"`
+	Stale      *bool      `json:"stale,omitempty"`
+
+	Latitude  *float64 `json:"latitude,omitempty"`
+	Longitude *float64 `json:"longitude,omitempty"`
+	Altitude  *float64 `json:"altitude,omitempty"`
+
+	CourseDeg *float64 `json:"course_deg,omitempty"`
+	SpeedMps  *float64 `json:"speed_mps,omitempty"`
+
+	Viewshed json.RawMessage `json:"viewshed,omitempty"`
+	Source   string          `json:"source,omitempty"`
+}
+
+var (
+	_ message.Payload          = (*ContactSnapshot)(nil)
+	_ message.IndexingProfiler = (*ContactSnapshot)(nil)
+	_ graph.Graphable          = (*ContactSnapshot)(nil)
+)
+
+// NewContactSnapshot constructs a validated ContactSnapshot carrying required
+// local-authority identity and contact category fields, with optional fields
+// left unset until genuinely measured.
+func NewContactSnapshot(org, platform, provider, externalID, category string) (*ContactSnapshot, error) {
+	if _, err := ContactEntityID(org, platform, provider, externalID); err != nil {
+		return nil, err
+	}
+	if !IsValidCategory(category) {
+		return nil, fmt.Errorf("copvocab: invalid contact category %q", category)
+	}
+	normProvider, err := NormalizeProviderSlug(provider)
+	if err != nil {
+		return nil, err
+	}
+	return &ContactSnapshot{
+		Org:        org,
+		Platform:   platform,
+		Provider:   normProvider,
+		ExternalID: externalID,
+		Category:   category,
+	}, nil
+}
+
+// Schema implements message.Payload.
+func (s *ContactSnapshot) Schema() message.Type {
+	return ContactPayloadType
+}
+
+// IndexingProfile implements message.IndexingProfiler so Graphable extraction
+// and PayloadRegistry both stamp `entity.indexing.profile = "signal"`.
+func (s *ContactSnapshot) IndexingProfile() string {
+	return vocabulary.IndexingProfileSignal
+}
+
+// Validate checks local-authority entity identity, closed category enum,
+// paired WGS-84 coordinates, finite non-negative kinematics/TTL bounds,
+// non-zero timestamps when supplied, and GeoJSON CRS84 viewshed geometry.
+func (s *ContactSnapshot) Validate() error {
+	if s == nil {
+		return errors.New("copvocab: nil contact snapshot")
+	}
+	if _, err := ContactEntityID(s.Org, s.Platform, s.Provider, s.ExternalID); err != nil {
+		return err
+	}
+	if !IsValidCategory(s.Category) {
+		return fmt.Errorf("copvocab: invalid category %q", s.Category)
+	}
+	if s.ObservedAt != nil && s.ObservedAt.IsZero() {
+		return errors.New("copvocab: observed_at is zero time; omit when unknown")
+	}
+	if s.ResultTime != nil && s.ResultTime.IsZero() {
+		return errors.New("copvocab: result_time is zero time; omit when unknown")
+	}
+	if s.TTLSec != nil && *s.TTLSec < 0 {
+		return fmt.Errorf("copvocab: ttl_sec %d must be non-negative", *s.TTLSec)
+	}
+
+	if (s.Latitude == nil) != (s.Longitude == nil) {
+		return errors.New("copvocab: latitude and longitude must both be present or both omitted")
+	}
+	if s.Latitude != nil {
+		lat := *s.Latitude
+		lon := *s.Longitude
+		if !isFinite(lat) || lat < -90 || lat > 90 {
+			return fmt.Errorf("copvocab: latitude %v out of [-90, 90]", lat)
+		}
+		if !isFinite(lon) || lon < -180 || lon > 180 {
+			return fmt.Errorf("copvocab: longitude %v out of [-180, 180]", lon)
+		}
+	}
+	if s.Altitude != nil {
+		if s.Latitude == nil {
+			return errors.New("copvocab: altitude requires latitude and longitude")
+		}
+		if !isFinite(*s.Altitude) {
+			return fmt.Errorf("copvocab: non-finite altitude %v", *s.Altitude)
+		}
+	}
+	if s.CourseDeg != nil {
+		if !isFinite(*s.CourseDeg) || *s.CourseDeg < 0 || *s.CourseDeg > 360 {
+			return fmt.Errorf("copvocab: course_deg %v out of [0, 360]", *s.CourseDeg)
+		}
+	}
+	if s.SpeedMps != nil {
+		if !isFinite(*s.SpeedMps) || *s.SpeedMps < 0 {
+			return fmt.Errorf("copvocab: speed_mps %v must be finite and non-negative", *s.SpeedMps)
+		}
+	}
+	if len(bytes.TrimSpace(s.Viewshed)) > 0 && !bytes.Equal(bytes.TrimSpace(s.Viewshed), []byte("null")) {
+		if _, err := ValidateViewshedJSON(s.Viewshed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// MarshalJSON implements json.Marshaler for message.Payload.
+func (s *ContactSnapshot) MarshalJSON() ([]byte, error) {
+	type alias ContactSnapshot
+	return json.Marshal((*alias)(s))
+}
+
+// UnmarshalJSON implements json.Unmarshaler for message.Payload.
+func (s *ContactSnapshot) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return errors.New("copvocab: null contact snapshot")
+	}
+	type alias ContactSnapshot
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if bytes.Equal(bytes.TrimSpace(decoded.Viewshed), []byte("null")) {
+		decoded.Viewshed = nil
+	}
+	*s = ContactSnapshot(decoded)
+	return nil
+}
+
+// EntityID implements graph.Graphable, returning
+// `<org>.<platform>.situational.cop.contact.<slug>` or empty string if invalid.
+func (s *ContactSnapshot) EntityID() string {
+	if s == nil {
+		return ""
+	}
+	id, err := ContactEntityID(s.Org, s.Platform, s.Provider, s.ExternalID)
+	if err != nil {
+		return ""
+	}
+	return id
+}
+
+// Triples implements graph.Graphable, emitting required contact predicates plus
+// only supplied optional measurements in deterministic order without stamping
+// reserved graph.SourceIndexingProfile. Measured zeros are preserved verbatim;
+// absent optional fields are omitted.
+func (s *ContactSnapshot) Triples() []message.Triple {
+	if err := s.Validate(); err != nil {
+		return nil
+	}
+	entityID := s.EntityID()
+	if entityID == "" {
+		return nil
+	}
+	normProvider, err := NormalizeProviderSlug(s.Provider)
+	if err != nil {
+		return nil
+	}
+
+	tripleSource := strings.TrimSpace(s.Source)
+	if tripleSource == "" {
+		tripleSource = TripleSource
+	}
+
+	ts := time.Unix(0, 0).UTC()
+	if s.ObservedAt != nil && !s.ObservedAt.IsZero() {
+		ts = s.ObservedAt.UTC()
+	} else if s.ResultTime != nil && !s.ResultTime.IsZero() {
+		ts = s.ResultTime.UTC()
+	}
+
+	title := strings.TrimSpace(s.Title)
+	if title == "" {
+		title = strings.TrimSpace(s.ExternalID)
+	}
+
+	makeTriple := func(predicate string, obj any) message.Triple {
+		return message.Triple{
+			Subject:    entityID,
+			Predicate:  predicate,
+			Object:     obj,
+			Source:     tripleSource,
+			Timestamp:  ts,
+			Confidence: 1.0,
+		}
+	}
+
+	triples := make([]message.Triple, 0, 15)
+	triples = append(triples, makeTriple(PredicateContactCategory, s.Category))
+	if s.ObservedAt != nil {
+		triples = append(triples, makeTriple(PredicateSourceObservedAt, s.ObservedAt.UTC().Format(time.RFC3339Nano)))
+	}
+	if s.ResultTime != nil {
+		triples = append(triples, makeTriple(PredicateSourceResultTime, s.ResultTime.UTC().Format(time.RFC3339Nano)))
+	}
+	if s.TTLSec != nil {
+		triples = append(triples, makeTriple(PredicateSourceTTLSec, *s.TTLSec))
+	}
+	if s.Stale != nil {
+		triples = append(triples, makeTriple(PredicateSourceStale, *s.Stale))
+	}
+	triples = append(triples,
+		makeTriple(PredicateSourceProvider, normProvider),
+		makeTriple(PredicateSourceExternalID, s.ExternalID),
+	)
+	if uri := strings.TrimSpace(s.SourceURI); uri != "" {
+		triples = append(triples, makeTriple(PredicateSourceURI, uri))
+	}
+	if s.CourseDeg != nil {
+		triples = append(triples, makeTriple(PredicateKinematicsCourse, *s.CourseDeg))
+	}
+	if s.SpeedMps != nil {
+		triples = append(triples, makeTriple(PredicateKinematicsSpeedMps, *s.SpeedMps))
+	}
+	if len(bytes.TrimSpace(s.Viewshed)) > 0 && !bytes.Equal(bytes.TrimSpace(s.Viewshed), []byte("null")) {
+		if parsed, vErr := ValidateViewshedJSON(s.Viewshed); vErr == nil {
+			triples = append(triples, makeTriple(PredicateSensorViewshed, parsed))
+		}
+	}
+	if s.Latitude != nil && s.Longitude != nil {
+		triples = append(triples,
+			makeTriple(vocabulary.GeoLocationLatitude, *s.Latitude),
+			makeTriple(vocabulary.GeoLocationLongitude, *s.Longitude),
+		)
+		if s.Altitude != nil {
+			triples = append(triples, makeTriple(vocabulary.GeoLocationAltitude, *s.Altitude))
+		}
+	}
+	triples = append(triples, makeTriple(vocabulary.DCTermsTitle, title))
+	return triples
+}
+
+// ValidateViewshedJSON validates a GeoJSON Geometry object (`Point`,
+// `LineString`, `Polygon`, `MultiPoint`, `MultiLineString`, `MultiPolygon`)
+// carrying finite CRS84 `[lon, lat]` or `[lon, lat, alt]` coordinates and
+// returns a normalized native map suitable for Triple.Object JSON storage.
+func ValidateViewshedJSON(raw []byte) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("copvocab: empty viewshed geometry")
+	}
+	if len(trimmed) > maxViewshedBytes {
+		return nil, fmt.Errorf("copvocab: viewshed geometry exceeds %d bytes", maxViewshedBytes)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, fmt.Errorf("copvocab: invalid viewshed JSON: %w", err)
+	}
+	if obj == nil {
+		return nil, errors.New("copvocab: null viewshed geometry")
+	}
+	geomType, ok := obj["type"].(string)
+	if !ok {
+		return nil, errors.New("copvocab: viewshed missing string type")
+	}
+	coords, hasCoords := obj["coordinates"]
+	if !hasCoords {
+		return nil, fmt.Errorf("copvocab: viewshed %q missing coordinates", geomType)
+	}
+	switch geomType {
+	case "Point":
+		if err := validateGeoJSONPosition(coords); err != nil {
+			return nil, err
+		}
+	case "LineString", "MultiPoint":
+		if err := validateGeoJSONPositionList(coords, 1); err != nil {
+			return nil, err
+		}
+	case "Polygon", "MultiLineString":
+		minRing := 1
+		if geomType == "Polygon" {
+			minRing = 4
+		}
+		if err := validateGeoJSONRingList(coords, minRing); err != nil {
+			return nil, err
+		}
+	case "MultiPolygon":
+		polys, ok := coords.([]any)
+		if !ok || len(polys) == 0 {
+			return nil, errors.New("copvocab: MultiPolygon requires non-empty polygon array")
+		}
+		for i, poly := range polys {
+			if err := validateGeoJSONRingList(poly, 4); err != nil {
+				return nil, fmt.Errorf("copvocab: MultiPolygon[%d]: %w", i, err)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("copvocab: unsupported viewshed geometry type %q", geomType)
+	}
+	return obj, nil
+}
+
+func validateGeoJSONPosition(raw any) error {
+	pos, ok := raw.([]any)
+	if !ok || (len(pos) != 2 && len(pos) != 3) {
+		return errors.New("copvocab: GeoJSON position must be [lon, lat] or [lon, lat, alt]")
+	}
+	lon, okLon := pos[0].(float64)
+	lat, okLat := pos[1].(float64)
+	if !okLon || !okLat || !isFinite(lon) || !isFinite(lat) {
+		return errors.New("copvocab: GeoJSON position requires finite numeric lon/lat")
+	}
+	if lon < -180 || lon > 180 || lat < -90 || lat > 90 {
+		return fmt.Errorf("copvocab: GeoJSON CRS84 position [%v, %v] out of bounds", lon, lat)
+	}
+	if len(pos) == 3 {
+		alt, okAlt := pos[2].(float64)
+		if !okAlt || !isFinite(alt) {
+			return errors.New("copvocab: GeoJSON position altitude must be finite numeric")
+		}
+	}
+	return nil
+}
+
+func validateGeoJSONPositionList(raw any, minLen int) error {
+	list, ok := raw.([]any)
+	if !ok || len(list) < minLen {
+		return fmt.Errorf("copvocab: GeoJSON coordinate list requires at least %d positions", minLen)
+	}
+	for i, elem := range list {
+		if err := validateGeoJSONPosition(elem); err != nil {
+			return fmt.Errorf("position[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func validateGeoJSONRingList(raw any, minPositions int) error {
+	rings, ok := raw.([]any)
+	if !ok || len(rings) == 0 {
+		return errors.New("copvocab: GeoJSON ring list must be non-empty")
+	}
+	for i, ring := range rings {
+		if err := validateGeoJSONPositionList(ring, minPositions); err != nil {
+			return fmt.Errorf("ring[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// RegisterPayloads registers the `cop.contact.v1` ContactSnapshot payload with
+// `IndexingProfileSignal` ("signal") so `processor/graph-ingest` stamps
+// `entity.indexing.profile = "signal"` at entity birth.
+func RegisterPayloads(reg *payloadregistry.Registry) error {
+	if reg == nil {
+		return errors.New("copvocab: nil payload registry")
+	}
+	return reg.Register(&payloadregistry.Registration{
+		Factory:         func() any { return &ContactSnapshot{} },
+		Domain:          PayloadDomain,
+		Category:        PayloadCategory,
+		Version:         PayloadVersion,
+		Description:     "Honest-presence external COP contact live SKG snapshot",
+		IndexingProfile: vocabulary.IndexingProfileSignal,
+	})
+}

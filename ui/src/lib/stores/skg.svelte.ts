@@ -7,6 +7,7 @@
 // @ 37dbdb088438a2601c8556d012ab2c33bec85da2 (MIT).
 
 import { SvelteMap } from "svelte/reactivity";
+import { localNedToLla } from "../viewport/ned-grid";
 import {
   type CompanionMode,
   type ControlAuthority,
@@ -46,6 +47,48 @@ export const COP_FEED_STATUSES = [
   "unknown",
 ] as const;
 export type CopFeedStatus = (typeof COP_FEED_STATUSES)[number];
+
+export const COP_CONTACT_CATEGORIES = [
+  "csapi-system",
+  "air-traffic",
+  "maritime-ais",
+  "weather-cell",
+  "geofence",
+  "camera-sensor",
+  "infrastructure",
+] as const;
+export type CopContactCategory = (typeof COP_CONTACT_CATEGORIES)[number];
+
+export const COP_VIEWSHED_GEOMETRY_TYPES = [
+  "Point",
+  "LineString",
+  "Polygon",
+  "MultiPoint",
+  "MultiLineString",
+  "MultiPolygon",
+] as const;
+export type CopViewshedGeometryType =
+  (typeof COP_VIEWSHED_GEOMETRY_TYPES)[number];
+
+export interface CopViewshedGeometry {
+  readonly type: CopViewshedGeometryType;
+  readonly coordinates: unknown;
+}
+
+export interface ExternalContactFreshness {
+  readonly status: CopFeedStatus;
+  readonly stale: boolean;
+  readonly ageSec: number | null;
+  readonly ttlSec: number | null;
+  readonly observedAtMs: number | null;
+}
+
+export interface DeadReckonedContactPose {
+  readonly location: GeoLocation | null;
+  readonly extrapolated: boolean;
+  readonly dtSec: number;
+  readonly freshness: ExternalContactFreshness;
+}
 
 export interface SkgTriple {
   subject: string;
@@ -138,6 +181,17 @@ export interface VehicleEntityState extends CopEntityBase {
 export interface ExternalContactEntityState extends CopEntityBase {
   kind: "external-contact";
   contactType: string | null;
+  category?: CopContactCategory | null;
+  provider?: string | null;
+  externalId?: string | null;
+  sourceUri?: string | null;
+  resultTime?: string | null;
+  ttlSec?: number | null;
+  staleFlag?: boolean | null;
+  courseDeg?: number | null;
+  speedMps?: number | null;
+  viewshed?: CopViewshedGeometry | null;
+  provenanceNetwork?: string | null;
 }
 
 export interface GenericEntityState extends CopEntityBase {
@@ -238,6 +292,308 @@ function parseFeedStatus(value: unknown): CopFeedStatus {
     return value as CopFeedStatus;
   }
   return "unknown";
+}
+
+function parseCopContactCategory(value: unknown): CopContactCategory | null {
+  if (
+    typeof value === "string" &&
+    (COP_CONTACT_CATEGORIES as readonly string[]).includes(value)
+  ) {
+    return value as CopContactCategory;
+  }
+  return null;
+}
+
+function isValidGeoJsonPosition(value: unknown): boolean {
+  if (!Array.isArray(value) || (value.length !== 2 && value.length !== 3)) {
+    return false;
+  }
+  const lon = value[0];
+  const lat = value[1];
+  if (!isValidLatLon(lat, lon)) {
+    return false;
+  }
+  if (value.length === 3 && !isFiniteNumber(value[2])) {
+    return false;
+  }
+  return true;
+}
+
+function isValidGeoJsonPositionList(value: unknown, minLen: number): boolean {
+  if (!Array.isArray(value) || value.length < minLen) {
+    return false;
+  }
+  return value.every((pt) => isValidGeoJsonPosition(pt));
+}
+
+function isValidGeoJsonRingList(value: unknown, minRingLen: number): boolean {
+  if (!Array.isArray(value) || value.length === 0) {
+    return false;
+  }
+  return value.every((ring) => isValidGeoJsonPositionList(ring, minRingLen));
+}
+
+function parseCopViewshedGeometry(value: unknown): CopViewshedGeometry | null {
+  let candidate: unknown = value;
+  if (typeof candidate === "string") {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return null;
+    }
+  }
+  if (!isRecord(candidate) || typeof candidate.type !== "string") {
+    return null;
+  }
+  if (
+    !(COP_VIEWSHED_GEOMETRY_TYPES as readonly string[]).includes(candidate.type)
+  ) {
+    return null;
+  }
+  const coords = candidate.coordinates;
+  let valid = false;
+  switch (candidate.type as CopViewshedGeometryType) {
+    case "Point":
+      valid = isValidGeoJsonPosition(coords);
+      break;
+    case "LineString":
+    case "MultiPoint":
+      valid = isValidGeoJsonPositionList(coords, 1);
+      break;
+    case "Polygon":
+      valid = isValidGeoJsonRingList(coords, 4);
+      break;
+    case "MultiLineString":
+      valid = isValidGeoJsonRingList(coords, 1);
+      break;
+    case "MultiPolygon":
+      valid =
+        Array.isArray(coords) &&
+        coords.length > 0 &&
+        coords.every((poly) => isValidGeoJsonRingList(poly, 4));
+      break;
+  }
+  if (!valid) {
+    return null;
+  }
+  return {
+    type: candidate.type as CopViewshedGeometryType,
+    coordinates: coords,
+  };
+}
+
+const STATIC_NON_DR_CATEGORIES = new Set<string>([
+  "geofence",
+  "infrastructure",
+  "camera-sensor",
+  "weather-cell",
+]);
+
+/**
+ * Evaluates external COP contact staleness strictly from source observation time
+ * (`observedAt` = `sosa:phenomenonTime`) against `ttlSec`, `expiresAt`, or explicit
+ * `staleFlag`, never treating `resultTime` or reconnect time as observation freshness.
+ */
+export function evaluateExternalContactFreshness(
+  contact: ExternalContactEntityState,
+  nowMs: number,
+): ExternalContactFreshness {
+  const observedAtMs =
+    contact.observedAt !== null ? Date.parse(contact.observedAt) : Number.NaN;
+  const validObservedMs = Number.isFinite(observedAtMs) ? observedAtMs : null;
+  const ageSec =
+    validObservedMs !== null && isFiniteNumber(nowMs)
+      ? (nowMs - validObservedMs) / 1000
+      : null;
+  const ttlSec =
+    contact.ttlSec !== undefined &&
+    contact.ttlSec !== null &&
+    isNonNegativeInt(contact.ttlSec)
+      ? contact.ttlSec
+      : null;
+
+  if (contact.staleFlag === true || contact.feedStatus === "stale") {
+    return {
+      status: "stale",
+      stale: true,
+      ageSec,
+      ttlSec,
+      observedAtMs: validObservedMs,
+    };
+  }
+
+  const expiresAtMs =
+    contact.expiresAt !== null ? Date.parse(contact.expiresAt) : Number.NaN;
+  if (Number.isFinite(expiresAtMs) && isFiniteNumber(nowMs)) {
+    if (nowMs >= expiresAtMs) {
+      return {
+        status: "stale",
+        stale: true,
+        ageSec,
+        ttlSec,
+        observedAtMs: validObservedMs,
+      };
+    }
+    const nonStaleStatus: CopFeedStatus =
+      contact.feedStatus === "degraded" || contact.feedStatus === "disconnected"
+        ? contact.feedStatus
+        : "live";
+    return {
+      status: nonStaleStatus,
+      stale: false,
+      ageSec,
+      ttlSec,
+      observedAtMs: validObservedMs,
+    };
+  }
+
+  if (validObservedMs !== null && ttlSec !== null && isFiniteNumber(nowMs)) {
+    const elapsedMs = nowMs - validObservedMs;
+    if (elapsedMs > ttlSec * 1000) {
+      return {
+        status: "stale",
+        stale: true,
+        ageSec,
+        ttlSec,
+        observedAtMs: validObservedMs,
+      };
+    }
+    const nonStaleStatus: CopFeedStatus =
+      contact.feedStatus === "degraded" || contact.feedStatus === "disconnected"
+        ? contact.feedStatus
+        : "live";
+    return {
+      status: nonStaleStatus,
+      stale: false,
+      ageSec,
+      ttlSec,
+      observedAtMs: validObservedMs,
+    };
+  }
+
+  if (contact.staleFlag === false) {
+    return {
+      status: contact.feedStatus !== "unknown" ? contact.feedStatus : "live",
+      stale: false,
+      ageSec,
+      ttlSec,
+      observedAtMs: validObservedMs,
+    };
+  }
+
+  return {
+    status: contact.feedStatus,
+    stale: false,
+    ageSec,
+    ttlSec,
+    observedAtMs: validObservedMs,
+  };
+}
+
+/**
+ * Computes smoothly dead-reckoned WGS-84 position for live moving external contacts
+ * in `rAF`, bounded strictly to `[0, ttlSec]`. Future-skewed timestamps clamp to `0`,
+ * expired contacts freeze at `ttlSec` without jumping backward, and static categories,
+ * zero-speed contacts, explicitly stale tracks, and `tak:*` provenance contacts never
+ * extrapolate.
+ */
+export function deadReckonExternalContact(
+  contact: ExternalContactEntityState,
+  nowMs: number,
+): DeadReckonedContactPose {
+  const freshness = evaluateExternalContactFreshness(contact, nowMs);
+  if (!contact.location) {
+    return {
+      location: null,
+      extrapolated: false,
+      dtSec: 0,
+      freshness,
+    };
+  }
+
+  const isTakProvenance =
+    (contact.provenanceNetwork !== undefined &&
+      contact.provenanceNetwork !== null &&
+      contact.provenanceNetwork.toLowerCase().startsWith("tak:")) ||
+    (contact.source !== null &&
+      contact.source.toLowerCase().startsWith("tak:"));
+  const isStaticCategory =
+    contact.category !== undefined &&
+    contact.category !== null &&
+    STATIC_NON_DR_CATEGORIES.has(contact.category);
+
+  const courseDeg =
+    contact.courseDeg !== undefined &&
+    contact.courseDeg !== null &&
+    isValidHeadingDeg(contact.courseDeg)
+      ? contact.courseDeg
+      : null;
+  const speedMps =
+    contact.speedMps !== undefined &&
+    contact.speedMps !== null &&
+    isFiniteNumber(contact.speedMps) &&
+    contact.speedMps > 0
+      ? contact.speedMps
+      : null;
+
+  if (
+    isTakProvenance ||
+    isStaticCategory ||
+    contact.staleFlag === true ||
+    contact.feedStatus === "stale" ||
+    freshness.observedAtMs === null ||
+    freshness.ttlSec === null ||
+    freshness.ttlSec <= 0 ||
+    courseDeg === null ||
+    speedMps === null ||
+    !isFiniteNumber(nowMs)
+  ) {
+    return {
+      location: contact.location,
+      extrapolated: false,
+      dtSec: 0,
+      freshness,
+    };
+  }
+
+  const rawDtSec = (nowMs - freshness.observedAtMs) / 1000;
+  if (rawDtSec <= 0) {
+    return {
+      location: contact.location,
+      extrapolated: false,
+      dtSec: 0,
+      freshness,
+    };
+  }
+
+  const dtSec = Math.min(rawDtSec, freshness.ttlSec);
+  const courseRad = (courseDeg * Math.PI) / 180;
+  const distM = speedMps * dtSec;
+  const northM = distM * Math.cos(courseRad);
+  const eastM = distM * Math.sin(courseRad);
+  const baseAlt = contact.location.altitude ?? 0;
+  const moved = localNedToLla(
+    [northM, eastM, 0],
+    [contact.location.latitude, contact.location.longitude, baseAlt],
+  );
+  if (!moved) {
+    return {
+      location: contact.location,
+      extrapolated: false,
+      dtSec: 0,
+      freshness,
+    };
+  }
+  return {
+    location: {
+      latitude: moved[0],
+      longitude: moved[1],
+      altitude: contact.location.altitude,
+    },
+    extrapolated: dtSec > 0,
+    dtSec,
+    freshness,
+  };
 }
 
 const GO_ZERO_TIME_NS = -62_135_596_800_000_000_000n; // 0001-01-01T00:00:00Z
@@ -367,11 +723,13 @@ function extractCommonMetadata(
   }
 
   const explicitSource =
+    normalizeNonEmptyString(byPredicate["cop.source.provider"]?.object) ??
     normalizeNonEmptyString(byPredicate["cop.contact.source"]?.object) ??
     normalizeNonEmptyString(byPredicate["cop.provenance.source"]?.object) ??
     normalizeNonEmptyString(byPredicate["prov.wasAttributedTo"]?.object);
 
   const explicitObserved =
+    normalizeKnownTimestamp(byPredicate["cop.source.observedat"]?.object) ??
     normalizeKnownTimestamp(byPredicate["cop.time.observed"]?.object) ??
     normalizeKnownTimestamp(byPredicate["cop.contact.observed-at"]?.object) ??
     normalizeKnownTimestamp(byPredicate["cop.contact.observed_at"]?.object);
@@ -716,10 +1074,44 @@ export function parseCopEntityState(
   }
 
   const sixParts = parseSixPartEntityId(stored.id);
-  const hasCopDomain = sixParts !== null && sixParts[3] === "cop";
+  const hasCopDomain =
+    sixParts !== null && (sixParts[3] === "cop" || sixParts[2] === "cop");
   const hasCopPredicate = triples.some((t) => t.predicate.startsWith("cop."));
   if (hasCopDomain || hasCopPredicate) {
+    const category = parseCopContactCategory(
+      byPredicate["cop.contact.category"]?.object,
+    );
+    const provider = normalizeNonEmptyString(
+      byPredicate["cop.source.provider"]?.object,
+    );
+    const externalId =
+      normalizeNonEmptyString(byPredicate["cop.source.externalid"]?.object) ??
+      normalizeNonEmptyString(
+        byPredicate["cop.provenance.external-id"]?.object,
+      );
+    const sourceUri = normalizeNonEmptyString(
+      byPredicate["cop.source.uri"]?.object,
+    );
+    const resultTime = normalizeKnownTimestamp(
+      byPredicate["cop.source.resulttime"]?.object,
+    );
+    const rawTtl = byPredicate["cop.source.ttlsec"]?.object;
+    const ttlSec = isNonNegativeInt(rawTtl) ? rawTtl : null;
+    const rawStale = byPredicate["cop.source.stale"]?.object;
+    const staleFlag = typeof rawStale === "boolean" ? rawStale : null;
+    const rawCourse = byPredicate["cop.kinematics.course"]?.object;
+    const courseDeg = isValidHeadingDeg(rawCourse) ? rawCourse : null;
+    const rawSpeed = byPredicate["cop.kinematics.speedmps"]?.object;
+    const speedMps =
+      isFiniteNumber(rawSpeed) && rawSpeed >= 0 ? rawSpeed : null;
+    const viewshed = parseCopViewshedGeometry(
+      byPredicate["cop.sensor.viewshed"]?.object,
+    );
+    const provenanceNetwork = normalizeNonEmptyString(
+      byPredicate["cop.provenance.network"]?.object,
+    );
     const contactType =
+      category ??
       normalizeNonEmptyString(byPredicate["cop.contact.type"]?.object) ??
       normalizeNonEmptyString(byPredicate["cop.marker.type"]?.object) ??
       (hasCopDomain && sixParts ? sixParts[4] : null);
@@ -727,6 +1119,17 @@ export function parseCopEntityState(
       ...base,
       kind: "external-contact",
       contactType,
+      category,
+      provider,
+      externalId,
+      sourceUri,
+      resultTime,
+      ttlSec,
+      staleFlag,
+      courseDeg,
+      speedMps,
+      viewshed,
+      provenanceNetwork,
     };
   }
 
@@ -760,7 +1163,7 @@ function buildPoisonedEntity(
     };
   }
   const sixParts = parseSixPartEntityId(key);
-  if (sixParts !== null && sixParts[3] === "cop") {
+  if (sixParts !== null && (sixParts[3] === "cop" || sixParts[2] === "cop")) {
     return {
       id: key,
       kind: "external-contact",
