@@ -15,6 +15,7 @@ Track: design (adds `openspec/specs/cop-ingest/spec.md`, extends `openspec/specs
 Issue: #17
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: claude (claude-opus-5-5, high) sha256:ac9fa3c16336
 
 ## Why
 
