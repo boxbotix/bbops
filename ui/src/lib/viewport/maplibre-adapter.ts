@@ -80,6 +80,7 @@ export interface MapLibreMapLike {
   queryTerrainElevation?(lngLat: [number, number]): number | null;
   getTerrain?(): unknown;
   getZoom?(): number;
+  getCanvas?(): HTMLCanvasElement;
   readonly terrain?: MapLibreTerrainInternalLike | null;
   readonly _camera?: {
     readonly projectedCamera?: {
@@ -202,6 +203,10 @@ export class MapLibreAdapter implements ViewportAdapter {
 
   isWebGLMounted(): boolean {
     return this.map !== null;
+  }
+
+  getCanvas(): HTMLCanvasElement | null {
+    return this.map?.getCanvas?.() ?? null;
   }
 
   hasGeographicOrigin(): boolean {
@@ -690,6 +695,7 @@ export async function mountMapLibreSurface(
     maxPitch: 60,
     canvasContextAttributes: {
       antialias: true,
+      preserveDrawingBuffer: true,
     },
   });
 

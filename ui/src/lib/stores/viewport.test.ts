@@ -3,6 +3,19 @@
 
 import { describe, expect, it } from "vitest";
 import { UXS_DOMAIN_KINDS, type UxsDomainKind } from "../uxs";
+import {
+  FLIR_RAMPS,
+  OPTICS_PRESETS,
+  clampOpticsContrast,
+  clampOpticsGain,
+  type FlirRamp,
+  type OpticsPreset,
+} from "../viewport/optics/shaders";
+import {
+  declutterDensityFromPreset,
+  declutterPresetFromDensity,
+  nextDeclutterDensity,
+} from "../viewport/reticle-lod";
 import { createSkgStore } from "./skg.svelte";
 import { buildVehicleStoredPayload, createSeededRng } from "./test-helpers";
 import {
@@ -275,7 +288,11 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
           Math.floor(rng() * DECLUTTER_LEVELS.length)
         ] as DeclutterLevel;
         store.setDeclutter(level);
-        ref = { ...ref, declutter: level };
+        ref = {
+          ...ref,
+          declutter: level,
+          declutterDensity: declutterDensityFromPreset(level),
+        };
       }
 
       // 1. Reference-model state equivalence
@@ -780,5 +797,119 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     expect(sawNedCam).toBe(true);
     expect(sawEmptyMapLayers).toBe(true);
     expect(sawCollapsedFullMapLayers).toBe(true);
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("round-trips optics preset, FLIR ramp, contrast, gain, and 0-100 declutter density in URL hash and sanitizes malformed values", () => {
+    const store = createViewportStore();
+    expect(store.toUrlHash()).toBe("");
+    expect(store.opticsPreset).toBe("normal");
+    expect(store.flirRamp).toBe("white-hot");
+    expect(store.opticsContrast).toBe(1);
+    expect(store.opticsGain).toBe(1);
+    expect(store.declutterDensity).toBe(0);
+    expect(store.declutter).toBe("none");
+
+    // Intermediate density 75% maps declutter -> "minimal" and serializes as declutter=75.
+    store.setDeclutterDensity(75);
+    expect(store.declutterDensity).toBe(75);
+    expect(store.declutter).toBe("minimal");
+    store.setOpticsPreset("flir");
+    store.setFlirRamp("ironbow");
+    store.setOpticsContrast(1.45);
+    store.setOpticsGain(0.8);
+    expect(store.toUrlHash()).toBe(
+      "#declutter=75&optics=flir&ramp=ironbow&contrast=1.45&gain=0.8",
+    );
+
+    const hydrated = createViewportStore({ initialHash: store.toUrlHash() });
+    expect(hydrated.snapshot()).toEqual(store.snapshot());
+
+    // cycleDeclutter advances from 75 -> 100 (tactical) -> 0 (none) -> 50 (minimal).
+    store.cycleDeclutter();
+    expect(store.declutterDensity).toBe(100);
+    expect(store.declutter).toBe("tactical");
+    store.cycleDeclutter();
+    expect(store.declutterDensity).toBe(0);
+    expect(store.declutter).toBe("none");
+    store.setDeclutterDensity(25);
+    expect(store.declutter).toBe("none");
+    store.cycleDeclutter();
+    expect(store.declutterDensity).toBe(50);
+    expect(store.declutter).toBe("minimal");
+
+    // Malformed optics/ramp/contrast/gain/declutter sanitize safely.
+    const bad = parseViewportHash(
+      "#optics=xray&ramp=neon&contrast=abc&gain=NaN&declutter=150",
+    );
+    expect(bad).toEqual(defaultViewportSnapshot());
+
+    // Out-of-range numeric contrast/gain clamp cleanly to [0.5, 2.0].
+    const clamped = parseViewportHash("#contrast=0.1&gain=9.5");
+    expect(clamped.opticsContrast).toBe(0.5);
+    expect(clamped.opticsGain).toBe(2);
+
+    // Seeded generated property check across optics + declutterDensity transitions.
+    const rng = createSeededRng(0x430971c5);
+    store.reset();
+    let ref: ViewportSnapshot = defaultViewportSnapshot();
+    let sawIntermediateDensity = false;
+    let sawAllPresets = new Set<OpticsPreset>();
+    let sawAllRamps = new Set<FlirRamp>();
+
+    for (let i = 0; i < 160; i += 1) {
+      const op = rng();
+      if (op < 0.25) {
+        const preset =
+          OPTICS_PRESETS[Math.floor(rng() * OPTICS_PRESETS.length)]!;
+        sawAllPresets.add(preset);
+        store.setOpticsPreset(preset);
+        ref = { ...ref, opticsPreset: preset };
+      } else if (op < 0.45) {
+        const ramp = FLIR_RAMPS[Math.floor(rng() * FLIR_RAMPS.length)]!;
+        sawAllRamps.add(ramp);
+        store.setFlirRamp(ramp);
+        ref = { ...ref, flirRamp: ramp };
+      } else if (op < 0.65) {
+        const c = Math.round((0.2 + rng() * 2.4) * 100) / 100;
+        const g = Math.round((0.2 + rng() * 2.4) * 100) / 100;
+        store.setOpticsContrast(c);
+        store.setOpticsGain(g);
+        ref = {
+          ...ref,
+          opticsContrast: clampOpticsContrast(c),
+          opticsGain: clampOpticsGain(g),
+        };
+      } else if (op < 0.85) {
+        const d = Math.floor(rng() * 101);
+        if (d > 0 && d < 100 && d !== 50) {
+          sawIntermediateDensity = true;
+        }
+        store.setDeclutterDensity(d);
+        ref = {
+          ...ref,
+          declutterDensity: d,
+          declutter: declutterPresetFromDensity(d),
+        };
+      } else {
+        store.cycleDeclutter();
+        const nextD = nextDeclutterDensity(ref.declutterDensity);
+        ref = {
+          ...ref,
+          declutterDensity: nextD,
+          declutter: declutterPresetFromDensity(nextD),
+        };
+      }
+      expect(store.snapshot()).toEqual(ref);
+      const hash = store.toUrlHash();
+      const parsed = parseViewportHash(hash);
+      expect(parsed).toEqual(ref);
+      expect(serializeViewportHash(parsed)).toBe(hash);
+    }
+
+    expect(sawIntermediateDensity).toBe(true);
+    expect(sawAllPresets.size).toBe(OPTICS_PRESETS.length);
+    expect(sawAllRamps.size).toBe(FLIR_RAMPS.length);
   });
 });

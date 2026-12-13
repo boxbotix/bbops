@@ -72,6 +72,7 @@
       handleViewportHotkey(
         {
           key: ev.key,
+          code: ev.code,
           ctrlKey: ev.ctrlKey,
           metaKey: ev.metaKey,
           altKey: ev.altKey,

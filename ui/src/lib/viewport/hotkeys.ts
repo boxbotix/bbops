@@ -4,6 +4,7 @@
 import {
   DECLUTTER_LEVELS,
   type DeclutterLevel,
+  type OpticsPreset,
   type ViewportStore,
 } from "../stores/viewport.svelte";
 
@@ -16,6 +17,7 @@ export interface HotkeyTargetLike {
 
 export interface HotkeyEventLike {
   readonly key: string;
+  readonly code?: string;
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly altKey?: boolean;
@@ -93,6 +95,23 @@ export function nextDeclutterLevel(current: DeclutterLevel): DeclutterLevel {
   return DECLUTTER_LEVELS[(idx + 1) % DECLUTTER_LEVELS.length] ?? "none";
 }
 
+function resolveShiftedOpticsPreset(
+  event: HotkeyEventLike,
+): OpticsPreset | null {
+  if (typeof event.code === "string" && event.code.length > 0) {
+    if (event.code === "Digit1") return "normal";
+    if (event.code === "Digit2") return "nvg";
+    if (event.code === "Digit3") return "flir";
+    if (event.code === "Digit4") return "noir";
+    return null;
+  }
+  if (event.key === "1" || event.key === "!") return "normal";
+  if (event.key === "2" || event.key === "@") return "nvg";
+  if (event.key === "3" || event.key === "#") return "flir";
+  if (event.key === "4" || event.key === "$") return "noir";
+  return null;
+}
+
 /**
  * Handles view-only workspace and COP tactical viewport hotkeys:
  * - G: switch to Fleet workspace ("cop")
@@ -102,16 +121,18 @@ export function nextDeclutterLevel(current: DeclutterLevel): DeclutterLevel {
  * - M: toggle Vehicle layout ("map" <-> "split") when in Vehicle workspace
  * - L: toggle Lights-Out chrome mode
  * - 1..9: select nth entity in FleetFilmstrip
+ * - O: cycle sensor optics preset (normal -> nvg -> flir -> noir -> normal)
+ * - Shift+1..4 (Shift+Digit1..4): direct sensor optics preset jump
  * - T: toggle tether on selected entity (or untether when already tethered)
  * - C: toggle chase heading lock (auto-tethers selected entity if untethered)
- * - H: cycle declutter level (none -> minimal -> tactical -> none)
+ * - H: advance HUD declutter to the next preset above current density (wrapping tactical -> none)
  * - Escape: untether camera and clear chase lock (remains active when
  *   character-only shortcuts are disabled)
  *
  * Never intercepts Tab or Shift+Tab focus traversal, ignores editable form,
  * contenteditable, and ARIA widget targets, ignores repeated keydowns and
- * Ctrl/Meta/Alt/Shift modifier chords, honors `viewport.characterShortcutsEnabled`,
- * and never triggers vehicle actuation.
+ * Ctrl/Meta/Alt modifier chords (plus Shift chords other than Shift+Digit1..4),
+ * honors `viewport.characterShortcutsEnabled`, and never triggers vehicle actuation.
  */
 export function handleViewportHotkey(
   event: HotkeyEventLike,
@@ -124,13 +145,26 @@ export function handleViewportHotkey(
     event.repeat ||
     event.ctrlKey ||
     event.metaKey ||
-    event.altKey ||
-    event.shiftKey
+    event.altKey
   ) {
     return false;
   }
   if (isEditableHotkeyTarget(event.target)) {
     return false;
+  }
+
+  if (event.shiftKey) {
+    if (!viewport.characterShortcutsEnabled) {
+      return false;
+    }
+    const preset = resolveShiftedOpticsPreset(event);
+    if (preset === null) {
+      return false;
+    }
+    viewport.setOpticsPreset(preset);
+    event.preventDefault?.();
+    onSyncHash?.(viewport.toUrlHash());
+    return true;
   }
 
   if (event.key === "Escape") {
@@ -230,8 +264,13 @@ export function handleViewportHotkey(
       }
       break;
     }
+    case "o": {
+      viewport.cycleOpticsPreset();
+      mutated = true;
+      break;
+    }
     case "h": {
-      viewport.setDeclutter(nextDeclutterLevel(viewport.declutter));
+      viewport.cycleDeclutter();
       mutated = true;
       break;
     }

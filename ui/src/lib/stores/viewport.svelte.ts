@@ -17,6 +17,26 @@ import {
   MIN_ZOOM_PX_PER_M,
   OBLIQUE_CAMERA_PITCH_DEG,
 } from "../viewport/ned-grid";
+import {
+  FLIR_RAMPS,
+  type FlirRamp,
+  OPTICS_CONTRAST_DEFAULT,
+  OPTICS_GAIN_DEFAULT,
+  OPTICS_PRESETS,
+  type OpticsPreset,
+  clampOpticsContrast,
+  clampOpticsGain,
+  isFlirRamp,
+  isOpticsPreset,
+  nextOpticsPreset,
+} from "../viewport/optics/shaders";
+import {
+  DECLUTTER_DENSITY_DEFAULT,
+  clampDeclutterDensity,
+  declutterDensityFromPreset,
+  declutterPresetFromDensity,
+  nextDeclutterDensity,
+} from "../viewport/reticle-lod";
 import type {
   CopEntityState,
   SkgStore,
@@ -41,6 +61,9 @@ export type CopLayer = (typeof COP_LAYERS)[number];
 export const DECLUTTER_LEVELS = ["none", "minimal", "tactical"] as const;
 export type DeclutterLevel = (typeof DECLUTTER_LEVELS)[number];
 
+export { FLIR_RAMPS, OPTICS_PRESETS };
+export type { FlirRamp, OpticsPreset };
+
 export interface ViewportCameraPose {
   readonly latDeg: number | null;
   readonly lonDeg: number | null;
@@ -64,6 +87,11 @@ export interface ViewportSnapshot {
   visibleLayers: readonly CopLayer[];
   activeMapLayers: readonly string[] | null;
   declutter: DeclutterLevel;
+  declutterDensity: number;
+  opticsPreset: OpticsPreset;
+  flirRamp: FlirRamp;
+  opticsContrast: number;
+  opticsGain: number;
 }
 
 export interface ShortcutStorageLike {
@@ -96,6 +124,11 @@ export interface ViewportStore {
   readonly visibleLayers: readonly CopLayer[];
   readonly activeMapLayers: readonly string[] | null;
   readonly declutter: DeclutterLevel;
+  readonly declutterDensity: number;
+  readonly opticsPreset: OpticsPreset;
+  readonly flirRamp: FlirRamp;
+  readonly opticsContrast: number;
+  readonly opticsGain: number;
   readonly hashRevision: number;
   readonly selectedEntity: CopEntityState | null;
   readonly selectedCommandableVehicle: VehicleEntityState | null;
@@ -124,6 +157,13 @@ export interface ViewportStore {
   isLayerVisible(layer: CopLayer): boolean;
   isMapLayerVisible(layerId: string): boolean;
   setDeclutter(level: DeclutterLevel): void;
+  setDeclutterDensity(densityPct: number): void;
+  cycleDeclutter(): void;
+  setOpticsPreset(preset: OpticsPreset): void;
+  cycleOpticsPreset(): void;
+  setFlirRamp(ramp: FlirRamp): void;
+  setOpticsContrast(contrast: number): void;
+  setOpticsGain(gain: number): void;
   snapshot(): ViewportSnapshot;
   toUrlHash(): string;
   applyUrlHash(hash: string): void;
@@ -378,6 +418,11 @@ export function defaultViewportSnapshot(): ViewportSnapshot {
     visibleLayers: [...COP_LAYERS],
     activeMapLayers: null,
     declutter: "none",
+    declutterDensity: DECLUTTER_DENSITY_DEFAULT,
+    opticsPreset: "normal",
+    flirRamp: "white-hot",
+    opticsContrast: OPTICS_CONTRAST_DEFAULT,
+    opticsGain: OPTICS_GAIN_DEFAULT,
   };
 }
 
@@ -454,8 +499,34 @@ export function serializeViewportHash(state: ViewportSnapshot): string {
     );
   }
 
-  if (isDeclutterLevel(state.declutter) && state.declutter !== "none") {
-    params.set("declutter", state.declutter);
+  const density =
+    typeof state.declutterDensity === "number" &&
+    Number.isFinite(state.declutterDensity)
+      ? clampDeclutterDensity(state.declutterDensity)
+      : isDeclutterLevel(state.declutter)
+        ? declutterDensityFromPreset(state.declutter)
+        : DECLUTTER_DENSITY_DEFAULT;
+  if (density === 50) {
+    params.set("declutter", "minimal");
+  } else if (density === 100) {
+    params.set("declutter", "tactical");
+  } else if (density > 0) {
+    params.set("declutter", String(density));
+  }
+
+  if (isOpticsPreset(state.opticsPreset) && state.opticsPreset !== "normal") {
+    params.set("optics", state.opticsPreset);
+  }
+  if (isFlirRamp(state.flirRamp) && state.flirRamp !== "white-hot") {
+    params.set("ramp", state.flirRamp);
+  }
+  const contrast = clampOpticsContrast(state.opticsContrast);
+  if (contrast !== OPTICS_CONTRAST_DEFAULT) {
+    params.set("contrast", String(contrast));
+  }
+  const gain = clampOpticsGain(state.opticsGain);
+  if (gain !== OPTICS_GAIN_DEFAULT) {
+    params.set("gain", String(gain));
   }
 
   const encoded = params.toString();
@@ -598,9 +669,36 @@ export function parseViewportHash(hash: string): ViewportSnapshot {
   }
 
   const rawDeclutter = params.get("declutter")?.trim();
-  const declutter: DeclutterLevel = isDeclutterLevel(rawDeclutter)
-    ? rawDeclutter
-    : "none";
+  let declutterDensity = DECLUTTER_DENSITY_DEFAULT;
+  if (rawDeclutter !== undefined) {
+    if (isDeclutterLevel(rawDeclutter)) {
+      declutterDensity = declutterDensityFromPreset(rawDeclutter);
+    } else if (/^(?:0|[1-9][0-9]?|100)$/.test(rawDeclutter)) {
+      declutterDensity = clampDeclutterDensity(Number(rawDeclutter));
+    }
+  }
+  const declutter: DeclutterLevel =
+    declutterPresetFromDensity(declutterDensity);
+
+  const rawOptics = params.get("optics")?.trim();
+  const opticsPreset: OpticsPreset = isOpticsPreset(rawOptics)
+    ? rawOptics
+    : "normal";
+
+  const rawRamp = params.get("ramp")?.trim();
+  const flirRamp: FlirRamp = isFlirRamp(rawRamp) ? rawRamp : "white-hot";
+
+  const parsedContrast = parseStrictFiniteNumber(
+    params.get("contrast") ?? undefined,
+  );
+  const opticsContrast =
+    parsedContrast !== null
+      ? clampOpticsContrast(parsedContrast)
+      : OPTICS_CONTRAST_DEFAULT;
+
+  const parsedGain = parseStrictFiniteNumber(params.get("gain") ?? undefined);
+  const opticsGain =
+    parsedGain !== null ? clampOpticsGain(parsedGain) : OPTICS_GAIN_DEFAULT;
 
   return {
     workspace,
@@ -616,6 +714,11 @@ export function parseViewportHash(hash: string): ViewportSnapshot {
     visibleLayers,
     activeMapLayers,
     declutter,
+    declutterDensity,
+    opticsPreset,
+    flirRamp,
+    opticsContrast,
+    opticsGain,
   };
 }
 
@@ -646,8 +749,16 @@ export function createViewportStore(
   let activeMapLayers = $state.raw<readonly string[] | null>(
     initial.activeMapLayers,
   );
-  let declutter = $state<DeclutterLevel>(initial.declutter);
+  let declutterDensity = $state<number>(initial.declutterDensity);
+  let opticsPreset = $state<OpticsPreset>(initial.opticsPreset);
+  let flirRamp = $state<FlirRamp>(initial.flirRamp);
+  let opticsContrast = $state<number>(initial.opticsContrast);
+  let opticsGain = $state<number>(initial.opticsGain);
   let hashRevision = $state<number>(options.initialHash !== undefined ? 1 : 0);
+
+  const declutter = $derived<DeclutterLevel>(
+    declutterPresetFromDensity(declutterDensity),
+  );
 
   const selectedEntity = $derived.by(() =>
     options.skgStore ? options.skgStore.getEntity(selectedEntityId) : null,
@@ -676,7 +787,19 @@ export function createViewportStore(
       next.activeMapLayers !== null && next.activeMapLayers !== undefined
         ? canonicalizeMapLayers(next.activeMapLayers)
         : null;
-    declutter = next.declutter;
+    declutterDensity =
+      typeof next.declutterDensity === "number" &&
+      Number.isFinite(next.declutterDensity)
+        ? clampDeclutterDensity(next.declutterDensity)
+        : isDeclutterLevel(next.declutter)
+          ? declutterDensityFromPreset(next.declutter)
+          : DECLUTTER_DENSITY_DEFAULT;
+    opticsPreset = isOpticsPreset(next.opticsPreset)
+      ? next.opticsPreset
+      : "normal";
+    flirRamp = isFlirRamp(next.flirRamp) ? next.flirRamp : "white-hot";
+    opticsContrast = clampOpticsContrast(next.opticsContrast);
+    opticsGain = clampOpticsGain(next.opticsGain);
   }
 
   function snapshot(): ViewportSnapshot {
@@ -694,6 +817,11 @@ export function createViewportStore(
       visibleLayers: [...visibleLayers],
       activeMapLayers: activeMapLayers ? [...activeMapLayers] : null,
       declutter,
+      declutterDensity,
+      opticsPreset,
+      flirRamp,
+      opticsContrast,
+      opticsGain,
     };
   }
 
@@ -739,6 +867,21 @@ export function createViewportStore(
     },
     get declutter() {
       return declutter;
+    },
+    get declutterDensity() {
+      return declutterDensity;
+    },
+    get opticsPreset() {
+      return opticsPreset;
+    },
+    get flirRamp() {
+      return flirRamp;
+    },
+    get opticsContrast() {
+      return opticsContrast;
+    },
+    get opticsGain() {
+      return opticsGain;
     },
     get hashRevision() {
       return hashRevision;
@@ -937,8 +1080,40 @@ export function createViewportStore(
 
     setDeclutter(level: DeclutterLevel) {
       if (isDeclutterLevel(level)) {
-        declutter = level;
+        declutterDensity = declutterDensityFromPreset(level);
       }
+    },
+
+    setDeclutterDensity(densityPct: number) {
+      declutterDensity = clampDeclutterDensity(densityPct);
+    },
+
+    cycleDeclutter() {
+      declutterDensity = nextDeclutterDensity(declutterDensity);
+    },
+
+    setOpticsPreset(preset: OpticsPreset) {
+      if (isOpticsPreset(preset)) {
+        opticsPreset = preset;
+      }
+    },
+
+    cycleOpticsPreset() {
+      opticsPreset = nextOpticsPreset(opticsPreset);
+    },
+
+    setFlirRamp(ramp: FlirRamp) {
+      if (isFlirRamp(ramp)) {
+        flirRamp = ramp;
+      }
+    },
+
+    setOpticsContrast(contrast: number) {
+      opticsContrast = clampOpticsContrast(contrast);
+    },
+
+    setOpticsGain(gain: number) {
+      opticsGain = clampOpticsGain(gain);
     },
 
     snapshot,
