@@ -1041,6 +1041,8 @@
         });
     }
 
+    let surfaceDirty = false;
+    let overlayDirty = false;
     let rafId = 0;
     const renderTick = (): void => {
       const tickNowMs = now();
@@ -1049,13 +1051,53 @@
       applyTetherAndChase(vehicles, poses);
       if (surfaceCanvasEl && overlayCanvasEl) {
         const { widthPx, heightPx } = adapter.getViewportSize();
-        const surfaceCtx = get2dContext(surfaceCanvasEl);
-        const overlayCtx = get2dContext(overlayCanvasEl);
-        if (surfaceCtx) {
-          drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+
+        const hasSurfaceDraw =
+          !showGeographicMap || viewportStore.isLayerVisible("grid");
+        if (hasSurfaceDraw) {
+          const surfaceCtx = get2dContext(surfaceCanvasEl);
+          if (surfaceCtx) {
+            if (!surfaceDirty) {
+              surfaceCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+              surfaceDirty = true;
+            }
+            drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+          }
+        } else if (surfaceDirty) {
+          surfaceDirty = false;
+          get2dContext(surfaceCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
+          // Reset HTMLCanvasElement backing store once on transition to empty so
+          // headless Linux SwiftShader discards cached CanvasResourceProvider snapshots.
+          surfaceCanvasEl.width = surfaceCanvasEl.width;
         }
-        if (overlayCtx) {
-          drawSafetyHudOverlay(overlayCtx, widthPx, heightPx, poses, tickNowMs);
+
+        const hasOverlayDraw =
+          viewportStore.isLayerVisible("contacts") ||
+          viewportStore.isLayerVisible("vehicles");
+        if (hasOverlayDraw) {
+          const overlayCtx = get2dContext(overlayCanvasEl);
+          if (overlayCtx) {
+            if (!overlayDirty) {
+              overlayCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+              overlayDirty = true;
+            }
+            drawSafetyHudOverlay(
+              overlayCtx,
+              widthPx,
+              heightPx,
+              poses,
+              tickNowMs,
+            );
+          }
+        } else {
+          wakeTrails.clear();
+          hitTargets = [];
+          if (overlayDirty) {
+            overlayDirty = false;
+            get2dContext(overlayCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
+            overlayCanvasEl.width = overlayCanvasEl.width;
+          }
         }
       }
       rafId = window.requestAnimationFrame(renderTick);
@@ -1205,6 +1247,10 @@
     <canvas
       bind:this={surfaceCanvasEl}
       class="surface-grid-canvas"
+      style:visibility={showGeographicMap &&
+      !viewportStore.isLayerVisible("grid")
+        ? "hidden"
+        : undefined}
       aria-hidden="true"
     ></canvas>
     {#if surfaceSlot}
@@ -1216,6 +1262,10 @@
     bind:this={overlayCanvasEl}
     class="safety-hud-canvas"
     data-layer="safety-hud-overlay"
+    data-hud-empty={!viewportStore.isLayerVisible("contacts") &&
+    !viewportStore.isLayerVisible("vehicles")
+      ? "true"
+      : "false"}
     tabindex="-1"
     aria-label="Multi-domain tactical COP canvas"
     onpointerdown={handlePointerDown}
@@ -1467,6 +1517,10 @@
     z-index: 2;
     cursor: grab;
     touch-action: none;
+  }
+
+  .safety-hud-canvas[data-hud-empty="true"]:not(:focus-visible) {
+    opacity: 0;
   }
 
   .safety-hud-canvas:focus-visible {
