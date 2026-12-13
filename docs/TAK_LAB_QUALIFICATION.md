@@ -5,7 +5,7 @@ Copyright (c) 2026 boxbotix -->
 
 This runbook records the clean-room certificate provisioning steps, host configuration, and per-pair OTS lab qualification matrix for [`openspec/changes/tak-interop-profile/`](../openspec/changes/tak-interop-profile/design.md).
 
-> **Owner-approved deferral disclosure (`#98`):** Live external lab qualification against OTS **TAK Server Docker `5.3-RELEASE-24`** + EUD builds (**ATAK-CIV `5.3.0`**, **WinTAK-CIV `5.3.0`**, **iTAK `2.2.0`**) and any optional prebuilt black-box out-of-process **`goatak`** container peer (strictly zero source read, fetch, clone, or reuse of AGPLv3 `kdudkov/goatak` or GPLv3 `ATAK-CIV` per `PROVENANCE.md` and `.agents/rules/ip-cleanroom.md`) is deferred for both `#21` (`receive`) and `#22` (`outbound sharing`) to tracked follow-up issue **`#98`**. Every unexecuted pair below is explicitly disclosed as **`untested`** until observed lab measurements are recorded under `#98`; `#21` and `#22` ship verified against clean-room loopback mTLS, fuzzing, reference-model history, mutation, and `task verify` gates.
+> **Owner-approved deferral disclosure (`#98`):** Live external lab qualification against OTS **TAK Server Docker `5.3-RELEASE-24`** + EUD builds (**ATAK-CIV `5.3.0`**, **WinTAK-CIV `5.3.0`**, **iTAK `2.2.0`**) is deferred for both `#21` (`receive`) and `#22` (`outbound sharing`) to tracked follow-up issue **`#98`**. Every unexecuted pair below is explicitly disclosed as **`untested`** until observed lab measurements are recorded under `#98`; `#21` and `#22` ship verified against clean-room loopback mTLS, fuzzing, reference-model history, mutation, and `task verify` gates.
 
 ## 1. Offline `.p12` to `0600` PEM Conversion
 
@@ -62,11 +62,9 @@ Per [`openspec/changes/tak-interop-profile/proposal.md`](../openspec/changes/tak
 | **ATAK-CIV `5.3.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `receive` (`#21`) | `untested` | Deferred to `#98`; verified via loopback mTLS only. |
 | **WinTAK-CIV `5.3.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `receive` (`#21`) | `untested` | Deferred to `#98`; verified via loopback mTLS only. |
 | **iTAK `2.2.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `receive` (`#21`) | `untested` | Deferred to `#98`; verified via loopback mTLS only. |
-| **Optional black-box EUD** | **Prebuilt `goatak` container** *(black-box peer only)* | *(record `sha256:...` in `#98`)* | `receive` (`#21`) | `untested` | Optional out-of-process black-box lab check deferred to `#98`. |
 | **ATAK-CIV `5.3.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `outbound sharing` (`#22`) | `untested` | Deferred to `#98`. |
 | **WinTAK-CIV `5.3.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `outbound sharing` (`#22`) | `untested` | Deferred to `#98`. |
 | **iTAK `2.2.0`** | **TAK Server Docker `5.3-RELEASE-24`** | *(record `sha256:...` in `#98`)* | `outbound sharing` (`#22`) | `untested` | Deferred to `#98`. |
-| **Optional black-box EUD** | **Prebuilt `goatak` container** *(black-box peer only)* | *(record `sha256:...` in `#98`)* | `outbound sharing` (`#22`) | `untested` | Optional out-of-process black-box lab check deferred to `#98`. |
 
 ### Receive-Direction Verification Checklist (`#21`, executed under `#98`)
 
