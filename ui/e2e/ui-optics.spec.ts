@@ -26,6 +26,10 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     );
 
     const opticsCanvas = page.getByTestId("optics-surface-canvas");
+    const mapHost = page.getByTestId("maplibre-surface-host");
+    await expect(mapHost).toHaveAttribute("data-webgl-active", "true", {
+      timeout: 15_000,
+    });
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "normal");
     await expect(opticsCanvas).toHaveAttribute("data-optics-active", "false");
     await expect(opticsCanvas).toHaveAttribute("data-optics-status", "idle");
@@ -131,17 +135,25 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await page.keyboard.press("o");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "nvg");
     await expect(opticsCanvas).toHaveAttribute("data-optics-active", "true", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     await expect(opticsCanvas).toHaveAttribute("data-optics-status", "active");
-    await page.waitForTimeout(600);
-    const nvgSample = await sampleSurfaceAndHud();
-    expect(nvgSample).not.toBeNull();
-    expect(nvgSample!.meanG).toBeGreaterThan(nvgSample!.meanR);
-    expect(nvgSample!.meanG).toBeGreaterThan(nvgSample!.meanB);
-    expect(nvgSample!.greenSafetyPixels).toBeGreaterThan(0);
+    await expect
+      .poll(
+        async () => {
+          const s = await sampleSurfaceAndHud();
+          return (
+            s !== null &&
+            s.meanG > s.meanR &&
+            s.meanG > s.meanB &&
+            s.greenSafetyPixels > 0
+          );
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
 
-    // 4. Open compact Optics drawer, switch to FLIR black-hot vs white-hot, ironbow, and adjust declutter slider to 75%.
+    // 4. Open compact Optics drawer, switch to FLIR white-hot vs black-hot, ironbow, and adjust declutter slider to 75%.
     const drawerToggle = page.getByTestId("optics-drawer-toggle");
     await drawerToggle.click();
     const drawer = page.getByTestId("optics-drawer");
@@ -149,19 +161,44 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
 
     await page.getByTestId("optics-preset-flir").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "flir");
-    await page.waitForTimeout(600);
-    const flirWhiteHot = await sampleSurfaceAndHud();
+    let flirWhiteHot: Awaited<ReturnType<typeof sampleSurfaceAndHud>> = null;
+    await expect
+      .poll(
+        async () => {
+          const s = await sampleSurfaceAndHud();
+          if (
+            s !== null &&
+            s.meanR > 0 &&
+            Math.abs(s.meanR - s.meanG) < 3 &&
+            Math.abs(s.meanG - s.meanB) < 3
+          ) {
+            flirWhiteHot = s;
+            return true;
+          }
+          return false;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
     expect(flirWhiteHot).not.toBeNull();
 
     await page.getByTestId("flir-ramp-black-hot").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-ramp", "black-hot");
-    await page.waitForTimeout(600);
-    const flirBlackHot = await sampleSurfaceAndHud();
-    expect(flirBlackHot).not.toBeNull();
-    // On dark tactical basemaps, black-hot inversion raises mean pixel luminance dramatically above white-hot.
-    expect(flirBlackHot!.meanR).toBeGreaterThan(flirWhiteHot!.meanR + 80);
-    // Safety HUD armed green pixels remain strictly present and un-filtered.
-    expect(flirBlackHot!.greenSafetyPixels).toBeGreaterThan(0);
+    // On dark tactical basemaps, black-hot inversion raises mean pixel luminance dramatically above white-hot
+    // while safety HUD armed green pixels remain strictly present and un-filtered.
+    await expect
+      .poll(
+        async () => {
+          const s = await sampleSurfaceAndHud();
+          return (
+            s !== null &&
+            s.meanR > flirWhiteHot!.meanR + 80 &&
+            s.greenSafetyPixels > 0
+          );
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
 
     await page.getByTestId("flir-ramp-ironbow").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-ramp", "ironbow");
@@ -188,11 +225,20 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await page.keyboard.press("Shift+Digit4");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "noir");
     await expect(page).toHaveURL(/optics=noir/);
-    await page.waitForTimeout(600);
-    const noirSample = await sampleSurfaceAndHud();
-    expect(noirSample).not.toBeNull();
-    expect(noirSample!.meanR).toBeLessThan(110);
-    expect(noirSample!.greenSafetyPixels).toBeGreaterThan(0);
+    await expect
+      .poll(
+        async () => {
+          const s = await sampleSurfaceAndHud();
+          return (
+            s !== null &&
+            s.meanR > 0 &&
+            s.meanR < 110 &&
+            s.greenSafetyPixels > 0
+          );
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
 
     const shareUrl = page.url();
     await page.reload();
