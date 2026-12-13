@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -669,7 +670,11 @@ func (s *Service) processLoop(ctx context.Context) {
 					retryDeletes[id] = 0
 				}
 			}
-			for id, tries := range retryDeletes {
+			deleteBudget := s.cfg.MaxBatchSize
+			if deleteBudget <= 0 {
+				deleteBudget = DefaultMaxBatchSize
+			}
+			for _, id := range selectPendingDeletes(retryDeletes, deleteBudget) {
 				if ctx.Err() != nil {
 					return
 				}
@@ -677,6 +682,7 @@ func (s *Service) processLoop(ctx context.Context) {
 					delete(retryDeletes, id)
 					continue
 				}
+				tries := retryDeletes[id]
 				done := s.evictEntity(ctx, id)
 				if done {
 					delete(retryDeletes, id)
@@ -775,6 +781,31 @@ func (s *Service) evictEntity(ctx context.Context, entityID string) bool {
 		return false
 	}
 	return false
+}
+
+// selectPendingDeletes chooses up to limit entity IDs from retryDeletes for a
+// single flush tick, prioritizing lower retry counts (fresh evictions before
+// retries) and breaking ties lexically so mass expiry or overflow eviction
+// cannot stall processLoop or burst unbounded deletes into graph-index.
+func selectPendingDeletes(retryDeletes map[string]int, limit int) []string {
+	if len(retryDeletes) == 0 || limit <= 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(retryDeletes))
+	for id := range retryDeletes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		ti, tj := retryDeletes[ids[i]], retryDeletes[ids[j]]
+		if ti != tj {
+			return ti < tj
+		}
+		return ids[i] < ids[j]
+	})
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids
 }
 
 // jitteredBackoff applies half-to-full jitter in [base/2, base] to avoid

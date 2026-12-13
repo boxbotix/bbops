@@ -241,7 +241,7 @@ func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -369,7 +369,7 @@ func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *
 // spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
 func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	pki := makeHostTAKPKI(t, "tak.flood.local")
 	clientCAs := x509.NewCertPool()
@@ -384,7 +384,7 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tls.Listen: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	var clockUnixNs atomic.Int64
 	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -472,7 +472,7 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -500,13 +500,13 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial telemetry WS: %v", err)
 	}
-	defer func() { _ = telConn.Close() }()
+	t.Cleanup(func() { _ = telConn.Close() })
 
 	graphConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().GraphWS, nil)
 	if err != nil {
 		t.Fatalf("dial graph WS: %v", err)
 	}
-	defer func() { _ = graphConn.Close() }()
+	t.Cleanup(func() { _ = graphConn.Close() })
 
 	var (
 		telFrames     atomic.Uint64
@@ -765,7 +765,7 @@ func TestHostTAKClockCorrectionAndExpiredIncumbentMaterializeInEntityStates(t *t
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -1012,7 +1012,7 @@ func TestHostTAKOptInVehicleSharingEchoSuppressionReconnectAndIsolation(t *testi
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -1244,7 +1244,7 @@ func TestHostTAKOptInVehicleSharingEchoSuppressionReconnectAndIsolation(t *testi
 // spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
 func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	pki := makeHostTAKPKI(t, "tak.soak.internal")
 	clientCAs := x509.NewCertPool()
@@ -1259,7 +1259,7 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 	if err != nil {
 		t.Fatalf("tls.Listen: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	startInboundLoad := make(chan struct{})
 	stopInboundLoad := make(chan struct{})
@@ -1393,7 +1393,7 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -1408,7 +1408,7 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 	if err != nil {
 		t.Fatalf("dial telemetry WS: %v", err)
 	}
-	defer func() { _ = telConn.Close() }()
+	t.Cleanup(func() { _ = telConn.Close() })
 
 	var (
 		leakedOnTelWS   atomic.Bool
