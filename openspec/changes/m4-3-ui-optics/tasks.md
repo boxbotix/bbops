@@ -14,6 +14,11 @@
 - [x] 2.4 Add full-stack headless Chromium Playwright E2E coverage in `ui/e2e/` verifying live WebGL2 shader pixel transformation across `Normal`/`NVG`/`FLIR`/`Noir` inside `.viewport-surface`, bit-exact `.safety-hud-canvas` safety color invariance (`#ef4444`/`#f59e0b`/`#22c55e`) and panel integrity, screen-space reticles + `< 3 km`/density declutter transitions, `O`/`Shift+1..4` vs `1`–`9` filmstrip, and `1024×768` / `200%` zoom layout cleanliness; run full `task verify`.
   Premises: `ui/playwright.config.ts:28-35`, `ui/e2e/viewport-globe.spec.ts`, `openspec/specs/cop-ui/spec.md:90-120,216-234`. Acceptance: `task verify` (`fmt:check`, `lint`, `test`, `test:e2e`, `spec:check`, `test:spec`, `doctor`) exits `0` on a clean tree with `0` console/`pageerror` faults.
 
+## Round 1 review fixes
+
+- [x] 2.5 Close round-1 blocking finding in `ui/src/lib/viewport/optics/optics.test.ts` (`#issuecomment-7678012453`): add asymmetric mid-fade reversal assertions at `p = 0.2` (`smoothstep(0.8) = 0.896`, proving `1 - currentProgress` vs `currentProgress`) for both preset and FLIR ramp reversals, assert blended-weight continuity and branch anchors across all `setTarget` branches in the generated history test, and confirm the 6-step copy-typecheck-test-restore mutation check on `crossfade.ts:119` (`1 - currentProgress` -> `currentProgress`) returns `detection`.
+  Premises: `ui/src/lib/viewport/optics/crossfade.ts:94-134`, `ui/src/lib/viewport/optics/optics.test.ts:187-395`. Acceptance: `npm --prefix ui run test -- src/lib/viewport/optics/optics.test.ts` passes, `crossfade.ts:119` mutant (`1 - currentProgress` -> `currentProgress`) returns `detection`, and full `task verify` exits `0`.
+
 ## Close
 
 - [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/cop-ui/spec.md` and archive `openspec/changes/m4-3-ui-optics` in one docs-only commit, and arm squash auto-merge only after coordinator release.

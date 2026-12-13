@@ -238,18 +238,59 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
     expect(settledNormal.active).toBe(false);
     expect(settledNormal.transitioning).toBe(false);
     expect(settledNormal.toPreset).toBe("normal");
+
+    // Asymmetric mid-fade reversal at p=0.2 (1 - p = 0.8 != p):
+    // Normal -> NVG at t=4000ms, step to t=4100ms (p=0.2, smoothstep(0.2)=0.104 -> NVG weight 0.104, Normal weight 0.896).
+    machine.setTarget("nvg", "white-hot", 4000);
+    const beforeAsym = machine.step(4100);
+    expect(beforeAsym.fromPreset).toBe("normal");
+    expect(beforeAsym.toPreset).toBe("nvg");
+    expect(beforeAsym.linearProgress).toBeCloseTo(0.2, 6);
+    expect(beforeAsym.intensity).toBeCloseTo(0.104, 6);
+
+    // Reverse back to Normal at t=4100ms: progress jumps to 1 - 0.2 = 0.8, smoothstep(0.8) = 0.896,
+    // so NVG weight (1 - 0.896 = 0.104) and Normal weight (0.896) stay strictly continuous, settling at t=4200ms.
+    machine.setTarget("normal", "white-hot", 4100);
+    const afterAsym = machine.step(4100);
+    expect(afterAsym.fromPreset).toBe("nvg");
+    expect(afterAsym.toPreset).toBe("normal");
+    expect(afterAsym.linearProgress).toBeCloseTo(0.8, 6);
+    expect(afterAsym.intensity).toBeCloseTo(0.896, 6);
+    expect(1 - afterAsym.intensity).toBeCloseTo(beforeAsym.intensity, 6);
+    expect(machine.step(4199).active).toBe(true);
+    const asymDone = machine.step(4200);
+    expect(asymDone.transitioning).toBe(false);
+    expect(asymDone.intensity).toBe(1);
+    expect(asymDone.active).toBe(false);
+    expect(asymDone.toPreset).toBe("normal");
+
+    // Asymmetric FLIR ramp reversal at p=0.2 (white-hot -> ironbow -> white-hot).
+    machine.setTarget("flir", "white-hot", 5000);
+    expect(machine.step(5500).transitioning).toBe(false);
+    machine.setTarget("flir", "ironbow", 6000);
+    const flirBefore = machine.step(6100);
+    expect(flirBefore.intensity).toBeCloseTo(0.104, 6);
+    machine.setTarget("flir", "white-hot", 6100);
+    const flirAfter = machine.step(6100);
+    expect(flirAfter.fromRamp).toBe("ironbow");
+    expect(flirAfter.toRamp).toBe("white-hot");
+    expect(flirAfter.intensity).toBeCloseTo(0.896, 6);
+    expect(1 - flirAfter.intensity).toBeCloseTo(flirBefore.intensity, 6);
+    expect(machine.step(6200).transitioning).toBe(false);
   });
 
   // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
-  it("satisfies generated cross-fade transition histories against an independent reference model", () => {
+  it("satisfies generated cross-fade transition histories and blended-weight continuity across setTarget branches", () => {
     const rng = createSeededRng(0x18c0ffee);
     const machine = new OpticsCrossfadeMachine({
       durationMs: OPTICS_CROSSFADE_DURATION_MS,
     });
 
-    // Independent reference tracking settled normal vs active transition invariants.
     let nowMs = 0;
     let sawReversal = false;
+    let sawAsymmetricReversal = false;
+    let sawSettledTransition = false;
+    let sawNoopTarget = false;
     let sawThirdModeJump = false;
     let sawIdleNormal = false;
     let sawFlirRampChange = false;
@@ -263,22 +304,34 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
       nowMs += dt;
       const before = machine.step(nowMs);
 
+      let transitionKind: "none" | "noop" | "settled" | "reversal" | "third" =
+        "none";
       if (rng() < 0.65) {
         const nextPreset =
           OPTICS_PRESETS[Math.floor(rng() * OPTICS_PRESETS.length)]!;
         const nextRamp = FLIR_RAMPS[Math.floor(rng() * FLIR_RAMPS.length)]!;
-        if (before.transitioning) {
-          if (
-            nextPreset === before.fromPreset &&
-            (nextPreset !== "flir" || nextRamp === before.fromRamp)
-          ) {
-            sawReversal = true;
-          } else if (
-            nextPreset !== before.toPreset ||
-            (nextPreset === "flir" && nextRamp !== before.toRamp)
-          ) {
-            sawThirdModeJump = true;
+        const sameAsCurrentTo =
+          nextPreset === before.toPreset &&
+          (nextPreset !== "flir" || nextRamp === before.toRamp);
+
+        if (sameAsCurrentTo) {
+          transitionKind = "noop";
+          sawNoopTarget = true;
+        } else if (!before.transitioning) {
+          transitionKind = "settled";
+          sawSettledTransition = true;
+        } else if (
+          nextPreset === before.fromPreset &&
+          (nextPreset !== "flir" || nextRamp === before.fromRamp)
+        ) {
+          transitionKind = "reversal";
+          sawReversal = true;
+          if (Math.abs(before.linearProgress - 0.5) > 0.05) {
+            sawAsymmetricReversal = true;
           }
+        } else {
+          transitionKind = "third";
+          sawThirdModeJump = true;
         }
         if (
           prevTarget.preset === "flir" &&
@@ -301,6 +354,26 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
         expect(after.toRamp).toBe(prevTarget.ramp);
       }
 
+      // Verify exact continuity / anchor invariants for every setTarget branch.
+      if (transitionKind === "noop") {
+        expect(after).toEqual(before);
+      } else if (transitionKind === "settled") {
+        expect(after.fromPreset).toBe(before.toPreset);
+        expect(after.intensity).toBe(0);
+      } else if (transitionKind === "reversal") {
+        expect(after.fromPreset).toBe(before.toPreset);
+        expect(after.toPreset).toBe(before.fromPreset);
+        expect(after.linearProgress).toBeCloseTo(1 - before.linearProgress, 10);
+        // Blended weight of each mode is invariant across mid-fade return-to-prior.
+        expect(1 - after.intensity).toBeCloseTo(before.intensity, 10);
+        expect(after.intensity).toBeCloseTo(1 - before.intensity, 10);
+      } else if (transitionKind === "third") {
+        expect(after.intensity).toBe(0);
+        const expectedAnchor =
+          before.linearProgress >= 0.5 ? before.toPreset : before.fromPreset;
+        expect(after.fromPreset).toBe(expectedAnchor);
+      }
+
       // Check monotonicity across a few sub-steps without always forcing full settle.
       let lastIntensity = after.intensity;
       const subSteps = rng() < 0.35 ? [60, 200, 300] : [20, 40];
@@ -318,8 +391,11 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
       }
     }
 
-    // Prove boundary reach across generated histories.
+    // Prove boundary reach across all setTarget branches in generated histories.
     expect(sawReversal).toBe(true);
+    expect(sawAsymmetricReversal).toBe(true);
+    expect(sawSettledTransition).toBe(true);
+    expect(sawNoopTarget).toBe(true);
     expect(sawThirdModeJump).toBe(true);
     expect(sawIdleNormal).toBe(true);
     expect(sawFlirRampChange).toBe(true);
