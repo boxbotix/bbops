@@ -68,6 +68,20 @@ type ContactSnapshot struct {
 
 	Viewshed json.RawMessage `json:"viewshed,omitempty"`
 	Source   string          `json:"source,omitempty"`
+
+	// Optional TAK / source-scoped provenance & bounded freshness fields.
+	ContactType          string     `json:"contact_type,omitempty"`
+	CoTType              string     `json:"cot_type,omitempty"`
+	ProvenanceNetwork    string     `json:"provenance_network,omitempty"`
+	ProvenanceSource     string     `json:"provenance_source,omitempty"`
+	ProvenanceExternalID string     `json:"provenance_external_id,omitempty"`
+	TimeObserved         *time.Time `json:"time_observed,omitempty"`
+	TimeReceived         *time.Time `json:"time_received,omitempty"`
+	TimeExpires          *time.Time `json:"time_expires,omitempty"`
+	UncertaintyM         *float64   `json:"uncertainty_m,omitempty"`
+	VerticalUncertaintyM *float64   `json:"vertical_uncertainty_m,omitempty"`
+	FeedStatus           string     `json:"feed_status,omitempty"`
+	TrackSpeedMps        *float64   `json:"track_speed_mps,omitempty"`
 }
 
 var (
@@ -99,6 +113,37 @@ func NewContactSnapshot(org, platform, provider, externalID, category string) (*
 	}, nil
 }
 
+// NewTAKContactSnapshot constructs a validated ContactSnapshot for a TAK contact
+// with local-authority identity `<org>.<platform>.situational.cop.contact.<server-slug>-<16hex>`,
+// `cop.provenance.network` and `cop.provenance.source` set to `"tak:<server-slug>"`,
+// lossless raw CoT UID in `cop.provenance.external-id`, and `cop.contact.type`
+// (`"responder"` or `"marker"`).
+func NewTAKContactSnapshot(org, platform, serverSlug, rawUID, contactType, cotType string) (*ContactSnapshot, error) {
+	if _, err := ContactEntityID(org, platform, serverSlug, rawUID); err != nil {
+		return nil, err
+	}
+	if !IsValidContactType(contactType) {
+		return nil, fmt.Errorf("copvocab: invalid contact type %q", contactType)
+	}
+	normSlug, err := NormalizeProviderSlug(serverSlug)
+	if err != nil {
+		return nil, err
+	}
+	prov := "tak:" + normSlug
+	return &ContactSnapshot{
+		Org:                  org,
+		Platform:             platform,
+		Provider:             normSlug,
+		ExternalID:           rawUID,
+		ContactType:          contactType,
+		CoTType:              strings.TrimSpace(cotType),
+		ProvenanceNetwork:    prov,
+		ProvenanceSource:     prov,
+		ProvenanceExternalID: rawUID,
+		Source:               "bbops-tak-ingest",
+	}, nil
+}
+
 // Schema implements message.Payload.
 func (s *ContactSnapshot) Schema() message.Type {
 	return ContactPayloadType
@@ -120,14 +165,32 @@ func (s *ContactSnapshot) Validate() error {
 	if _, err := ContactEntityID(s.Org, s.Platform, s.Provider, s.ExternalID); err != nil {
 		return err
 	}
-	if !IsValidCategory(s.Category) {
+	if s.Category == "" && s.ContactType == "" {
 		return fmt.Errorf("copvocab: invalid category %q", s.Category)
+	}
+	if s.Category != "" && !IsValidCategory(s.Category) {
+		return fmt.Errorf("copvocab: invalid category %q", s.Category)
+	}
+	if s.ContactType != "" && !IsValidContactType(s.ContactType) {
+		return fmt.Errorf("copvocab: invalid contact type %q", s.ContactType)
+	}
+	if s.FeedStatus != "" && !IsValidFeedStatus(s.FeedStatus) {
+		return fmt.Errorf("copvocab: invalid feed status %q", s.FeedStatus)
 	}
 	if s.ObservedAt != nil && s.ObservedAt.IsZero() {
 		return errors.New("copvocab: observed_at is zero time; omit when unknown")
 	}
 	if s.ResultTime != nil && s.ResultTime.IsZero() {
 		return errors.New("copvocab: result_time is zero time; omit when unknown")
+	}
+	if s.TimeObserved != nil && s.TimeObserved.IsZero() {
+		return errors.New("copvocab: time_observed is zero time; omit when unknown")
+	}
+	if s.TimeReceived != nil && s.TimeReceived.IsZero() {
+		return errors.New("copvocab: time_received is zero time; omit when unknown")
+	}
+	if s.TimeExpires != nil && s.TimeExpires.IsZero() {
+		return errors.New("copvocab: time_expires is zero time; omit when unknown")
 	}
 	if s.TTLSec != nil && *s.TTLSec < 0 {
 		return fmt.Errorf("copvocab: ttl_sec %d must be non-negative", *s.TTLSec)
@@ -154,6 +217,22 @@ func (s *ContactSnapshot) Validate() error {
 			return fmt.Errorf("copvocab: non-finite altitude %v", *s.Altitude)
 		}
 	}
+	if s.UncertaintyM != nil {
+		if s.Latitude == nil {
+			return errors.New("copvocab: uncertainty_m requires latitude and longitude")
+		}
+		if !isFinite(*s.UncertaintyM) || *s.UncertaintyM < 0 {
+			return fmt.Errorf("copvocab: uncertainty_m %v must be finite and non-negative", *s.UncertaintyM)
+		}
+	}
+	if s.VerticalUncertaintyM != nil {
+		if s.Latitude == nil {
+			return errors.New("copvocab: vertical_uncertainty_m requires latitude and longitude")
+		}
+		if !isFinite(*s.VerticalUncertaintyM) || *s.VerticalUncertaintyM < 0 {
+			return fmt.Errorf("copvocab: vertical_uncertainty_m %v must be finite and non-negative", *s.VerticalUncertaintyM)
+		}
+	}
 	if s.CourseDeg != nil {
 		if !isFinite(*s.CourseDeg) || *s.CourseDeg < 0 || *s.CourseDeg > 360 {
 			return fmt.Errorf("copvocab: course_deg %v out of [0, 360]", *s.CourseDeg)
@@ -162,6 +241,11 @@ func (s *ContactSnapshot) Validate() error {
 	if s.SpeedMps != nil {
 		if !isFinite(*s.SpeedMps) || *s.SpeedMps < 0 {
 			return fmt.Errorf("copvocab: speed_mps %v must be finite and non-negative", *s.SpeedMps)
+		}
+	}
+	if s.TrackSpeedMps != nil {
+		if !isFinite(*s.TrackSpeedMps) || *s.TrackSpeedMps < 0 {
+			return fmt.Errorf("copvocab: track_speed_mps %v must be finite and non-negative", *s.TrackSpeedMps)
 		}
 	}
 	if len(bytes.TrimSpace(s.Viewshed)) > 0 && !bytes.Equal(bytes.TrimSpace(s.Viewshed), []byte("null")) {
@@ -231,10 +315,15 @@ func (s *ContactSnapshot) Triples() []message.Triple {
 	}
 
 	ts := time.Unix(0, 0).UTC()
-	if s.ObservedAt != nil && !s.ObservedAt.IsZero() {
+	switch {
+	case s.ObservedAt != nil && !s.ObservedAt.IsZero():
 		ts = s.ObservedAt.UTC()
-	} else if s.ResultTime != nil && !s.ResultTime.IsZero() {
+	case s.TimeObserved != nil && !s.TimeObserved.IsZero():
+		ts = s.TimeObserved.UTC()
+	case s.ResultTime != nil && !s.ResultTime.IsZero():
 		ts = s.ResultTime.UTC()
+	case s.TimeReceived != nil && !s.TimeReceived.IsZero():
+		ts = s.TimeReceived.UTC()
 	}
 
 	title := strings.TrimSpace(s.Title)
@@ -253,8 +342,25 @@ func (s *ContactSnapshot) Triples() []message.Triple {
 		}
 	}
 
-	triples := make([]message.Triple, 0, 15)
-	triples = append(triples, makeTriple(PredicateContactCategory, s.Category))
+	triples := make([]message.Triple, 0, 20)
+	if s.Category != "" {
+		triples = append(triples, makeTriple(PredicateContactCategory, s.Category))
+	}
+	if s.ContactType != "" {
+		triples = append(triples, makeTriple(PredicateContactType, s.ContactType))
+	}
+	if cotType := strings.TrimSpace(s.CoTType); cotType != "" {
+		triples = append(triples, makeTriple(PredicateContactCoTType, cotType))
+	}
+	if net := strings.TrimSpace(s.ProvenanceNetwork); net != "" {
+		triples = append(triples, makeTriple(PredicateProvenanceNetwork, net))
+	}
+	if src := strings.TrimSpace(s.ProvenanceSource); src != "" {
+		triples = append(triples, makeTriple(PredicateProvenanceSource, src))
+	}
+	if extID := s.ProvenanceExternalID; extID != "" {
+		triples = append(triples, makeTriple(PredicateProvenanceExternalID, extID))
+	}
 	if s.ObservedAt != nil {
 		triples = append(triples, makeTriple(PredicateSourceObservedAt, s.ObservedAt.UTC().Format(time.RFC3339Nano)))
 	}
@@ -267,18 +373,35 @@ func (s *ContactSnapshot) Triples() []message.Triple {
 	if s.Stale != nil {
 		triples = append(triples, makeTriple(PredicateSourceStale, *s.Stale))
 	}
-	triples = append(triples,
-		makeTriple(PredicateSourceProvider, normProvider),
-		makeTriple(PredicateSourceExternalID, s.ExternalID),
-	)
+	if s.Category != "" {
+		triples = append(triples,
+			makeTriple(PredicateSourceProvider, normProvider),
+			makeTriple(PredicateSourceExternalID, s.ExternalID),
+		)
+	}
 	if uri := strings.TrimSpace(s.SourceURI); uri != "" {
 		triples = append(triples, makeTriple(PredicateSourceURI, uri))
+	}
+	if s.TimeObserved != nil {
+		triples = append(triples, makeTriple(PredicateTimeObserved, s.TimeObserved.UTC().Format(time.RFC3339Nano)))
+	}
+	if s.TimeReceived != nil {
+		triples = append(triples, makeTriple(PredicateTimeReceived, s.TimeReceived.UTC().Format(time.RFC3339Nano)))
+	}
+	if s.TimeExpires != nil {
+		triples = append(triples, makeTriple(PredicateTimeExpires, s.TimeExpires.UTC().Format(time.RFC3339Nano)))
+	}
+	if s.FeedStatus != "" {
+		triples = append(triples, makeTriple(PredicateFeedStatus, s.FeedStatus))
 	}
 	if s.CourseDeg != nil {
 		triples = append(triples, makeTriple(PredicateKinematicsCourse, *s.CourseDeg))
 	}
 	if s.SpeedMps != nil {
 		triples = append(triples, makeTriple(PredicateKinematicsSpeedMps, *s.SpeedMps))
+	}
+	if s.TrackSpeedMps != nil {
+		triples = append(triples, makeTriple(PredicateKinematicsSpeedMPS, *s.TrackSpeedMps))
 	}
 	if len(bytes.TrimSpace(s.Viewshed)) > 0 && !bytes.Equal(bytes.TrimSpace(s.Viewshed), []byte("null")) {
 		if parsed, vErr := ValidateViewshedJSON(s.Viewshed); vErr == nil {
@@ -292,6 +415,12 @@ func (s *ContactSnapshot) Triples() []message.Triple {
 		)
 		if s.Altitude != nil {
 			triples = append(triples, makeTriple(vocabulary.GeoLocationAltitude, *s.Altitude))
+		}
+		if s.UncertaintyM != nil {
+			triples = append(triples, makeTriple(PredicateLocationUncertaintyM, *s.UncertaintyM))
+		}
+		if s.VerticalUncertaintyM != nil {
+			triples = append(triples, makeTriple(PredicateLocationVerticalUncertaintyM, *s.VerticalUncertaintyM))
 		}
 	}
 	triples = append(triples, makeTriple(vocabulary.DCTermsTitle, title))

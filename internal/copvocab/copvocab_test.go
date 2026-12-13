@@ -27,6 +27,7 @@ func ptrTime(v time.Time) *time.Time {
 }
 
 // spec: cop-ingest / COP consumer vocabulary pack, local-authority ID minting, and ContactSnapshot payload
+// spec: tak-interop / Source-scoped COP entity identity, provenance network tagging, and clock-skew-bounded freshness
 func TestVocabularyPackAndPredicates(t *testing.T) {
 	wantPredicates := []struct {
 		name     string
@@ -43,6 +44,18 @@ func TestVocabularyPackAndPredicates(t *testing.T) {
 		{name: "cop.kinematics.course", dataType: "float"},
 		{name: "cop.kinematics.speedmps", dataType: "float"},
 		{name: "cop.sensor.viewshed", dataType: "json"},
+		{name: "cop.contact.type", dataType: "string"},
+		{name: "cop.contact.cot-type", dataType: "string"},
+		{name: "cop.provenance.network", dataType: "string"},
+		{name: "cop.provenance.source", dataType: "string"},
+		{name: "cop.provenance.external-id", dataType: "string"},
+		{name: "cop.time.observed", dataType: "datetime"},
+		{name: "cop.time.received", dataType: "datetime"},
+		{name: "cop.time.expires", dataType: "datetime"},
+		{name: "cop.location.uncertainty-m", dataType: "float"},
+		{name: "cop.location.vertical-uncertainty-m", dataType: "float"},
+		{name: "cop.feed.status", dataType: "string"},
+		{name: "cop.kinematics.speed-mps", dataType: "float"},
 	}
 
 	allowedDataTypes := map[string]bool{
@@ -464,4 +477,106 @@ func FuzzValidateViewshedJSON(f *testing.F) {
 			t.Fatalf("validated viewshed missing string type: %+v", obj)
 		}
 	})
+}
+
+// spec: tak-interop / Source-scoped COP entity identity, provenance network tagging, and clock-skew-bounded freshness
+func TestTAKContactSnapshotAndProjectionContract(t *testing.T) {
+	if err := Register(); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	contract := ContactProjectionContract("boxbotix", "bbops")
+	if err := contract.Validate(); err != nil {
+		t.Fatalf("ContactProjectionContract.Validate: %v", err)
+	}
+
+	rawUID := "ANDROID-99.team.alpha/1"
+	markerSnap, err := NewTAKContactSnapshot("boxbotix", "bbops", "Lab_Server", rawUID, ContactTypeMarker, "a-u-X-custom")
+	if err != nil {
+		t.Fatalf("NewTAKContactSnapshot(marker): %v", err)
+	}
+	respSnap, err := NewTAKContactSnapshot("boxbotix", "bbops", "Lab_Server", rawUID, ContactTypeResponder, "a-f-G-U-C")
+	if err != nil {
+		t.Fatalf("NewTAKContactSnapshot(responder): %v", err)
+	}
+	if markerSnap.EntityID() != respSnap.EntityID() {
+		t.Fatalf("same-UID marker vs responder IDs differ: %q vs %q", markerSnap.EntityID(), respSnap.EntityID())
+	}
+	matches, err := semtypes.MatchEntityIDPattern(contract.EntityPattern, respSnap.EntityID())
+	if err != nil || !matches {
+		t.Fatalf("EntityID %q did not match contract pattern %q (err=%v)", respSnap.EntityID(), contract.EntityPattern, err)
+	}
+
+	obs := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	rec := time.Date(2026, 12, 13, 12, 0, 2, 0, time.UTC)
+	exp := time.Date(2026, 12, 13, 12, 5, 0, 0, time.UTC)
+	respSnap.Title = "ALPHA-1"
+	respSnap.Latitude = ptrFloat(37.7749)
+	respSnap.Longitude = ptrFloat(-122.4194)
+	respSnap.Altitude = ptrFloat(-15.0)
+	respSnap.UncertaintyM = ptrFloat(4.5)
+	respSnap.VerticalUncertaintyM = ptrFloat(12.0)
+	respSnap.TimeObserved = ptrTime(obs)
+	respSnap.TimeReceived = ptrTime(rec)
+	respSnap.TimeExpires = ptrTime(exp)
+	respSnap.FeedStatus = FeedStatusLive
+	respSnap.CourseDeg = ptrFloat(180.0)
+	respSnap.TrackSpeedMps = ptrFloat(2.5)
+
+	if err := respSnap.Validate(); err != nil {
+		t.Fatalf("respSnap.Validate: %v", err)
+	}
+	byPred := make(map[string]any)
+	for _, tr := range respSnap.Triples() {
+		byPred[tr.Predicate] = tr.Object
+	}
+	if byPred[PredicateContactType] != ContactTypeResponder {
+		t.Fatalf("cop.contact.type = %v, want %q", byPred[PredicateContactType], ContactTypeResponder)
+	}
+	if byPred[PredicateContactCoTType] != "a-f-G-U-C" {
+		t.Fatalf("cop.contact.cot-type = %v, want a-f-G-U-C", byPred[PredicateContactCoTType])
+	}
+	if byPred[PredicateProvenanceNetwork] != "tak:lab-server" {
+		t.Fatalf("cop.provenance.network = %v, want tak:lab-server", byPred[PredicateProvenanceNetwork])
+	}
+	if byPred[PredicateProvenanceSource] != "tak:lab-server" {
+		t.Fatalf("cop.provenance.source = %v, want tak:lab-server", byPred[PredicateProvenanceSource])
+	}
+	if byPred[PredicateProvenanceExternalID] != rawUID {
+		t.Fatalf("cop.provenance.external-id = %v, want %q", byPred[PredicateProvenanceExternalID], rawUID)
+	}
+	if byPred[PredicateLocationUncertaintyM] != 4.5 {
+		t.Fatalf("cop.location.uncertainty-m = %v, want 4.5", byPred[PredicateLocationUncertaintyM])
+	}
+	if byPred[PredicateLocationVerticalUncertaintyM] != 12.0 {
+		t.Fatalf("cop.location.vertical-uncertainty-m = %v, want 12.0", byPred[PredicateLocationVerticalUncertaintyM])
+	}
+	if byPred[PredicateFeedStatus] != FeedStatusLive {
+		t.Fatalf("cop.feed.status = %v, want live", byPred[PredicateFeedStatus])
+	}
+	if byPred[PredicateKinematicsSpeedMPS] != 2.5 {
+		t.Fatalf("cop.kinematics.speed-mps = %v, want 2.5", byPred[PredicateKinematicsSpeedMPS])
+	}
+	if _, leaked := byPred[PredicateSourceProvider]; leaked {
+		t.Fatalf("TAK snapshot unexpectedly emitted %s", PredicateSourceProvider)
+	}
+
+	// Verify independent validation failures on TAK fields.
+	bad := *respSnap
+	bad.UncertaintyM = ptrFloat(-1.0)
+	if err := bad.Validate(); err == nil {
+		t.Fatal("negative uncertainty_m validated, want error")
+	}
+	bad2 := *respSnap
+	bad2.VerticalUncertaintyM = ptrFloat(math.NaN())
+	if err := bad2.Validate(); err == nil {
+		t.Fatal("NaN vertical_uncertainty_m validated, want error")
+	}
+	bad3 := *respSnap
+	bad3.FeedStatus = "bogus"
+	if err := bad3.Validate(); err == nil {
+		t.Fatal("invalid feed_status validated, want error")
+	}
+	if _, err := NewTAKContactSnapshot("boxbotix", "bbops", "lab", "uid-1", "bogus-type", "a-f-G"); err == nil {
+		t.Fatal("NewTAKContactSnapshot accepted bogus contactType")
+	}
 }
