@@ -3,8 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -793,6 +800,98 @@ func TestRunCLICOPFeedsValidation(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"-validate", "-cop-feeds", okFeedsPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
 		t.Fatalf("valid -cop-feeds -validate code = %d, stderr=%q", code, stderr.String())
+	}
+}
+
+// spec: host-runtime / Disabled-by-default TAK client host composition and offline validation
+func TestRunCLITAKValidateOffline(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Disabled TAK config passes offline -validate without certs or endpoints.
+	disabledPath := filepath.Join(dir, "tak-disabled.json")
+	if err := os.WriteFile(disabledPath, []byte(`{"enabled":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-validate", "-tak-config", disabledPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("disabled -tak-config -validate code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. Generate self-signed test PEMs to validate an enabled config pointing at an unlistening port offline (no TCP dial).
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "cli-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(dir, "cli-secret-ca.pem")
+	certPath := filepath.Join(dir, "cli-secret-cert.pem")
+	keyPath := filepath.Join(dir, "cli-secret-key.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	validCfg, _ := json.Marshal(map[string]any{
+		"enabled":     true,
+		"server_slug": "lab",
+		"address":     "127.0.0.1:18089",
+		"server_name": "tak.lab.internal",
+		"ca_file":     caPath,
+		"cert_file":   certPath,
+		"key_file":    keyPath,
+	})
+	validPath := filepath.Join(dir, "tak-valid.json")
+	if err := os.WriteFile(validPath, validCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-tak-config", validPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("valid enabled -tak-config -validate code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 3. Invalid bounds and missing PEM fail offline -validate with exit 1 without leaking credential paths.
+	badCfg, _ := json.Marshal(map[string]any{
+		"enabled":      true,
+		"server_slug":  "lab",
+		"address":      "127.0.0.1:8089",
+		"ca_file":      caPath,
+		"cert_file":    certPath,
+		"key_file":     filepath.Join(dir, "never-echo-missing-key.pem"),
+		"max_contacts": 512,
+	})
+	badPath := filepath.Join(dir, "tak-bad.json")
+	if err := os.WriteFile(badPath, badCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-tak-config", badPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 1 {
+		t.Fatalf("invalid -tak-config -validate code=%d, want 1", code)
+	}
+	if strings.Contains(stderr.String(), "never-echo-missing-key.pem") {
+		t.Fatalf("stderr leaked credential path: %q", stderr.String())
 	}
 }
 

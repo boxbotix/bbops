@@ -60,6 +60,69 @@
       "name": "cop.sensor.viewshed",
       "description": "GeoJSON CRS84 sensor viewing-frustum, viewing-sector, or advisory geometry",
       "data_type": "json"
+    },
+    {
+      "name": "cop.contact.type",
+      "description": "External contact classification (responder, marker)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.contact.cot-type",
+      "description": "Raw Cursor on Target @type atom string",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.provenance.network",
+      "description": "Originating external network identifier (for example tak:<server-slug>)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.provenance.source",
+      "description": "Originating external feed source identifier (for example tak:<server-slug>)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.provenance.external-id",
+      "description": "Raw upstream external contact identifier (for example raw CoT uid)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.time.observed",
+      "description": "Raw source observation timestamp (sosa:phenomenonTime, RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.time.received",
+      "description": "Host arrival receipt timestamp (sosa:resultTime, RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.time.expires",
+      "description": "Computed contact freshness expiry timestamp (RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.location.uncertainty-m",
+      "description": "Horizontal 1-sigma circular error uncertainty in meters",
+      "data_type": "float",
+      "units": "m"
+    },
+    {
+      "name": "cop.location.vertical-uncertainty-m",
+      "description": "Vertical 1-sigma linear error uncertainty in meters",
+      "data_type": "float",
+      "units": "m"
+    },
+    {
+      "name": "cop.feed.status",
+      "description": "Evaluated external contact feed freshness status (live, stale, degraded, disconnected, unknown)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.kinematics.speed-mps",
+      "description": "Contact horizontal groundspeed in meters per second (lower-kebab COP track form)",
+      "data_type": "float",
+      "units": "m/s"
     }
   ],
   "entity_types": [

@@ -181,6 +181,7 @@ export interface VehicleEntityState extends CopEntityBase {
 export interface ExternalContactEntityState extends CopEntityBase {
   kind: "external-contact";
   contactType: string | null;
+  cotType?: string | null;
   category?: CopContactCategory | null;
   provider?: string | null;
   externalId?: string | null;
@@ -190,6 +191,7 @@ export interface ExternalContactEntityState extends CopEntityBase {
   staleFlag?: boolean | null;
   courseDeg?: number | null;
   speedMps?: number | null;
+  verticalUncertaintyMeters?: number | null;
   viewshed?: CopViewshedGeometry | null;
   provenanceNetwork?: string | null;
 }
@@ -1101,9 +1103,18 @@ export function parseCopEntityState(
     const staleFlag = typeof rawStale === "boolean" ? rawStale : null;
     const rawCourse = byPredicate["cop.kinematics.course"]?.object;
     const courseDeg = isValidHeadingDeg(rawCourse) ? rawCourse : null;
-    const rawSpeed = byPredicate["cop.kinematics.speedmps"]?.object;
+    const rawSpeed =
+      byPredicate["cop.kinematics.speed-mps"]?.object ??
+      byPredicate["cop.kinematics.speedmps"]?.object;
     const speedMps =
       isFiniteNumber(rawSpeed) && rawSpeed >= 0 ? rawSpeed : null;
+    const rawVertUnc =
+      byPredicate["cop.location.vertical-uncertainty-m"]?.object;
+    const verticalUncertaintyMeters =
+      isFiniteNumber(rawVertUnc) && rawVertUnc >= 0 ? rawVertUnc : null;
+    const cotType = normalizeNonEmptyString(
+      byPredicate["cop.contact.cot-type"]?.object,
+    );
     const viewshed = parseCopViewshedGeometry(
       byPredicate["cop.sensor.viewshed"]?.object,
     );
@@ -1119,6 +1130,7 @@ export function parseCopEntityState(
       ...base,
       kind: "external-contact",
       contactType,
+      cotType,
       category,
       provider,
       externalId,
@@ -1128,6 +1140,7 @@ export function parseCopEntityState(
       staleFlag,
       courseDeg,
       speedMps,
+      verticalUncertaintyMeters,
       viewshed,
       provenanceNetwork,
     };
