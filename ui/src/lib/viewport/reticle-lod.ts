@@ -256,8 +256,8 @@ function estimateCalloutRect(
     8,
   );
   const width = Math.max(64, Math.ceil(maxChars * 7) + 8);
-  // Match actual painted text bounds (density-invariant so Pass 1 AABB
-  // occlusion preserves strict monotonicity across 0..100 declutter):
+  // shortcut: width estimates 7 px per UTF-16 code unit (11 px monospace Latin advance), so wide glyphs (e.g. CJK) can paint past this rect; measure with the canvas font when issue #102 lands.
+  // Heights are density-invariant so Pass 1 AABB occlusion preserves strict monotonicity across 0..100 declutter:
   // - Vehicles paint up to 3 lines: y-4 (ascender y-14), y+10, y+23 (descender y+26) -> height 40.
   // - Contacts paint up to 2 lines: y-2 (ascender y-12), y+11 (descender y+14) -> height 26.
   if (isOwnship) {
