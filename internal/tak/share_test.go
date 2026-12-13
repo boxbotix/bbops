@@ -54,7 +54,7 @@ func TestSharingConfigValidationAndDefaults(t *testing.T) {
 		t.Fatalf("resolved2 bounds = %+v", resolved2)
 	}
 
-	// Boundary rejections, including 64-bit int64->time.Duration overflow wrap values.
+	// Boundary rejections that hold on every Go word width (32-bit and 64-bit).
 	invalidCases := []struct {
 		name string
 		cfg  SharingConfig
@@ -65,18 +65,40 @@ func TestSharingConfigValidationAndDefaults(t *testing.T) {
 		{name: "sysid overflow", cfg: SharingConfig{Enabled: true, AllowSysIDs: []int{256}}},
 		{name: "min_interval negative", cfg: SharingConfig{MinIntervalMs: -1}},
 		{name: "min_interval > 1 Hz", cfg: SharingConfig{MinIntervalMs: 999}},
-		{name: "min_interval int64 duration wrap", cfg: SharingConfig{MinIntervalMs: 18446744074710}},
-		{name: "min_interval MaxInt", cfg: SharingConfig{MinIntervalMs: math.MaxInt}},
 		{name: "max_export_age negative", cfg: SharingConfig{MaxExportAgeMs: -1}},
 		{name: "max_export_age too small", cfg: SharingConfig{MaxExportAgeMs: 199}},
 		{name: "max_export_age too large", cfg: SharingConfig{MaxExportAgeMs: 300_001}},
-		{name: "max_export_age int64 duration wrap", cfg: SharingConfig{MaxExportAgeMs: 18446744074710}},
 		{name: "max_export_age MaxInt", cfg: SharingConfig{MaxExportAgeMs: math.MaxInt}},
 		{name: "stale_sec negative", cfg: SharingConfig{StaleSec: -1}},
 		{name: "stale_sec below MinTTL", cfg: SharingConfig{StaleSec: 4}},
 		{name: "stale_sec above MaxTTL", cfg: SharingConfig{StaleSec: 86401}},
-		{name: "stale_sec int64 duration wrap", cfg: SharingConfig{StaleSec: 18446744089}},
 		{name: "stale_sec MaxInt", cfg: SharingConfig{StaleSec: math.MaxInt}},
+	}
+	var (
+		wrapOverflowMs  int64 = 18446744074710
+		wrapOverflowSec int64 = 18446744089
+	)
+	// Guard native-int 64-bit duration wrap checks by word width so 32-bit Go builds cleanly
+	// while 64-bit hosts still exercise pre-multiplication int64 wrap rejection (including MaxInt ms).
+	if strconv.IntSize >= 64 {
+		invalidCases = append(invalidCases,
+			struct {
+				name string
+				cfg  SharingConfig
+			}{name: "min_interval int64 duration wrap", cfg: SharingConfig{MinIntervalMs: int(wrapOverflowMs)}},
+			struct {
+				name string
+				cfg  SharingConfig
+			}{name: "min_interval MaxInt", cfg: SharingConfig{MinIntervalMs: math.MaxInt}},
+			struct {
+				name string
+				cfg  SharingConfig
+			}{name: "max_export_age int64 duration wrap", cfg: SharingConfig{MaxExportAgeMs: int(wrapOverflowMs)}},
+			struct {
+				name string
+				cfg  SharingConfig
+			}{name: "stale_sec int64 duration wrap", cfg: SharingConfig{StaleSec: int(wrapOverflowSec)}},
+		)
 	}
 	for _, tc := range invalidCases {
 		if _, err := tc.cfg.Validate(); err == nil {
@@ -84,7 +106,6 @@ func TestSharingConfigValidationAndDefaults(t *testing.T) {
 		}
 	}
 
-	// Sibling top-level Config duration fields must also reject int64 overflow before multiplication.
 	pki := generateTestPKI(t, "tak.overflow.local")
 	baseValid := Config{
 		Enabled:    true,
@@ -95,29 +116,80 @@ func TestSharingConfigValidationAndDefaults(t *testing.T) {
 		CertFile:   pki.clientCert,
 		KeyFile:    pki.clientKey,
 	}
-	siblingOverflows := []struct {
-		name   string
-		mutate func(*Config)
-	}{
-		{name: "flush_interval_ms wrap", mutate: func(c *Config) { c.FlushIntervalMs = 18446744074710 }},
-		{name: "per_contact_interval_ms wrap", mutate: func(c *Config) { c.PerContactIntervalMs = 18446744074710 }},
-		{name: "clock_skew_window_sec wrap", mutate: func(c *Config) { c.ClockSkewWindowSec = 18446744089 }},
-		{name: "skew_clamp_ttl_sec wrap", mutate: func(c *Config) { c.SkewClampTTLSec = 18446744089 }},
-		{name: "expiry_grace_sec wrap", mutate: func(c *Config) { c.ExpiryGraceSec = 18446744089 }},
-		{name: "reconnect_initial_ms wrap", mutate: func(c *Config) { c.ReconnectInitialMs = 18446744074710 }},
-		{name: "reconnect_max_ms wrap", mutate: func(c *Config) { c.ReconnectMaxMs = 18446744074710 }},
-		{name: "dial_timeout_ms wrap", mutate: func(c *Config) { c.DialTimeoutMs = 18446744074710 }},
+
+	// Native-int sibling duration overflow checks on 64-bit hosts.
+	if strconv.IntSize >= 64 {
+		wrapMs := int(wrapOverflowMs)
+		wrapSec := int(wrapOverflowSec)
+		siblingOverflows := []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{name: "flush_interval_ms wrap", mutate: func(c *Config) { c.FlushIntervalMs = wrapMs }},
+			{name: "per_contact_interval_ms wrap", mutate: func(c *Config) { c.PerContactIntervalMs = wrapMs }},
+			{name: "clock_skew_window_sec wrap", mutate: func(c *Config) { c.ClockSkewWindowSec = wrapSec }},
+			{name: "skew_clamp_ttl_sec wrap", mutate: func(c *Config) { c.SkewClampTTLSec = wrapSec }},
+			{name: "expiry_grace_sec wrap", mutate: func(c *Config) { c.ExpiryGraceSec = wrapSec }},
+			{name: "reconnect_initial_ms wrap", mutate: func(c *Config) { c.ReconnectInitialMs = wrapMs }},
+			{name: "reconnect_max_ms wrap", mutate: func(c *Config) { c.ReconnectMaxMs = wrapMs }},
+			{name: "dial_timeout_ms wrap", mutate: func(c *Config) { c.DialTimeoutMs = wrapMs }},
+		}
+		for _, tc := range siblingOverflows {
+			cfg := baseValid
+			tc.mutate(&cfg)
+			if _, err := cfg.Validate(); err == nil {
+				t.Fatalf("sibling %s: expected overflow validation error, got nil", tc.name)
+			}
+		}
 	}
-	for _, tc := range siblingOverflows {
-		cfg := baseValid
-		tc.mutate(&cfg)
-		if _, err := cfg.Validate(); err == nil {
-			t.Fatalf("sibling %s: expected overflow validation error, got nil", tc.name)
+
+	// Cross-width JSON token overflow checks: oversized 64-bit integer literals must fail
+	// closed through LoadConfigFile + Validate on both 32-bit and 64-bit Go builds.
+	dir := t.TempDir()
+	jsonOverflows := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "sharing.min_interval_ms json overflow",
+			raw: fmt.Sprintf(`{"enabled":true,"server_slug":"lab","address":"127.0.0.1:8089","server_name":"tak.overflow.local","ca_file":%q,"cert_file":%q,"key_file":%q,"sharing":{"enabled":true,"min_interval_ms":18446744074710}}`,
+				pki.caFile, pki.clientCert, pki.clientKey),
+		},
+		{
+			name: "sharing.max_export_age_ms json overflow",
+			raw: fmt.Sprintf(`{"enabled":true,"server_slug":"lab","address":"127.0.0.1:8089","server_name":"tak.overflow.local","ca_file":%q,"cert_file":%q,"key_file":%q,"sharing":{"enabled":true,"max_export_age_ms":18446744074710}}`,
+				pki.caFile, pki.clientCert, pki.clientKey),
+		},
+		{
+			name: "sharing.stale_sec json overflow",
+			raw: fmt.Sprintf(`{"enabled":true,"server_slug":"lab","address":"127.0.0.1:8089","server_name":"tak.overflow.local","ca_file":%q,"cert_file":%q,"key_file":%q,"sharing":{"enabled":true,"stale_sec":18446744089}}`,
+				pki.caFile, pki.clientCert, pki.clientKey),
+		},
+		{
+			name: "flush_interval_ms json overflow",
+			raw: fmt.Sprintf(`{"enabled":true,"server_slug":"lab","address":"127.0.0.1:8089","server_name":"tak.overflow.local","ca_file":%q,"cert_file":%q,"key_file":%q,"flush_interval_ms":18446744074710}`,
+				pki.caFile, pki.clientCert, pki.clientKey),
+		},
+		{
+			name: "clock_skew_window_sec json overflow",
+			raw: fmt.Sprintf(`{"enabled":true,"server_slug":"lab","address":"127.0.0.1:8089","server_name":"tak.overflow.local","ca_file":%q,"cert_file":%q,"key_file":%q,"clock_skew_window_sec":18446744089}`,
+				pki.caFile, pki.clientCert, pki.clientKey),
+		},
+	}
+	for i, tc := range jsonOverflows {
+		ovPath := filepath.Join(dir, fmt.Sprintf("tak-overflow-%d.json", i))
+		if err := os.WriteFile(ovPath, []byte(tc.raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loadedCfg, loadErr := LoadConfigFile(ovPath)
+		if loadErr == nil {
+			if _, valErr := loadedCfg.Validate(); valErr == nil {
+				t.Fatalf("%s: expected JSON decode or Validate rejection, got nil", tc.name)
+			}
 		}
 	}
 
 	// JSON file decoding: allow_sysids must decode as JSON number array (not base64 string).
-	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "tak-sharing.json")
 	rawJSON := `{
 		"enabled": false,

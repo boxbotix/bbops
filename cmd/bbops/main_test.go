@@ -944,14 +944,15 @@ func TestRunCLITAKValidateOffline(t *testing.T) {
 		t.Fatalf("invalid sharing -tak-config -validate code=%d, want 1", code)
 	}
 
-	// 5. Overflowing integer duration fields must fail offline -validate (never wrap into valid time.Duration).
+	// 5. Overflowing integer duration tokens must fail offline -validate on both 32-bit and 64-bit Go builds
+	// (using json.Number so 64-bit literals stay portable on 32-bit Go while emitting exact JSON integer tokens).
 	for _, tc := range []struct {
 		name    string
 		sharing map[string]any
 	}{
-		{name: "min_interval_ms overflow", sharing: map[string]any{"enabled": true, "min_interval_ms": 18446744074710}},
-		{name: "max_export_age_ms overflow", sharing: map[string]any{"enabled": true, "max_export_age_ms": 18446744074710}},
-		{name: "stale_sec overflow", sharing: map[string]any{"enabled": true, "stale_sec": 18446744089}},
+		{name: "min_interval_ms overflow", sharing: map[string]any{"enabled": true, "min_interval_ms": json.Number("18446744074710")}},
+		{name: "max_export_age_ms overflow", sharing: map[string]any{"enabled": true, "max_export_age_ms": json.Number("18446744074710")}},
+		{name: "stale_sec overflow", sharing: map[string]any{"enabled": true, "stale_sec": json.Number("18446744089")}},
 	} {
 		ovCfg, _ := json.Marshal(map[string]any{
 			"enabled":     true,

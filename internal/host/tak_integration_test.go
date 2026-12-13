@@ -1261,6 +1261,8 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 	}
 	defer func() { _ = ln.Close() }()
 
+	startInboundLoad := make(chan struct{})
+	stopInboundLoad := make(chan struct{})
 	dropSession1 := make(chan struct{})
 	session1Closed := make(chan struct{})
 	allowSession2 := make(chan struct{})
@@ -1292,17 +1294,32 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 					return
 				}
 				if s == 1 {
-					// Stream 150 inbound TAK contacts concurrently while outbound sharing is active.
+					// Start inbound TAK contact load ONLY after the 20 Hz swarm and WS #1 observer
+					// are already streaming so inbound processing advances inside the load window.
 					go func() {
-						now := time.Now().UTC()
-						for i := 0; i < 150; i++ {
-							ev := fmt.Sprintf(
-								`<event version="2.0" uid="load-resp-%03d" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="%.4f" lon="%.4f" hae="10.0" ce="4.0" le="6.0"/><detail><contact callsign="LOAD-%03d"/></detail></event>`+"\n",
-								i, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(5*time.Minute).Format(time.RFC3339),
-								37.70+float64(i)*0.0001, -122.40-float64(i)*0.0001, i,
-							)
-							if _, wErr := io.WriteString(c, ev); wErr != nil {
+						select {
+						case <-startInboundLoad:
+						case <-ctx.Done():
+							return
+						}
+						ticker := time.NewTicker(8 * time.Millisecond)
+						defer ticker.Stop()
+						for i := 0; ; i++ {
+							select {
+							case <-stopInboundLoad:
 								return
+							case <-ctx.Done():
+								return
+							case <-ticker.C:
+								now := time.Now().UTC()
+								ev := fmt.Sprintf(
+									`<event version="2.0" uid="load-resp-%04d" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="%.4f" lon="%.4f" hae="10.0" ce="4.0" le="6.0"/><detail><contact callsign="LOAD-%04d"/></detail></event>`+"\n",
+									i, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(5*time.Minute).Format(time.RFC3339),
+									37.70+float64(i%200)*0.0001, -122.40-float64(i%200)*0.0001, i,
+								)
+								if _, wErr := io.WriteString(c, ev); wErr != nil {
+									return
+								}
 							}
 						}
 					}()
@@ -1386,6 +1403,51 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 		t.Fatalf("WaitReady: %v", err)
 	}
 
+	// Connect WS #1 before starting the swarm and track per-vehicle 20 Hz GLOBAL_POSITION_INT frames.
+	telConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().TelemetryWS, nil)
+	if err != nil {
+		t.Fatalf("dial telemetry WS: %v", err)
+	}
+	defer func() { _ = telConn.Close() }()
+
+	var (
+		leakedOnTelWS   atomic.Bool
+		globalPosBySys  [5]atomic.Uint64
+		kinematicsBySys [5]atomic.Uint64
+	)
+	go func() {
+		for {
+			_, raw, rErr := telConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			if bytes.Contains(raw, []byte("tak:soaklab")) || bytes.Contains(raw, []byte("cop.contact")) {
+				leakedOnTelWS.Store(true)
+			}
+			var env struct {
+				Type    string          `json:"type"`
+				Subject string          `json:"subject"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.Type != "data" || strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
+				continue
+			}
+			var msg struct {
+				SysID uint8  `json:"sysid"`
+				MsgID uint32 `json:"msg_id"`
+			}
+			if json.Unmarshal(env.Payload, &msg) == nil && msg.SysID >= 1 && msg.SysID <= 4 {
+				switch msg.MsgID {
+				case mavcodec.MsgIDGlobalPositionInt:
+					globalPosBySys[msg.SysID].Add(1)
+					kinematicsBySys[msg.SysID].Add(1)
+				case mavcodec.MsgIDAttitudeQuaternion, mavcodec.MsgIDLocalPositionNED:
+					kinematicsBySys[msg.SysID].Add(1)
+				}
+			}
+		}
+	}()
+
 	// Start 4 synthetic 20 Hz UXS vehicles (1, 2 allowlisted for TAK sharing; 3, 4 unlisted).
 	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
 		TargetAddr:     rt.Endpoints().MAVLinkUDPAddr,
@@ -1399,29 +1461,46 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 	}
 	t.Cleanup(func() { _ = swarm.Stop(context.Background()) })
 
-	// Observe 20 Hz WS #1 telemetry continuously across both active sharing load and TAK outage.
-	telConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().TelemetryWS, nil)
-	if err != nil {
-		t.Fatalf("dial telemetry WS: %v", err)
-	}
-	defer func() { _ = telConn.Close() }()
-
-	var (
-		telFrames     atomic.Uint64
-		leakedOnTelWS atomic.Bool
-	)
-	go func() {
-		for {
-			_, raw, rErr := telConn.ReadMessage()
-			if rErr != nil {
-				return
-			}
-			telFrames.Add(1)
-			if bytes.Contains(raw, []byte("tak:soaklab")) || bytes.Contains(raw, []byte("cop.contact")) {
-				leakedOnTelWS.Store(true)
+	// Wait until TAK is connected and all 4 vehicles are actively streaming on WS #1.
+	waitForCondition(t, 10*time.Second, "TAK connected and all 4 vehicles streaming on WS #1", func() bool {
+		if !rt.TAKService().Stats().Connected {
+			return false
+		}
+		for id := 1; id <= 4; id++ {
+			if globalPosBySys[id].Load() < 3 {
+				return false
 			}
 		}
-	}()
+		return true
+	})
+
+	snapshotRates := func() (gp [5]uint64, kin [5]uint64) {
+		for id := 1; id <= 4; id++ {
+			gp[id] = globalPosBySys[id].Load()
+			kin[id] = kinematicsBySys[id].Load()
+		}
+		return gp, kin
+	}
+	assertPerVehicleRate := func(phase string, beforeGP, afterGP, beforeKin, afterKin [5]uint64, elapsed time.Duration, minGlobalPosHz, minKinHz float64) {
+		t.Helper()
+		secs := elapsed.Seconds()
+		for id := 1; id <= 4; id++ {
+			dGP := afterGP[id] - beforeGP[id]
+			dKin := afterKin[id] - beforeKin[id]
+			gpHz := float64(dGP) / secs
+			kinHz := float64(dKin) / secs
+			t.Logf("%s sysid=%d: global_pos=%.2f Hz (%d), total_kinematics=%.2f Hz (%d) over %v",
+				phase, id, gpHz, dGP, kinHz, dKin, elapsed)
+			if gpHz < minGlobalPosHz {
+				t.Fatalf("%s sysid=%d GLOBAL_POSITION_INT delivery rate = %.2f Hz (%d frames in %v), want >= %.1f Hz",
+					phase, id, gpHz, dGP, elapsed, minGlobalPosHz)
+			}
+			if kinHz < minKinHz {
+				t.Fatalf("%s sysid=%d kinematic delivery rate = %.2f Hz (%d frames in %v), want >= %.1f Hz",
+					phase, id, kinHz, dKin, elapsed, minKinHz)
+			}
+		}
+	}
 
 	sendTeleop := func(phase string) {
 		t.Helper()
@@ -1447,25 +1526,55 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 		}
 	}
 
-	// Phase A: Active outbound sharing + 150-contact inbound TAK load.
-	waitForCondition(t, 10*time.Second, "outbound sharing active for both allowlisted vehicles under inbound load", func() bool {
-		st := rt.TAKService().Stats()
-		return st.ShareEventsSent >= 2 && st.EchoDropped >= 2 && st.EventsParsed >= 50
-	})
-	beforeLoadFrames := telFrames.Load()
-	sendTeleop("active-sharing-under-load")
-	waitForCondition(t, 5*time.Second, "20 Hz telemetry flows unimpaired during active sharing load", func() bool {
-		return telFrames.Load()-beforeLoadFrames >= 20
-	})
+	// Phase A: Active-load window (2.2s) — inbound TAK burst starts NOW while outbound
+	// sharing writes and echoes advance concurrently alongside 20 Hz telemetry + teleop.
+	stBeforeLoad := rt.TAKService().Stats()
+	if stBeforeLoad.EventsParsed != 0 {
+		t.Fatalf("expected EventsParsed=0 before load window starts, got %d", stBeforeLoad.EventsParsed)
+	}
+	gpBeforeLoad, kinBeforeLoad := snapshotRates()
+	loadStart := time.Now()
+	close(startInboundLoad)
 
-	// Phase B: TAK outage (session 1 closed, session 2 held).
+	time.Sleep(1100 * time.Millisecond)
+	sendTeleop("active-sharing-under-load")
+	time.Sleep(1100 * time.Millisecond)
+
+	loadElapsed := time.Since(loadStart)
+	gpAfterLoad, kinAfterLoad := snapshotRates()
+	stAfterLoad := rt.TAKService().Stats()
+	close(stopInboundLoad)
+
+	t.Logf("active-load window (%v): EventsParsed %d->%d (+%d), ShareEventsSent %d->%d (+%d), EchoDropped %d->%d (+%d)",
+		loadElapsed,
+		stBeforeLoad.EventsParsed, stAfterLoad.EventsParsed, stAfterLoad.EventsParsed-stBeforeLoad.EventsParsed,
+		stBeforeLoad.ShareEventsSent, stAfterLoad.ShareEventsSent, stAfterLoad.ShareEventsSent-stBeforeLoad.ShareEventsSent,
+		stBeforeLoad.EchoDropped, stAfterLoad.EchoDropped, stAfterLoad.EchoDropped-stBeforeLoad.EchoDropped,
+	)
+	if deltaIn := stAfterLoad.EventsParsed - stBeforeLoad.EventsParsed; deltaIn < 50 {
+		t.Fatalf("inbound TAK EventsParsed advanced by only %d during active-load window, want >= 50", deltaIn)
+	}
+	if deltaShare := stAfterLoad.ShareEventsSent - stBeforeLoad.ShareEventsSent; deltaShare < 2 {
+		t.Fatalf("outbound TAK ShareEventsSent advanced by only %d during active-load window, want >= 2", deltaShare)
+	}
+	if deltaEcho := stAfterLoad.EchoDropped - stBeforeLoad.EchoDropped; deltaEcho < 2 {
+		t.Fatalf("outbound TAK EchoDropped advanced by only %d during active-load window, want >= 2", deltaEcho)
+	}
+	assertPerVehicleRate("active-sharing-under-load", gpBeforeLoad, gpAfterLoad, kinBeforeLoad, kinAfterLoad, loadElapsed, 15.0, 45.0)
+
+	// Phase B: Outage measurement window (1.5s) with TAK session closed and reconnect held.
 	close(dropSession1)
 	<-session1Closed
-	beforeOutageFrames := telFrames.Load()
+	gpBeforeOutage, kinBeforeOutage := snapshotRates()
+	outageStart := time.Now()
+
+	time.Sleep(750 * time.Millisecond)
 	sendTeleop("tak-outage")
-	waitForCondition(t, 5*time.Second, "20 Hz telemetry flows unimpaired during TAK outage", func() bool {
-		return telFrames.Load()-beforeOutageFrames >= 20
-	})
+	time.Sleep(750 * time.Millisecond)
+
+	outageElapsed := time.Since(outageStart)
+	gpAfterOutage, kinAfterOutage := snapshotRates()
+	assertPerVehicleRate("tak-outage", gpBeforeOutage, gpAfterOutage, kinBeforeOutage, kinAfterOutage, outageElapsed, 15.0, 45.0)
 
 	// Phase C: Reconnect recovery.
 	close(allowSession2)
