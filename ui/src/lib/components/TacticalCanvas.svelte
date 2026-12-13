@@ -81,13 +81,11 @@
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
   let wheelSettleTimer: ReturnType<typeof setTimeout> | null = null;
   let appliedHashRevision = 0;
-  let appliedNorthUpRevision = 0;
   let lastHydratedAdapter: ViewportAdapter | null = null;
   let pendingGeoCenter: {
     readonly latDeg: number;
     readonly lonDeg: number;
   } | null = null;
-  let wasHeadingLocked = false;
 
   const wakeTrails = new WakeTrailBook();
 
@@ -158,6 +156,21 @@
 
   const showGeographicMap = $derived(webglMapActive && originAnchored);
 
+  function roundWrappedBearingDeg(deg: number): number {
+    if (!Number.isFinite(deg)) {
+      return 0;
+    }
+    let wrapped = ((((deg + 180) % 360) + 360) % 360) - 180;
+    if (wrapped <= -180) {
+      wrapped += 360;
+    }
+    const rounded = Math.round(wrapped * 100) / 100;
+    if (rounded <= -180) {
+      return 180;
+    }
+    return Object.is(rounded, -0) ? 0 : rounded;
+  }
+
   function resolveEffectivePitchDeg(): number {
     if (viewportStore.cockpitLock) {
       return COCKPIT_CAMERA_PITCH_DEG;
@@ -178,7 +191,7 @@
       onSyncHash?.(viewportStore.toUrlHash());
       return;
     }
-    const bearingDeg = (cam.bearingRad * 180) / Math.PI;
+    const bearingDeg = viewportStore.cameraPose?.bearingDeg ?? 0;
     if (cam.originLla !== null) {
       const centerLla = localNedToLla(
         [cam.centerNed[0], cam.centerNed[1], 0],
@@ -261,7 +274,8 @@
     }
     appliedHashRevision = rev;
     lastHydratedAdapter = adapter;
-    if (rev === 0) {
+    const targetPose = viewportStore.cameraPose;
+    if (rev === 0 && targetPose === null) {
       return;
     }
     if (wheelSettleTimer !== null) {
@@ -269,25 +283,15 @@
       wheelSettleTimer = null;
     }
 
-    const targetPose = viewportStore.cameraPose;
-    const tetherId = viewportStore.tetheredEntityId;
-    const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
-    const effectivePitchDeg = resolveEffectivePitchDeg();
     const zoomPxPerM =
       targetPose !== null ? targetPose.zoomPxPerM : DEFAULT_ZOOM_PX_PER_M;
 
-    if (tetherId !== null) {
+    if (viewportStore.tetheredEntityId !== null) {
       pendingGeoCenter = null;
-      adapter.setCamera({
-        zoomPxPerM,
-        pitchDeg: effectivePitchDeg,
-        ...(!headingLocked ? { bearingRad: 0 } : {}),
-      });
+      adapter.setCamera({ zoomPxPerM });
       return;
     }
 
-    const bearingRad =
-      targetPose !== null ? (targetPose.bearingDeg * Math.PI) / 180 : 0;
     const cam = adapter.getCamera();
     if (
       targetPose !== null &&
@@ -303,19 +307,13 @@
         adapter.setCamera({
           ...(ned ? { centerNed: [ned[0], ned[1]] } : {}),
           zoomPxPerM,
-          bearingRad,
-          pitchDeg: effectivePitchDeg,
         });
       } else {
         pendingGeoCenter = {
           latDeg: targetPose.latDeg,
           lonDeg: targetPose.lonDeg,
         };
-        adapter.setCamera({
-          zoomPxPerM,
-          bearingRad,
-          pitchDeg: effectivePitchDeg,
-        });
+        adapter.setCamera({ zoomPxPerM });
       }
       return;
     }
@@ -325,8 +323,6 @@
       centerNed:
         targetPose !== null ? [targetPose.northM, targetPose.eastM] : [0, 0],
       zoomPxPerM,
-      bearingRad,
-      pitchDeg: effectivePitchDeg,
     });
   }
 
@@ -336,18 +332,9 @@
   ): void {
     hydrateParsedHashOnce();
 
-    const northUpRev = viewportStore.northUpRevision;
-    if (northUpRev !== appliedNorthUpRevision) {
-      appliedNorthUpRevision = northUpRev;
-      wasHeadingLocked = false;
-      adapter.setCamera({ bearingRad: 0, pitchDeg: 0 });
-    }
-
     const effectivePitchDeg = resolveEffectivePitchDeg();
     const tetherId = viewportStore.tetheredEntityId;
     const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
-    const exitedHeadingLock = wasHeadingLocked && !headingLocked;
-    wasHeadingLocked = headingLocked;
 
     if (!tetherId) {
       const cam = adapter.getCamera();
@@ -363,15 +350,18 @@
           resolvedCenterNed = [ned[0], ned[1]];
         }
       }
+      const storedFreeBearingDeg = viewportStore.cameraPose?.bearingDeg ?? 0;
+      const currentBearingDeg = (cam.bearingRad * 180) / Math.PI;
+      const bearingChanged =
+        roundWrappedBearingDeg(currentBearingDeg) !==
+        roundWrappedBearingDeg(storedFreeBearingDeg);
       const pitchChanged = (cam.pitchDeg ?? 0) !== effectivePitchDeg;
-      if (
-        resolvedCenterNed !== undefined ||
-        exitedHeadingLock ||
-        pitchChanged
-      ) {
+      if (resolvedCenterNed !== undefined || bearingChanged || pitchChanged) {
         adapter.setCamera({
           ...(resolvedCenterNed ? { centerNed: resolvedCenterNed } : {}),
-          ...(exitedHeadingLock ? { bearingRad: 0 } : {}),
+          ...(bearingChanged
+            ? { bearingRad: (storedFreeBearingDeg * Math.PI) / 180 }
+            : {}),
           pitchDeg: effectivePitchDeg,
         });
       }
@@ -422,7 +412,6 @@
 
     const cam = adapter.getCamera();
     if (
-      exitedHeadingLock ||
       (!headingLocked && cam.bearingRad !== 0) ||
       (cam.pitchDeg ?? 0) !== effectivePitchDeg
     ) {
@@ -440,7 +429,7 @@
     void skgStore.status;
     void skgStore.externalContacts.length;
     void viewportStore.hashRevision;
-    void viewportStore.northUpRevision;
+    void viewportStore.cameraPose;
     void viewportStore.selectedEntityId;
     void viewportStore.tetheredEntityId;
     void viewportStore.chaseLock;
@@ -1389,7 +1378,6 @@
           aria-label="North-Up reset"
           onclick={() => {
             viewportStore.resetNorthUp();
-            adapter.setCamera({ bearingRad: 0, pitchDeg: 0 });
             onSyncHash?.(viewportStore.toUrlHash());
           }}
         >

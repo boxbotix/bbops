@@ -2423,4 +2423,756 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       vi.useRealTimers();
     }
   });
+
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("displays identical free-view bearing as a fresh mount for both cam= and ned= share links across Chase, Cockpit, North-Up, remount, and pan-out-of-lock transitions with zero repeat camera writes once settled", () => {
+    vi.useFakeTimers();
+    try {
+      const nowMs = Date.parse("2026-12-13T05:30:00Z");
+      const isoNow = new Date(nowMs).toISOString();
+
+      const makeSkg = (populated: boolean) => {
+        const rig = new MockWebSocketRig();
+        const store = createSkgStore({
+          url: "ws://127.0.0.1:8080/ws/graph",
+          createSocket: rig.createSocket,
+          now: () => nowMs,
+        });
+        store.connect();
+        rig.latest.serverOpen();
+        if (populated) {
+          const quad = buildVehicleStoredPayload(
+            1,
+            {
+              "uxs.domain.kind": "quadcopter",
+              "geo.location.latitude": 37.7749,
+              "geo.location.longitude": -122.4194,
+              "geo.location.altitude": 160.0,
+              "uxs.kinematics.ned": [25, -15, -60],
+              "uxs.kinematics.headingdeg": 90,
+            },
+            { observedAt: isoNow, updatedAt: isoNow },
+          );
+          store.ingestRawFrame(
+            JSON.stringify({
+              type: "put",
+              bucket: "ENTITY_STATES",
+              key: quad.id,
+              revision: 1,
+              payload: quad,
+            }),
+          );
+          store.ingestRawFrame(
+            JSON.stringify({
+              type: "synced",
+              bucket: "ENTITY_STATES",
+              revision: 1,
+            }),
+          );
+        }
+        return store;
+      };
+
+      const quadId = "boxbotix.local.robotics.uxs.vehicle.1";
+      const shareLinks = [
+        "#pitch=35&cam=37.78,-122.41,6.996,45",
+        "#pitch=35&ned=18.5,-12.25,6.996,45",
+      ];
+
+      for (const populated of [false, true]) {
+        for (const shareHash of shareLinks) {
+          // Measure fresh mount baseline on NedGridAdapter with identical fleet and link.
+          const freshSkg = makeSkg(populated);
+          const freshViewport = createViewportStore({
+            skgStore: freshSkg,
+            initialHash: shareHash,
+          });
+          const freshAdapter = new NedGridAdapter();
+          const freshHost = document.createElement("div");
+          document.body.appendChild(freshHost);
+          const freshApp = mount(TacticalCanvas, {
+            target: freshHost,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: freshSkg,
+              viewportStore: freshViewport,
+              adapter: freshAdapter,
+              now: () => nowMs,
+            },
+          });
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          const freshCam = freshAdapter.getCamera();
+          expect(freshCam.bearingRad).toBeCloseTo(Math.PI / 4, 6);
+          expect(freshCam.pitchDeg).toBe(OBLIQUE_CAMERA_PITCH_DEG);
+          unmount(freshApp);
+          freshHost.remove();
+
+          // 1. Same mounted canvas, applying shareHash from Chase lock -> must match fresh mount (45°).
+          const chaseSkg = makeSkg(populated);
+          const chaseViewport = createViewportStore({ skgStore: chaseSkg });
+          const chaseAdapter = new NedGridAdapter();
+          const chaseHost = document.createElement("div");
+          document.body.appendChild(chaseHost);
+          const chaseApp = mount(TacticalCanvas, {
+            target: chaseHost,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: chaseSkg,
+              viewportStore: chaseViewport,
+              adapter: chaseAdapter,
+              now: () => nowMs,
+            },
+          });
+          flushSync();
+          chaseViewport.selectEntity(quadId);
+          chaseViewport.setChaseLock(true);
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          if (populated) {
+            expect(chaseAdapter.getCamera().bearingRad).toBeCloseTo(
+              Math.PI / 2,
+              6,
+            );
+          }
+
+          chaseViewport.applyUrlHash(shareHash);
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          expect(chaseAdapter.getCamera().bearingRad).toBeCloseTo(
+            freshCam.bearingRad,
+            6,
+          );
+          expect(chaseAdapter.getCamera().pitchDeg).toBe(freshCam.pitchDeg);
+          unmount(chaseApp);
+          chaseHost.remove();
+
+          // 2. Same mounted canvas, applying shareHash from Cockpit lock -> must match fresh mount (45°, 35°).
+          const cockpitSkg = makeSkg(populated);
+          const cockpitViewport = createViewportStore({ skgStore: cockpitSkg });
+          const cockpitAdapter = new NedGridAdapter();
+          const cockpitHost = document.createElement("div");
+          document.body.appendChild(cockpitHost);
+          const cockpitApp = mount(TacticalCanvas, {
+            target: cockpitHost,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: cockpitSkg,
+              viewportStore: cockpitViewport,
+              adapter: cockpitAdapter,
+              now: () => nowMs,
+            },
+          });
+          flushSync();
+          cockpitViewport.selectEntity(quadId);
+          cockpitViewport.setCockpitLock(true);
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          if (populated) {
+            expect(cockpitAdapter.getCamera().bearingRad).toBeCloseTo(
+              Math.PI / 2,
+              6,
+            );
+          }
+          expect(cockpitAdapter.getCamera().pitchDeg).toBe(
+            COCKPIT_CAMERA_PITCH_DEG,
+          );
+
+          cockpitViewport.applyUrlHash(shareHash);
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          expect(cockpitAdapter.getCamera().bearingRad).toBeCloseTo(
+            freshCam.bearingRad,
+            6,
+          );
+          expect(cockpitAdapter.getCamera().pitchDeg).toBe(freshCam.pitchDeg);
+          unmount(cockpitApp);
+          cockpitHost.remove();
+
+          // 3. North-Up button used earlier, then 45° shareHash applied, then canvas remounted with same store -> must match fresh mount (45°).
+          const remountSkg = makeSkg(populated);
+          const remountViewport = createViewportStore({ skgStore: remountSkg });
+          const firstAdapter = new NedGridAdapter();
+          const firstHost = document.createElement("div");
+          document.body.appendChild(firstHost);
+          const firstApp = mount(TacticalCanvas, {
+            target: firstHost,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: remountSkg,
+              viewportStore: remountViewport,
+              adapter: firstAdapter,
+              now: () => nowMs,
+            },
+          });
+          flushSync();
+          remountViewport.selectEntity(quadId);
+          remountViewport.setCockpitLock(true);
+          flushSync();
+          firstHost
+            .querySelector<HTMLButtonElement>('[data-testid="north-up-btn"]')!
+            .click();
+          flushSync();
+          expect(firstAdapter.getCamera().bearingRad).toBe(0);
+          expect(firstAdapter.getCamera().pitchDeg).toBe(0);
+
+          remountViewport.applyUrlHash(shareHash);
+          flushSync();
+          expect(firstAdapter.getCamera().bearingRad).toBeCloseTo(
+            freshCam.bearingRad,
+            6,
+          );
+          unmount(firstApp);
+          firstHost.remove();
+
+          const secondAdapter = new NedGridAdapter();
+          const secondHost = document.createElement("div");
+          document.body.appendChild(secondHost);
+          const secondApp = mount(TacticalCanvas, {
+            target: secondHost,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: remountSkg,
+              viewportStore: remountViewport,
+              adapter: secondAdapter,
+              now: () => nowMs,
+            },
+          });
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          expect(secondAdapter.getCamera().bearingRad).toBeCloseTo(
+            freshCam.bearingRad,
+            6,
+          );
+          expect(secondAdapter.getCamera().pitchDeg).toBe(freshCam.pitchDeg);
+          expect(secondAdapter.getCamera().zoomPxPerM).toBeCloseTo(
+            freshCam.zoomPxPerM,
+            4,
+          );
+          expect(secondAdapter.getCamera().centerNed[0]).toBeCloseTo(
+            freshCam.centerNed[0],
+            4,
+          );
+          expect(secondAdapter.getCamera().centerNed[1]).toBeCloseTo(
+            freshCam.centerNed[1],
+            4,
+          );
+
+          // Settled orientation emits zero repeat adapter.setCamera calls across idle render frames.
+          const setCameraSpy = vi.spyOn(secondAdapter, "setCamera");
+          vi.advanceTimersByTime(64);
+          flushSync();
+          expect(setCameraSpy).toHaveBeenCalledTimes(0);
+
+          // Also verify ±180° wrapped 0.01° boundary (-179.999° rounds/wraps to 180° without repeat writes).
+          remountViewport.applyUrlHash("#ned=10,-5,5,-179.999");
+          flushSync();
+          vi.advanceTimersByTime(32);
+          flushSync();
+          expect(Math.abs(secondAdapter.getCamera().bearingRad)).toBeCloseTo(
+            Math.PI,
+            6,
+          );
+          setCameraSpy.mockClear();
+          vi.advanceTimersByTime(64);
+          flushSync();
+          expect(setCameraSpy).toHaveBeenCalledTimes(0);
+
+          // Dragging out of Chase lock synchronously (pointerdown -> pointermove -> pointerup before rAF)
+          // keeps stored free bearing (45°) authoritative rather than snapshotting vehicle Chase heading (90°).
+          if (populated) {
+            remountViewport.applyUrlHash(shareHash);
+            flushSync();
+            remountViewport.selectEntity(quadId);
+            remountViewport.setChaseLock(true);
+            flushSync();
+            expect(secondAdapter.getCamera().bearingRad).toBeCloseTo(
+              Math.PI / 2,
+              6,
+            );
+            const hud =
+              secondHost.querySelector<HTMLCanvasElement>(
+                ".safety-hud-canvas",
+              )!;
+            hud.dispatchEvent(
+              new PointerEvent("pointerdown", {
+                button: 0,
+                clientX: 200,
+                clientY: 200,
+                pointerId: 1,
+                bubbles: true,
+              }),
+            );
+            hud.dispatchEvent(
+              new PointerEvent("pointermove", {
+                clientX: 245,
+                clientY: 165,
+                pointerId: 1,
+                bubbles: true,
+              }),
+            );
+            hud.dispatchEvent(
+              new PointerEvent("pointerup", {
+                button: 0,
+                clientX: 245,
+                clientY: 165,
+                pointerId: 1,
+                bubbles: true,
+              }),
+            );
+            flushSync();
+            expect(remountViewport.cameraPose?.bearingDeg).toBe(45);
+            expect(secondAdapter.getCamera().bearingRad).toBeCloseTo(
+              Math.PI / 4,
+              6,
+            );
+          }
+
+          unmount(secondApp);
+          secondHost.remove();
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("matches an independent reference model and fresh-mount parity across a 400-step multi-seed component history of cam=/ned= hashes, Chase/Cockpit locks, North-Up, pan/wheel settle, and remounts", () => {
+    vi.useFakeTimers();
+    try {
+      const nowMs = Date.parse("2026-12-13T05:35:00Z");
+      const isoNow = new Date(nowMs).toISOString();
+      const quadHeadingDeg = 112.5;
+      const quadHeadingRad = (quadHeadingDeg * Math.PI) / 180;
+
+      const rig = new MockWebSocketRig();
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8080/ws/graph",
+        createSocket: rig.createSocket,
+        now: () => nowMs,
+      });
+      skgStore.connect();
+      rig.latest.serverOpen();
+
+      const quad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 140.0,
+          "uxs.kinematics.ned": [30, -20, -40],
+          "uxs.kinematics.headingdeg": quadHeadingDeg,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: 1,
+          payload: quad,
+        }),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const telemetryStore = createTelemetryStore();
+      const viewportStore = createViewportStore({ skgStore });
+
+      let activeAdapter = new NedGridAdapter();
+      let activeHost = document.createElement("div");
+      document.body.appendChild(activeHost);
+      let activeApp = mount(TacticalCanvas, {
+        target: activeHost,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter: activeAdapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+
+      const wrapDeg = (deg: number): number => {
+        let w = ((((deg + 180) % 360) + 360) % 360) - 180;
+        if (w <= -180) w += 360;
+        return Object.is(w, -0) ? 0 : w;
+      };
+      const round2 = (v: number): number => {
+        const r = Math.round(v * 100) / 100;
+        return Object.is(r, -0) ? 0 : r;
+      };
+      const round3 = (v: number): number => {
+        const r = Math.round(v * 1000) / 1000;
+        return Object.is(r, -0) ? 0 : r;
+      };
+
+      // Independent requirement-derived reference model for camera orientation.
+      interface OrientationRef {
+        selected: boolean;
+        tethered: boolean;
+        chase: boolean;
+        cockpit: boolean;
+        pitchDeg: number;
+        freeBearingDeg: number;
+        hasNonDefaultPose: boolean;
+      }
+      const ref: OrientationRef = {
+        selected: false,
+        tethered: false,
+        chase: false,
+        cockpit: false,
+        pitchDeg: 0,
+        freeBearingDeg: 0,
+        hasNonDefaultPose: false,
+      };
+
+      const seeds = [0x4d345f31, 0x9e3779b9];
+      const sampleBearings = [
+        0, 45, -45, 135, -120.75, 179.99, -179.99, 180, 12.34, -0.04,
+      ];
+      const samplePitches = [0, 15, 35, 48.5, 60];
+
+      let reachedChaseToFreeCamHash = 0;
+      let reachedCockpitToFreeNedHash = 0;
+      let reachedNorthUpThenFreeHashThenRemount = 0;
+      let reachedUntetherRestoresStoredBearing = 0;
+      let reachedBoundary180Deg = 0;
+      let reachedWheelSettleFree = 0;
+      let reachedPanOutOfLock = 0;
+      let reachedRemount = 0;
+      let sawNorthUpBeforeFreeHash = false;
+      let pendingFreeHashBeforeRemount = false;
+
+      const verifyFreshMountParity = (): void => {
+        const freshAdapter = new NedGridAdapter();
+        const freshHost = document.createElement("div");
+        document.body.appendChild(freshHost);
+        const freshApp = mount(TacticalCanvas, {
+          target: freshHost,
+          props: {
+            telemetryStore,
+            skgStore,
+            viewportStore,
+            adapter: freshAdapter,
+            now: () => nowMs,
+          },
+        });
+        flushSync();
+        vi.advanceTimersByTime(16);
+        flushSync();
+        const diffRad = wrapAngleSignedRad(
+          activeAdapter.getCamera().bearingRad -
+            freshAdapter.getCamera().bearingRad,
+        );
+        expect(Math.abs(diffRad)).toBeLessThan(1e-4);
+        expect(activeAdapter.getCamera().pitchDeg).toBe(
+          freshAdapter.getCamera().pitchDeg,
+        );
+        unmount(freshApp);
+        freshHost.remove();
+      };
+
+      try {
+        for (const seed of seeds) {
+          const nextRand = createXorShift32(seed);
+          const pick = (mod: number): number => Math.floor(nextRand() * mod);
+          for (let step = 0; step < 200; step += 1) {
+            const action = pick(12);
+            const prevWasChase = ref.tethered && ref.chase;
+            const prevWasCockpit = ref.tethered && ref.cockpit;
+
+            if (action === 0) {
+              // Free geographic cam= share link
+              const rawB = sampleBearings[pick(sampleBearings.length)]!;
+              const pitch = samplePitches[pick(samplePitches.length)]!;
+              const zoom = round3(2 + pick(900) / 100);
+              const hash = `#cam=37.78,-122.41,${zoom},${rawB}${pitch > 0 ? `&pitch=${pitch}` : ""}`;
+              viewportStore.applyUrlHash(hash);
+              ref.selected = false;
+              ref.tethered = false;
+              ref.chase = false;
+              ref.cockpit = false;
+              ref.pitchDeg = pitch;
+              ref.freeBearingDeg = round2(wrapDeg(rawB));
+              ref.hasNonDefaultPose = true;
+              if (prevWasChase && ref.freeBearingDeg !== 0) {
+                reachedChaseToFreeCamHash += 1;
+              }
+              if (Math.abs(ref.freeBearingDeg) >= 179.99) {
+                reachedBoundary180Deg += 1;
+              }
+              if (sawNorthUpBeforeFreeHash && ref.freeBearingDeg !== 0) {
+                pendingFreeHashBeforeRemount = true;
+              }
+            } else if (action === 1) {
+              // Free local ned= share link
+              const rawB = sampleBearings[pick(sampleBearings.length)]!;
+              const pitch = samplePitches[pick(samplePitches.length)]!;
+              const north = round2((pick(200) - 100) * 0.5);
+              const east = round2((pick(200) - 100) * 0.5);
+              const zoom = round3(2 + pick(900) / 100);
+              const normB = round2(wrapDeg(rawB));
+              const isDefaultPose =
+                north === 0 && east === 0 && zoom === 4 && normB === 0;
+              const hash = `#ned=${north},${east},${zoom},${rawB}${pitch > 0 ? `&pitch=${pitch}` : ""}`;
+              viewportStore.applyUrlHash(hash);
+              ref.selected = false;
+              ref.tethered = false;
+              ref.chase = false;
+              ref.cockpit = false;
+              ref.pitchDeg = pitch;
+              ref.freeBearingDeg = isDefaultPose ? 0 : normB;
+              ref.hasNonDefaultPose = !isDefaultPose;
+              if (prevWasCockpit && ref.freeBearingDeg !== 0) {
+                reachedCockpitToFreeNedHash += 1;
+              }
+              if (sawNorthUpBeforeFreeHash && ref.freeBearingDeg !== 0) {
+                pendingFreeHashBeforeRemount = true;
+              }
+            } else if (action === 2) {
+              // Tethered Chase or Cockpit share link carrying a stored free bearing
+              const useCockpit = pick(2) === 1;
+              const rawB = sampleBearings[pick(sampleBearings.length)]!;
+              const normB = round2(wrapDeg(rawB));
+              const hash = `#sel=${quad.id}&tether=${quad.id}&${useCockpit ? "cockpit=1" : "chase=1"}&cam=37.78,-122.41,6.5,${rawB}`;
+              viewportStore.applyUrlHash(hash);
+              ref.selected = true;
+              ref.tethered = true;
+              ref.cockpit = useCockpit;
+              ref.chase = !useCockpit;
+              ref.pitchDeg = 0;
+              ref.freeBearingDeg = normB;
+              ref.hasNonDefaultPose = true;
+            } else if (action === 3) {
+              // Select + enter/toggle Chase lock
+              if (!ref.selected && !ref.tethered) {
+                viewportStore.selectEntity(quad.id);
+                ref.selected = true;
+              }
+              const enable = !ref.chase;
+              viewportStore.setChaseLock(enable);
+              if (enable && (ref.tethered || ref.selected)) {
+                ref.tethered = true;
+                ref.cockpit = false;
+                ref.chase = true;
+              } else {
+                ref.chase = false;
+              }
+            } else if (action === 4) {
+              // Select + enter/toggle Cockpit lock
+              if (!ref.selected && !ref.tethered) {
+                viewportStore.selectEntity(quad.id);
+                ref.selected = true;
+              }
+              const enable = !ref.cockpit;
+              viewportStore.setCockpitLock(enable);
+              if (enable && (ref.tethered || ref.selected)) {
+                ref.tethered = true;
+                ref.chase = false;
+                ref.cockpit = true;
+              } else {
+                ref.cockpit = false;
+              }
+            } else if (action === 5) {
+              // Untether -> returns to stored free bearing!
+              const wasLockedWithNonZeroFree =
+                ref.tethered &&
+                (ref.chase || ref.cockpit) &&
+                ref.freeBearingDeg !== 0;
+              viewportStore.tetherEntity(null);
+              ref.tethered = false;
+              ref.chase = false;
+              ref.cockpit = false;
+              if (wasLockedWithNonZeroFree) {
+                reachedUntetherRestoresStoredBearing += 1;
+              }
+            } else if (action === 6) {
+              // Click actual North-Up toolbar button
+              activeHost
+                .querySelector<HTMLButtonElement>(
+                  '[data-testid="north-up-btn"]',
+                )!
+                .click();
+              ref.chase = false;
+              ref.cockpit = false;
+              ref.pitchDeg = 0;
+              ref.freeBearingDeg = 0;
+              sawNorthUpBeforeFreeHash = true;
+              pendingFreeHashBeforeRemount = false;
+            } else if (action === 7) {
+              // Click Oblique 35° button
+              activeHost
+                .querySelector<HTMLButtonElement>(
+                  '[data-testid="oblique-pitch-btn"]',
+                )!
+                .click();
+              if (ref.cockpit) {
+                ref.cockpit = false;
+                ref.pitchDeg = OBLIQUE_CAMERA_PITCH_DEG;
+              } else {
+                ref.pitchDeg =
+                  ref.pitchDeg === OBLIQUE_CAMERA_PITCH_DEG
+                    ? 0
+                    : OBLIQUE_CAMERA_PITCH_DEG;
+              }
+            } else if (action === 8) {
+              // Wheel zoom + rAF + 180ms settle
+              const hud =
+                activeHost.querySelector<HTMLCanvasElement>(
+                  ".safety-hud-canvas",
+                )!;
+              hud.dispatchEvent(
+                new WheelEvent("wheel", {
+                  deltaY: pick(2) === 0 ? -120 : 120,
+                  bubbles: true,
+                  cancelable: true,
+                }),
+              );
+              vi.advanceTimersByTime(240);
+              if (ref.tethered) {
+                ref.freeBearingDeg = 0;
+              } else if (ref.freeBearingDeg !== 0) {
+                reachedWheelSettleFree += 1;
+              }
+            } else if (action === 9) {
+              // Pointer drag pan (exits tether/lock if tethered; preserves stored free bearing)
+              const wasLocked = ref.tethered && (ref.chase || ref.cockpit);
+              const hud =
+                activeHost.querySelector<HTMLCanvasElement>(
+                  ".safety-hud-canvas",
+                )!;
+              hud.dispatchEvent(
+                new PointerEvent("pointerdown", {
+                  button: 0,
+                  clientX: 180,
+                  clientY: 180,
+                  pointerId: 1,
+                  bubbles: true,
+                }),
+              );
+              hud.dispatchEvent(
+                new PointerEvent("pointermove", {
+                  clientX: 215,
+                  clientY: 155,
+                  pointerId: 1,
+                  bubbles: true,
+                }),
+              );
+              hud.dispatchEvent(
+                new PointerEvent("pointerup", {
+                  button: 0,
+                  clientX: 215,
+                  clientY: 155,
+                  pointerId: 1,
+                  bubbles: true,
+                }),
+              );
+              ref.tethered = false;
+              ref.chase = false;
+              ref.cockpit = false;
+              if (wasLocked) {
+                reachedPanOutOfLock += 1;
+              }
+            } else if (action === 10) {
+              // Remount TacticalCanvas with a brand-new NedGridAdapter and the same viewportStore!
+              unmount(activeApp);
+              activeHost.remove();
+              activeAdapter = new NedGridAdapter();
+              activeHost = document.createElement("div");
+              document.body.appendChild(activeHost);
+              activeApp = mount(TacticalCanvas, {
+                target: activeHost,
+                props: {
+                  telemetryStore,
+                  skgStore,
+                  viewportStore,
+                  adapter: activeAdapter,
+                  now: () => nowMs,
+                },
+              });
+              reachedRemount += 1;
+              if (pendingFreeHashBeforeRemount && !ref.tethered) {
+                reachedNorthUpThenFreeHashThenRemount += 1;
+                pendingFreeHashBeforeRemount = false;
+              }
+            } else {
+              // Store reset()
+              viewportStore.reset();
+              ref.selected = false;
+              ref.tethered = false;
+              ref.chase = false;
+              ref.cockpit = false;
+              ref.pitchDeg = 0;
+              ref.freeBearingDeg = 0;
+              ref.hasNonDefaultPose = false;
+            }
+
+            flushSync();
+            vi.advanceTimersByTime(32);
+            flushSync();
+
+            const cam = activeAdapter.getCamera();
+            const expectedPitchDeg = ref.cockpit
+              ? COCKPIT_CAMERA_PITCH_DEG
+              : ref.pitchDeg;
+            expect(cam.pitchDeg).toBe(expectedPitchDeg);
+
+            if (!ref.tethered) {
+              const actualDeg = (cam.bearingRad * 180) / Math.PI;
+              const deltaDeg = wrapDeg(actualDeg - ref.freeBearingDeg);
+              expect(Math.abs(deltaDeg)).toBeLessThan(0.015);
+            } else {
+              const expectedTetherRad =
+                ref.chase || ref.cockpit ? quadHeadingRad : 0;
+              const deltaRad = wrapAngleSignedRad(
+                cam.bearingRad - expectedTetherRad,
+              );
+              expect(Math.abs(deltaRad)).toBeLessThan(1e-5);
+            }
+
+            if (
+              step % 12 === 0 ||
+              action === 0 ||
+              action === 1 ||
+              action === 10
+            ) {
+              verifyFreshMountParity();
+            }
+          }
+        }
+
+        // Non-vacuous boundary-reach assertions (protocol § 3).
+        expect(reachedChaseToFreeCamHash).toBeGreaterThan(0);
+        expect(reachedCockpitToFreeNedHash).toBeGreaterThan(0);
+        expect(reachedNorthUpThenFreeHashThenRemount).toBeGreaterThan(0);
+        expect(reachedUntetherRestoresStoredBearing).toBeGreaterThan(0);
+        expect(reachedBoundary180Deg).toBeGreaterThan(0);
+        expect(reachedWheelSettleFree).toBeGreaterThan(0);
+        expect(reachedPanOutOfLock).toBeGreaterThan(0);
+        expect(reachedRemount).toBeGreaterThan(10);
+      } finally {
+        unmount(activeApp);
+        activeHost.remove();
+        skgStore.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

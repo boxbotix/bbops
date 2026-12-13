@@ -97,7 +97,6 @@ export interface ViewportStore {
   readonly activeMapLayers: readonly string[] | null;
   readonly declutter: DeclutterLevel;
   readonly hashRevision: number;
-  readonly northUpRevision: number;
   readonly selectedEntity: CopEntityState | null;
   readonly selectedCommandableVehicle: VehicleEntityState | null;
   setWorkspace(mode: WorkspaceMode): void;
@@ -649,7 +648,6 @@ export function createViewportStore(
   );
   let declutter = $state<DeclutterLevel>(initial.declutter);
   let hashRevision = $state<number>(options.initialHash !== undefined ? 1 : 0);
-  let northUpRevision = $state<number>(0);
 
   const selectedEntity = $derived.by(() =>
     options.skgStore ? options.skgStore.getEntity(selectedEntityId) : null,
@@ -744,9 +742,6 @@ export function createViewportStore(
     },
     get hashRevision() {
       return hashRevision;
-    },
-    get northUpRevision() {
-      return northUpRevision;
     },
     get selectedEntity() {
       return selectedEntity;
@@ -857,7 +852,6 @@ export function createViewportStore(
           bearingDeg: 0,
         });
       }
-      northUpRevision += 1;
     },
 
     setCameraPose(pose: Partial<ViewportCameraPose> | null) {
