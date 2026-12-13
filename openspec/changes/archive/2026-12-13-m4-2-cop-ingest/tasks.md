@@ -36,5 +36,5 @@
 
 ## Close
 
-- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/{cop-ingest,host-runtime,cop-ui}/spec.md` and archive `openspec/changes/m4-2-cop-ingest` in one docs-only commit, and arm squash auto-merge only after coordinator release.
+- [x] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/{cop-ingest,host-runtime,cop-ui}/spec.md` and archive `openspec/changes/m4-2-cop-ingest` in one docs-only commit, and arm squash auto-merge only after coordinator release.
   Premises: `.agents/protocol.md:29`, `.agents/contracts/developer.md:23`. Acceptance: PR squash-merged to `main`, `#17` closed, and worktree `.worktrees/agy-cop-ingest` + remote branch `agy/cop-ingest` removed.
