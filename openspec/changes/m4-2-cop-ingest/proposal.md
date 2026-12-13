@@ -12,7 +12,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (adds `openspec/specs/cop-ingest/spec.md`, extends `openspec/specs/host-runtime/spec.md` and `openspec/specs/cop-ui/spec.md`, and touches `cmd/bbops` boot flags and `internal/host` runtime lifecycle).
 Issue: #17
 Author: gemini (gemini-4-neon, high)
-Approved-by:
+Approved-by: cglusky (2026-12-13) sha256:4e93237077da
 
 ## Why
 
