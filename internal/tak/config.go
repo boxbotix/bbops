@@ -113,15 +113,15 @@ type Config struct {
 	CertFile   string `json:"cert_file"`
 	KeyFile    string `json:"key_file"`
 
-	MaxEventBytes        int `json:"max_event_bytes,omitempty"`
-	QueueSize            int `json:"queue_size,omitempty"`
-	MaxContacts          int `json:"max_contacts,omitempty"`
-	FlushIntervalMs      int `json:"flush_interval_ms,omitempty"`
-	PerContactIntervalMs int `json:"per_contact_interval_ms,omitempty"`
-	MaxBatchSize         int `json:"max_batch_size,omitempty"`
-	ClockSkewWindowSec   int `json:"clock_skew_window_sec,omitempty"`
-	SkewClampTTLSec      int `json:"skew_clamp_ttl_sec,omitempty"`
-	ExpiryGraceSec       int `json:"expiry_grace_sec,omitempty"`
+	MaxEventBytes        int           `json:"max_event_bytes,omitempty"`
+	QueueSize            int           `json:"queue_size,omitempty"`
+	MaxContacts          int           `json:"max_contacts,omitempty"`
+	FlushIntervalMs      int           `json:"flush_interval_ms,omitempty"`
+	PerContactIntervalMs int           `json:"per_contact_interval_ms,omitempty"`
+	MaxBatchSize         int           `json:"max_batch_size,omitempty"`
+	ClockSkewWindowSec   int           `json:"clock_skew_window_sec,omitempty"`
+	SkewClampTTLSec      int           `json:"skew_clamp_ttl_sec,omitempty"`
+	ExpiryGraceSec       int           `json:"expiry_grace_sec,omitempty"`
 	ReconnectInitialMs   int           `json:"reconnect_initial_ms,omitempty"`
 	ReconnectMaxMs       int           `json:"reconnect_max_ms,omitempty"`
 	DialTimeoutMs        int           `json:"dial_timeout_ms,omitempty"`

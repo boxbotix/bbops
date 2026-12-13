@@ -31,6 +31,7 @@ import (
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/host"
+	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/boxbotix/bbops/internal/tak"
 	"github.com/c360studio/semengine/graph"
@@ -872,4 +873,337 @@ func TestHostTAKClockCorrectionAndExpiredIncumbentMaterializeInEntityStates(t *t
 			tr[copvocab.PredicateTimeObserved] == expObs2.Format(time.RFC3339Nano) &&
 			tr[vocabulary.GeoLocationLatitude] == 37.55
 	})
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+// spec: tak-interop / Clean-room CoT v2.0 XML over mTLS client profile and TLS credential isolation
+func TestHostTAKOptInVehicleSharingEchoSuppressionReconnectAndIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pki := makeHostTAKPKI(t, "tak.share.internal")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	baseNow := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+	var clockNs atomic.Int64
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	type sharedCapture struct {
+		session int
+		raw     tak.RawEvent
+	}
+	var capMu sync.Mutex
+	var captured []sharedCapture
+	dropSession1 := make(chan struct{})
+	session1Closed := make(chan struct{})
+	allowSession2 := make(chan struct{})
+	session2Open := make(chan struct{})
+	var sessSeq atomic.Int32
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			sess := int(sessSeq.Add(1))
+			if sess == 2 {
+				select {
+				case <-allowSession2:
+				case <-ctx.Done():
+					_ = conn.Close()
+					return
+				}
+			}
+			go func(c net.Conn, s int) {
+				defer func() { _ = c.Close() }()
+				if hErr := c.(*tls.Conn).Handshake(); hErr != nil {
+					return
+				}
+				if s == 1 {
+					// Send an inbound responder contact so ENTITY_STATES has a tak:sharelab contact
+					// that MUST NEVER be re-exported by outbound sharing.
+					respEv := fmt.Sprintf(
+						`<event version="2.0" uid="resp-inbound-1" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="37.7600" lon="-122.4300" hae="12.0" ce="4.0" le="6.0"/><detail><contact callsign="RESPONDER-1"/></detail></event>`+"\n",
+						baseNow.Format(time.RFC3339), baseNow.Format(time.RFC3339), baseNow.Add(10*time.Minute).Format(time.RFC3339),
+					)
+					_, _ = io.WriteString(c, respEv)
+					go func() {
+						select {
+						case <-dropSession1:
+							_ = c.Close()
+						case <-ctx.Done():
+							_ = c.Close()
+						}
+					}()
+				}
+				if s == 2 {
+					select {
+					case <-session2Open:
+					default:
+						close(session2Open)
+					}
+				}
+				sr := tak.NewStreamReader(c, tak.DefaultMaxEventBytes)
+				for {
+					ev, rErr := sr.Next()
+					if rErr != nil {
+						if s == 1 {
+							select {
+							case <-session1Closed:
+							default:
+								close(session1Closed)
+							}
+						}
+						return
+					}
+					capMu.Lock()
+					captured = append(captured, sharedCapture{session: s, raw: ev})
+					capMu.Unlock()
+					// Echo our ownship event back on :8089 to prove echo suppression end-to-end.
+					echo := fmt.Sprintf(
+						`<event version="2.0" uid="%s" type="%s" time="%s" start="%s" stale="%s" how="m-g"><point lat="%s" lon="%s" hae="%s" ce="%s" le="%s"/><detail><contact callsign="%s"/></detail></event>`+"\n",
+						ev.UID, ev.Type, ev.Time, ev.Start, ev.Stale,
+						ev.PointLat, ev.PointLon, ev.PointHAE, ev.PointCE, ev.PointLE, ev.Callsign,
+					)
+					_, _ = io.WriteString(c, echo)
+				}
+			}(conn, sess)
+		}
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-share",
+		Now:     nowFn,
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "sharelab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.share.internal",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     150,
+			Sharing: tak.SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1},
+				MinIntervalMs: 1000,
+				StaleSec:      15,
+			},
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	platform := rt.Platform()
+	wantOwnUID := fmt.Sprintf("bbops.%s.%s.uxs.1", platform.Org, platform.Platform)
+	echoContactID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "sharelab", wantOwnUID)
+	inboundContactID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "sharelab", "resp-inbound-1")
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+
+	// Wait for TAK client mTLS connection and inbound responder materialization.
+	waitForCondition(t, 10*time.Second, "inbound TAK responder materialized in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, inboundContactID)
+		return ok && tr[copvocab.PredicateProvenanceNetwork] == "tak:sharelab"
+	})
+
+	// Send MAVLink v2 UDP frames for allowlisted UXS #1 (quadcopter) and unlisted UXS #2 (rover).
+	udpConn, err := net.Dial("udp", rt.Endpoints().MAVLinkUDPAddr)
+	if err != nil {
+		t.Fatalf("dial MAVLink UDP: %v", err)
+	}
+	defer func() { _ = udpConn.Close() }()
+
+	var seq1, seq2 uint8
+	sendMAV := func(sysid uint8, seq *uint8, msg mavcodec.Message) {
+		t.Helper()
+		raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence:    *seq,
+			SystemID:    sysid,
+			ComponentID: 1,
+			Message:     msg,
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeFrame: %v", encErr)
+		}
+		*seq++
+		if _, wErr := udpConn.Write(raw); wErr != nil {
+			t.Fatalf("udp write: %v", wErr)
+		}
+	}
+
+	hb1, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        true,
+		SystemStatus: 4,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierDirectBench,
+			Domain:           mavcodec.DomainQuadcopter,
+			CompanionMode:    mavcodec.ModeTeleopVelocity,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat(1): %v", err)
+	}
+	hb2, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        true,
+		SystemStatus: 4,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierDirectBench,
+			Domain:           mavcodec.DomainRover,
+			CompanionMode:    mavcodec.ModeTeleopVelocity,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat(2): %v", err)
+	}
+	sendMAV(1, &seq1, hb1)
+	sendMAV(2, &seq2, hb2)
+
+	sendMAV(1, &seq1, mavcodec.GlobalPositionInt{
+		TimeBootMs: 1000, Lat: 377749000, Lon: -1224194000, Alt: 45000, Hdg: 9000,
+	})
+	sendMAV(2, &seq2, mavcodec.GlobalPositionInt{
+		TimeBootMs: 1000, Lat: 378000000, Lon: -1225000000, Alt: 10000, Hdg: 18000,
+	})
+
+	// Wait for UXS #1 export to reach TAK server and for the server echo to be dropped cleanly.
+	waitForCondition(t, 10*time.Second, "UXS #1 exported and echoed bbops.* event dropped", func() bool {
+		st := rt.TAKService().Stats()
+		return st.ShareEventsSent >= 1 && st.EchoDropped >= 1
+	})
+
+	// Verify echoed bbops.* UID never materialized as a COP external contact.
+	if _, exists := queryEntityTriples(ctx, gqlURL, echoContactID); exists {
+		t.Fatalf("echoed ownship UID %q materialized as external COP contact", wantOwnUID)
+	}
+
+	// Disconnect TAK session 1; stream 10 position updates for UXS #1 while disconnected, plus verify teleop actuation works during TAK outage.
+	close(dropSession1)
+	<-session1Closed
+
+	teleopPayload, _ := json.Marshal(map[string]any{
+		"sysid": 1, "frame": control.FrameLocalNED,
+		"vx": 1.0, "vy": 0.0, "vz": 0.0, "yaw_rate": 0.0, "engage": true,
+	})
+	teleopStart := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.TeleopFrontDoorPath, bytes.NewReader(teleopPayload))
+	if err != nil {
+		t.Fatalf("NewRequest teleop: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /control/teleop during TAK outage: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || time.Since(teleopStart) >= 250*time.Millisecond {
+		t.Fatalf("teleop during TAK outage: status=%d latency=%v", resp.StatusCode, time.Since(teleopStart))
+	}
+
+	for i := 1; i <= 10; i++ {
+		tStep := baseNow.Add(time.Duration(1000+i*100) * time.Millisecond)
+		clockNs.Store(tStep.UnixNano())
+		sendMAV(1, &seq1, mavcodec.GlobalPositionInt{
+			TimeBootMs: uint32(2000 + i*100),
+			Lat:        377749000 + int32(i)*10000, // #10 -> 37.7849000
+			Lon:        -1224194000,
+			Alt:        45000 + int32(i)*1000,
+			Hdg:        13500,
+		})
+	}
+	// Wait briefly so mavlink-ingest has processed update #10 before session 2 connects.
+	waitForCondition(t, 5*time.Second, "mavlink tracker applied update #10", func() bool {
+		snap, _, ok := rt.MAVLinkIngest().ShareSnapshot(1)
+		return ok && snap.Latitude > 37.784
+	})
+
+	// Allow session 2 to accept reconnect.
+	close(allowSession2)
+	select {
+	case <-session2Open:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for TAK reconnect session 2")
+	}
+
+	waitForCondition(t, 10*time.Second, "session 2 received current UXS #1 position", func() bool {
+		capMu.Lock()
+		defer capMu.Unlock()
+		for _, c := range captured {
+			if c.session == 2 {
+				return true
+			}
+		}
+		return false
+	})
+	// Give one extra poll tick to ensure no historical updates are replayed.
+	time.Sleep(300 * time.Millisecond)
+
+	// Advance clock past 3s DefaultLinkTimeout without new GPS fixes; confirm stale suppression kicks in.
+	sentBeforeStale := rt.TAKService().Stats().ShareEventsSent
+	clockNs.Store(baseNow.Add(6 * time.Second).UnixNano())
+	waitForCondition(t, 5*time.Second, "stale suppression increments ShareStaleSkipped", func() bool {
+		return rt.TAKService().Stats().ShareStaleSkipped >= 1
+	})
+	if rt.TAKService().Stats().ShareEventsSent != sentBeforeStale {
+		t.Fatalf("stale vehicle exported extra events: before=%d after=%d", sentBeforeStale, rt.TAKService().Stats().ShareEventsSent)
+	}
+
+	capMu.Lock()
+	snapshotCaps := append([]sharedCapture(nil), captured...)
+	capMu.Unlock()
+
+	var sess2Caps []tak.RawEvent
+	for _, c := range snapshotCaps {
+		if c.raw.UID != wantOwnUID {
+			t.Fatalf("unexpected exported UID %q, want only %q", c.raw.UID, wantOwnUID)
+		}
+		if c.raw.Type != tak.CoTTypeQuadcopter {
+			t.Fatalf("exported CoT type = %q, want %q", c.raw.Type, tak.CoTTypeQuadcopter)
+		}
+		if c.raw.PointCE != "9999999.0" || c.raw.PointLE != "9999999.0" {
+			t.Fatalf("exported ce/le = (%q, %q), want 9999999.0", c.raw.PointCE, c.raw.PointLE)
+		}
+		if c.raw.Callsign != "UXS-1" || !c.raw.HasTrack {
+			t.Fatalf("exported detail = (callsign=%q hasTrack=%v)", c.raw.Callsign, c.raw.HasTrack)
+		}
+		if c.session == 2 {
+			sess2Caps = append(sess2Caps, c.raw)
+		}
+	}
+	if len(sess2Caps) != 1 {
+		t.Fatalf("session 2 received %d events, want exactly 1 current-state event (no backlog replay)", len(sess2Caps))
+	}
+	if sess2Caps[0].PointLat != "37.7849000" {
+		t.Fatalf("session 2 lat = %q, want 37.7849000 (update #10)", sess2Caps[0].PointLat)
+	}
 }

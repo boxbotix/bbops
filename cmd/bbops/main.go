@@ -42,7 +42,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		uiDir           = fs.String("ui-dir", "ui/build", "compiled SvelteKit static UI directory")
 		tilesDir        = fs.String("tiles-dir", "", "optional directory of local .pmtiles archives and OGC sources.json")
 		copFeeds        = fs.String("cop-feeds", "", "optional JSON config file for external OGC CS API and multi-source COP feeds")
-		takConfig       = fs.String("tak-config", "", "optional JSON config file for receive-only outbound mTLS TAK client (disabled by default)")
+		takConfig       = fs.String("tak-config", "", "optional JSON config file for outbound mTLS TAK client and opt-in vehicle position sharing (disabled by default)")
 		httpPort        = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
 		telemetryWSPort = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
 		graphWSPort     = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")

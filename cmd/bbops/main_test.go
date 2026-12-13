@@ -893,6 +893,56 @@ func TestRunCLITAKValidateOffline(t *testing.T) {
 	if strings.Contains(stderr.String(), "never-echo-missing-key.pem") {
 		t.Fatalf("stderr leaked credential path: %q", stderr.String())
 	}
+
+	// 4. Opt-in sharing config validates offline (valid allow_sysids passes; invalid sysid/rate fails closed).
+	validShareCfg, _ := json.Marshal(map[string]any{
+		"enabled":     true,
+		"server_slug": "lab",
+		"address":     "127.0.0.1:18089",
+		"server_name": "tak.lab.internal",
+		"ca_file":     caPath,
+		"cert_file":   certPath,
+		"key_file":    keyPath,
+		"sharing": map[string]any{
+			"enabled":         true,
+			"allow_sysids":    []int{1, 3},
+			"min_interval_ms": 1000,
+			"stale_sec":       15,
+		},
+	})
+	validSharePath := filepath.Join(dir, "tak-share-valid.json")
+	if err := os.WriteFile(validSharePath, validShareCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-tak-config", validSharePath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("valid sharing -tak-config -validate code=%d stderr=%q", code, stderr.String())
+	}
+
+	badShareCfg, _ := json.Marshal(map[string]any{
+		"enabled":     true,
+		"server_slug": "lab",
+		"address":     "127.0.0.1:18089",
+		"server_name": "tak.lab.internal",
+		"ca_file":     caPath,
+		"cert_file":   certPath,
+		"key_file":    keyPath,
+		"sharing": map[string]any{
+			"enabled":         true,
+			"allow_sysids":    []int{0},
+			"min_interval_ms": 500,
+		},
+	})
+	badSharePath := filepath.Join(dir, "tak-share-bad.json")
+	if err := os.WriteFile(badSharePath, badShareCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-tak-config", badSharePath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 1 {
+		t.Fatalf("invalid sharing -tak-config -validate code=%d, want 1", code)
+	}
 }
 
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
