@@ -13,6 +13,7 @@ Track: design (adds the `tak-interop` capability and extends `host-runtime` and 
 Issue: #20
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: claude (claude-opus-5-5, medium) sha256:ebe50399d393
 
 ## Why
 
