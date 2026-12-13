@@ -62,3 +62,34 @@
 ## Open Questions
 
 None beyond proposal approval (`Architect/Developer: gemini (gemini-4-carbon, medium)`).
+
+## Round-limit read
+
+Outside design read after the fourth `REQUEST CHANGES` on PR #85 (records 7659109313, 7660414449, 7661096898, 7661765020; judge ruling 7661217746; invariant notes 7660181239, 7660868902, 7661540507), at head `995e4ef` against merge base `43727ff`. Architect: claude (claude-opus-5-5, high). Implementer: gemini (gemini-4-carbon, medium). Reviewer: codex (gpt-6.2-astra, high). All three are launch attestations. This section carries no verdict and the merge gate does not read it.
+
+### Do the open findings share a mechanism?
+
+- One finding is open. A shared view's 45° bearing displays as 0° when the link is applied from Chase or Cockpit, or on a remount after an earlier North-Up (`specs/cop-ui/spec.md:21-23`). The round-4 record closes the PMTiles, pending-center, OGC layer-name and MLT findings, so the OGC and PMTiles families have nothing open.
+- It is the fourth instance of one mechanism. `TacticalCanvas.svelte` copies store state onto the adapter through component-local edge memory, and each round moved an edge: a pre-mount layer snapshot (round 1 #8), an early-consumed zoom signature (round 2 #1), per-tick signature reapplication (round 3 #2), and now a lock latch and a North-Up counter.
+- Trace at head: the effect (`TacticalCanvas.svelte:437-451`) runs `hydrateParsedHashOnce`, which writes the link's bearing (`:289-318`). In the same run `wasHeadingLocked` still holds the pre-link lock (`:90,349-350`), so `exitedHeadingLock` writes 0 (`:366-376`). On remount `appliedNorthUpRevision` restarts at 0 (`:84`) while the store's `northUpRevision` does not (`viewport.svelte.ts:652,860`), so `:339-344` replays a past North-Up after the hydrated pose.
+
+### Is that mechanism needed?
+
+- Edge memory is needed only for a field the adapter changes before the store does: zoom (wheel `:1176-1188`, written back on settle) and center (drag `:1117-1143`, follow, and the pending geographic center held until origin arrival). Those keep the round-3 ruling's once-per-parse rule.
+- Bearing and pitch have no such writer. MapLibre mounts with `interactive: false` (`maplibre-adapter.ts:687`), no canvas pointer or wheel handler writes bearing, and the store applies every bearing and pitch change itself: `resetNorthUp` clears both locks and zeroes pitch and bearing (`viewport.svelte.ts:850-861`), and a lock cannot outlive its tether (`:670-672`). `wasHeadingLocked`, `appliedNorthUpRevision` and `northUpRevision` all arrived in the round-3 commit (`git log -S`). `northUpRevision` has one writer (`viewport.svelte.ts:860`) and one reader (`TacticalCanvas.svelte:339,443`), and the North-Up button already writes the adapter itself (`:1390-1392`). None of the three is needed.
+- Pitch is already derived from the store on every run at head (`:366,424-432`), so the ruling's "apply bearing and pitch once" already does not hold for pitch. The base derives bearing the same way (base `TacticalCanvas.svelte:139-143,147-161`: untethered and unlocked means 0) and has no camera pose in its hash.
+
+### Simplest design never worse than the base
+
+Decision R1: how the displayed bearing follows the store.
+
+- **Option A: baseline the latches (the reviewer's smallest correction).** Set `wasHeadingLocked` and `appliedNorthUpRevision` from the store whenever a hash is applied or an adapter mounts. *Cost:* about three lines in `TacticalCanvas.svelte`. *Forecloses:* nothing now, but every later camera field and mount path (WebGL fallback swap, remount, `reset()`) must baseline each latch, which is how rounds 1-4 kept reopening.
+- **Option B: derive bearing and pitch from the store on every run (recommended).** Untethered: the stored pose's bearing, or 0 without one. Tethered: keep the current rules (`:389,394,416,430`). Pitch stays `resolveEffectivePitchDeg()`. Delete `wasHeadingLocked`, `exitedHeadingLock`, `appliedNorthUpRevision`, the `:339-344` replay and the store's `northUpRevision`; the hash rule keeps only zoom and the pending center. Compare at the store's 0.01° rounding (`viewport.svelte.ts:212`) so a settled value causes no repeat camera writes. *Cost:* a net deletion of about 20 lines in `TacticalCanvas.svelte` and `viewport.svelte.ts`; no test reads the removed counter. *Forecloses:* a rotate gesture that edits the adapter before the store; one must write the store first or join zoom under the once-per-parse rule. When a tether ends, the view returns to the stored free bearing rather than head's 0, which matches the link.
+- **Option C: drop free-camera bearing from links.** No control produces a non-zero free bearing; only a hand-edited link does. Ignore it on parse and show 0 when untethered, as the base does. *Cost:* the least code. *Blast radius:* edits the approved scenario, which names free-camera bearing (`specs/cop-ui/spec.md:22-23`), so the spec delta changes and needs re-approval. *Forecloses:* sharing a rotated free view until a rotate control exists.
+- **Adopter seam:** `resetNorthUp()`, `applyUrlHash()` and the lock setters keep their signatures; under B nothing reads `northUpRevision`. Doing nothing keeps the round-4 defect.
+- **Never worse than the base:** under B a link without `cam=` has no stored bearing, so untethered shows 0 and Chase shows the heading, as at base `:141-143,153-159`. Under A that holds only while every latch is baselined.
+- **Verification for the developer run:** for the three histories in the round-4 record, plus a remount with the same store, assert that the adapter bearing equals a fresh mount's with that store. Add a component-level generated history of hash, lock, North-Up and remount steps, checked against a reference model where the untethered displayed bearing equals the stored bearing (protocol § 3).
+
+### Owner question
+
+- **Owner ruling needed on Decision R1.** Recommended: B. It removes the mechanism behind four rounds rather than patching its newest edge, and keeps the approved scenario. A keeps the latches with one more baseline rule; C is smallest but reopens the spec. The developer run then records the chosen option in `proposal.md` under `## Decisions you are making by approving` and in `tasks.md`; the changed digest needs a fresh approval before code resumes.
