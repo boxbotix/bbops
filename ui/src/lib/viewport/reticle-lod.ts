@@ -190,6 +190,7 @@ export interface OverlayCandidate {
   readonly bearingDeg: number;
   readonly physicalRadiusM?: number;
   readonly primaryLabel: string;
+  readonly secondaryLabel?: string;
 }
 
 export interface PlannedOverlayItem {
@@ -243,18 +244,35 @@ function estimateCalloutRect(
   x: number,
   y: number,
   boxHalfPx: number,
+  isOwnship: boolean,
   primaryLabel: string,
+  secondaryLabel: string | undefined,
   rangeBearingLabel: string,
-  includeSecondary: boolean,
 ): ScreenRect {
-  const maxChars = Math.max(primaryLabel.length, rangeBearingLabel.length, 8);
-  const width = Math.min(220, Math.max(64, Math.ceil(maxChars * 6.8) + 8));
-  const height = includeSecondary ? 28 : 16;
+  const maxChars = Math.max(
+    primaryLabel.length,
+    secondaryLabel?.length ?? 0,
+    rangeBearingLabel.length,
+    8,
+  );
+  const width = Math.max(64, Math.ceil(maxChars * 7) + 8);
+  // Match actual painted text bounds (density-invariant so Pass 1 AABB
+  // occlusion preserves strict monotonicity across 0..100 declutter):
+  // - Vehicles paint up to 3 lines: y-4 (ascender y-14), y+10, y+23 (descender y+26) -> height 40.
+  // - Contacts paint up to 2 lines: y-2 (ascender y-12), y+11 (descender y+14) -> height 26.
+  if (isOwnship) {
+    return {
+      x: x + boxHalfPx + 5,
+      y: y - 14,
+      width,
+      height: 40,
+    };
+  }
   return {
     x: x + boxHalfPx + 5,
     y: y - 12,
     width,
-    height,
+    height: 26,
   };
 }
 
@@ -320,9 +338,10 @@ export function planScreenSpaceOverlays(
       candidate.x,
       candidate.y,
       boxHalfPx,
+      candidate.isOwnship,
       candidate.primaryLabel,
+      candidate.secondaryLabel,
       rangeBearingLabel,
-      true,
     );
     visibleItems.push({
       candidate,
@@ -345,8 +364,9 @@ export function planScreenSpaceOverlays(
     return a.candidate.entityId.localeCompare(b.candidate.entityId);
   });
 
-  // Pass 1: priority-ordered base AABB occlusion so no lower-priority callout
-  // overlaps a higher-priority callout at any density.
+  // Pass 1: priority-ordered base AABB occlusion applied whenever declutter
+  // density > 0 so no lower-priority callout overlaps a higher-priority
+  // callout (density === 0 renders all visible callouts unfiltered).
   const occupiedRects: ScreenRect[] = [];
   const unobstructedNonProtectedIds = new Set<string>();
   for (const item of visibleItems) {

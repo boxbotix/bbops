@@ -108,6 +108,7 @@
   let webglMapActive = $state(false);
   let opticsDrawerOpen = $state(false);
   let opticsOverlayActive = $state(false);
+  let opticsSourceIsSurfaceCanvas = $state(false);
   let opticsRendererStatus = $state<OpticsRendererStatus>("idle");
   let availableMapLayers = $state.raw<readonly string[]>([]);
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
@@ -187,6 +188,9 @@
   );
 
   const showGeographicMap = $derived(webglMapActive && originAnchored);
+  const gridAboveOptics = $derived(
+    showGeographicMap && !opticsSourceIsSurfaceCanvas,
+  );
 
   function roundWrappedBearingDeg(deg: number): number {
     if (!Number.isFinite(deg)) {
@@ -516,12 +520,18 @@
         : 46;
 
     ctx.save();
-    ctx.strokeStyle = showGeographicMap
-      ? "rgba(28, 36, 50, 0.72)"
-      : "rgba(51, 65, 85, 0.45)";
+    ctx.strokeStyle =
+      showGeographicMap && opticsOverlayActive
+        ? "rgba(148, 163, 184, 0.52)"
+        : showGeographicMap
+          ? "rgba(28, 36, 50, 0.72)"
+          : "rgba(51, 65, 85, 0.45)";
     ctx.lineWidth = 1;
     ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
+    ctx.fillStyle =
+      showGeographicMap && opticsOverlayActive
+        ? "rgba(148, 163, 184, 0.88)"
+        : "rgba(148, 163, 184, 0.72)";
 
     for (
       let ringM = ringStepM;
@@ -550,9 +560,12 @@
     const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
     const axisLen = Math.min(widthPx, heightPx) * 0.46;
 
-    ctx.strokeStyle = webglMapActive
-      ? "rgba(33, 56, 86, 0.72)"
-      : "rgba(96, 165, 250, 0.28)";
+    ctx.strokeStyle =
+      showGeographicMap && opticsOverlayActive
+        ? "rgba(96, 165, 250, 0.55)"
+        : webglMapActive
+          ? "rgba(33, 56, 86, 0.72)"
+          : "rgba(96, 165, 250, 0.28)";
     ctx.beginPath();
     ctx.moveTo(
       cx - Math.sin(northCourse) * axisLen,
@@ -891,6 +904,8 @@
       readonly proj: ReturnType<ViewportAdapter["project"]>;
       readonly tone: ReturnType<typeof resolveVehicleSafetyTone>;
       readonly callsign: string;
+      readonly crab: ReturnType<typeof computeCrabAngleVectors>;
+      readonly telemetryLine: string;
     }
 
     const contactRecords: ContactDrawRecord[] = [];
@@ -998,6 +1013,12 @@
         const callsign = snap.stale
           ? `#${vehicle.sysid} ${vehicle.domain} · STALE`
           : `#${vehicle.sysid} ${vehicle.domain}`;
+        const crab = computeCrabAngleVectors(
+          snap.headingRad,
+          snap.vel[0],
+          snap.vel[1],
+        );
+        const telemetryLine = `${crab.groundspeedMps.toFixed(1)}m/s · ${(-snap.ned[2]).toFixed(1)}m`;
         const rb = computeRangeAndBearing(refNed, [snap.ned[0], snap.ned[1]]);
 
         vehicleRecords.push({
@@ -1008,6 +1029,8 @@
           proj,
           tone,
           callsign,
+          crab,
+          telemetryLine,
         });
         overlayCandidates.push({
           entityId: vehicle.id,
@@ -1023,6 +1046,7 @@
           bearingDeg: rb.bearingDeg,
           physicalRadiusM: 4,
           primaryLabel: callsign,
+          secondaryLabel: telemetryLine,
         });
       }
     }
@@ -1151,6 +1175,8 @@
         proj,
         tone,
         callsign,
+        crab,
+        telemetryLine,
       } = rec;
       const plan = overlayPlan.byEntityId.get(vehicle.id);
       if (!plan) {
@@ -1185,11 +1211,6 @@
       const bowScreenRad = adapter.screenCourseRad(
         snap.headingRad,
         vehicleAnchor,
-      );
-      const crab = computeCrabAngleVectors(
-        snap.headingRad,
-        snap.vel[0],
-        snap.vel[1],
       );
 
       // Bow heading solid vector + USV/cross-wind velocity-over-ground split vector.
@@ -1286,20 +1307,17 @@
         tone.strokeHex,
       );
 
-      if (plan.showCallout || snap.stale) {
+      if (plan.showCallout) {
         const labelX = proj.x + plan.boxHalfPx + 5;
         ctx.save();
         ctx.fillStyle = snap.stale ? "#cbd5e1" : "#e2e8f0";
         ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
         ctx.fillText(callsign, labelX, proj.y - 4);
+        ctx.fillStyle = "#94a3b8";
         if (plan.showSecondaryLine) {
-          ctx.fillStyle = "#94a3b8";
-          const altM = (-snap.ned[2]).toFixed(1);
-          const spd = crab.groundspeedMps.toFixed(1);
-          ctx.fillText(`${spd}m/s · ${altM}m`, labelX, proj.y + 10);
+          ctx.fillText(telemetryLine, labelX, proj.y + 10);
           ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 23);
-        } else if (plan.showCallout) {
-          ctx.fillStyle = "#94a3b8";
+        } else {
           ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 10);
         }
         ctx.restore();
@@ -1481,8 +1499,16 @@
             rafTimestampMs,
           );
           const opticsFrame = opticsCrossfade.step(rafTimestampMs);
+          const opticsSource = opticsFrame.active
+            ? resolveOpticsSource()
+            : null;
+          const nextSourceIsSurfaceCanvas =
+            opticsSource !== null && opticsSource === surfaceCanvasEl;
+          if (opticsSourceIsSurfaceCanvas !== nextSourceIsSurfaceCanvas) {
+            opticsSourceIsSurfaceCanvas = nextSourceIsSurfaceCanvas;
+          }
           const rendered = opticsRenderer.render({
-            source: opticsFrame.active ? resolveOpticsSource() : null,
+            source: opticsSource,
             frame: opticsFrame,
             contrast: viewportStore.opticsContrast,
             gain: viewportStore.opticsGain,
@@ -1660,9 +1686,12 @@
     opticsToggleEl?.focus({ preventScroll: true });
   }
 
-  function handleOpticsDrawerKeydown(ev: KeyboardEvent): void {
+  function handleOpticsEscapeKeydown(ev: KeyboardEvent): void {
     if (
+      opticsDrawerOpen &&
       ev.key === "Escape" &&
+      !ev.defaultPrevented &&
+      !ev.repeat &&
       !ev.ctrlKey &&
       !ev.metaKey &&
       !ev.altKey &&
@@ -1698,6 +1727,8 @@
     <canvas
       bind:this={surfaceCanvasEl}
       class="surface-grid-canvas"
+      data-testid="surface-grid-canvas"
+      data-grid-layer={gridAboveOptics ? "above-optics" : "below-optics"}
       style:visibility={showGeographicMap &&
       !viewportStore.isLayerVisible("grid")
         ? "hidden"
@@ -1945,6 +1976,7 @@
           onclick={() => {
             opticsDrawerOpen = !opticsDrawerOpen;
           }}
+          onkeydown={handleOpticsEscapeKeydown}
         >
           Optics: {OPTICS_PRESET_LABELS[
             viewportStore.opticsPreset
@@ -1961,7 +1993,7 @@
         data-testid="optics-drawer"
         role="region"
         aria-label="Sensor optics and LOD declutter controls"
-        onkeydown={handleOpticsDrawerKeydown}
+        onkeydown={handleOpticsEscapeKeydown}
       >
         <div class="optics-drawer-head">
           <span class="optics-drawer-title">SENSOR OPTICS &amp; LOD</span>
@@ -2102,6 +2134,7 @@
     position: absolute;
     inset: 0;
     z-index: 1;
+    isolation: isolate;
   }
 
   .maplibre-host,
@@ -2130,6 +2163,12 @@
   }
 
   .optics-surface-canvas {
+    z-index: 2;
+    pointer-events: none;
+  }
+
+  .surface-grid-canvas[data-grid-layer="above-optics"] {
+    z-index: 3;
     pointer-events: none;
   }
 

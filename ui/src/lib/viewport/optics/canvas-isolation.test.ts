@@ -11,12 +11,15 @@ import {
   buildVehicleStoredPayload,
 } from "../../stores/test-helpers";
 import { createViewportStore } from "../../stores/viewport.svelte";
+import { handleViewportHotkey } from "../hotkeys";
+import { MapLibreAdapter, type MapLibreMapLike } from "../maplibre-adapter";
 import { NedGridAdapter } from "../ned-grid";
 
 function createRecording2dContext() {
   const strokes: string[] = [];
   const fills: string[] = [];
   const texts: string[] = [];
+  const lineDashes: number[][] = [];
   let strokeStyle = "";
   let fillStyle = "";
   const ctx = {
@@ -50,7 +53,9 @@ function createRecording2dContext() {
     lineTo: vi.fn(),
     arc: vi.fn(),
     rect: vi.fn(),
-    setLineDash: vi.fn(),
+    setLineDash: vi.fn((segments: number[]) => {
+      lineDashes.push([...segments]);
+    }),
     stroke: vi.fn(() => {
       strokes.push(strokeStyle);
     }),
@@ -66,6 +71,7 @@ function createRecording2dContext() {
     strokes,
     fills,
     texts,
+    lineDashes,
   };
 }
 
@@ -305,6 +311,567 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
       getContextSpy.mockRestore();
       rafSpy.mockRestore();
       cancelSpy.mockRestore();
+    }
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  it("consumes Escape on the open Optics toggle button and drawer controls without untethering, and allows Escape to untether once closed", () => {
+    const nowMs = Date.parse("2026-11-24T11:00:00.500Z");
+    const observedAt = "2026-11-24T11:00:00.250Z";
+    const telemetryStore = createTelemetryStore({ now: () => nowMs });
+    let skgSocket: MockWebSocket | null = null;
+    const skgStore = createSkgStore({
+      now: () => nowMs,
+      createSocket: (url) => {
+        skgSocket = new MockWebSocket(url);
+        return skgSocket;
+      },
+    });
+    skgStore.connect();
+    skgSocket!.serverOpen();
+    const quad = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.health.armed": true,
+        "uxs.health.crcerrors": 0,
+        "uxs.kinematics.ned": [0, 0, -10],
+      },
+      { observedAt },
+    );
+    skgSocket!.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad.id,
+        revision: 1,
+        payload: quad,
+      }),
+    );
+    skgSocket!.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.selectEntity(quad.id);
+    viewportStore.tetherEntity(quad.id);
+
+    const onWindowKeydown = (ev: KeyboardEvent): void => {
+      handleViewportHotkey(
+        ev as unknown as Parameters<typeof handleViewportHotkey>[0],
+        viewportStore,
+      );
+    };
+    window.addEventListener("keydown", onWindowKeydown);
+
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation(() => 1);
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = mount(TacticalCanvas, {
+      target: host,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter: new NedGridAdapter({ widthPx: 640, heightPx: 420 }),
+        now: () => nowMs,
+      },
+    });
+    flushSync();
+
+    try {
+      const toggleBtn = host.querySelector<HTMLButtonElement>(
+        '[data-testid="optics-drawer-toggle"]',
+      )!;
+
+      // 1. Open drawer via toggle button (focus stays on toggleBtn); Escape closes drawer without untethering.
+      toggleBtn.focus();
+      toggleBtn.click();
+      flushSync();
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(
+        host.querySelector('[data-testid="optics-drawer"]'),
+      ).not.toBeNull();
+      expect(viewportStore.tetheredEntityId).toBe(quad.id);
+
+      // Modified Escape (Ctrl+Escape) is ignored.
+      toggleBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(viewportStore.tetheredEntityId).toBe(quad.id);
+
+      // Unmodified Escape from the open toggle button dismisses the drawer and preserves active tether.
+      toggleBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(host.querySelector('[data-testid="optics-drawer"]')).toBeNull();
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(toggleBtn);
+      expect(viewportStore.tetheredEntityId).toBe(quad.id);
+
+      // 2. Re-open and press Escape from an inner drawer control -> closes drawer, returns focus, preserves tether.
+      toggleBtn.click();
+      flushSync();
+      const noirBtn = host.querySelector<HTMLButtonElement>(
+        '[data-testid="optics-preset-noir"]',
+      )!;
+      noirBtn.focus();
+      noirBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(host.querySelector('[data-testid="optics-drawer"]')).toBeNull();
+      expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(toggleBtn);
+      expect(viewportStore.tetheredEntityId).toBe(quad.id);
+
+      // 3. With drawer closed, Escape on the toggle button bubbles to window hotkey and performs ordinary untethering.
+      toggleBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(viewportStore.tetheredEntityId).toBeNull();
+    } finally {
+      window.removeEventListener("keydown", onWindowKeydown);
+      unmount(app);
+      skgStore.disconnect();
+      host.remove();
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
+  });
+
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("suppresses collocated stale disarmed vehicle callsigns under protected error/warning/selected/tethered vehicles while keeping the stale marker ring", () => {
+    const nowMs = Date.parse("2026-11-24T11:00:30.000Z");
+    const freshObservedAt = "2026-11-24T11:00:29.500Z";
+    const staleObservedAt = "2026-11-24T11:00:05.000Z";
+
+    const cases: Array<{
+      readonly name: string;
+      readonly protectedVehicle: ReturnType<typeof buildVehicleStoredPayload>;
+      readonly expectedCallsign: string;
+      readonly selectProtected?: boolean;
+      readonly tetherProtected?: boolean;
+    }> = [
+      {
+        name: "error (mcu-failsafe)",
+        protectedVehicle: buildVehicleStoredPayload(
+          1,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "mcu-failsafe",
+            "uxs.health.armed": true,
+            "uxs.kinematics.ned": [40, 30, -15],
+          },
+          { observedAt: freshObservedAt },
+        ),
+        expectedCallsign: "#1 quadcopter",
+      },
+      {
+        name: "warning (direct-crsf-override)",
+        protectedVehicle: buildVehicleStoredPayload(
+          3,
+          {
+            "uxs.domain.kind": "rover",
+            "uxs.authority.state": "direct-crsf-override",
+            "uxs.health.armed": true,
+            "uxs.kinematics.ned": [40, 30, 0],
+          },
+          { observedAt: freshObservedAt },
+        ),
+        expectedCallsign: "#3 rover",
+      },
+      {
+        name: "selected nominal",
+        protectedVehicle: buildVehicleStoredPayload(
+          4,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.health.armed": true,
+            "uxs.health.crcerrors": 0,
+            "uxs.kinematics.ned": [40, 30, -10],
+          },
+          { observedAt: freshObservedAt },
+        ),
+        expectedCallsign: "#4 quadcopter",
+        selectProtected: true,
+      },
+      {
+        name: "tethered nominal",
+        protectedVehicle: buildVehicleStoredPayload(
+          5,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.health.armed": true,
+            "uxs.health.crcerrors": 0,
+            "uxs.kinematics.ned": [40, 30, -10],
+          },
+          { observedAt: freshObservedAt },
+        ),
+        expectedCallsign: "#5 quadcopter",
+        tetherProtected: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const telemetryStore = createTelemetryStore({ now: () => nowMs });
+      let skgSocket: MockWebSocket | null = null;
+      const skgStore = createSkgStore({
+        now: () => nowMs,
+        createSocket: (url) => {
+          skgSocket = new MockWebSocket(url);
+          return skgSocket;
+        },
+      });
+      skgStore.connect();
+      skgSocket!.serverOpen();
+
+      const staleDisarmedBoat = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "surface-boat",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.health.armed": false,
+          "uxs.health.crcerrors": 0,
+          "uxs.kinematics.ned": [40, 30, 0],
+        },
+        { observedAt: staleObservedAt },
+      );
+
+      skgSocket!.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: tc.protectedVehicle.id,
+          revision: 1,
+          payload: tc.protectedVehicle,
+        }),
+      );
+      skgSocket!.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: staleDisarmedBoat.id,
+          revision: 2,
+          payload: staleDisarmedBoat,
+        }),
+      );
+      skgSocket!.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 2,
+        }),
+      );
+
+      const viewportStore = createViewportStore({ skgStore });
+      if (tc.selectProtected) {
+        viewportStore.selectEntity(tc.protectedVehicle.id);
+      }
+      if (tc.tetherProtected) {
+        viewportStore.tetherEntity(tc.protectedVehicle.id);
+      }
+
+      const surfaceRec = createRecording2dContext();
+      const overlayRec = createRecording2dContext();
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, "getContext")
+        .mockImplementation(function (
+          this: HTMLCanvasElement,
+          contextId: string,
+        ) {
+          if (contextId === "2d") {
+            return this.classList.contains("safety-hud-canvas")
+              ? overlayRec.ctx
+              : surfaceRec.ctx;
+          }
+          return null;
+        } as typeof HTMLCanvasElement.prototype.getContext);
+
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        });
+      const cancelSpy = vi
+        .spyOn(window, "cancelAnimationFrame")
+        .mockImplementation(() => {});
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter: new NedGridAdapter({ widthPx: 640, heightPx: 420 }),
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+
+      try {
+        // At density > 0 (50% minimal and 100% tactical), planner suppresses collocated stale boat callsign
+        // so it never overwrites the protected vehicle's callsign, while still drawing the stale dashed ring.
+        for (const density of [50, 100]) {
+          viewportStore.setDeclutterDensity(density);
+          overlayRec.texts.length = 0;
+          overlayRec.lineDashes.length = 0;
+          rafCallbacks.shift()?.(100 + density);
+          flushSync();
+
+          expect(overlayRec.texts, `${tc.name} @ ${density}%`).toContain(
+            tc.expectedCallsign,
+          );
+          expect(overlayRec.texts, `${tc.name} @ ${density}%`).not.toContain(
+            "#2 surface-boat · STALE",
+          );
+          expect(
+            overlayRec.lineDashes.some(
+              (dash) => dash.length === 2 && dash[0] === 3 && dash[1] === 3,
+            ),
+            `${tc.name} @ ${density}% keeps stale dashed marker ring`,
+          ).toBe(true);
+        }
+
+        // At density === 0 ("none"), all visible callouts render including the stale callsign.
+        viewportStore.setDeclutterDensity(0);
+        overlayRec.texts.length = 0;
+        rafCallbacks.shift()?.(300);
+        flushSync();
+        expect(overlayRec.texts).toContain(tc.expectedCallsign);
+        expect(overlayRec.texts).toContain("#2 surface-boat · STALE");
+      } finally {
+        unmount(app);
+        skgStore.disconnect();
+        host.remove();
+        getContextSpy.mockRestore();
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
+    }
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  it("layers enabled MapLibre grid above .optics-surface-canvas while keeping NedGrid fallback below .optics-surface-canvas inside .viewport-surface", () => {
+    const nowMs = Date.parse("2026-11-24T11:00:00.500Z");
+    const observedAt = "2026-11-24T11:00:00.250Z";
+
+    // Case 1: NedGrid fallback -> .surface-grid-canvas is the optics source and stays below-optics.
+    {
+      const telemetryStore = createTelemetryStore({ now: () => nowMs });
+      const skgStore = createSkgStore({ now: () => nowMs });
+      const viewportStore = createViewportStore({ skgStore });
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation(() => 1);
+      const cancelSpy = vi
+        .spyOn(window, "cancelAnimationFrame")
+        .mockImplementation(() => {});
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter: new NedGridAdapter({ widthPx: 640, heightPx: 420 }),
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+      try {
+        const gridCanvas = host.querySelector<HTMLCanvasElement>(
+          '[data-testid="surface-grid-canvas"]',
+        )!;
+        expect(gridCanvas.getAttribute("data-grid-layer")).toBe("below-optics");
+      } finally {
+        unmount(app);
+        host.remove();
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
+    }
+
+    // Case 2: MapLibre active + origin anchored -> enabled grid layers above-optics inside .viewport-surface,
+    // and hides cleanly when Grid layer is toggled off.
+    {
+      const telemetryStore = createTelemetryStore({ now: () => nowMs });
+      let skgSocket: MockWebSocket | null = null;
+      const skgStore = createSkgStore({
+        now: () => nowMs,
+        createSocket: (url) => {
+          skgSocket = new MockWebSocket(url);
+          return skgSocket;
+        },
+      });
+      skgStore.connect();
+      skgSocket!.serverOpen();
+      const anchoredQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.health.armed": true,
+          "uxs.health.crcerrors": 0,
+          "uxs.kinematics.ned": [0, 0, -10],
+          "uxs.kinematics.lla": [37.7749, -122.4194, 10],
+        },
+        { observedAt },
+      );
+      skgSocket!.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: anchoredQuad.id,
+          revision: 1,
+          payload: anchoredQuad,
+        }),
+      );
+      skgSocket!.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const mapCanvas = document.createElement("canvas");
+      mapCanvas.width = 640;
+      mapCanvas.height = 420;
+      const fakeMap: MapLibreMapLike = {
+        project: () => ({ x: 320, y: 210 }),
+        unproject: () => ({ lng: -122.4194, lat: 37.7749 }),
+        jumpTo: () => {},
+        resize: () => {},
+        setStyle: () => {},
+        getCanvas: () => mapCanvas,
+        remove: () => {},
+      };
+      const adapter = new MapLibreAdapter({ widthPx: 640, heightPx: 420 });
+      adapter.attachMap(fakeMap);
+
+      const viewportStore = createViewportStore({ skgStore });
+      viewportStore.setOpticsPreset("noir");
+
+      const surfaceRec = createRecording2dContext();
+      const overlayRec = createRecording2dContext();
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, "getContext")
+        .mockImplementation(function (
+          this: HTMLCanvasElement,
+          contextId: string,
+        ) {
+          if (contextId === "2d") {
+            return this.classList.contains("safety-hud-canvas")
+              ? overlayRec.ctx
+              : surfaceRec.ctx;
+          }
+          return null;
+        } as typeof HTMLCanvasElement.prototype.getContext);
+
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        });
+      const cancelSpy = vi
+        .spyOn(window, "cancelAnimationFrame")
+        .mockImplementation(() => {});
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+
+      try {
+        rafCallbacks.shift()?.(100);
+        flushSync();
+
+        const surfaceEl = host.querySelector('[data-layer="viewport-surface"]');
+        const gridCanvas = host.querySelector<HTMLCanvasElement>(
+          '[data-testid="surface-grid-canvas"]',
+        )!;
+        const hudEl = host.querySelector('[data-layer="safety-hud-overlay"]');
+
+        expect(surfaceEl!.contains(gridCanvas)).toBe(true);
+        expect(surfaceEl!.contains(hudEl!)).toBe(false);
+        expect(gridCanvas.getAttribute("data-grid-layer")).toBe("above-optics");
+        expect(gridCanvas.style.visibility).not.toBe("hidden");
+        expect(surfaceRec.texts).toContain("N");
+
+        // Toggling Grid off hides and clears the MapLibre grid canvas.
+        viewportStore.toggleLayer("grid");
+        flushSync();
+        rafCallbacks.shift()?.(200);
+        flushSync();
+        expect(gridCanvas.style.visibility).toBe("hidden");
+
+        // Fallback when MapLibre canvas is 0x0 and optics falls back to surfaceCanvasEl -> below-optics.
+        viewportStore.toggleLayer("grid");
+        mapCanvas.width = 0;
+        mapCanvas.height = 0;
+        flushSync();
+        rafCallbacks.shift()?.(300);
+        flushSync();
+        expect(gridCanvas.getAttribute("data-grid-layer")).toBe("below-optics");
+      } finally {
+        unmount(app);
+        skgStore.disconnect();
+        host.remove();
+        getContextSpy.mockRestore();
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
     }
   });
 });

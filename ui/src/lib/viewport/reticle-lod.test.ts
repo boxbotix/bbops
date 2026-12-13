@@ -425,4 +425,123 @@ describe("viewport/reticle-lod — frustum culling, < 3 km / zoom LOD, and prior
     expect(sawOverlapOcclusion).toBe(true);
     expect(sawCompactAndArticulated).toBe(true);
   });
+
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("aligns occupied AABBs with painted 3-line vehicle height and uncapped contact title width", () => {
+    const longContactTitle =
+      "MARITIME-HARBOR-PILOT-VESSEL-NORTH-CHANNEL-ALPHA-1";
+    const candidates: OverlayCandidate[] = [
+      // Protected 3-line vehicle at (200, 200): painted text spans y-14..y+26 (height 40).
+      {
+        entityId: "boxbotix.local.robotics.uxs.vehicle.1",
+        isOwnship: true,
+        safetyTone: "error",
+        isSelected: true,
+        isTethered: false,
+        isStale: false,
+        x: 200,
+        y: 200,
+        visible: true,
+        rangeM: 120,
+        bearingDeg: 45,
+        primaryLabel: "#1 quadcopter",
+        secondaryLabel: "123.4m/s · 1234.5m",
+      },
+      // Contact whose callout starts at y-12 = 222 overlaps the vehicle's 3rd painted line (y+23..y+26 + 4px pad = 230).
+      {
+        entityId: "boxbotix.local.situational.cop.contact.below-third-line",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 200,
+        y: 234,
+        visible: true,
+        rangeM: 250,
+        bearingDeg: 90,
+        primaryLabel: "OVERLAP-LINE3",
+      },
+      // Contact cleanly below the vehicle's 3-line footprint (y-12 = 248 > 230) stays unobstructed.
+      {
+        entityId: "boxbotix.local.situational.cop.contact.clear-below",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 200,
+        y: 260,
+        visible: true,
+        rangeM: 300,
+        bearingDeg: 100,
+        primaryLabel: "CLEAR-BELOW",
+      },
+      // Long contact title > 220px wide (50 chars -> ~358px) must occlude a neighbor placed 260px to its right.
+      {
+        entityId: "boxbotix.local.situational.cop.contact.long-title",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 100,
+        y: 420,
+        visible: true,
+        rangeM: 200,
+        bearingDeg: 180,
+        primaryLabel: longContactTitle,
+      },
+      {
+        entityId: "boxbotix.local.situational.cop.contact.right-of-long",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 380,
+        y: 420,
+        visible: true,
+        rangeM: 500,
+        bearingDeg: 185,
+        primaryLabel: "COLLIDING-RIGHT",
+      },
+    ];
+
+    const plan = planScreenSpaceOverlays(candidates, {
+      declutterDensity: 1,
+      zoomPxPerM: 2,
+    });
+
+    const vehicleItem = plan.byEntityId.get(
+      "boxbotix.local.robotics.uxs.vehicle.1",
+    )!;
+    expect(vehicleItem.calloutRect.y).toBe(186);
+    expect(vehicleItem.calloutRect.height).toBe(40);
+    // Vehicle width reflects the longer secondary telemetry line ("123.4m/s · 1234.5m", 18 chars).
+    expect(vehicleItem.calloutRect.width).toBeGreaterThanOrEqual(
+      Math.ceil("123.4m/s · 1234.5m".length * 7) + 8,
+    );
+
+    expect(
+      plan.byEntityId.get(
+        "boxbotix.local.situational.cop.contact.below-third-line",
+      )?.showCallout,
+    ).toBe(false);
+    expect(
+      plan.byEntityId.get("boxbotix.local.situational.cop.contact.clear-below")
+        ?.showCallout,
+    ).toBe(true);
+
+    const longContactItem = plan.byEntityId.get(
+      "boxbotix.local.situational.cop.contact.long-title",
+    )!;
+    expect(longContactItem.calloutRect.width).toBeGreaterThan(220);
+    expect(longContactItem.showCallout).toBe(true);
+    expect(
+      plan.byEntityId.get(
+        "boxbotix.local.situational.cop.contact.right-of-long",
+      )?.showCallout,
+    ).toBe(false);
+  });
 });
