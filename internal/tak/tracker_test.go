@@ -262,6 +262,7 @@ func TestTrackerReferenceModelHistory(t *testing.T) {
 	cotTypes := []string{"a-f-G-U-C", "b-m-p-s-m", "a-u-X-custom", "a-n-S-X"}
 
 	var sawAccepted, sawOutOfOrder, sawFutureSkew, sawClockCorrection, sawOverflow, sawExpiryDelete, sawStaleTransition int
+	lastTripleTS := make(map[string]time.Time)
 
 	for step := 0; step < 500; step++ {
 		// Advance host clock between 100ms and 8s (with periodic 90s jumps) to reach
@@ -315,6 +316,15 @@ func TestTrackerReferenceModelHistory(t *testing.T) {
 				if snap.ContactType != rc.contactType {
 					t.Fatalf("step %d: snap %s type = %q, ref = %q", step, id, snap.ContactType, rc.contactType)
 				}
+				triples := snap.Triples()
+				if len(triples) == 0 {
+					t.Fatalf("step %d: snap %s emitted zero triples", step, id)
+				}
+				writeTS := triples[0].Timestamp
+				if prevTS, hasPrev := lastTripleTS[id]; hasPrev && writeTS.Before(prevTS) {
+					t.Fatalf("step %d: snap %s triple Timestamp regressed %v < %v (would be dropped by graph-ingest)", step, id, writeTS, prevTS)
+				}
+				lastTripleTS[id] = writeTS
 				rc.dirty = false
 				rc.lastPublished = now
 				rc.everPublished = true
@@ -334,6 +344,7 @@ func TestTrackerReferenceModelHistory(t *testing.T) {
 				if gotDels[i] != wantDels[i] {
 					t.Fatalf("step %d: delete[%d] = %q, want %q", step, i, gotDels[i], wantDels[i])
 				}
+				delete(lastTripleTS, gotDels[i])
 			}
 			if tr.Len() != len(ref) {
 				t.Fatalf("step %d: Len() = %d, ref = %d", step, tr.Len(), len(ref))

@@ -181,6 +181,9 @@ func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *
 			return
 		}
 		defer func() { _ = conn.Close() }()
+		if hErr := conn.(*tls.Conn).Handshake(); hErr != nil {
+			return
+		}
 
 		now := time.Now().UTC()
 		t0 := now.Format(time.RFC3339)
@@ -689,4 +692,184 @@ func TestHostTAKDefaultDisabledAndUnreachablePeerReadinessDecoupling(t *testing.
 	if time.Since(stopStart) > 8*time.Second {
 		t.Fatalf("Stop took %v, expected clean shutdown within shutdown-timeout", time.Since(stopStart))
 	}
+}
+
+// spec: tak-interop / Source-scoped COP entity identity, provenance network tagging, and clock-skew-bounded freshness
+// spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
+func TestHostTAKClockCorrectionAndExpiredIncumbentMaterializeInEntityStates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pki := makeHostTAKPKI(t, "tak.clock.local")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	// Controlled monotonic host clock shared by host + TAK service.
+	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	var clockUnixNs atomic.Int64
+	clockUnixNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockUnixNs.Load()).UTC() }
+
+	sendCh := make(chan string, 16)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if hErr := conn.(*tls.Conn).Handshake(); hErr != nil {
+			return
+		}
+		for {
+			select {
+			case frame := <-sendCh:
+				if _, wErr := io.WriteString(conn, frame); wErr != nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-clock-b1",
+		Now:     nowFn,
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "clocklab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.clock.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 40,
+			ReconnectMaxMs:     150,
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	platform := rt.Platform()
+	contactBID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "clocklab", "contact-B")
+	contactEID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "clocklab", "contact-E")
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+
+	// Wait until mTLS client is connected.
+	waitForCondition(t, 10*time.Second, "TAK client connected", func() bool {
+		return rt.TAKService().Stats().Connected
+	})
+
+	// Path (a) step 1: Contact B arrives +2h future-skewed at 12:00 -> ENTITY_STATES shows degraded.
+	skewObs := baseNow.Add(2 * time.Hour)
+	skewStale := skewObs.Add(5 * time.Minute)
+	sendCh <- fmt.Sprintf(
+		`<event version="2.0" uid="contact-B" type="a-f-G-U-C" time="%s" stale="%s"><point lat="37.8000" lon="-122.4000" hae="10.0" ce="4.0" le="6.0"/><detail><contact callsign="BRAVO-SKEW"/></detail></event>`,
+		skewObs.Format(time.RFC3339), skewStale.Format(time.RFC3339),
+	)
+	waitForCondition(t, 10*time.Second, "contact-B future-skewed materialized as degraded in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactBID)
+		return ok && tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusDegraded && tr[copvocab.PredicateTimeObserved] == skewObs.Format(time.RFC3339Nano)
+	})
+
+	// Path (a) step 2: Host clock advances to 12:04; Contact B sends clock-corrected older raw @time (12:00..12:01, already expired).
+	// ENTITY_STATES MUST apply the older raw @time, new position, and status="stale" (clearing degraded).
+	t1204 := baseNow.Add(4 * time.Minute)
+	clockUnixNs.Store(t1204.UnixNano())
+	corrObs1 := baseNow
+	corrStale1 := baseNow.Add(time.Minute)
+	sendCh <- fmt.Sprintf(
+		`<event version="2.0" uid="contact-B" type="a-f-G-U-C" time="%s" stale="%s"><point lat="37.8100" lon="-122.4100" hae="12.0" ce="3.0" le="5.0"/><detail><contact callsign="BRAVO-CORR-STALE"/></detail></event>`,
+		corrObs1.Format(time.RFC3339), corrStale1.Format(time.RFC3339),
+	)
+	waitForCondition(t, 10*time.Second, "contact-B clock-corrected older @time materialized as stale in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactBID)
+		return ok &&
+			tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusStale &&
+			tr[copvocab.PredicateTimeObserved] == corrObs1.Format(time.RFC3339Nano) &&
+			tr[vocabulary.GeoLocationLatitude] == 37.81
+	})
+
+	// Path (d): Host clock advances to 12:04:02; subsequent timely report (12:04:00..12:06:00) still ~2h earlier
+	// than the initial bogus 14:00 @time MUST materialize as live in ENTITY_STATES.
+	t120402 := t1204.Add(2 * time.Second)
+	clockUnixNs.Store(t120402.UnixNano())
+	corrObs2 := t1204
+	corrStale2 := baseNow.Add(6 * time.Minute)
+	sendCh <- fmt.Sprintf(
+		`<event version="2.0" uid="contact-B" type="a-f-G-U-C" time="%s" stale="%s"><point lat="37.8200" lon="-122.4200" hae="15.0" ce="2.5" le="4.0"/><detail><contact callsign="BRAVO-LIVE"/></detail></event>`,
+		corrObs2.Format(time.RFC3339), corrStale2.Format(time.RFC3339),
+	)
+	waitForCondition(t, 10*time.Second, "contact-B subsequent timely report materialized as live in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactBID)
+		return ok &&
+			tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusLive &&
+			tr[copvocab.PredicateTimeObserved] == corrObs2.Format(time.RFC3339Nano) &&
+			tr[vocabulary.GeoLocationLatitude] == 37.82
+	})
+
+	// Path (c): Tick status-only republish (no new CoT packet) when host clock crosses expires (12:06:05, within 60s grace).
+	t120605 := baseNow.Add(6*time.Minute + 5*time.Second)
+	clockUnixNs.Store(t120605.UnixNano())
+	waitForCondition(t, 10*time.Second, "contact-B Tick status-only republish transitions live -> stale in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactBID)
+		return ok && tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusStale
+	})
+
+	// Path (b): Expired-incumbent acceptance with older raw @time.
+	// Contact E arrives at 12:06:05 with time=12:06:15, stale=12:06:25 (timely, live, expires 12:06:25).
+	expObs1 := baseNow.Add(6*time.Minute + 15*time.Second)
+	expStale1 := baseNow.Add(6*time.Minute + 25*time.Second)
+	sendCh <- fmt.Sprintf(
+		`<event version="2.0" uid="contact-E" type="b-m-p-s-m" time="%s" stale="%s"><point lat="37.5000" lon="-122.5000" hae="5.0" ce="5.0" le="5.0"/><detail><contact callsign="EXP-INIT"/></detail></event>`,
+		expObs1.Format(time.RFC3339), expStale1.Format(time.RFC3339),
+	)
+	waitForCondition(t, 10*time.Second, "contact-E initial live materialized in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactEID)
+		return ok &&
+			tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusLive &&
+			tr[copvocab.PredicateTimeObserved] == expObs1.Format(time.RFC3339Nano)
+	})
+
+	// Advance clock to 12:06:30 (past contact-E's 12:06:25 expiry, before 12:07:25 grace delete),
+	// then send an event with OLDER raw @time (12:06:10 < 12:06:15) and stale=12:09:00.
+	t120630 := baseNow.Add(6*time.Minute + 30*time.Second)
+	clockUnixNs.Store(t120630.UnixNano())
+	expObs2 := baseNow.Add(6*time.Minute + 10*time.Second)
+	expStale2 := baseNow.Add(9 * time.Minute)
+	sendCh <- fmt.Sprintf(
+		`<event version="2.0" uid="contact-E" type="b-m-p-s-m" time="%s" stale="%s"><point lat="37.5500" lon="-122.5500" hae="8.0" ce="3.0" le="4.0"/><detail><contact callsign="EXP-REPLACED"/></detail></event>`,
+		expObs2.Format(time.RFC3339), expStale2.Format(time.RFC3339),
+	)
+	waitForCondition(t, 10*time.Second, "contact-E expired-incumbent older @time materialized as live in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, contactEID)
+		return ok &&
+			tr[copvocab.PredicateFeedStatus] == copvocab.FeedStatusLive &&
+			tr[copvocab.PredicateTimeObserved] == expObs2.Format(time.RFC3339Nano) &&
+			tr[vocabulary.GeoLocationLatitude] == 37.55
+	})
 }

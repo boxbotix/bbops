@@ -314,16 +314,22 @@ func (s *ContactSnapshot) Triples() []message.Triple {
 		tripleSource = TripleSource
 	}
 
+	// SemEngine graph-ingest replaces a (predicate, source) triple set only when
+	// the arriving Timestamp is not older than the stored set. For TAK contacts,
+	// stamp triple write Timestamps with host receipt time (TimeReceived) ahead
+	// of raw CoT @time (TimeObserved) so clock-corrected or expired-incumbent
+	// updates carrying an older raw @time (and subsequent status republishes)
+	// apply cleanly while raw @time stays verbatim in cop.time.observed.
 	ts := time.Unix(0, 0).UTC()
 	switch {
 	case s.ObservedAt != nil && !s.ObservedAt.IsZero():
 		ts = s.ObservedAt.UTC()
+	case s.TimeReceived != nil && !s.TimeReceived.IsZero():
+		ts = s.TimeReceived.UTC()
 	case s.TimeObserved != nil && !s.TimeObserved.IsZero():
 		ts = s.TimeObserved.UTC()
 	case s.ResultTime != nil && !s.ResultTime.IsZero():
 		ts = s.ResultTime.UTC()
-	case s.TimeReceived != nil && !s.TimeReceived.IsZero():
-		ts = s.TimeReceived.UTC()
 	}
 
 	title := strings.TrimSpace(s.Title)

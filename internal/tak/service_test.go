@@ -515,3 +515,144 @@ func TestConfigValidationOfflineBounds(t *testing.T) {
 		t.Fatal("LoadConfigFile succeeded on missing file")
 	}
 }
+
+// spec: tak-interop / Clean-room CoT v2.0 XML over mTLS client profile and TLS credential isolation
+// spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
+func TestPublishFailureRequeuesAndTLS13ClientCertRejectionBacksOff(t *testing.T) {
+	// 1. N1: Failed PublishBatchToStream requeues the contact so it retries and succeeds on the next tick.
+	pki := generateTestPKI(t, "tak.retry.local")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		now := time.Now().UTC()
+		_, _ = io.WriteString(conn, fmt.Sprintf(
+			`<event version="2.0" uid="static-marker-1" type="b-m-p-s-m" time="%s" stale="%s"><point lat="37.7" lon="-122.4" hae="10" ce="5" le="5"/></event>`,
+			now.Format(time.RFC3339), now.Add(5*time.Minute).Format(time.RFC3339),
+		))
+		time.Sleep(2 * time.Second)
+	}()
+
+	var publishCalls atomic.Int32
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:            true,
+			ServerSlug:         "retry",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.retry.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCert,
+			KeyFile:            pki.clientKey,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     200,
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error {
+			if publishCalls.Add(1) == 1 {
+				return fmt.Errorf("transient jetstream timeout")
+			}
+			return nil
+		},
+		Mutations: noopDeleter{},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && svc.Stats().ContactsPublished == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = svc.Stop(stopCtx)
+	stopCancel()
+
+	st := svc.Stats()
+	if st.PublishErrors < 1 || st.ContactsPublished < 1 {
+		t.Fatalf("expected retry after transient publish failure: stats=%+v", st)
+	}
+
+	// 2. N2: Under TLS 1.3, server-side client-cert rejection arrives on first Read and must grow backoff + count TLSHandshakeErrors.
+	rogueCAs := x509.NewCertPool() // empty/mismatched CA rejects client cert during TLS 1.3 server verification
+	ln13, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    rogueCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen(1.3): %v", err)
+	}
+	defer func() { _ = ln13.Close() }()
+
+	go func() {
+		for {
+			c, aErr := ln13.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				_ = conn.(*tls.Conn).Handshake()
+			}(c)
+		}
+	}()
+
+	svc13, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:            true,
+			ServerSlug:         "tls13rej",
+			Address:            ln13.Addr().String(),
+			ServerName:         "tak.retry.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCert,
+			KeyFile:            pki.clientKey,
+			ReconnectInitialMs: 40,
+			ReconnectMaxMs:     400,
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+		Mutations:    noopDeleter{},
+	})
+	if err != nil {
+		t.Fatalf("NewService(1.3): %v", err)
+	}
+	if err := svc13.Start(context.Background()); err != nil {
+		t.Fatalf("Start(1.3): %v", err)
+	}
+	time.Sleep(450 * time.Millisecond)
+	stopCtx2, stopCancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = svc13.Stop(stopCtx2)
+	stopCancel2()
+
+	st13 := svc13.Stats()
+	if st13.TLSHandshakeErrors == 0 {
+		t.Fatalf("TLS 1.3 client-cert rejection recorded TLSHandshakeErrors=0, want >= 1 (stats=%+v)", st13)
+	}
+	// With exponential backoff 40ms -> 80ms -> 160ms -> 320ms over 450ms (jittered [0.5b, b]),
+	// attempts stay bounded well below constant-40ms hammering (~11 attempts).
+	if st13.ConnectAttempts > 8 {
+		t.Fatalf("TLS 1.3 client-cert rejection defeated backoff: ConnectAttempts=%d in 450ms", st13.ConnectAttempts)
+	}
+}

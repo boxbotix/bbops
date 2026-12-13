@@ -92,6 +92,7 @@ type Tracker struct {
 
 	contacts       map[string]*TrackedContact
 	pendingDeletes map[string]struct{}
+	buildErrors    uint64
 }
 
 // NewTracker constructs a validated Tracker with spec-default bounds.
@@ -175,6 +176,33 @@ func (t *Tracker) Get(entityID string) (TrackedContact, bool) {
 func (t *Tracker) HasContact(entityID string) bool {
 	_, ok := t.contacts[entityID]
 	return ok
+}
+
+// BuildErrors returns the count of retained contacts skipped during Tick due to
+// snapshot construction failure.
+func (t *Tracker) BuildErrors() uint64 {
+	return t.buildErrors
+}
+
+// RequeuePublish restores dirty state on retained contacts whose batch publish
+// failed so they are retried on the next Tick instead of being silently lost.
+func (t *Tracker) RequeuePublish(snaps []*copvocab.ContactSnapshot, now time.Time) {
+	now = now.UTC()
+	for _, snap := range snaps {
+		if snap == nil {
+			continue
+		}
+		id := snap.EntityID()
+		c, ok := t.contacts[id]
+		if !ok {
+			continue
+		}
+		c.Dirty = true
+		if c.DirtySince.IsZero() {
+			c.DirtySince = now
+		}
+		c.LastPublished = time.Time{}
+	}
 }
 
 // Ingest reconciles one validated ParsedEvent arriving at host timestamp received.
@@ -307,6 +335,8 @@ func (t *Tracker) Tick(now time.Time) (snapshots []*copvocab.ContactSnapshot, de
 	for _, c := range ready[:limit] {
 		snap, err := t.buildSnapshot(c)
 		if err != nil {
+			t.buildErrors++
+			c.Dirty = false
 			continue
 		}
 		c.Dirty = false

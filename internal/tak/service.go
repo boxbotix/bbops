@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -312,6 +313,7 @@ func (s *Service) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 
+	// shortcut: in-memory tracker does not sweep pre-restart tak:<slug> ENTITY_STATES keys on boot, upgrade when #100 adds restart reconciliation
 	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
@@ -419,6 +421,8 @@ func (s *Service) runConnection(ctx context.Context) bool {
 	}
 
 	s.connected.Store(true)
+	connectedAt := time.Now()
+	receivedEvent := false
 	defer func() {
 		s.connected.Store(false)
 		_ = tlsConn.Close()
@@ -443,7 +447,14 @@ func (s *Service) runConnection(ctx context.Context) bool {
 			if ctx.Err() != nil {
 				return true
 			}
+			var alertErr tls.AlertError
 			switch {
+			case errors.As(err, &alertErr) || (!receivedEvent && strings.Contains(err.Error(), "tls:")):
+				// Under TLS 1.3, server-side client-cert rejection arrives on the first Read
+				// rather than HandshakeContext; count it as a handshake error and keep backoff growing.
+				s.tlsHandshakeErrors.Add(1)
+				s.connectErrors.Add(1)
+				s.logger.Warn("tak mtls post-handshake alert", "server_slug", s.cfg.ServerSlug, "error", err.Error())
 			case errors.Is(err, io.EOF):
 				s.logger.Info("tak stream closed by peer", "server_slug", s.cfg.ServerSlug)
 			case errors.Is(err, ErrEventTooLarge):
@@ -456,9 +467,10 @@ func (s *Service) runConnection(ctx context.Context) bool {
 				s.malformedDropped.Add(1)
 				s.logger.Warn("tak stream closed on read/parse error", "server_slug", s.cfg.ServerSlug)
 			}
-			return true
+			return receivedEvent || time.Since(connectedAt) >= s.cfg.ReconnectInitial
 		}
 
+		receivedEvent = true
 		if s.queue.Push(queuedEvent{raw: rawEv, received: s.now().UTC()}) {
 			s.queueDropped.Add(1)
 		}
@@ -519,7 +531,9 @@ func (s *Service) processLoop(ctx context.Context) {
 			s.contactsActive.Store(int64(s.tracker.Len()))
 
 			if len(snaps) > 0 {
-				s.publishSnapshots(ctx, snaps)
+				if !s.publishSnapshots(ctx, snaps) {
+					s.tracker.RequeuePublish(snaps, s.now().UTC())
+				}
 			}
 			for _, id := range deletes {
 				if _, exists := retryDeletes[id]; !exists {
@@ -547,7 +561,7 @@ func (s *Service) processLoop(ctx context.Context) {
 	}
 }
 
-func (s *Service) publishSnapshots(ctx context.Context, snaps []*copvocab.ContactSnapshot) {
+func (s *Service) publishSnapshots(ctx context.Context, snaps []*copvocab.ContactSnapshot) bool {
 	payloads := make([][]byte, 0, len(snaps))
 	for _, snap := range snaps {
 		if err := snap.Validate(); err != nil {
@@ -563,7 +577,7 @@ func (s *Service) publishSnapshots(ctx context.Context, snaps []*copvocab.Contac
 		payloads = append(payloads, encoded)
 	}
 	if len(payloads) == 0 {
-		return
+		return true
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, publishOpTimeout)
 	defer cancel()
@@ -572,9 +586,10 @@ func (s *Service) publishSnapshots(ctx context.Context, snaps []*copvocab.Contac
 		if ctx.Err() == nil {
 			s.logger.Warn("tak publish batch failed", "server_slug", s.cfg.ServerSlug, "count", len(payloads), "error", err.Error())
 		}
-		return
+		return false
 	}
 	s.contactsPublished.Add(uint64(len(payloads)))
+	return true
 }
 
 // evictEntity deletes one evicted contact via SemEngine's public

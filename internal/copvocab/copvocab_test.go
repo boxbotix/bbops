@@ -528,6 +528,9 @@ func TestTAKContactSnapshotAndProjectionContract(t *testing.T) {
 	byPred := make(map[string]any)
 	for _, tr := range respSnap.Triples() {
 		byPred[tr.Predicate] = tr.Object
+		if !tr.Timestamp.Equal(rec) {
+			t.Fatalf("triple %q Timestamp = %v, want TimeReceived %v (must not use raw TimeObserved %v)", tr.Predicate, tr.Timestamp, rec, obs)
+		}
 	}
 	if byPred[PredicateContactType] != ContactTypeResponder {
 		t.Fatalf("cop.contact.type = %v, want %q", byPred[PredicateContactType], ContactTypeResponder)
