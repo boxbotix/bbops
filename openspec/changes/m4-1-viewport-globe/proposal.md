@@ -14,6 +14,7 @@ Track: design (touches `cmd/bbops` boot flags and `internal/host` HTTP routes, a
 Issue: #16
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:8b85e6582ebc
 
 ## Why
 
