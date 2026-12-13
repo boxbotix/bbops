@@ -52,7 +52,7 @@ func pollCSAPI(
 ) ([]*copvocab.ContactSnapshot, error) {
 	systemsURL, err := appendCSAPIPath(feed.raw.URL, "/systems")
 	if err != nil {
-		return nil, fmt.Errorf("copfeeds: invalid csapi base url: %w", err)
+		return nil, errors.New("copfeeds: invalid csapi base url")
 	}
 	systems, err := fetchBoundedJSON(ctx, client, systemsURL, feed.raw.Headers, csapiGeoJSONAccept, feed.maxBodyBytes)
 	if err != nil {
@@ -62,7 +62,7 @@ func pollCSAPI(
 	fetchOptional := func(suffix, accept string) ([]byte, error) {
 		targetURL, pErr := appendCSAPIPath(feed.raw.URL, suffix)
 		if pErr != nil {
-			return nil, pErr
+			return nil, errors.New("copfeeds: invalid csapi base url")
 		}
 		body, fErr := fetchBoundedJSON(ctx, client, targetURL, feed.raw.Headers, accept, feed.maxBodyBytes)
 		if errors.Is(fErr, ErrHTTPNotFound) {
@@ -114,6 +114,7 @@ func ParseCSAPIBundle(
 	if err != nil {
 		return nil, fmt.Errorf("copfeeds: csapi /systems: %w", err)
 	}
+	publicOrigin := ScrubURI(sourceURI)
 
 	type contactRecord struct {
 		snap *copvocab.ContactSnapshot
@@ -133,8 +134,8 @@ func ParseCSAPIBundle(
 			continue
 		}
 		snap.Title = title
-		if sourceURI != "" {
-			snap.SourceURI = strings.TrimRight(sourceURI, "/") + "/systems/" + sysID
+		if publicOrigin != "" && publicOrigin != "<redacted>" {
+			snap.SourceURI = publicOrigin + "/systems/" + sysID
 		}
 		snap.TTLSec = copyIntPtr(defaultTTL)
 		snap.Source = "bbops-copfeeds-csapi"
@@ -244,8 +245,8 @@ func ParseCSAPIBundle(
 					continue
 				}
 				snap.Title = sfTitle
-				if sourceURI != "" {
-					snap.SourceURI = strings.TrimRight(sourceURI, "/") + "/samplingFeatures/" + sfID
+				if publicOrigin != "" && publicOrigin != "<redacted>" {
+					snap.SourceURI = publicOrigin + "/samplingFeatures/" + sfID
 				}
 				snap.TTLSec = copyIntPtr(defaultTTL)
 				snap.Source = "bbops-copfeeds-csapi"

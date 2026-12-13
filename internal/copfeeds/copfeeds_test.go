@@ -4,9 +4,11 @@
 package copfeeds
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -456,6 +458,251 @@ func TestSSRFByteCapRateGovernorRedirectAndSymlinkGuards(t *testing.T) {
 	}
 	if _, err := LoadConfigFile(badCfgPath); err == nil {
 		t.Fatal("LoadConfigFile accepted unknown field, want error")
+	}
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+// spec: cop-ingest / OGC API - Connected Systems (Parts 1 & 2) edge adapter
+func TestPathTokenRedactionAcrossProvenanceAndFailureLogs(t *testing.T) {
+	const pathToken = "PATH_TOKEN_9f8e7d6c5b4a"
+	const querySecret = "QUERY_SECRET_112233"
+	const userSecret = "USER_PASS_445566"
+	const headerSecret = "HEADER_BEARER_778899"
+
+	// 1. Live CS API + ADS-B servers mounted behind a secret path segment.
+	csapiMux := http.NewServeMux()
+	csapiMux.HandleFunc("/v1/"+pathToken+"/systems", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/geo+json")
+		_, _ = w.Write([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"pub-sys-1","geometry":{"type":"Point","coordinates":[-122.4,37.75]},"properties":{"uid":"urn:pub:1","name":"Public Sys 1"}}]}`))
+	})
+	csapiSrv := httptest.NewServer(csapiMux)
+	defer csapiSrv.Close()
+
+	adsbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/"+pathToken+"/aircraft.json" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"now":1765630000,"aircraft":[{"hex":"a1b2c3","flight":"N100","lat":37.75,"lon":-122.4}]}`))
+	}))
+	defer adsbSrv.Close()
+
+	// Failing HTTP 500 server and closed-port dial failure endpoint both carrying pathToken.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream exploded", http.StatusInternalServerError)
+	}))
+	defer errSrv.Close()
+
+	closedSrv := httptest.NewServer(http.NewServeMux())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	withSecrets := func(base, path string) string {
+		return strings.Replace(base, "http://", "http://svc:"+userSecret+"@", 1) + path + "?api_key=" + querySecret
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var published [][]byte
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Logger:   logger,
+		Feeds: []FeedConfig{
+			{
+				ID:      "csapi-secret-path",
+				Type:    FeedTypeCSAPI,
+				URL:     withSecrets(csapiSrv.URL, "/v1/"+pathToken),
+				Headers: map[string]string{"Authorization": "Bearer " + headerSecret},
+			},
+			{
+				ID:      "adsb-secret-path",
+				Type:    FeedTypeADSBDump1090,
+				URL:     withSecrets(adsbSrv.URL, "/v1/"+pathToken+"/aircraft.json"),
+				Headers: map[string]string{"Authorization": "Bearer " + headerSecret},
+			},
+			{
+				ID:      "err500-secret-path",
+				Type:    FeedTypeAISJSON,
+				URL:     withSecrets(errSrv.URL, "/v1/"+pathToken+"/vessels"),
+				Headers: map[string]string{"Authorization": "Bearer " + headerSecret},
+			},
+			{
+				ID:      "dialerr-secret-path",
+				Type:    FeedTypeWeatherGeoJSON,
+				URL:     withSecrets(closedURL, "/v1/"+pathToken+"/alerts"),
+				Headers: map[string]string{"Authorization": "Bearer " + headerSecret},
+			},
+		},
+		PublishBatch: func(_ context.Context, _ string, msgs [][]byte) error {
+			published = append(published, msgs...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	pollErr := svc.PollOnce(context.Background())
+	if pollErr == nil {
+		t.Fatal("PollOnce succeeded despite failing feeds, want error")
+	}
+	if len(published) != 2 {
+		t.Fatalf("published count = %d, want 2 (CS API + ADS-B)", len(published))
+	}
+
+	// Verify serialized provenance carries strictly public origin (never pathToken/secrets).
+	secrets := []string{pathToken, querySecret, userSecret, headerSecret}
+	for i, raw := range published {
+		text := string(raw)
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				t.Fatalf("serialized provenance[%d] leaked %q: %s", i, secret, text)
+			}
+		}
+		var env struct {
+			Payload copvocab.ContactSnapshot `json:"payload"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal payload[%d]: %v", i, err)
+		}
+		if env.Payload.Provider == "adsb-secret-path" && env.Payload.SourceURI != adsbSrv.URL {
+			t.Fatalf("ADS-B SourceURI = %q, want public origin %q", env.Payload.SourceURI, adsbSrv.URL)
+		}
+		if env.Payload.Provider == "csapi-secret-path" && env.Payload.SourceURI != csapiSrv.URL+"/systems/pub-sys-1" {
+			t.Fatalf("CS API SourceURI = %q, want %q", env.Payload.SourceURI, csapiSrv.URL+"/systems/pub-sys-1")
+		}
+	}
+
+	// Verify captured failure logs and returned poll error contain zero path/query/userinfo/header secrets.
+	capturedLogs := logBuf.String()
+	if !strings.Contains(capturedLogs, "copfeeds poll failed") {
+		t.Fatalf("expected poll failure logs, got %q", capturedLogs)
+	}
+	for _, secret := range secrets {
+		if strings.Contains(capturedLogs, secret) {
+			t.Fatalf("captured failure log leaked %q: %s", secret, capturedLogs)
+		}
+		if strings.Contains(pollErr.Error(), secret) {
+			t.Fatalf("returned poll error leaked %q: %s", secret, pollErr.Error())
+		}
+	}
+
+	// Also verify direct parser calls scrub path tokens across OpenSky, AIS, and Weather.
+	rawWithPath := "https://feed.example/private/" + pathToken + "/stream?k=" + querySecret
+	osSnaps, err := ParseADSBOpenSky("boxbotix", "bbops", "opensky", rawWithPath, intPtr(30), []byte(`{"time":1765630010,"states":[["ab12cd","UAL1","US",1765630005,1765630008,-122.4,37.7,3000,false,150,180,0,null,3100]]}`))
+	if err != nil || len(osSnaps) != 1 || osSnaps[0].SourceURI != "https://feed.example" {
+		t.Fatalf("OpenSky SourceURI = %v (err=%v), want https://feed.example", osSnaps, err)
+	}
+	aisSnaps, err := ParseAISJSON("boxbotix", "bbops", "ais", rawWithPath, intPtr(30), []byte(`{"vessels":[{"mmsi":"366000111","lat":37.7,"lon":-122.4}]}`))
+	if err != nil || len(aisSnaps) != 1 || aisSnaps[0].SourceURI != "https://feed.example" {
+		t.Fatalf("AIS SourceURI = %v (err=%v), want https://feed.example", aisSnaps, err)
+	}
+	wxSnaps, err := ParseWeatherGeoJSON("boxbotix", "bbops", "wx", rawWithPath, intPtr(30), []byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"w1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"headline":"Wind"}}]}`))
+	if err != nil || len(wxSnaps) != 1 || wxSnaps[0].SourceURI != "https://feed.example" {
+		t.Fatalf("Weather SourceURI = %v (err=%v), want https://feed.example", wxSnaps, err)
+	}
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+func TestNoFollowAtomicOpenAndNameReplacementRefusal(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Config loader (LoadConfigFile): intra-directory symlink and directory refusal.
+	realCfg := filepath.Join(dir, "real-feeds.json")
+	if err := os.WriteFile(realCfg, []byte(`{"feeds":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(realCfg); err != nil {
+		t.Fatalf("LoadConfigFile(regular) failed: %v", err)
+	}
+
+	// Intra-directory symlink (which os.Root.Open without O_NOFOLLOW would follow) must be refused.
+	cfgLink := filepath.Join(dir, "link-feeds.json")
+	if err := os.Symlink("real-feeds.json", cfgLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(cfgLink); err == nil {
+		t.Fatal("LoadConfigFile followed intra-directory symlink, want O_NOFOLLOW refusal")
+	}
+
+	// Name replacement on config path: valid regular file swapped to intra-dir symlink must fail.
+	swapCfg := filepath.Join(dir, "swap-feeds.json")
+	if err := os.WriteFile(swapCfg, []byte(`{"feeds":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(swapCfg); err != nil {
+		t.Fatalf("LoadConfigFile(before swap): %v", err)
+	}
+	if err := os.Remove(swapCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real-feeds.json", swapCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(swapCfg); err == nil {
+		t.Fatal("LoadConfigFile succeeded after replacing config with intra-directory symlink, want refusal")
+	}
+
+	// Directory passed as config path must fail on opened handle f.Stat() regular-file check.
+	subDir := filepath.Join(dir, "subdir.json")
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfigFile(subDir); err == nil {
+		t.Fatal("LoadConfigFile accepted directory, want regular-file refusal")
+	}
+
+	// 2. Static-pack polling (Service.PollOnce): name replacement after validation refuses intra-dir symlink.
+	targetPack := filepath.Join(dir, "secret-target.geojson")
+	if err := os.WriteFile(targetPack, []byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"symlink-leak","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"title":"Leaked"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	activePack := filepath.Join(dir, "active-pack.geojson")
+	if err := os.WriteFile(activePack, []byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"legit-1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"title":"Legit"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var publishedMsgs [][]byte
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds: []FeedConfig{
+			{ID: "static-swap", Type: FeedTypeStaticGeoJSON, FilePath: activePack, PollInterval: "5s"},
+		},
+		PublishBatch: func(_ context.Context, _ string, msgs [][]byte) error {
+			publishedMsgs = append(publishedMsgs, msgs...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService(activePack): %v", err)
+	}
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce(before swap): %v", err)
+	}
+	if len(publishedMsgs) != 1 {
+		t.Fatalf("publishedMsgs before swap = %d, want 1", len(publishedMsgs))
+	}
+
+	// Replace activePack in-place with an intra-directory symlink pointing to targetPack.
+	if err := os.Remove(activePack); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("secret-target.geojson", activePack); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.PollOnce(context.Background()); err == nil {
+		t.Fatal("PollOnce followed replacement intra-directory symlink, want O_NOFOLLOW refusal")
+	}
+	if len(publishedMsgs) != 1 {
+		t.Fatalf("publishedMsgs after symlink replacement = %d, want 1 (symlink target must never be read)", len(publishedMsgs))
+	}
+	if svc.Stats().PollErrors == 0 {
+		t.Fatal("expected PollErrors > 0 after symlink replacement refusal")
 	}
 }
 

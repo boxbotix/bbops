@@ -47,6 +47,10 @@ func ParseADSBDump1090(
 		return nil, fmt.Errorf("copfeeds: decode dump1090 JSON: %w", err)
 	}
 	resTime := unixTimePtr(doc.Now)
+	publicOrigin := ScrubURI(sourceURI)
+	if publicOrigin == "<redacted>" {
+		publicOrigin = ""
+	}
 
 	out := make([]*copvocab.ContactSnapshot, 0, len(doc.Aircraft))
 	for _, ac := range doc.Aircraft {
@@ -66,7 +70,7 @@ func ParseADSBDump1090(
 		} else {
 			snap.Title = strings.ToUpper(hexID)
 		}
-		snap.SourceURI = sourceURI
+		snap.SourceURI = publicOrigin
 		snap.TTLSec = copyIntPtr(defaultTTL)
 		snap.Source = adsbSourceTag
 		snap.Latitude = floatPtr(*ac.Lat)
@@ -139,6 +143,10 @@ func ParseADSBOpenSky(
 		return nil, fmt.Errorf("copfeeds: decode OpenSky JSON: %w", err)
 	}
 	resTime := unixTimePtr(doc.Time)
+	publicOrigin := ScrubURI(sourceURI)
+	if publicOrigin == "<redacted>" {
+		publicOrigin = ""
+	}
 
 	out := make([]*copvocab.ContactSnapshot, 0, len(doc.States))
 	for _, row := range doc.States {
@@ -160,7 +168,7 @@ func ParseADSBOpenSky(
 		} else {
 			snap.Title = strings.ToUpper(icao)
 		}
-		snap.SourceURI = sourceURI
+		snap.SourceURI = publicOrigin
 		snap.TTLSec = copyIntPtr(defaultTTL)
 		snap.Source = adsbSourceTag
 		snap.Latitude = floatPtr(lat)

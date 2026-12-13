@@ -335,9 +335,10 @@ func isBlockedAddress(ip netip.Addr) bool {
 		unmapped.IsLinkLocalMulticast()
 }
 
-// ScrubURI strips userinfo, query parameters, and fragments from raw so auth
-// tokens or credentials embedded in upstream URLs never appear in cop.source.uri
-// or diagnostic logs.
+// ScrubURI returns strictly the public origin (`scheme://host[:port]`) of raw,
+// discarding userinfo, path segments (which may carry opaque access tokens),
+// query parameters, and fragments so upstream credentials never reach
+// `cop.source.uri` or diagnostic logs.
 func ScrubURI(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -350,57 +351,56 @@ func ScrubURI(raw string) string {
 	clean := url.URL{
 		Scheme: strings.ToLower(u.Scheme),
 		Host:   u.Host,
-		Path:   u.Path,
 	}
 	return clean.String()
 }
 
-func checkRegularFileSafe(absPath string, maxBytes int64) error {
-	dir := filepath.Dir(absPath)
+// openRegularFileNoFollow atomically opens absPath with O_NOFOLLOW (and
+// O_NONBLOCK on Unix) bound directly to the kernel open call (preventing
+// intra-directory or cross-directory symlink following, FIFO hangs, and
+// Lstat-then-Open TOCTOU), then verifies regular-file mode and byte-cap bounds
+// via f.Stat() on the opened file handle.
+func openRegularFileNoFollow(absPath string, maxBytes int64) (*os.File, error) {
 	base := filepath.Base(absPath)
-	root, err := os.OpenRoot(dir)
+	f, err := os.OpenFile(absPath, openRegularNoFollowFlags, 0)
 	if err != nil {
-		return fmt.Errorf("open directory %q: %w", dir, err)
+		return nil, fmt.Errorf("open %q (no-follow): %w", base, err)
 	}
-	defer func() { _ = root.Close() }()
 
-	info, err := root.Lstat(base)
+	info, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("stat %q: %w", base, err)
+		_ = f.Close()
+		return nil, fmt.Errorf("stat opened %q: %w", base, err)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("file %q must be a regular file (symlinks and directories refused)", base)
+		_ = f.Close()
+		return nil, fmt.Errorf("file %q must be a regular file (symlinks and directories refused)", base)
 	}
 	if info.Size() > maxBytes {
-		return fmt.Errorf("file %q size %d exceeds %d byte cap", base, info.Size(), maxBytes)
+		_ = f.Close()
+		return nil, fmt.Errorf("file %q size %d exceeds %d byte cap", base, info.Size(), maxBytes)
 	}
+	return f, nil
+}
+
+func checkRegularFileSafe(absPath string, maxBytes int64) error {
+	f, err := openRegularFileNoFollow(absPath, maxBytes)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
 	return nil
 }
 
 func readRegularFileBounded(absPath string, maxBytes int64) ([]byte, error) {
-	dir := filepath.Dir(absPath)
 	base := filepath.Base(absPath)
-	root, err := os.OpenRoot(dir)
+	f, err := openRegularFileNoFollow(absPath, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("open directory %q: %w", dir, err)
+		return nil, err
 	}
-	defer func() { _ = root.Close() }()
-
-	info, err := root.Lstat(base)
-	if err != nil {
-		return nil, fmt.Errorf("stat %q: %w", base, err)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("file %q must be a regular file (symlinks and directories refused)", base)
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file %q size %d exceeds %d byte cap", base, info.Size(), maxBytes)
-	}
-	f, err := root.Open(base)
-	if err != nil {
-		return nil, fmt.Errorf("open %q: %w", base, err)
-	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		_ = f.Close()
+	}()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {

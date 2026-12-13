@@ -23,6 +23,10 @@ func ParseWeatherGeoJSON(
 	if err != nil {
 		return nil, fmt.Errorf("copfeeds: decode weather GeoJSON: %w", err)
 	}
+	publicOrigin := ScrubURI(sourceURI)
+	if publicOrigin == "<redacted>" {
+		publicOrigin = ""
+	}
 	out := make([]*copvocab.ContactSnapshot, 0, len(items))
 	for i, item := range items {
 		props := extractPropertiesMap(item)
@@ -47,7 +51,7 @@ func ParseWeatherGeoJSON(
 			title = extID
 		}
 		snap.Title = title
-		snap.SourceURI = sourceURI
+		snap.SourceURI = publicOrigin
 		snap.Source = weatherSourceTag
 		snap.Latitude = floatPtr(anchor.lat)
 		snap.Longitude = floatPtr(anchor.lon)

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -91,7 +92,7 @@ func fetchBoundedJSON(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("copfeeds: fetch %s failed: %w", scrubbed, sanitizeTransportError(err, reqURL))
+		return nil, fmt.Errorf("copfeeds: fetch %s failed: %w", scrubbed, sanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -109,7 +110,7 @@ func fetchBoundedJSON(
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("copfeeds: read body for %s: %w", scrubbed, err)
+		return nil, fmt.Errorf("copfeeds: read body for %s failed: %w", scrubbed, sanitizeTransportError(err))
 	}
 	if int64(len(body)) > maxBytes {
 		return nil, fmt.Errorf("copfeeds: upstream body exceeds %d byte cap for %s", maxBytes, scrubbed)
@@ -117,32 +118,41 @@ func fetchBoundedJSON(
 	return body, nil
 }
 
-func sanitizeTransportError(err error, rawURL string) error {
+// sanitizeTransportError extracts safe diagnostic categories from transport
+// errors while discarding *url.Error.URL so raw request paths, userinfo, query
+// parameters, and fragments can never leak into returned errors or logs.
+func sanitizeTransportError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	if err == nil {
+		return errors.New("upstream transport error")
+	}
+	if errors.Is(err, context.Canceled) {
+		return errors.New("request canceled")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("request timed out")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return errors.New("upstream network timeout")
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return errors.New("upstream DNS lookup failed")
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return fmt.Errorf("upstream %s error", opErr.Op)
+	}
 	msg := err.Error()
-	scrubbed := ScrubURI(rawURL)
-	if rawURL != "" && strings.Contains(msg, rawURL) {
-		msg = strings.ReplaceAll(msg, rawURL, scrubbed)
+	if strings.HasPrefix(msg, "copfeeds: blocked ") {
+		return errors.New(msg)
 	}
-	if idx := strings.Index(msg, "://"); idx >= 0 {
-		if at := strings.Index(msg[idx+3:], "@"); at >= 0 {
-			before := msg[:idx+3]
-			after := msg[idx+3+at+1:]
-			msg = before + "<redacted>@" + after
-		}
-		if q := strings.Index(msg[idx+3:], "?"); q >= 0 {
-			qPos := idx + 3 + q
-			end := len(msg)
-			for i := qPos; i < len(msg); i++ {
-				if msg[i] == '"' || msg[i] == ' ' || msg[i] == '\'' {
-					end = i
-					break
-				}
-			}
-			msg = msg[:qPos] + msg[end:]
-		}
-	}
-	return errors.New(msg)
+	return errors.New("upstream transport error")
 }

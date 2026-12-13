@@ -26,6 +26,10 @@ func ParseAISJSON(
 	if err != nil {
 		return nil, fmt.Errorf("copfeeds: decode AIS JSON: %w", err)
 	}
+	publicOrigin := ScrubURI(sourceURI)
+	if publicOrigin == "<redacted>" {
+		publicOrigin = ""
+	}
 	out := make([]*copvocab.ContactSnapshot, 0, len(items))
 	for _, item := range items {
 		props := extractPropertiesMap(item)
@@ -71,7 +75,7 @@ func ParseAISJSON(
 		} else {
 			snap.Title = "MMSI " + mmsi
 		}
-		snap.SourceURI = sourceURI
+		snap.SourceURI = publicOrigin
 		snap.TTLSec = copyIntPtr(defaultTTL)
 		snap.Source = aisSourceTag
 		snap.Latitude = floatPtr(lat)

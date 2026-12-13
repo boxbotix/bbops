@@ -220,7 +220,7 @@ func (s *Service) pollAndPublishFeed(ctx context.Context, feed activeFeed) error
 		s.logger.Warn("copfeeds poll failed",
 			"provider", feed.cfg.providerSlug,
 			"type", feed.cfg.raw.Type,
-			"uri", feed.cfg.scrubbedURI,
+			"origin", feed.cfg.scrubbedURI,
 			"err", err,
 		)
 		return err
