@@ -24,6 +24,8 @@
   import {
     COP_LAYERS,
     DECLUTTER_LEVELS,
+    FLIR_RAMPS,
+    OPTICS_PRESETS,
     type ViewportStore,
   } from "$lib/stores/viewport.svelte";
   import { UXS_DOMAIN_KINDS } from "$lib/uxs";
@@ -49,6 +51,25 @@
     resolveVehicleSafetyTone,
     shouldClampDomainToGround,
   } from "$lib/viewport/ned-grid";
+  import { OpticsCrossfadeMachine } from "$lib/viewport/optics/crossfade";
+  import {
+    type OpticsRendererStatus,
+    type OpticsSourceElement,
+    OpticsSurfaceRenderer,
+  } from "$lib/viewport/optics/renderer";
+  import {
+    FLIR_RAMP_LABELS,
+    OPTICS_CONTRAST_MAX,
+    OPTICS_CONTRAST_MIN,
+    OPTICS_GAIN_MAX,
+    OPTICS_GAIN_MIN,
+    OPTICS_PRESET_LABELS,
+  } from "$lib/viewport/optics/shaders";
+  import {
+    type OverlayCandidate,
+    computeRangeAndBearing,
+    planScreenSpaceOverlays,
+  } from "$lib/viewport/reticle-lod";
 
   interface Props {
     telemetryStore: TelemetryStore;
@@ -75,13 +96,19 @@
   const instanceId = $props.id();
 
   let containerEl: HTMLDivElement | undefined = $state();
+  let viewportSurfaceEl: HTMLDivElement | undefined = $state();
   let mapContainerEl: HTMLDivElement | undefined = $state();
   let surfaceCanvasEl: HTMLCanvasElement | undefined = $state();
+  let opticsCanvasEl: HTMLCanvasElement | undefined = $state();
   let overlayCanvasEl: HTMLCanvasElement | undefined = $state();
   let toolbarEl: HTMLDivElement | undefined = $state();
+  let opticsToggleEl: HTMLButtonElement | undefined = $state();
   let originAnchored = $state(false);
   let staleVehicleIdsCsv = $state("");
   let webglMapActive = $state(false);
+  let opticsDrawerOpen = $state(false);
+  let opticsOverlayActive = $state(false);
+  let opticsRendererStatus = $state<OpticsRendererStatus>("idle");
   let availableMapLayers = $state.raw<readonly string[]>([]);
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
   let wheelSettleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -644,17 +671,20 @@
     ctx: CanvasRenderingContext2D,
     x: number,
     y: number,
+    boxHalfPx: number,
+    showBox: boolean,
     isSelected: boolean,
     isTethered: boolean,
+    boxStrokeHex: string,
   ): void {
     ctx.save();
-    if (isSelected) {
-      ctx.strokeStyle = "#f8fafc";
-      ctx.lineWidth = 1.6;
-      const r = 20;
-      const tick = 6;
+    if (showBox) {
+      ctx.strokeStyle = isSelected ? "#f8fafc" : boxStrokeHex;
+      ctx.lineWidth = isSelected ? 1.6 : 1.1;
+      const r = isSelected ? Math.max(20, boxHalfPx) : boxHalfPx;
+      const tick = Math.max(4, Math.min(7, Math.round(r * 0.32)));
       ctx.beginPath();
-      // Corner brackets
+      // Screen-space corner brackets ("inverted CV" bounding box reticle)
       ctx.moveTo(x - r, y - r + tick);
       ctx.lineTo(x - r, y - r);
       ctx.lineTo(x - r + tick, y - r);
@@ -674,9 +704,34 @@
       ctx.lineWidth = 1.4;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      ctx.arc(x, y, 25, 0, Math.PI * 2);
+      ctx.arc(x, y, Math.max(25, boxHalfPx + 5), 0, Math.PI * 2);
       ctx.stroke();
     }
+    ctx.restore();
+  }
+
+  function drawCompactSymbol(
+    ctx: CanvasRenderingContext2D,
+    isOwnship: boolean,
+    strokeHex: string,
+    fillHex: string,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = strokeHex;
+    ctx.fillStyle = fillHex;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    if (isOwnship) {
+      ctx.arc(0, 0, 5.5, 0, Math.PI * 2);
+    } else {
+      ctx.moveTo(0, -6);
+      ctx.lineTo(6, 0);
+      ctx.lineTo(0, 6);
+      ctx.lineTo(-6, 0);
+      ctx.closePath();
+    }
+    ctx.fill();
+    ctx.stroke();
     ctx.restore();
   }
 
@@ -694,12 +749,23 @@
 
     const vehicles = skgStore.vehicles;
 
-    const declutter = viewportStore.declutter;
+    const declutterDensity = viewportStore.declutterDensity;
     const showTrails = viewportStore.isLayerVisible("trails");
     const showContacts = viewportStore.isLayerVisible("contacts");
     const showVehicles = viewportStore.isLayerVisible("vehicles");
     const showAlerts = viewportStore.isLayerVisible("alerts");
     const cam = adapter.getCamera();
+
+    // Reference NED for screen-space range/bearing callouts (tethered/selected ownship else camera center).
+    let refNed: [number, number] = [cam.centerNed[0], cam.centerNed[1]];
+    const refEntityId =
+      viewportStore.tetheredEntityId ?? viewportStore.selectedEntityId;
+    if (refEntityId) {
+      const refPose = poses.get(refEntityId);
+      if (refPose?.hasLocalPos) {
+        refNed = [refPose.ned[0], refPose.ned[1]];
+      }
+    }
 
     function drawViewshedRings(
       ctx2d: CanvasRenderingContext2D,
@@ -806,7 +872,31 @@
       }
     }
 
-    // 1. External COP contacts (viewshed footprints, TTL-bounded rAF dead-reckoning, diamond markers + staleness UX).
+    // Pre-project visible contacts & vehicles to build one priority-ordered LOD/AABB plan.
+    interface ContactDrawRecord {
+      readonly contact: (typeof skgStore.externalContacts)[number];
+      readonly dr: ReturnType<typeof deadReckonExternalContact>;
+      readonly anchorPoint: WorldPoint;
+      readonly proj: ReturnType<ViewportAdapter["project"]>;
+      readonly palette: ReturnType<typeof resolveContactPalette>;
+      readonly isStale: boolean;
+      readonly label: string;
+    }
+
+    interface VehicleDrawRecord {
+      readonly vehicle: VehicleEntityState;
+      readonly snap: ResolvedVehiclePose;
+      readonly clampVehicle: boolean;
+      readonly vehicleAnchor: WorldPoint;
+      readonly proj: ReturnType<ViewportAdapter["project"]>;
+      readonly tone: ReturnType<typeof resolveVehicleSafetyTone>;
+      readonly callsign: string;
+    }
+
+    const contactRecords: ContactDrawRecord[] = [];
+    const vehicleRecords: VehicleDrawRecord[] = [];
+    const overlayCandidates: OverlayCandidate[] = [];
+
     if (showContacts) {
       const frameNowMs = now();
       for (const contact of skgStore.externalContacts) {
@@ -831,89 +921,50 @@
           continue;
         }
         const palette = resolveContactPalette(dr.freshness.status);
-        ctx.save();
-        if (isStale) {
-          ctx.globalAlpha = 0.48;
-        }
-        if (
-          contact.uncertaintyMeters !== null &&
-          contact.uncertaintyMeters > 0
-        ) {
-          ctx.strokeStyle = isStale
-            ? "rgba(148, 163, 184, 0.22)"
-            : "rgba(34, 211, 238, 0.25)";
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.arc(
-            proj.x,
-            proj.y,
-            Math.max(12, contact.uncertaintyMeters * cam.zoomPxPerM),
-            0,
-            Math.PI * 2,
-          );
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
+        const baseLabel = contact.title ?? contact.contactType ?? "CONTACT";
+        const label = isStale ? `${baseLabel} [STALE]` : baseLabel;
+        const contactNed =
+          cam.originLla !== null
+            ? llaToLocalNed(
+                [loc.latitude, loc.longitude, loc.altitude],
+                cam.originLla,
+              )
+            : null;
+        const rb = contactNed
+          ? computeRangeAndBearing(refNed, [contactNed[0], contactNed[1]])
+          : { rangeM: proj.rangeM, bearingDeg: 0 };
 
-        if (
-          contact.courseDeg !== undefined &&
-          contact.courseDeg !== null &&
-          contact.speedMps !== undefined &&
-          contact.speedMps !== null &&
-          contact.speedMps > 0
-        ) {
-          const screenRad = adapter.screenCourseRad(
-            (contact.courseDeg * Math.PI) / 180,
-            anchorPoint,
-          );
-          const vecLen = Math.min(34, 14 + contact.speedMps * 0.4);
-          const vxPx = Math.sin(screenRad) * vecLen;
-          const vyPx = -Math.cos(screenRad) * vecLen;
-          ctx.strokeStyle = palette.strokeHex;
-          ctx.lineWidth = 1.75;
-          ctx.beginPath();
-          ctx.moveTo(proj.x, proj.y);
-          ctx.lineTo(proj.x + vxPx, proj.y + vyPx);
-          ctx.stroke();
-        }
-
-        ctx.strokeStyle = palette.strokeHex;
-        ctx.fillStyle = palette.fillHex;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(proj.x, proj.y - 10);
-        ctx.lineTo(proj.x + 10, proj.y);
-        ctx.lineTo(proj.x, proj.y + 10);
-        ctx.lineTo(proj.x - 10, proj.y);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-
-        const isSelected = viewportStore.selectedEntityId === contact.id;
-        const isTethered = viewportStore.tetheredEntityId === contact.id;
-        drawReticle(ctx, proj.x, proj.y, isSelected, isTethered);
-
-        if (declutter !== "tactical" || isSelected) {
-          ctx.fillStyle = isStale ? "#94a3b8" : "#cbd5e1";
-          ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-          const baseLabel = contact.title ?? contact.contactType ?? "CONTACT";
-          const label = isStale ? `${baseLabel} [STALE]` : baseLabel;
-          ctx.fillText(label, proj.x + 14, proj.y + 4);
-        }
-        ctx.restore();
-
-        nextHits.push({
+        contactRecords.push({
+          contact,
+          dr,
+          anchorPoint,
+          proj,
+          palette,
+          isStale,
+          label,
+        });
+        overlayCandidates.push({
           entityId: contact.id,
+          isOwnship: false,
+          safetyTone: palette.tone,
+          isSelected: viewportStore.selectedEntityId === contact.id,
+          isTethered: viewportStore.tetheredEntityId === contact.id,
+          isStale,
           x: proj.x,
           y: proj.y,
-          radiusPx: 18,
+          visible: proj.visible,
+          rangeM: rb.rangeM,
+          bearingDeg: rb.bearingDeg,
+          physicalRadiusM: contact.uncertaintyMeters ?? 6,
+          primaryLabel: label,
         });
       }
     }
 
-    // 2. Controllable UXS vehicles (wake trail, glyph, USV crab-angle split, safety ring).
     if (showVehicles) {
+      const hasLiveSkgSession =
+        skgStore.status !== "disconnected" ||
+        skgStore.lastSyncedRevision !== null;
       for (const vehicle of vehicles) {
         if (!viewportStore.isDomainVisible(vehicle.domain)) {
           continue;
@@ -926,31 +977,6 @@
         wakeTrails.record(vehicle.id, snap.ned);
 
         const clampVehicle = shouldClampDomainToGround(vehicle.domain);
-        if (showTrails) {
-          const trail = wakeTrails.getTrail(vehicle.id);
-          if (trail.length >= 2) {
-            ctx.save();
-            ctx.strokeStyle = "rgba(96, 165, 250, 0.36)";
-            ctx.lineWidth = 1.5;
-            ctx.beginPath();
-            let started = false;
-            for (const pt of trail) {
-              const tp = adapter.project({
-                ned: [pt.northM, pt.eastM, pt.downM],
-                clampToGround: clampVehicle,
-              });
-              if (!started) {
-                ctx.moveTo(tp.x, tp.y);
-                started = true;
-              } else {
-                ctx.lineTo(tp.x, tp.y);
-              }
-            }
-            ctx.stroke();
-            ctx.restore();
-          }
-        }
-
         const vehicleAnchor: WorldPoint = {
           ned: snap.ned,
           clampToGround: clampVehicle,
@@ -959,10 +985,6 @@
         if (!proj.visible) {
           continue;
         }
-
-        const hasLiveSkgSession =
-          skgStore.status !== "disconnected" ||
-          skgStore.lastSyncedRevision !== null;
         const vehicleFreshness = evaluateVehicleFreshness(vehicle, {
           telemetryLink: telemetryStore.getLinkState(vehicle.sysid),
           telemetryStatus: telemetryStore.status,
@@ -973,17 +995,205 @@
         const tone = resolveVehicleSafetyTone(vehicle, {
           isStale: snap.stale || !vehicleFreshness.fresh,
         });
-        const bowScreenRad = adapter.screenCourseRad(
-          snap.headingRad,
-          vehicleAnchor,
-        );
-        const crab = computeCrabAngleVectors(
-          snap.headingRad,
-          snap.vel[0],
-          snap.vel[1],
-        );
+        const callsign = snap.stale
+          ? `#${vehicle.sysid} ${vehicle.domain} · STALE`
+          : `#${vehicle.sysid} ${vehicle.domain}`;
+        const rb = computeRangeAndBearing(refNed, [snap.ned[0], snap.ned[1]]);
 
-        // Bow heading solid vector + USV/cross-wind velocity-over-ground split vector.
+        vehicleRecords.push({
+          vehicle,
+          snap,
+          clampVehicle,
+          vehicleAnchor,
+          proj,
+          tone,
+          callsign,
+        });
+        overlayCandidates.push({
+          entityId: vehicle.id,
+          isOwnship: true,
+          safetyTone: tone.tone,
+          isSelected: viewportStore.selectedEntityId === vehicle.id,
+          isTethered: viewportStore.tetheredEntityId === vehicle.id,
+          isStale: snap.stale,
+          x: proj.x,
+          y: proj.y,
+          visible: proj.visible,
+          rangeM: rb.rangeM,
+          bearingDeg: rb.bearingDeg,
+          physicalRadiusM: 4,
+          primaryLabel: callsign,
+        });
+      }
+    }
+
+    const overlayPlan = planScreenSpaceOverlays(overlayCandidates, {
+      declutterDensity,
+      zoomPxPerM: cam.zoomPxPerM,
+    });
+
+    // 1. Render external COP contacts (non-safety palette, scale-aware LOD, reticles & range/bearing callouts).
+    for (const rec of contactRecords) {
+      const { contact, anchorPoint, proj, palette, isStale, label } = rec;
+      const plan = overlayPlan.byEntityId.get(contact.id);
+      if (!plan) {
+        continue;
+      }
+
+      ctx.save();
+      if (isStale) {
+        ctx.globalAlpha = 0.48;
+      }
+      if (
+        plan.lod === "articulated" &&
+        contact.uncertaintyMeters !== null &&
+        contact.uncertaintyMeters > 0
+      ) {
+        ctx.strokeStyle = isStale
+          ? "rgba(148, 163, 184, 0.22)"
+          : "rgba(34, 211, 238, 0.25)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(
+          proj.x,
+          proj.y,
+          Math.max(12, contact.uncertaintyMeters * cam.zoomPxPerM),
+          0,
+          Math.PI * 2,
+        );
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      if (
+        plan.showVectors &&
+        contact.courseDeg !== undefined &&
+        contact.courseDeg !== null &&
+        contact.speedMps !== undefined &&
+        contact.speedMps !== null &&
+        contact.speedMps > 0
+      ) {
+        const screenRad = adapter.screenCourseRad(
+          (contact.courseDeg * Math.PI) / 180,
+          anchorPoint,
+        );
+        const vecLen = Math.min(34, 14 + contact.speedMps * 0.4);
+        const vxPx = Math.sin(screenRad) * vecLen;
+        const vyPx = -Math.cos(screenRad) * vecLen;
+        ctx.strokeStyle = palette.strokeHex;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(proj.x, proj.y);
+        ctx.lineTo(proj.x + vxPx, proj.y + vyPx);
+        ctx.stroke();
+      }
+
+      if (plan.lod === "articulated") {
+        ctx.strokeStyle = palette.strokeHex;
+        ctx.fillStyle = palette.fillHex;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(proj.x, proj.y - 10);
+        ctx.lineTo(proj.x + 10, proj.y);
+        ctx.lineTo(proj.x, proj.y + 10);
+        ctx.lineTo(proj.x - 10, proj.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.save();
+        ctx.translate(proj.x, proj.y);
+        drawCompactSymbol(ctx, false, palette.strokeHex, palette.fillHex);
+        ctx.restore();
+      }
+
+      const isSelected = viewportStore.selectedEntityId === contact.id;
+      const isTethered = viewportStore.tetheredEntityId === contact.id;
+      drawReticle(
+        ctx,
+        proj.x,
+        proj.y,
+        plan.boxHalfPx,
+        plan.showReticleBox,
+        isSelected,
+        isTethered,
+        palette.strokeHex,
+      );
+
+      if (plan.showCallout) {
+        const labelX = proj.x + plan.boxHalfPx + 5;
+        ctx.fillStyle = isStale ? "#94a3b8" : "#cbd5e1";
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText(label, labelX, proj.y - 2);
+        if (plan.showSecondaryLine || isSelected) {
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 11);
+        }
+      }
+      ctx.restore();
+
+      nextHits.push({
+        entityId: contact.id,
+        x: proj.x,
+        y: proj.y,
+        radiusPx: plan.lod === "articulated" ? 18 : 14,
+      });
+    }
+
+    // 2. Render controllable UXS vehicles (reserved safety palette, wake trail, scale-aware LOD, crab vectors & reticles).
+    for (const rec of vehicleRecords) {
+      const {
+        vehicle,
+        snap,
+        clampVehicle,
+        vehicleAnchor,
+        proj,
+        tone,
+        callsign,
+      } = rec;
+      const plan = overlayPlan.byEntityId.get(vehicle.id);
+      if (!plan) {
+        continue;
+      }
+
+      if (showTrails && (plan.lod === "articulated" || plan.protected)) {
+        const trail = wakeTrails.getTrail(vehicle.id);
+        if (trail.length >= 2) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(96, 165, 250, 0.36)";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          let started = false;
+          for (const pt of trail) {
+            const tp = adapter.project({
+              ned: [pt.northM, pt.eastM, pt.downM],
+              clampToGround: clampVehicle,
+            });
+            if (!started) {
+              ctx.moveTo(tp.x, tp.y);
+              started = true;
+            } else {
+              ctx.lineTo(tp.x, tp.y);
+            }
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      const bowScreenRad = adapter.screenCourseRad(
+        snap.headingRad,
+        vehicleAnchor,
+      );
+      const crab = computeCrabAngleVectors(
+        snap.headingRad,
+        snap.vel[0],
+        snap.vel[1],
+      );
+
+      // Bow heading solid vector + USV/cross-wind velocity-over-ground split vector.
+      if (plan.showVectors) {
         ctx.save();
         if (snap.hasHeading) {
           const bowLenPx = 28;
@@ -1022,32 +1232,34 @@
           ctx.setLineDash([]);
         }
         ctx.restore();
+      }
 
-        // Alert halo when failsafe / preemption is active and alerts layer is visible.
-        if (showAlerts && (tone.tone === "error" || tone.tone === "warning")) {
-          ctx.save();
-          ctx.strokeStyle = tone.strokeHex;
-          ctx.globalAlpha = 0.55;
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          ctx.arc(proj.x, proj.y, 22, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        if (snap.stale) {
-          ctx.save();
-          ctx.strokeStyle = "#94a3b8";
-          ctx.lineWidth = 1.4;
-          ctx.setLineDash([3, 3]);
-          ctx.beginPath();
-          ctx.arc(proj.x, proj.y, 18, 0, Math.PI * 2);
-          ctx.stroke();
-          ctx.restore();
-        }
-
+      // Alert halo when failsafe / preemption is active and alerts layer is visible.
+      if (showAlerts && (tone.tone === "error" || tone.tone === "warning")) {
         ctx.save();
-        ctx.translate(proj.x, proj.y);
+        ctx.strokeStyle = tone.strokeHex;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(proj.x, proj.y, 22, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      if (snap.stale) {
+        ctx.save();
+        ctx.strokeStyle = "#94a3b8";
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(proj.x, proj.y, 18, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(proj.x, proj.y);
+      if (plan.lod === "articulated") {
         drawDomainGlyph(
           ctx,
           resolveDomainGlyphKind(vehicle.domain),
@@ -1056,42 +1268,49 @@
           tone.strokeHex,
           tone.fillHex,
         );
-        ctx.restore();
-
-        const isSelected = viewportStore.selectedEntityId === vehicle.id;
-        const isTethered = viewportStore.tetheredEntityId === vehicle.id;
-        drawReticle(ctx, proj.x, proj.y, isSelected, isTethered);
-
-        if (
-          declutter === "none" ||
-          declutter === "minimal" ||
-          isSelected ||
-          snap.stale ||
-          tone.tone === "error"
-        ) {
-          ctx.save();
-          ctx.fillStyle = snap.stale ? "#cbd5e1" : "#e2e8f0";
-          ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-          const callsign = snap.stale
-            ? `#${vehicle.sysid} ${vehicle.domain} · STALE`
-            : `#${vehicle.sysid} ${vehicle.domain}`;
-          ctx.fillText(callsign, proj.x + 16, proj.y - 4);
-          if (declutter === "none") {
-            ctx.fillStyle = "#94a3b8";
-            const altM = (-snap.ned[2]).toFixed(1);
-            const spd = crab.groundspeedMps.toFixed(1);
-            ctx.fillText(`${spd}m/s · ${altM}m`, proj.x + 16, proj.y + 10);
-          }
-          ctx.restore();
-        }
-
-        nextHits.push({
-          entityId: vehicle.id,
-          x: proj.x,
-          y: proj.y,
-          radiusPx: 20,
-        });
+      } else {
+        drawCompactSymbol(ctx, true, tone.strokeHex, tone.fillHex);
       }
+      ctx.restore();
+
+      const isSelected = viewportStore.selectedEntityId === vehicle.id;
+      const isTethered = viewportStore.tetheredEntityId === vehicle.id;
+      drawReticle(
+        ctx,
+        proj.x,
+        proj.y,
+        plan.boxHalfPx,
+        plan.showReticleBox,
+        isSelected,
+        isTethered,
+        tone.strokeHex,
+      );
+
+      if (plan.showCallout || snap.stale) {
+        const labelX = proj.x + plan.boxHalfPx + 5;
+        ctx.save();
+        ctx.fillStyle = snap.stale ? "#cbd5e1" : "#e2e8f0";
+        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.fillText(callsign, labelX, proj.y - 4);
+        if (plan.showSecondaryLine) {
+          ctx.fillStyle = "#94a3b8";
+          const altM = (-snap.ned[2]).toFixed(1);
+          const spd = crab.groundspeedMps.toFixed(1);
+          ctx.fillText(`${spd}m/s · ${altM}m`, labelX, proj.y + 10);
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 23);
+        } else if (plan.showCallout) {
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 10);
+        }
+        ctx.restore();
+      }
+
+      nextHits.push({
+        entityId: vehicle.id,
+        x: proj.x,
+        y: proj.y,
+        radiusPx: plan.lod === "articulated" ? 20 : 15,
+      });
     }
 
     wakeTrails.pruneExcept(activeIds);
@@ -1137,6 +1356,37 @@
       }
       get2dContext(canvas)?.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    if (opticsCanvasEl) {
+      const targetW = Math.floor(widthPx * dpr);
+      const targetH = Math.floor(heightPx * dpr);
+      if (
+        opticsCanvasEl.width !== targetW ||
+        opticsCanvasEl.height !== targetH
+      ) {
+        opticsCanvasEl.width = targetW;
+        opticsCanvasEl.height = targetH;
+      }
+    }
+  }
+
+  function resolveOpticsSource(): OpticsSourceElement | null {
+    const slotVideo =
+      viewportSurfaceEl?.querySelector<HTMLVideoElement>("video") ?? null;
+    if (
+      slotVideo &&
+      slotVideo.readyState >= 2 &&
+      slotVideo.videoWidth > 0 &&
+      slotVideo.videoHeight > 0
+    ) {
+      return slotVideo;
+    }
+    if (showGeographicMap && adapter instanceof MapLibreAdapter) {
+      const mapCanvas = adapter.getCanvas();
+      if (mapCanvas && mapCanvas.width > 0 && mapCanvas.height > 0) {
+        return mapCanvas;
+      }
+    }
+    return surfaceCanvasEl ?? null;
   }
 
   onMount(() => {
@@ -1188,7 +1438,15 @@
     let surfaceDirty = false;
     let overlayDirty = false;
     let rafId = 0;
-    const renderTick = (): void => {
+    const opticsCrossfade = new OpticsCrossfadeMachine({
+      initialPreset: viewportStore.opticsPreset,
+      initialRamp: viewportStore.flirRamp,
+    });
+    const opticsRenderer = opticsCanvasEl
+      ? new OpticsSurfaceRenderer(opticsCanvasEl)
+      : null;
+
+    const renderTick = (rafTimestampMs = now()): void => {
       const tickNowMs = now();
       const vehicles = skgStore.vehicles;
       const poses = reconcileSharedOriginAndStatuses(vehicles, tickNowMs);
@@ -1214,6 +1472,29 @@
           // Reset HTMLCanvasElement backing store once on transition to empty so
           // headless Linux SwiftShader discards cached CanvasResourceProvider snapshots.
           surfaceCanvasEl.width = surfaceCanvasEl.width;
+        }
+
+        if (opticsRenderer) {
+          opticsCrossfade.setTarget(
+            viewportStore.opticsPreset,
+            viewportStore.flirRamp,
+            rafTimestampMs,
+          );
+          const opticsFrame = opticsCrossfade.step(rafTimestampMs);
+          const rendered = opticsRenderer.render({
+            source: opticsFrame.active ? resolveOpticsSource() : null,
+            frame: opticsFrame,
+            contrast: viewportStore.opticsContrast,
+            gain: viewportStore.opticsGain,
+            timeSec: rafTimestampMs * 0.001,
+          });
+          const nextStatus = opticsRenderer.getStatus();
+          if (opticsRendererStatus !== nextStatus) {
+            opticsRendererStatus = nextStatus;
+          }
+          if (opticsOverlayActive !== rendered) {
+            opticsOverlayActive = rendered;
+          }
         }
 
         const hasOverlayDraw =
@@ -1256,6 +1537,9 @@
       }
       window.cancelAnimationFrame(rafId);
       observer?.disconnect();
+      opticsRenderer?.dispose();
+      opticsOverlayActive = false;
+      opticsRendererStatus = "disposed";
       disposeMapLibre?.();
       if (adapter instanceof MapLibreAdapter) {
         adapter.dispose();
@@ -1370,6 +1654,25 @@
     viewportStore.setDomainFilter(next);
     onSyncHash?.(viewportStore.toUrlHash());
   }
+
+  function closeOpticsDrawer(): void {
+    opticsDrawerOpen = false;
+    opticsToggleEl?.focus({ preventScroll: true });
+  }
+
+  function handleOpticsDrawerKeydown(ev: KeyboardEvent): void {
+    if (
+      ev.key === "Escape" &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeOpticsDrawer();
+    }
+  }
 </script>
 
 <div
@@ -1379,7 +1682,11 @@
   data-origin-anchored={originAnchored ? "true" : "false"}
   data-stale-vehicles={staleVehicleIdsCsv}
 >
-  <div class="viewport-surface" data-layer="viewport-surface">
+  <div
+    bind:this={viewportSurfaceEl}
+    class="viewport-surface"
+    data-layer="viewport-surface"
+  >
     <div
       bind:this={mapContainerEl}
       class="maplibre-host"
@@ -1400,6 +1707,18 @@
     {#if surfaceSlot}
       {@render surfaceSlot()}
     {/if}
+    <canvas
+      bind:this={opticsCanvasEl}
+      class="optics-surface-canvas"
+      data-testid="optics-surface-canvas"
+      data-layer="viewport-optics-pass"
+      data-optics-preset={viewportStore.opticsPreset}
+      data-optics-ramp={viewportStore.flirRamp}
+      data-optics-active={opticsOverlayActive ? "true" : "false"}
+      data-optics-status={opticsRendererStatus}
+      style:visibility={opticsOverlayActive ? "visible" : "hidden"}
+      aria-hidden="true"
+    ></canvas>
   </div>
 
   <canvas
@@ -1611,7 +1930,159 @@
           </button>
         {/each}
       </div>
+      <div class="sub-group optics-group">
+        <button
+          bind:this={opticsToggleEl}
+          type="button"
+          class="chip"
+          data-testid="optics-drawer-toggle"
+          aria-expanded={opticsDrawerOpen}
+          aria-controls="{instanceId}-optics-drawer"
+          aria-pressed={viewportStore.opticsPreset !== "normal"}
+          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+            ? "O"
+            : undefined}
+          onclick={() => {
+            opticsDrawerOpen = !opticsDrawerOpen;
+          }}
+        >
+          Optics: {OPTICS_PRESET_LABELS[
+            viewportStore.opticsPreset
+          ]}{viewportStore.characterShortcutsEnabled ? " [O]" : ""}
+        </button>
+      </div>
     </div>
+
+    {#if opticsDrawerOpen}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        id="{instanceId}-optics-drawer"
+        class="optics-drawer"
+        data-testid="optics-drawer"
+        role="region"
+        aria-label="Sensor optics and LOD declutter controls"
+        onkeydown={handleOpticsDrawerKeydown}
+      >
+        <div class="optics-drawer-head">
+          <span class="optics-drawer-title">SENSOR OPTICS &amp; LOD</span>
+          <button
+            type="button"
+            class="chip"
+            data-testid="optics-drawer-close"
+            onclick={closeOpticsDrawer}
+          >
+            Close
+          </button>
+        </div>
+
+        <div class="optics-row" role="group" aria-label="Optics preset">
+          {#each OPTICS_PRESETS as preset, idx (preset)}
+            <button
+              type="button"
+              class="chip"
+              data-testid={`optics-preset-${preset}`}
+              aria-pressed={viewportStore.opticsPreset === preset}
+              aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+                ? `Shift+${idx + 1}`
+                : undefined}
+              onclick={() => {
+                viewportStore.setOpticsPreset(preset);
+                onSyncHash?.(viewportStore.toUrlHash());
+              }}
+            >
+              {OPTICS_PRESET_LABELS[
+                preset
+              ]}{viewportStore.characterShortcutsEnabled
+                ? ` [⇧${idx + 1}]`
+                : ""}
+            </button>
+          {/each}
+        </div>
+
+        <div class="optics-row" role="group" aria-label="FLIR thermal ramp">
+          <span class="optics-label">FLIR Ramp</span>
+          {#each FLIR_RAMPS as ramp (ramp)}
+            <button
+              type="button"
+              class="chip"
+              data-testid={`flir-ramp-${ramp}`}
+              disabled={viewportStore.opticsPreset !== "flir"}
+              aria-pressed={viewportStore.flirRamp === ramp}
+              onclick={() => {
+                viewportStore.setFlirRamp(ramp);
+                onSyncHash?.(viewportStore.toUrlHash());
+              }}
+            >
+              {FLIR_RAMP_LABELS[ramp]}
+            </button>
+          {/each}
+        </div>
+
+        <label class="optics-slider-row" for="{instanceId}-optics-contrast">
+          <span class="optics-label">Contrast</span>
+          <input
+            id="{instanceId}-optics-contrast"
+            data-testid="optics-contrast-slider"
+            type="range"
+            min={OPTICS_CONTRAST_MIN}
+            max={OPTICS_CONTRAST_MAX}
+            step="0.05"
+            value={viewportStore.opticsContrast}
+            oninput={(ev) => {
+              viewportStore.setOpticsContrast(
+                Number((ev.currentTarget as HTMLInputElement).value),
+              );
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          />
+          <span class="optics-value"
+            >{viewportStore.opticsContrast.toFixed(2)}x</span
+          >
+        </label>
+
+        <label class="optics-slider-row" for="{instanceId}-optics-gain">
+          <span class="optics-label">Gain</span>
+          <input
+            id="{instanceId}-optics-gain"
+            data-testid="optics-gain-slider"
+            type="range"
+            min={OPTICS_GAIN_MIN}
+            max={OPTICS_GAIN_MAX}
+            step="0.05"
+            value={viewportStore.opticsGain}
+            oninput={(ev) => {
+              viewportStore.setOpticsGain(
+                Number((ev.currentTarget as HTMLInputElement).value),
+              );
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          />
+          <span class="optics-value"
+            >{viewportStore.opticsGain.toFixed(2)}x</span
+          >
+        </label>
+
+        <label class="optics-slider-row" for="{instanceId}-declutter-density">
+          <span class="optics-label">Declutter</span>
+          <input
+            id="{instanceId}-declutter-density"
+            data-testid="declutter-density-slider"
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value={viewportStore.declutterDensity}
+            oninput={(ev) => {
+              viewportStore.setDeclutterDensity(
+                Number((ev.currentTarget as HTMLInputElement).value),
+              );
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          />
+          <span class="optics-value">{viewportStore.declutterDensity}%</span>
+        </label>
+      </div>
+    {/if}
   </div>
 </div>
 
@@ -1649,12 +2120,17 @@
   }
 
   .surface-grid-canvas,
+  .optics-surface-canvas,
   .safety-hud-canvas {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     display: block;
+  }
+
+  .optics-surface-canvas {
+    pointer-events: none;
   }
 
   .safety-hud-canvas {
@@ -1759,5 +2235,63 @@
   .chip:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+  }
+
+  .optics-drawer {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 5;
+    width: min(320px, calc(100% - 8px));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-strong, #334155);
+    border-radius: 6px;
+    pointer-events: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--ui-text-primary, #e2e8f0);
+  }
+
+  .optics-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .optics-drawer-title {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--ui-text-secondary, #94a3b8);
+  }
+
+  .optics-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .optics-slider-row {
+    display: grid;
+    grid-template-columns: 64px 1fr 44px;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .optics-label {
+    color: var(--ui-text-secondary, #94a3b8);
+    font-size: 10px;
+  }
+
+  .optics-value {
+    text-align: right;
+    color: var(--ui-text-primary, #e2e8f0);
+    font-size: 10px;
   }
 </style>

@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 boxbotix
+
+import { isFiniteNumber } from "../uxs";
+import type { TacticalSafetyTone } from "./ned-grid";
+
+export const CLOSE_RANGE_LOD_THRESHOLD_M = 3_000;
+export const COMPACT_ZOOM_THRESHOLD_PX_PER_M = 0.08;
+
+export const DECLUTTER_DENSITY_MIN = 0;
+export const DECLUTTER_DENSITY_MAX = 100;
+export const DECLUTTER_DENSITY_DEFAULT = 0;
+
+export type DeclutterPreset = "none" | "minimal" | "tactical";
+export type EntityLodTier = "articulated" | "compact" | "culled";
+
+export function clampDeclutterDensity(value: number): number {
+  if (!isFiniteNumber(value)) {
+    return DECLUTTER_DENSITY_DEFAULT;
+  }
+  const rounded = Math.round(value);
+  return Math.max(
+    DECLUTTER_DENSITY_MIN,
+    Math.min(DECLUTTER_DENSITY_MAX, rounded),
+  );
+}
+
+/**
+ * Maps continuous 0..100 declutter density to the highest preset at or below
+ * the density (0..49 -> none, 50..99 -> minimal, 100 -> tactical).
+ */
+export function declutterPresetFromDensity(
+  densityPct: number,
+): DeclutterPreset {
+  const clamped = clampDeclutterDensity(densityPct);
+  if (clamped >= 100) {
+    return "tactical";
+  }
+  if (clamped >= 50) {
+    return "minimal";
+  }
+  return "none";
+}
+
+export function declutterDensityFromPreset(preset: DeclutterPreset): number {
+  if (preset === "tactical") {
+    return 100;
+  }
+  if (preset === "minimal") {
+    return 50;
+  }
+  return 0;
+}
+
+/**
+ * Advances `H` to the next preset above the current density, wrapping from
+ * `tactical` (100) back to `none` (0).
+ */
+export function nextDeclutterDensity(currentDensityPct: number): number {
+  const clamped = clampDeclutterDensity(currentDensityPct);
+  if (clamped < 50) {
+    return 50;
+  }
+  if (clamped < 100) {
+    return 100;
+  }
+  return 0;
+}
+
+export interface LodEvaluationInput {
+  readonly rangeM: number;
+  readonly zoomPxPerM: number;
+  readonly visible: boolean;
+}
+
+export function resolveEntityLod(input: LodEvaluationInput): EntityLodTier {
+  if (
+    !input.visible ||
+    !isFiniteNumber(input.rangeM) ||
+    input.rangeM < 0 ||
+    !isFiniteNumber(input.zoomPxPerM) ||
+    input.zoomPxPerM <= 0
+  ) {
+    return "culled";
+  }
+  if (
+    input.rangeM < CLOSE_RANGE_LOD_THRESHOLD_M &&
+    input.zoomPxPerM >= COMPACT_ZOOM_THRESHOLD_PX_PER_M
+  ) {
+    return "articulated";
+  }
+  return "compact";
+}
+
+export interface RangeAndBearing {
+  readonly rangeM: number;
+  readonly bearingDeg: number;
+}
+
+/**
+ * Computes horizontal range (meters) and true bearing ([0, 360) deg clockwise
+ * from North) from `fromNed` [northM, eastM] to `toNed` [northM, eastM].
+ */
+export function computeRangeAndBearing(
+  fromNed: readonly [number, number],
+  toNed: readonly [number, number],
+): RangeAndBearing {
+  if (
+    !isFiniteNumber(fromNed[0]) ||
+    !isFiniteNumber(fromNed[1]) ||
+    !isFiniteNumber(toNed[0]) ||
+    !isFiniteNumber(toNed[1])
+  ) {
+    return { rangeM: 0, bearingDeg: 0 };
+  }
+  const dNorth = toNed[0] - fromNed[0];
+  const dEast = toNed[1] - fromNed[1];
+  const rangeM = Math.hypot(dNorth, dEast);
+  if (rangeM < 1e-6) {
+    return { rangeM: 0, bearingDeg: 0 };
+  }
+  const rawDeg = (Math.atan2(dEast, dNorth) * 180) / Math.PI;
+  const bearingDeg = ((rawDeg % 360) + 360) % 360;
+  return {
+    rangeM,
+    bearingDeg: Object.is(bearingDeg, -0) ? 0 : bearingDeg,
+  };
+}
+
+export function formatRangeBearingCallout(
+  rangeM: number,
+  bearingDeg: number,
+): string {
+  const safeRange = isFiniteNumber(rangeM) && rangeM >= 0 ? rangeM : 0;
+  const safeBearing = isFiniteNumber(bearingDeg)
+    ? ((Math.round(bearingDeg) % 360) + 360) % 360
+    : 0;
+  const brgStr = String(safeBearing).padStart(3, "0");
+  if (safeRange < 1_000) {
+    return `${Math.round(safeRange)}m ${brgStr}°`;
+  }
+  return `${(safeRange / 1_000).toFixed(1)}km ${brgStr}°`;
+}
+
+export function computeReticleBoxHalfPx(
+  lod: Exclude<EntityLodTier, "culled">,
+  physicalRadiusM: number,
+  zoomPxPerM: number,
+): number {
+  const safeRadius =
+    isFiniteNumber(physicalRadiusM) && physicalRadiusM > 0
+      ? physicalRadiusM
+      : 3;
+  const safeZoom =
+    isFiniteNumber(zoomPxPerM) && zoomPxPerM > 0 ? zoomPxPerM : 1;
+  const projectedHalf = safeRadius * safeZoom;
+  if (lod === "compact") {
+    return Math.max(8, Math.min(12, Math.round(projectedHalf)));
+  }
+  return Math.max(15, Math.min(32, Math.round(projectedHalf)));
+}
+
+export interface ScreenRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export function rectsOverlap(a: ScreenRect, b: ScreenRect, padPx = 0): boolean {
+  return (
+    a.x - padPx < b.x + b.width &&
+    a.x + a.width + padPx > b.x &&
+    a.y - padPx < b.y + b.height &&
+    a.y + a.height + padPx > b.y
+  );
+}
+
+export interface OverlayCandidate {
+  readonly entityId: string;
+  readonly isOwnship: boolean;
+  readonly safetyTone: TacticalSafetyTone;
+  readonly isSelected: boolean;
+  readonly isTethered: boolean;
+  readonly isStale: boolean;
+  readonly x: number;
+  readonly y: number;
+  readonly visible: boolean;
+  readonly rangeM: number;
+  readonly bearingDeg: number;
+  readonly physicalRadiusM?: number;
+  readonly primaryLabel: string;
+}
+
+export interface PlannedOverlayItem {
+  readonly entityId: string;
+  readonly priorityTier: number;
+  readonly protected: boolean;
+  readonly lod: Exclude<EntityLodTier, "culled">;
+  readonly boxHalfPx: number;
+  readonly showReticleBox: boolean;
+  readonly showCallout: boolean;
+  readonly showSecondaryLine: boolean;
+  readonly showVectors: boolean;
+  readonly rangeBearingLabel: string;
+  readonly calloutRect: ScreenRect;
+}
+
+export interface ScreenSpaceOverlayPlan {
+  readonly items: readonly PlannedOverlayItem[];
+  readonly byEntityId: ReadonlyMap<string, PlannedOverlayItem>;
+  readonly culledCount: number;
+  readonly occludedCalloutCount: number;
+}
+
+export interface PlanScreenSpaceOverlaysOptions {
+  readonly declutterDensity: number;
+  readonly zoomPxPerM: number;
+}
+
+const CALLOUT_BASE_PAD_PX = 4;
+
+function resolvePriorityTier(candidate: OverlayCandidate): number {
+  if (candidate.isSelected || candidate.isTethered) {
+    return 0;
+  }
+  if (candidate.isOwnship && candidate.safetyTone === "error") {
+    return 1;
+  }
+  if (candidate.isOwnship && candidate.safetyTone === "warning") {
+    return 2;
+  }
+  if (candidate.isOwnship) {
+    return 3;
+  }
+  if (!candidate.isStale) {
+    return 4;
+  }
+  return 5;
+}
+
+function estimateCalloutRect(
+  x: number,
+  y: number,
+  boxHalfPx: number,
+  primaryLabel: string,
+  rangeBearingLabel: string,
+  includeSecondary: boolean,
+): ScreenRect {
+  const maxChars = Math.max(primaryLabel.length, rangeBearingLabel.length, 8);
+  const width = Math.min(220, Math.max(64, Math.ceil(maxChars * 6.8) + 8));
+  const height = includeSecondary ? 28 : 16;
+  return {
+    x: x + boxHalfPx + 5,
+    y: y - 12,
+    width,
+    height,
+  };
+}
+
+/**
+ * Computes frustum culling, distance+zoom LOD, screen-space bounding boxes,
+ * range/bearing callouts, and monotonic priority-ordered AABB occlusion
+ * declutter for tracked `uxs.*` and `cop.*` entities in a single rAF frame.
+ *
+ * Selected, tethered, and `error`/`warning` ownship UXS vehicles are always
+ * protected from density/occlusion suppression.
+ */
+export function planScreenSpaceOverlays(
+  candidates: readonly OverlayCandidate[],
+  options: PlanScreenSpaceOverlaysOptions,
+): ScreenSpaceOverlayPlan {
+  const density = clampDeclutterDensity(options.declutterDensity);
+  const preset = declutterPresetFromDensity(density);
+  const showSecondaryDefault = preset === "none";
+
+  interface WorkingItem {
+    readonly candidate: OverlayCandidate;
+    readonly priorityTier: number;
+    readonly isProtected: boolean;
+    readonly lod: Exclude<EntityLodTier, "culled">;
+    readonly boxHalfPx: number;
+    readonly rangeBearingLabel: string;
+    readonly calloutRect: ScreenRect;
+  }
+
+  const visibleItems: WorkingItem[] = [];
+  let culledCount = 0;
+
+  for (const candidate of candidates) {
+    if (
+      !candidate.visible ||
+      !isFiniteNumber(candidate.x) ||
+      !isFiniteNumber(candidate.y)
+    ) {
+      culledCount += 1;
+      continue;
+    }
+    const lod = resolveEntityLod({
+      rangeM: candidate.rangeM,
+      zoomPxPerM: options.zoomPxPerM,
+      visible: candidate.visible,
+    });
+    if (lod === "culled") {
+      culledCount += 1;
+      continue;
+    }
+    const priorityTier = resolvePriorityTier(candidate);
+    const isProtected = priorityTier <= 2;
+    const boxHalfPx = computeReticleBoxHalfPx(
+      lod,
+      candidate.physicalRadiusM ?? (candidate.isOwnship ? 4 : 6),
+      options.zoomPxPerM,
+    );
+    const rangeBearingLabel = formatRangeBearingCallout(
+      candidate.rangeM,
+      candidate.bearingDeg,
+    );
+    const calloutRect = estimateCalloutRect(
+      candidate.x,
+      candidate.y,
+      boxHalfPx,
+      candidate.primaryLabel,
+      rangeBearingLabel,
+      true,
+    );
+    visibleItems.push({
+      candidate,
+      priorityTier,
+      isProtected,
+      lod,
+      boxHalfPx,
+      rangeBearingLabel,
+      calloutRect,
+    });
+  }
+
+  visibleItems.sort((a, b) => {
+    if (a.priorityTier !== b.priorityTier) {
+      return a.priorityTier - b.priorityTier;
+    }
+    if (a.candidate.rangeM !== b.candidate.rangeM) {
+      return a.candidate.rangeM - b.candidate.rangeM;
+    }
+    return a.candidate.entityId.localeCompare(b.candidate.entityId);
+  });
+
+  // Pass 1: priority-ordered base AABB occlusion so no lower-priority callout
+  // overlaps a higher-priority callout at any density.
+  const occupiedRects: ScreenRect[] = [];
+  const unobstructedNonProtectedIds = new Set<string>();
+  for (const item of visibleItems) {
+    if (item.isProtected) {
+      occupiedRects.push(item.calloutRect);
+      continue;
+    }
+    const collides = occupiedRects.some((rect) =>
+      rectsOverlap(rect, item.calloutRect, CALLOUT_BASE_PAD_PX),
+    );
+    if (!collides) {
+      occupiedRects.push(item.calloutRect);
+      unobstructedNonProtectedIds.add(item.candidate.entityId);
+    }
+  }
+
+  // Pass 2: monotonic density budget over unobstructed non-protected callouts
+  // (density = 0 -> 100%, 50 -> 50%, 75 -> 25%, 100 -> 0%).
+  const unobstructedCount = unobstructedNonProtectedIds.size;
+  const allowedNonProtectedCallouts = Math.round(
+    unobstructedCount * (1 - density / 100),
+  );
+
+  let nonProtectedKept = 0;
+  let occludedCalloutCount = 0;
+  const planned: PlannedOverlayItem[] = [];
+  const byEntityId = new Map<string, PlannedOverlayItem>();
+
+  for (const item of visibleItems) {
+    let showCallout: boolean;
+    if (item.isProtected || density === 0) {
+      showCallout = true;
+    } else if (
+      unobstructedNonProtectedIds.has(item.candidate.entityId) &&
+      nonProtectedKept < allowedNonProtectedCallouts
+    ) {
+      showCallout = true;
+      nonProtectedKept += 1;
+    } else {
+      showCallout = false;
+      occludedCalloutCount += 1;
+    }
+
+    const showReticleBox =
+      item.isProtected || (item.lod === "articulated" && showCallout);
+    const showVectors = item.lod === "articulated" || item.isProtected;
+    const showSecondaryLine =
+      showCallout && (showSecondaryDefault || item.candidate.isSelected);
+
+    const plannedItem: PlannedOverlayItem = {
+      entityId: item.candidate.entityId,
+      priorityTier: item.priorityTier,
+      protected: item.isProtected,
+      lod: item.lod,
+      boxHalfPx: item.boxHalfPx,
+      showReticleBox,
+      showCallout,
+      showSecondaryLine,
+      showVectors,
+      rangeBearingLabel: item.rangeBearingLabel,
+      calloutRect: item.calloutRect,
+    };
+    planned.push(plannedItem);
+    byEntityId.set(item.candidate.entityId, plannedItem);
+  }
+
+  return {
+    items: planned,
+    byEntityId,
+    culledCount,
+    occludedCalloutCount,
+  };
+}
