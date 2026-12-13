@@ -8,7 +8,7 @@
   @ 37dbdb088438a2601c8556d012ab2c33bec85da2 (MIT).
 -->
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, untrack, type Snippet } from "svelte";
   import {
     type ResolvedVehiclePose,
     evaluateVehicleFreshness,
@@ -24,14 +24,25 @@
   import { UXS_DOMAIN_KINDS } from "$lib/uxs";
   import type { ViewportAdapter, WorldPoint } from "$lib/viewport/adapter";
   import {
-    NedGridAdapter,
+    MapLibreAdapter,
+    mountMapLibreSurface,
+  } from "$lib/viewport/maplibre-adapter";
+  import {
+    COCKPIT_CAMERA_PITCH_DEG,
+    DEFAULT_ZOOM_PX_PER_M,
+    OBLIQUE_CAMERA_PITCH_DEG,
+    type TerrainClearanceReading,
     WakeTrailBook,
     anchorSharedFrameOrigin,
     computeCrabAngleVectors,
+    computeTerrainClearance,
+    llaToLocalNed,
+    localNedToLla,
     resolveContactPalette,
     resolveDomainGlyphKind,
     resolveRangeRingLabelPosition,
     resolveVehicleSafetyTone,
+    shouldClampDomainToGround,
   } from "$lib/viewport/ned-grid";
 
   interface Props {
@@ -49,7 +60,7 @@
     telemetryStore,
     skgStore,
     viewportStore,
-    adapter = new NedGridAdapter(),
+    adapter = new MapLibreAdapter(),
     surfaceSlot,
     now = () => Date.now(),
     onSyncHash,
@@ -59,11 +70,22 @@
   const instanceId = $props.id();
 
   let containerEl: HTMLDivElement | undefined = $state();
+  let mapContainerEl: HTMLDivElement | undefined = $state();
   let surfaceCanvasEl: HTMLCanvasElement | undefined = $state();
   let overlayCanvasEl: HTMLCanvasElement | undefined = $state();
   let toolbarEl: HTMLDivElement | undefined = $state();
   let originAnchored = $state(false);
   let staleVehicleIdsCsv = $state("");
+  let webglMapActive = $state(false);
+  let availableMapLayers = $state.raw<readonly string[]>([]);
+  let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
+  let wheelSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  let appliedHashRevision = 0;
+  let lastHydratedAdapter: ViewportAdapter | null = null;
+  let pendingGeoCenter: {
+    readonly latDeg: number;
+    readonly lonDeg: number;
+  } | null = null;
 
   const wakeTrails = new WakeTrailBook();
 
@@ -132,33 +154,238 @@
       skgStore.externalContacts.some((contact) => contact.location !== null),
   );
 
-  function applyTetherAndChase(
+  const showGeographicMap = $derived(webglMapActive && originAnchored);
+
+  function roundWrappedBearingDeg(deg: number): number {
+    if (!Number.isFinite(deg)) {
+      return 0;
+    }
+    let wrapped = ((((deg + 180) % 360) + 360) % 360) - 180;
+    if (wrapped <= -180) {
+      wrapped += 360;
+    }
+    const rounded = Math.round(wrapped * 100) / 100;
+    if (rounded <= -180) {
+      return 180;
+    }
+    return Object.is(rounded, -0) ? 0 : rounded;
+  }
+
+  function resolveEffectivePitchDeg(): number {
+    if (viewportStore.cockpitLock) {
+      return COCKPIT_CAMERA_PITCH_DEG;
+    }
+    return viewportStore.pitchDeg;
+  }
+
+  function syncSettledCameraPose(): void {
+    const cam = adapter.getCamera();
+    if (viewportStore.tetheredEntityId !== null) {
+      // Persist user-controlled follow zoom on settle without freezing dynamic vehicle coordinates.
+      viewportStore.setCameraPose({
+        northM: 0,
+        eastM: 0,
+        zoomPxPerM: cam.zoomPxPerM,
+        bearingDeg: 0,
+      });
+      onSyncHash?.(viewportStore.toUrlHash());
+      return;
+    }
+    const bearingDeg = viewportStore.cameraPose?.bearingDeg ?? 0;
+    if (cam.originLla !== null) {
+      const centerLla = localNedToLla(
+        [cam.centerNed[0], cam.centerNed[1], 0],
+        cam.originLla,
+      );
+      if (centerLla) {
+        viewportStore.setCameraPose({
+          latDeg: centerLla[0],
+          lonDeg: centerLla[1],
+          zoomPxPerM: cam.zoomPxPerM,
+          bearingDeg,
+        });
+        onSyncHash?.(viewportStore.toUrlHash());
+        return;
+      }
+    }
+    if (pendingGeoCenter !== null) {
+      viewportStore.setCameraPose({
+        latDeg: pendingGeoCenter.latDeg,
+        lonDeg: pendingGeoCenter.lonDeg,
+        zoomPxPerM: cam.zoomPxPerM,
+        bearingDeg,
+      });
+      onSyncHash?.(viewportStore.toUrlHash());
+      return;
+    }
+    viewportStore.setCameraPose({
+      northM: cam.centerNed[0],
+      eastM: cam.centerNed[1],
+      zoomPxPerM: cam.zoomPxPerM,
+      bearingDeg,
+    });
+    onSyncHash?.(viewportStore.toUrlHash());
+  }
+
+  function updateTrackedClearance(
     vehicles: readonly VehicleEntityState[],
     poses: ReadonlyMap<string, ResolvedVehiclePose>,
   ): void {
-    const tetherId = viewportStore.tetheredEntityId;
-    if (!tetherId) {
-      if (!viewportStore.chaseLock && adapter.getCamera().bearingRad !== 0) {
-        adapter.setCamera({ bearingRad: 0 });
+    const focusId =
+      viewportStore.tetheredEntityId ?? viewportStore.selectedEntityId;
+    if (!focusId) {
+      if (activeClearance !== null) {
+        activeClearance = null;
+      }
+      return;
+    }
+    const vehicle = vehicles.find((item) => item.id === focusId);
+    if (!vehicle) {
+      if (activeClearance !== null) {
+        activeClearance = null;
+      }
+      return;
+    }
+    const snap = poses.get(vehicle.id) ?? resolveVehiclePose(vehicle);
+    const terrainM =
+      adapter instanceof MapLibreAdapter
+        ? adapter.queryTerrainElevationM({
+            ned: snap.hasLocalPos ? snap.ned : undefined,
+            lla: snap.lla ?? undefined,
+          })
+        : null;
+    const next = computeTerrainClearance({
+      altMslM: snap.lla ? snap.lla[2] : null,
+      relAltM: snap.hasLocalPos ? -snap.ned[2] : null,
+      terrainElevationM: terrainM,
+    });
+    if (
+      activeClearance?.kind !== next.kind ||
+      activeClearance.label !== next.label
+    ) {
+      activeClearance = next;
+    }
+  }
+
+  function hydrateParsedHashOnce(): void {
+    const rev = viewportStore.hashRevision;
+    if (rev === appliedHashRevision && adapter === lastHydratedAdapter) {
+      return;
+    }
+    appliedHashRevision = rev;
+    lastHydratedAdapter = adapter;
+    const targetPose = viewportStore.cameraPose;
+    if (rev === 0 && targetPose === null) {
+      return;
+    }
+    if (wheelSettleTimer !== null) {
+      clearTimeout(wheelSettleTimer);
+      wheelSettleTimer = null;
+    }
+
+    const zoomPxPerM =
+      targetPose !== null ? targetPose.zoomPxPerM : DEFAULT_ZOOM_PX_PER_M;
+
+    if (viewportStore.tetheredEntityId !== null) {
+      pendingGeoCenter = null;
+      adapter.setCamera({ zoomPxPerM });
+      return;
+    }
+
+    const cam = adapter.getCamera();
+    if (
+      targetPose !== null &&
+      targetPose.latDeg !== null &&
+      targetPose.lonDeg !== null
+    ) {
+      if (cam.originLla !== null) {
+        const ned = llaToLocalNed(
+          [targetPose.latDeg, targetPose.lonDeg, cam.originLla[2]],
+          cam.originLla,
+        );
+        pendingGeoCenter = null;
+        adapter.setCamera({
+          ...(ned ? { centerNed: [ned[0], ned[1]] } : {}),
+          zoomPxPerM,
+        });
+      } else {
+        pendingGeoCenter = {
+          latDeg: targetPose.latDeg,
+          lonDeg: targetPose.lonDeg,
+        };
+        adapter.setCamera({ zoomPxPerM });
       }
       return;
     }
 
+    pendingGeoCenter = null;
+    adapter.setCamera({
+      centerNed:
+        targetPose !== null ? [targetPose.northM, targetPose.eastM] : [0, 0],
+      zoomPxPerM,
+    });
+  }
+
+  function applyTetherAndChase(
+    vehicles: readonly VehicleEntityState[],
+    poses: ReadonlyMap<string, ResolvedVehiclePose>,
+  ): void {
+    hydrateParsedHashOnce();
+
+    const effectivePitchDeg = resolveEffectivePitchDeg();
+    const tetherId = viewportStore.tetheredEntityId;
+    const headingLocked = viewportStore.chaseLock || viewportStore.cockpitLock;
+
+    if (!tetherId) {
+      const cam = adapter.getCamera();
+      let resolvedCenterNed: [number, number] | undefined;
+      if (pendingGeoCenter !== null && cam.originLla !== null) {
+        const target = pendingGeoCenter;
+        pendingGeoCenter = null;
+        const ned = llaToLocalNed(
+          [target.latDeg, target.lonDeg, cam.originLla[2]],
+          cam.originLla,
+        );
+        if (ned) {
+          resolvedCenterNed = [ned[0], ned[1]];
+        }
+      }
+      const storedFreeBearingDeg = viewportStore.cameraPose?.bearingDeg ?? 0;
+      const currentBearingDeg = (cam.bearingRad * 180) / Math.PI;
+      const bearingChanged =
+        roundWrappedBearingDeg(currentBearingDeg) !==
+        roundWrappedBearingDeg(storedFreeBearingDeg);
+      const pitchChanged = (cam.pitchDeg ?? 0) !== effectivePitchDeg;
+      if (resolvedCenterNed !== undefined || bearingChanged || pitchChanged) {
+        adapter.setCamera({
+          ...(resolvedCenterNed ? { centerNed: resolvedCenterNed } : {}),
+          ...(bearingChanged
+            ? { bearingRad: (storedFreeBearingDeg * Math.PI) / 180 }
+            : {}),
+          pitchDeg: effectivePitchDeg,
+        });
+      }
+      updateTrackedClearance(vehicles, poses);
+      return;
+    }
+
+    pendingGeoCenter = null;
     const vehicle = vehicles.find((item) => item.id === tetherId);
     if (vehicle) {
       const snap = poses.get(vehicle.id) ?? resolveVehiclePose(vehicle);
       if (snap.hasLocalPos) {
         adapter.setCamera({
           centerNed: [snap.ned[0], snap.ned[1]],
-          bearingRad:
-            viewportStore.chaseLock && snap.hasHeading ? snap.headingRad : 0,
+          bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
+          pitchDeg: effectivePitchDeg,
         });
       } else {
         adapter.setCamera({
-          bearingRad:
-            viewportStore.chaseLock && snap.hasHeading ? snap.headingRad : 0,
+          bearingRad: headingLocked && snap.hasHeading ? snap.headingRad : 0,
+          pitchDeg: effectivePitchDeg,
         });
       }
+      updateTrackedClearance(vehicles, poses);
       return;
     }
 
@@ -172,12 +399,28 @@
           contact.location.longitude,
           contact.location.altitude,
         ],
+        clampToGround: contact.location.altitude === null,
       };
       adapter.flyTo(worldPt);
-      if (!viewportStore.chaseLock) {
-        adapter.setCamera({ bearingRad: 0 });
-      }
+      adapter.setCamera({
+        ...(!headingLocked ? { bearingRad: 0 } : {}),
+        pitchDeg: effectivePitchDeg,
+      });
+      updateTrackedClearance(vehicles, poses);
+      return;
     }
+
+    const cam = adapter.getCamera();
+    if (
+      (!headingLocked && cam.bearingRad !== 0) ||
+      (cam.pitchDeg ?? 0) !== effectivePitchDeg
+    ) {
+      adapter.setCamera({
+        ...(!headingLocked ? { bearingRad: 0 } : {}),
+        pitchDeg: effectivePitchDeg,
+      });
+    }
+    updateTrackedClearance(vehicles, poses);
   }
 
   $effect(() => {
@@ -185,8 +428,30 @@
     void telemetryStore.status;
     void skgStore.status;
     void skgStore.externalContacts.length;
+    void viewportStore.hashRevision;
+    void viewportStore.cameraPose;
+    void viewportStore.selectedEntityId;
+    void viewportStore.tetheredEntityId;
+    void viewportStore.chaseLock;
+    void viewportStore.pitchDeg;
+    void viewportStore.cockpitLock;
     const poses = reconcileSharedOriginAndStatuses(vehicles);
     applyTetherAndChase(vehicles, poses);
+  });
+
+  $effect(() => {
+    const activeLayers = viewportStore.activeMapLayers;
+    if (adapter instanceof MapLibreAdapter) {
+      adapter.setActiveLayers(
+        activeLayers !== null ? new Set(activeLayers) : null,
+      );
+      availableMapLayers = adapter.getAvailableLayerIds();
+      untrack(() => {
+        const vehicles = skgStore.vehicles;
+        const poses = reconcileSharedOriginAndStatuses(vehicles);
+        updateTrackedClearance(vehicles, poses);
+      });
+    }
   });
 
   function drawSurfaceGrid(
@@ -195,8 +460,10 @@
     heightPx: number,
   ): void {
     ctx.clearRect(0, 0, widthPx, heightPx);
-    ctx.fillStyle = "#090d16";
-    ctx.fillRect(0, 0, widthPx, heightPx);
+    if (!showGeographicMap) {
+      ctx.fillStyle = "#090d16";
+      ctx.fillRect(0, 0, widthPx, heightPx);
+    }
 
     if (!viewportStore.isLayerVisible("grid")) {
       return;
@@ -217,7 +484,9 @@
         : 46;
 
     ctx.save();
-    ctx.strokeStyle = "rgba(51, 65, 85, 0.45)";
+    ctx.strokeStyle = showGeographicMap
+      ? "rgba(28, 36, 50, 0.72)"
+      : "rgba(51, 65, 85, 0.45)";
     ctx.lineWidth = 1;
     ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.fillStyle = "rgba(148, 163, 184, 0.72)";
@@ -249,7 +518,9 @@
     const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
     const axisLen = Math.min(widthPx, heightPx) * 0.46;
 
-    ctx.strokeStyle = "rgba(96, 165, 250, 0.28)";
+    ctx.strokeStyle = webglMapActive
+      ? "rgba(33, 56, 86, 0.72)"
+      : "rgba(96, 165, 250, 0.28)";
     ctx.beginPath();
     ctx.moveTo(
       cx - Math.sin(northCourse) * axisLen,
@@ -438,6 +709,7 @@
             contact.location.longitude,
             contact.location.altitude,
           ],
+          clampToGround: contact.location.altitude === null,
         });
         if (!proj.visible) {
           continue;
@@ -509,6 +781,7 @@
         activeIds.add(vehicle.id);
         wakeTrails.record(vehicle.id, snap.ned);
 
+        const clampVehicle = shouldClampDomainToGround(vehicle.domain);
         if (showTrails) {
           const trail = wakeTrails.getTrail(vehicle.id);
           if (trail.length >= 2) {
@@ -520,6 +793,7 @@
             for (const pt of trail) {
               const tp = adapter.project({
                 ned: [pt.northM, pt.eastM, pt.downM],
+                clampToGround: clampVehicle,
               });
               if (!started) {
                 ctx.moveTo(tp.x, tp.y);
@@ -533,7 +807,11 @@
           }
         }
 
-        const proj = adapter.project({ ned: snap.ned });
+        const vehicleAnchor: WorldPoint = {
+          ned: snap.ned,
+          clampToGround: clampVehicle,
+        };
+        const proj = adapter.project(vehicleAnchor);
         if (!proj.visible) {
           continue;
         }
@@ -551,7 +829,10 @@
         const tone = resolveVehicleSafetyTone(vehicle, {
           isStale: snap.stale || !vehicleFreshness.fresh,
         });
-        const bowScreenRad = adapter.screenCourseRad(snap.headingRad);
+        const bowScreenRad = adapter.screenCourseRad(
+          snap.headingRad,
+          vehicleAnchor,
+        );
         const crab = computeCrabAngleVectors(
           snap.headingRad,
           snap.vel[0],
@@ -581,6 +862,7 @@
         ) {
           const cogScreenRad = adapter.screenCourseRad(
             crab.courseOverGroundRad,
+            vehicleAnchor,
           );
           const cogLenPx = Math.min(48, 22 + crab.groundspeedMps * 4);
           ctx.strokeStyle = "#38bdf8";
@@ -723,6 +1005,44 @@
       observer.observe(containerEl);
     }
 
+    let unmounted = false;
+    let disposeMapLibre: (() => void) | null = null;
+    if (adapter instanceof MapLibreAdapter && adapter.isWebGLMounted()) {
+      const currentLayers = viewportStore.activeMapLayers;
+      adapter.setActiveLayers(
+        currentLayers !== null ? new Set(currentLayers) : null,
+      );
+      webglMapActive = true;
+      availableMapLayers = adapter.getAvailableLayerIds();
+    } else if (adapter instanceof MapLibreAdapter && mapContainerEl) {
+      const initialLayers = viewportStore.activeMapLayers;
+      adapter.setActiveLayers(
+        initialLayers !== null ? new Set(initialLayers) : null,
+      );
+      void mountMapLibreSurface({
+        container: mapContainerEl,
+        adapter,
+      })
+        .then((cleanup) => {
+          if (unmounted) {
+            cleanup?.();
+            return;
+          }
+          disposeMapLibre = cleanup;
+          const latestLayers = viewportStore.activeMapLayers;
+          adapter.setActiveLayers(
+            latestLayers !== null ? new Set(latestLayers) : null,
+          );
+          webglMapActive = cleanup !== null && adapter.isWebGLMounted();
+          availableMapLayers = adapter.getAvailableLayerIds();
+        })
+        .catch(() => {
+          webglMapActive = false;
+        });
+    }
+
+    let surfaceDirty = false;
+    let overlayDirty = false;
     let rafId = 0;
     const renderTick = (): void => {
       const tickNowMs = now();
@@ -731,13 +1051,53 @@
       applyTetherAndChase(vehicles, poses);
       if (surfaceCanvasEl && overlayCanvasEl) {
         const { widthPx, heightPx } = adapter.getViewportSize();
-        const surfaceCtx = get2dContext(surfaceCanvasEl);
-        const overlayCtx = get2dContext(overlayCanvasEl);
-        if (surfaceCtx) {
-          drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+
+        const hasSurfaceDraw =
+          !showGeographicMap || viewportStore.isLayerVisible("grid");
+        if (hasSurfaceDraw) {
+          const surfaceCtx = get2dContext(surfaceCanvasEl);
+          if (surfaceCtx) {
+            if (!surfaceDirty) {
+              surfaceCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+              surfaceDirty = true;
+            }
+            drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+          }
+        } else if (surfaceDirty) {
+          surfaceDirty = false;
+          get2dContext(surfaceCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
+          // Reset HTMLCanvasElement backing store once on transition to empty so
+          // headless Linux SwiftShader discards cached CanvasResourceProvider snapshots.
+          surfaceCanvasEl.width = surfaceCanvasEl.width;
         }
-        if (overlayCtx) {
-          drawSafetyHudOverlay(overlayCtx, widthPx, heightPx, poses, tickNowMs);
+
+        const hasOverlayDraw =
+          viewportStore.isLayerVisible("contacts") ||
+          viewportStore.isLayerVisible("vehicles");
+        if (hasOverlayDraw) {
+          const overlayCtx = get2dContext(overlayCanvasEl);
+          if (overlayCtx) {
+            if (!overlayDirty) {
+              overlayCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+              overlayDirty = true;
+            }
+            drawSafetyHudOverlay(
+              overlayCtx,
+              widthPx,
+              heightPx,
+              poses,
+              tickNowMs,
+            );
+          }
+        } else {
+          wakeTrails.clear();
+          hitTargets = [];
+          if (overlayDirty) {
+            overlayDirty = false;
+            get2dContext(overlayCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
+            overlayCanvasEl.width = overlayCanvasEl.width;
+          }
         }
       }
       rafId = window.requestAnimationFrame(renderTick);
@@ -745,8 +1105,18 @@
     rafId = window.requestAnimationFrame(renderTick);
 
     return () => {
+      unmounted = true;
+      if (wheelSettleTimer !== null) {
+        clearTimeout(wheelSettleTimer);
+        wheelSettleTimer = null;
+      }
       window.cancelAnimationFrame(rafId);
       observer?.disconnect();
+      disposeMapLibre?.();
+      if (adapter instanceof MapLibreAdapter) {
+        adapter.dispose();
+      }
+      webglMapActive = false;
     };
   });
 
@@ -781,8 +1151,12 @@
     }
     const dx = ev.clientX - lastPointerX;
     const dy = ev.clientY - lastPointerY;
-    if (Math.hypot(dx, dy) > 3) {
+    if (!dragMoved) {
+      if (Math.hypot(dx, dy) <= 3) {
+        return;
+      }
       dragMoved = true;
+      pendingGeoCenter = null;
       if (viewportStore.tetheredEntityId !== null) {
         viewportStore.tetherEntity(null);
         onSyncHash?.(viewportStore.toUrlHash());
@@ -806,6 +1180,7 @@
     isDragging = false;
     overlayCanvasEl.releasePointerCapture?.(ev.pointerId);
     if (dragMoved) {
+      syncSettledCameraPose();
       return;
     }
     const rect = overlayCanvasEl.getBoundingClientRect();
@@ -834,6 +1209,13 @@
     const cam = adapter.getCamera();
     const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
     adapter.setCamera({ zoomPxPerM: cam.zoomPxPerM * factor });
+    if (wheelSettleTimer !== null) {
+      clearTimeout(wheelSettleTimer);
+    }
+    wheelSettleTimer = setTimeout(() => {
+      wheelSettleTimer = null;
+      syncSettledCameraPose();
+    }, 180);
   }
 
   function toggleDomain(domain: (typeof UXS_DOMAIN_KINDS)[number]): void {
@@ -854,9 +1236,21 @@
   data-stale-vehicles={staleVehicleIdsCsv}
 >
   <div class="viewport-surface" data-layer="viewport-surface">
+    <div
+      bind:this={mapContainerEl}
+      class="maplibre-host"
+      data-testid="maplibre-surface-host"
+      data-webgl-active={webglMapActive ? "true" : "false"}
+      data-geo-visible={showGeographicMap ? "true" : "false"}
+      aria-hidden="true"
+    ></div>
     <canvas
       bind:this={surfaceCanvasEl}
       class="surface-grid-canvas"
+      style:visibility={showGeographicMap &&
+      !viewportStore.isLayerVisible("grid")
+        ? "hidden"
+        : undefined}
       aria-hidden="true"
     ></canvas>
     {#if surfaceSlot}
@@ -868,6 +1262,10 @@
     bind:this={overlayCanvasEl}
     class="safety-hud-canvas"
     data-layer="safety-hud-overlay"
+    data-hud-empty={!viewportStore.isLayerVisible("contacts") &&
+    !viewportStore.isLayerVisible("vehicles")
+      ? "true"
+      : "false"}
     tabindex="-1"
     aria-label="Multi-domain tactical COP canvas"
     onpointerdown={handlePointerDown}
@@ -884,6 +1282,17 @@
       role="status"
     >
       Contacts withheld: awaiting verified vehicle (NED, LLA) origin
+    </div>
+  {/if}
+
+  {#if activeClearance !== null}
+    <div
+      class="terrain-clearance-pill"
+      data-testid="terrain-clearance-pill"
+      data-clearance-kind={activeClearance.kind}
+      role="status"
+    >
+      {activeClearance.label}
     </div>
   {/if}
 
@@ -923,6 +1332,29 @@
       {/each}
     </div>
 
+    {#if availableMapLayers.length > 1}
+      <div
+        class="chip-group"
+        role="group"
+        data-testid="map-layers-group"
+        aria-label="Basemap and OGC layers"
+      >
+        {#each availableMapLayers as mapLayerId (mapLayerId)}
+          <button
+            type="button"
+            class="chip"
+            aria-pressed={viewportStore.isMapLayerVisible(mapLayerId)}
+            onclick={() => {
+              viewportStore.toggleMapLayer(mapLayerId, availableMapLayers);
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          >
+            {mapLayerId}
+          </button>
+        {/each}
+      </div>
+    {/if}
+
     <div class="chip-group">
       <div class="sub-group" role="group" aria-label="Camera tracking">
         <button
@@ -960,6 +1392,46 @@
           }}
         >
           {viewportStore.characterShortcutsEnabled ? "Chase [C]" : "Chase"}
+        </button>
+        <button
+          type="button"
+          class="chip"
+          data-testid="cockpit-lock-btn"
+          aria-pressed={viewportStore.cockpitLock}
+          disabled={viewportStore.selectedEntityId === null &&
+            viewportStore.tetheredEntityId === null}
+          onclick={() => {
+            viewportStore.setCockpitLock(!viewportStore.cockpitLock);
+            onSyncHash?.(viewportStore.toUrlHash());
+          }}
+        >
+          Cockpit
+        </button>
+        <button
+          type="button"
+          class="chip"
+          data-testid="oblique-pitch-btn"
+          aria-label="Oblique 35 degree tilt"
+          aria-pressed={!viewportStore.cockpitLock &&
+            viewportStore.pitchDeg === OBLIQUE_CAMERA_PITCH_DEG}
+          onclick={() => {
+            viewportStore.toggleObliquePitch();
+            onSyncHash?.(viewportStore.toUrlHash());
+          }}
+        >
+          35°
+        </button>
+        <button
+          type="button"
+          class="chip"
+          data-testid="north-up-btn"
+          aria-label="North-Up reset"
+          onclick={() => {
+            viewportStore.resetNorthUp();
+            onSyncHash?.(viewportStore.toUrlHash());
+          }}
+        >
+          North-Up
         </button>
       </div>
       <div
@@ -1017,6 +1489,21 @@
     z-index: 1;
   }
 
+  .maplibre-host,
+  .maplibre-host :global(.maplibregl-canvas-container),
+  .maplibre-host :global(canvas) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .maplibre-host[data-geo-visible="false"] {
+    visibility: hidden;
+    opacity: 0;
+  }
+
   .surface-grid-canvas,
   .safety-hud-canvas {
     position: absolute;
@@ -1032,6 +1519,10 @@
     touch-action: none;
   }
 
+  .safety-hud-canvas[data-hud-empty="true"]:not(:focus-visible) {
+    opacity: 0;
+  }
+
   .safety-hud-canvas:focus-visible {
     outline-offset: -2px;
   }
@@ -1040,10 +1531,10 @@
     cursor: grabbing;
   }
 
-  .mixed-frame-notice {
+  .mixed-frame-notice,
+  .terrain-clearance-pill {
     position: absolute;
     bottom: 8px;
-    left: 8px;
     z-index: 3;
     padding: 3px 8px;
     background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.9));
@@ -1053,6 +1544,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     pointer-events: none;
+  }
+
+  .mixed-frame-notice {
+    left: 8px;
+  }
+
+  .terrain-clearance-pill {
+    right: 8px;
   }
 
   .viewport-toolbar {

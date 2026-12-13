@@ -699,6 +699,59 @@ func TestRunCLIEntrypoint(t *testing.T) {
 	})
 }
 
+// spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
+func TestRunCLITilesDirValidation(t *testing.T) {
+	validDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-validate", "-tiles-dir", validDir}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("valid -tiles-dir -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	missingDir := filepath.Join(t.TempDir(), "missing-tiles")
+	dataDir := filepath.Join(t.TempDir(), "untouched-data")
+	stdout.Reset()
+	stderr.Reset()
+	valCode := run([]string{"-validate", "-tiles-dir", missingDir}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+
+	startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var startOut, startErr bytes.Buffer
+	startCode := runContext(startCtx, []string{"-tiles-dir", missingDir, "-data-dir", dataDir}, &startOut, &startErr, "v0.1.0-dev", "abc1234")
+
+	if valCode != 1 || startCode != 1 {
+		t.Fatalf("codes = (validate=%d, startup=%d), want (1, 1)", valCode, startCode)
+	}
+	if !strings.Contains(stderr.String(), "tiles-dir") || !strings.Contains(startErr.String(), "tiles-dir") {
+		t.Fatalf("missing tiles-dir diagnostic: val=%q start=%q", stderr.String(), startErr.String())
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("startup created dataDir %q despite invalid -tiles-dir (err=%v)", dataDir, err)
+	}
+
+	// Startup and -validate refuse a vector OGC source in sources.json lacking mandatory vector_layers.
+	missingVecLayersDir := t.TempDir()
+	badSourcesJSON := `{"ogc_sources":[{"id":"contours","protocol":"ogc-tiles","kind":"vector","upstream_url":"https://maps.example.org/tiles/{z}/{x}/{y}.mlt"}]}`
+	if err := os.WriteFile(filepath.Join(missingVecLayersDir, "sources.json"), []byte(badSourcesJSON), 0o600); err != nil {
+		t.Fatalf("write sources.json: %v", err)
+	}
+	vecDataDir := filepath.Join(t.TempDir(), "untouched-vec-data")
+	stdout.Reset()
+	stderr.Reset()
+	vecValCode := run([]string{"-validate", "-tiles-dir", missingVecLayersDir}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	vecStartOut := bytes.Buffer{}
+	vecStartErr := bytes.Buffer{}
+	vecStartCode := runContext(startCtx, []string{"-tiles-dir", missingVecLayersDir, "-data-dir", vecDataDir}, &vecStartOut, &vecStartErr, "v0.1.0-dev", "abc1234")
+	if vecValCode != 1 || vecStartCode != 1 {
+		t.Fatalf("missing vector_layers codes = (validate=%d, startup=%d), want (1, 1)", vecValCode, vecStartCode)
+	}
+	if !strings.Contains(stderr.String(), "vector_layers") || !strings.Contains(vecStartErr.String(), "vector_layers") {
+		t.Fatalf("missing vector_layers diagnostic: val=%q start=%q", stderr.String(), vecStartErr.String())
+	}
+	if _, err := os.Stat(vecDataDir); !os.IsNotExist(err) {
+		t.Fatalf("startup created dataDir %q despite invalid vector OGC source (err=%v)", vecDataDir, err)
+	}
+}
+
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var doc map[string]any

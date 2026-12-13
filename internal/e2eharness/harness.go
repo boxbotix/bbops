@@ -46,6 +46,7 @@ var (
 // Options configures an ephemeral loopback bbops E2E stack.
 type Options struct {
 	UIDir             string
+	TilesDir          string
 	DataDir           string
 	TelemetryInterval time.Duration
 }
@@ -376,9 +377,10 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 	}
 
 	rt, err := host.StartEphemeral(ctx, host.Options{
-		DataDir: dataDir,
-		UIDir:   uiDir,
-		Version: "v0.1.0-e2e",
+		DataDir:  dataDir,
+		UIDir:    uiDir,
+		TilesDir: opts.TilesDir,
+		Version:  "v0.1.0-e2e",
 		Overrides: host.PortOverrides{
 			MetricsPort: -1,
 		},

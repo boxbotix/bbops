@@ -25,6 +25,12 @@ export const MIN_ZOOM_PX_PER_M = 0.05;
 export const MAX_ZOOM_PX_PER_M = 80;
 export const DEFAULT_ZOOM_PX_PER_M = 4;
 
+export const MIN_CAMERA_PITCH_DEG = 0;
+export const MAX_CAMERA_PITCH_DEG = 60;
+export const OBLIQUE_CAMERA_PITCH_DEG = 35;
+export const CHASE_CAMERA_PITCH_DEG = 45;
+export const COCKPIT_CAMERA_PITCH_DEG = 60;
+
 // Stationary speed deadband suppressing noisy atan2(ve, vn) course jitter (D2 Option A).
 export const USV_CRAB_SPEED_DEADBAND_MPS = 0.15;
 
@@ -979,12 +985,128 @@ function clampZoom(zoomPxPerM: number): number {
   return Math.max(MIN_ZOOM_PX_PER_M, Math.min(MAX_ZOOM_PX_PER_M, zoomPxPerM));
 }
 
+export function clampCameraPitchDeg(pitchDeg: number): number {
+  if (!isFiniteNumber(pitchDeg)) {
+    return MIN_CAMERA_PITCH_DEG;
+  }
+  return Math.max(
+    MIN_CAMERA_PITCH_DEG,
+    Math.min(MAX_CAMERA_PITCH_DEG, pitchDeg),
+  );
+}
+
+/**
+ * Computes the screen-space angle (radians clockwise from -Y screen-up) of a
+ * horizontal North-referenced world course vector under camera bearing and pitch.
+ * At pitchDeg = 0, reduces identically to wrapAngleSignedRad(worldHeadingRad - bearingRad).
+ */
+export function computePitchedScreenCourseRad(
+  worldHeadingRad: number,
+  bearingRad: number,
+  pitchDeg = 0,
+): number {
+  if (!isFiniteNumber(worldHeadingRad)) {
+    return 0;
+  }
+  const safeBearing = isFiniteNumber(bearingRad) ? bearingRad : 0;
+  const clampedPitch = clampCameraPitchDeg(pitchDeg);
+  const delta = wrapAngleSignedRad(worldHeadingRad - safeBearing);
+  if (clampedPitch === 0) {
+    return delta;
+  }
+  const cosPitch = Math.cos(clampedPitch * DEG_TO_RAD);
+  return wrapAngleSignedRad(
+    Math.atan2(Math.sin(delta), Math.cos(delta) * cosPitch),
+  );
+}
+
+export function shouldClampDomainToGround(domain: UxsDomainKind): boolean {
+  return domain === "rover" || domain === "surface-boat";
+}
+
+/**
+ * Decodes a Terrarium RGB DEM pixel `[R, G, B]` (0..255) into elevation meters MSL:
+ * `(R * 256 + G + B / 256) - 32768`.
+ */
+export function decodeTerrariumRgbElevationM(
+  r: number,
+  g: number,
+  b: number,
+): number | null {
+  if (
+    !isFiniteNumber(r) ||
+    !isFiniteNumber(g) ||
+    !isFiniteNumber(b) ||
+    r < 0 ||
+    r > 255 ||
+    g < 0 ||
+    g > 255 ||
+    b < 0 ||
+    b > 255
+  ) {
+    return null;
+  }
+  return r * 256 + g + b / 256 - 32768;
+}
+
+export interface TerrainClearanceInput {
+  readonly altMslM: number | null;
+  readonly relAltM: number | null;
+  readonly terrainElevationM: number | null;
+}
+
+export interface TerrainClearanceReading {
+  readonly kind: "dem-agl" | "relative-only" | "unavailable";
+  readonly aglM: number | null;
+  readonly terrainElevationM: number | null;
+  readonly label: string;
+}
+
+/**
+ * Computes terrain clearance (`AGL`) strictly when DEM elevation and MSL altitude
+ * are both finite, falling back to explicit relative (`REL`) or `AGL N/A` without
+ * ever fabricating a 0 m terrain elevation.
+ */
+export function computeTerrainClearance(
+  input: TerrainClearanceInput,
+): TerrainClearanceReading {
+  if (
+    input.terrainElevationM !== null &&
+    isFiniteNumber(input.terrainElevationM) &&
+    input.altMslM !== null &&
+    isFiniteNumber(input.altMslM)
+  ) {
+    const aglM = input.altMslM - input.terrainElevationM;
+    return {
+      kind: "dem-agl",
+      aglM,
+      terrainElevationM: input.terrainElevationM,
+      label: `AGL ${aglM.toFixed(1)}m`,
+    };
+  }
+  if (input.relAltM !== null && isFiniteNumber(input.relAltM)) {
+    return {
+      kind: "relative-only",
+      aglM: null,
+      terrainElevationM: null,
+      label: `REL ${input.relAltM.toFixed(1)}m · AGL N/A`,
+    };
+  }
+  return {
+    kind: "unavailable",
+    aglM: null,
+    terrainElevationM: null,
+    label: "AGL N/A",
+  };
+}
+
 export interface NedGridAdapterOptions {
   widthPx?: number;
   heightPx?: number;
   zoomPxPerM?: number;
   centerNed?: [number, number];
   bearingRad?: number;
+  pitchDeg?: number;
   originLla?: [number, number, number] | null;
 }
 
@@ -995,6 +1117,7 @@ export class NedGridAdapter implements ViewportAdapter {
   private centerEastM: number;
   private zoomPxPerM: number;
   private bearingRad: number;
+  private pitchDeg: number;
   private originLla: [number, number, number] | null;
 
   constructor(options: NedGridAdapterOptions = {}) {
@@ -1004,6 +1127,7 @@ export class NedGridAdapter implements ViewportAdapter {
     this.centerEastM = options.centerNed?.[1] ?? 0;
     this.zoomPxPerM = clampZoom(options.zoomPxPerM ?? DEFAULT_ZOOM_PX_PER_M);
     this.bearingRad = wrapAngleSignedRad(options.bearingRad ?? 0);
+    this.pitchDeg = clampCameraPitchDeg(options.pitchDeg ?? 0);
     this.originLla = options.originLla ? [...options.originLla] : null;
   }
 
@@ -1038,8 +1162,15 @@ export class NedGridAdapter implements ViewportAdapter {
     const upM = dNorth * cosB + dEast * sinB;
     const rightM = -dNorth * sinB + dEast * cosB;
 
+    const pitchRad = this.pitchDeg * DEG_TO_RAD;
+    const cosP = Math.cos(pitchRad);
+    const sinP = Math.sin(pitchRad);
+    const elevAboveGroundM = point.clampToGround ? 0 : -ned[2];
+
     const x = this.widthPx * 0.5 + rightM * this.zoomPxPerM;
-    const y = this.heightPx * 0.5 - upM * this.zoomPxPerM;
+    const y =
+      this.heightPx * 0.5 -
+      (upM * cosP + elevAboveGroundM * sinP) * this.zoomPxPerM;
     const marginPx = 64;
     const visible =
       x >= -marginPx &&
@@ -1053,8 +1184,9 @@ export class NedGridAdapter implements ViewportAdapter {
   unproject(xPx: number, yPx: number): UnprojectedWorldPoint {
     const safeX = isFiniteNumber(xPx) ? xPx : this.widthPx * 0.5;
     const safeY = isFiniteNumber(yPx) ? yPx : this.heightPx * 0.5;
+    const cosP = Math.max(Math.cos(this.pitchDeg * DEG_TO_RAD), 0.25);
     const rightM = (safeX - this.widthPx * 0.5) / this.zoomPxPerM;
-    const upM = (this.heightPx * 0.5 - safeY) / this.zoomPxPerM;
+    const upM = (this.heightPx * 0.5 - safeY) / (this.zoomPxPerM * cosP);
 
     const cosB = Math.cos(this.bearingRad);
     const sinB = Math.sin(this.bearingRad);
@@ -1070,11 +1202,13 @@ export class NedGridAdapter implements ViewportAdapter {
     return { ned, lla };
   }
 
-  screenCourseRad(worldHeadingRad: number): number {
-    if (!isFiniteNumber(worldHeadingRad)) {
-      return 0;
-    }
-    return wrapAngleSignedRad(worldHeadingRad - this.bearingRad);
+  screenCourseRad(worldHeadingRad: number, _anchor?: WorldPoint): number {
+    void _anchor;
+    return computePitchedScreenCourseRad(
+      worldHeadingRad,
+      this.bearingRad,
+      this.pitchDeg,
+    );
   }
 
   flyTo(point: WorldPoint, zoomPxPerM?: number): boolean {
@@ -1104,6 +1238,9 @@ export class NedGridAdapter implements ViewportAdapter {
     }
     if (patch.bearingRad !== undefined) {
       this.bearingRad = wrapAngleSignedRad(patch.bearingRad);
+    }
+    if (patch.pitchDeg !== undefined) {
+      this.pitchDeg = clampCameraPitchDeg(patch.pitchDeg);
     }
     if (patch.originLla !== undefined) {
       if (
@@ -1136,6 +1273,7 @@ export class NedGridAdapter implements ViewportAdapter {
       centerNed: [this.centerNorthM, this.centerEastM],
       zoomPxPerM: this.zoomPxPerM,
       bearingRad: this.bearingRad,
+      pitchDeg: this.pitchDeg,
       originLla: this.originLla ? [...this.originLla] : null,
     };
   }

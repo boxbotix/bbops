@@ -24,6 +24,7 @@ export default defineConfig({
       "/storage-observability": "http://127.0.0.1:8080",
       "/openapi.json": "http://127.0.0.1:8080",
       "/docs": "http://127.0.0.1:8080",
+      "/tiles": "http://127.0.0.1:8080",
       "/ws/telemetry": {
         target: "ws://127.0.0.1:8081",
         ws: true,

@@ -23,13 +23,17 @@ const (
 
 // WebSocketProxyRoutes holds the resolved internal output/websocket URLs to
 // expose at same-origin /ws/telemetry and /ws/graph on the HTTP front door,
-// plus the optional read-only SKG search requester and same-origin UXS control service.
+// plus the optional read-only SKG search requester, offline PMTiles/OGC handler,
+// and same-origin UXS control service.
 type WebSocketProxyRoutes struct {
-	TelemetryWS string
-	GraphWS     string
-	GraphSearch GraphRequester
-	Control     *control.Service
-	ShutdownCtx context.Context
+	TelemetryWS      string
+	GraphWS          string
+	GraphSearch      GraphRequester
+	Control          *control.Service
+	TilesDir         string
+	OGCSources       []OGCSourceConfig
+	AllowLoopbackOGC bool
+	ShutdownCtx      context.Context
 }
 
 // NewStaticUIMiddleware serves compiled SvelteKit static assets from uiDir on
@@ -52,9 +56,32 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 	if err != nil {
 		return nil, err
 	}
+	tilesHandler, err := NewTilesHandler(TilesOptions{
+		TilesDir:              wsRoutes.TilesDir,
+		OGCSources:            wsRoutes.OGCSources,
+		AllowLoopbackUpstream: wsRoutes.AllowLoopbackOGC,
+		ShutdownCtx:           wsRoutes.ShutdownCtx,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isRawTilesRequestPath(r) {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					w.Header().Set("Allow", "GET, HEAD")
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				if isReady != nil && !isReady() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("NOT READY"))
+					return
+				}
+				tilesHandler.ServeHTTP(w, r)
+				return
+			}
 			normalizedPath := strings.ToLower(path.Clean("/" + r.URL.Path))
 			if normalizedPath == GraphSearchFrontDoorPath {
 				if r.Method != http.MethodPost {
@@ -315,7 +342,7 @@ func isReservedBackendPath(urlPath string) bool {
 	cleaned := strings.ToLower(path.Clean("/" + urlPath))
 	switch cleaned {
 	case "/health", "/healthz", "/readyz", "/services", "/openapi.json", "/docs",
-		"/components", "/control", "/graph", "/graph-gateway", "/message-logger", "/storage-observability":
+		"/components", "/control", "/graph", "/graph-gateway", "/message-logger", "/storage-observability", "/tiles":
 		return true
 	}
 	for _, prefix := range []string{
@@ -327,6 +354,7 @@ func isReservedBackendPath(urlPath string) bool {
 		"/graph-gateway/",
 		"/message-logger/",
 		"/storage-observability/",
+		"/tiles/",
 	} {
 		if strings.HasPrefix(cleaned, prefix) {
 			return true

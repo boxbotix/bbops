@@ -40,6 +40,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		dataDir         = fs.String("data-dir", ".bbops/data", "JetStream data directory for embedded NATS")
 		natsURL         = fs.String("nats-url", "", "external NATS server URL (empty starts embedded NATS + JetStream)")
 		uiDir           = fs.String("ui-dir", "ui/build", "compiled SvelteKit static UI directory")
+		tilesDir        = fs.String("tiles-dir", "", "optional directory of local .pmtiles archives and OGC sources.json")
 		httpPort        = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
 		telemetryWSPort = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
 		graphWSPort     = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
@@ -75,6 +76,10 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
+		if err := host.ValidateTilesDir(*tilesDir, nil); err != nil {
+			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "bbops configuration valid")
 		return 0
 	}
@@ -85,6 +90,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		DataDir:    *dataDir,
 		NATSURL:    *natsURL,
 		UIDir:      *uiDir,
+		TilesDir:   *tilesDir,
 		Version:    ver,
 		Overrides:  overrides,
 		Logger:     logger,

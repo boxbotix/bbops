@@ -46,6 +46,9 @@ type Options struct {
 	DataDir                string
 	NATSURL                string
 	UIDir                  string
+	TilesDir               string
+	OGCSources             []OGCSourceConfig
+	AllowLoopbackUpstream  bool
 	Version                string
 	Overrides              PortOverrides
 	Logger                 *slog.Logger
@@ -100,6 +103,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	// the single shared offline preparation path before starting NATS or touching disk.
 	prepared, err := PrepareConfig(opts.ConfigPath, opts.Overrides, opts.Version)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateTilesDir(opts.TilesDir, opts.OGCSources); err != nil {
 		return nil, err
 	}
 	baseCfg := prepared.Base
@@ -310,11 +316,14 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	uiMiddleware, err := NewUIMiddleware(uiDir, rt.isUIAdmitted, WebSocketProxyRoutes{
-		TelemetryWS: endpoints.TelemetryWS,
-		GraphWS:     endpoints.GraphWS,
-		GraphSearch: client.RequestClassified,
-		Control:     ctrlSvc,
-		ShutdownCtx: wsProxyCtx,
+		TelemetryWS:      endpoints.TelemetryWS,
+		GraphWS:          endpoints.GraphWS,
+		GraphSearch:      client.RequestClassified,
+		Control:          ctrlSvc,
+		TilesDir:         opts.TilesDir,
+		OGCSources:       opts.OGCSources,
+		AllowLoopbackOGC: opts.AllowLoopbackUpstream,
+		ShutdownCtx:      wsProxyCtx,
 	})
 	if err != nil {
 		return cleanup(fmt.Errorf("configure UI/WebSocket middleware: %w", err))

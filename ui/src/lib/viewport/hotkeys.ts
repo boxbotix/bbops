@@ -134,7 +134,11 @@ export function handleViewportHotkey(
   }
 
   if (event.key === "Escape") {
-    if (viewport.tetheredEntityId !== null || viewport.chaseLock) {
+    if (
+      viewport.tetheredEntityId !== null ||
+      viewport.chaseLock ||
+      viewport.cockpitLock
+    ) {
       viewport.tetherEntity(null);
       event.preventDefault?.();
       onSyncHash?.(viewport.toUrlHash());

@@ -49,9 +49,116 @@
    Copyright (c) Microsoft Corporation
    - Headless Chromium E2E test runner devDependencies (`@playwright/test`, `playwright`, and `playwright-core` `1.65.1`, licensed under the Apache License, Version 2.0, `http://www.apache.org/licenses/LICENSE-2.0`; development/test-only, not bundled in `bin/bbops` or `ui/build`).
 
+9. **MapLibre GL JS, PMTiles & Geospatial UI Runtime Dependencies — BSD-3-Clause / BSD-2-Clause / ISC / MIT Licenses**
+   - `maplibre-gl` (`6.22.0`, `Copyright (c) 2023, MapLibre contributors`, BSD-3-Clause; incorporates `mapbox-gl-js` v1.13 and earlier `Copyright (c) 2020, Mapbox` BSD-3-Clause, `d3-color` `Copyright 2010-2016 Mike Bostock` BSD-3-Clause, and `glfx.js` `Copyright (C) 2011 by Evan Wallace` MIT)
+   - `pmtiles` (`4.5.0`, `Copyright (c) 2021 Protomaps LLC / Brandon Liu`, BSD-3-Clause) and `fflate` (`0.8.4`, `Copyright (c) 2026 Arjun Barrett`, MIT)
+   - `@maplibre/maplibre-gl-style-spec` (`27.2.0`, `Copyright (c) 2020, MapLibre contributors`, BSD-3-Clause in `LICENSE.txt`, declared `ISC` in `package.json`; incorporates `mapbox-gl-js` v1.13 and earlier `Copyright (c) 2020, Mapbox` BSD-3-Clause, `d3-color` `Copyright 2010-2016 Mike Bostock` BSD-3-Clause, and `glfx.js` `Copyright (C) 2011 by Evan Wallace` MIT)
+   - `@mapbox/vector-tile` (`3.0.0`, `Copyright (c) 2024, Mapbox`, BSD-3-Clause) and `pbf` (`5.2.1`, `Copyright (c) 2026, Mapbox`, BSD-3-Clause)
+   - `@mapbox/tiny-sdf` (`2.3.0`, `Copyright (c) 2016-2024 Mapbox, Inc.`, BSD-2-Clause) and `@mapbox/unitbezier` (`1.0.0`, `Copyright (C) 2008 Apple Inc. All Rights Reserved.`, BSD-2-Clause; ported from WebKit `Source/WebCore/platform/graphics/UnitBezier.h`)
+   - `@maplibre/geojson-vt` (`7.0.1`, `Copyright (c) 2025 MapLibre contributors` MIT and `Copyright (c) 2024, Mapbox` ISC)
+   - `@maplibre/vt-pbf` (`4.3.5`, `Copyright (c) 2025 MapLibre contributors` and `Copyright (c) 2015 Anand Thakker` MIT; incorporates `geojson_wrapper.js` from `mapbox-gl-js` `Copyright (c) 2014, Mapbox` BSD-3-Clause)
+   - `@mapbox/point-geometry` (`1.1.0`, `Copyright (c) 2024, Mapbox`, ISC), `earcut` (`3.2.4`, `Copyright (c) 2026, Mapbox`, ISC), `kdbush` (`4.1.0`, `Copyright (c) 2026, Vladimir Agafonkin`, ISC), `potpack` (`2.1.0`, `Copyright (c) 2025, Mapbox`, ISC), `quickselect` (`3.0.0`, `Copyright (c) 2024, Vladimir Agafonkin`, ISC), and `tinyqueue` (`3.0.0`, `Copyright (c) 2017, Vladimir Agafonkin`, ISC)
+   - `@maplibre/mlt` (`1.4.0`, `Copyright (c) 2024 MapLibre contributors`, MIT OR Apache-2.0 elected under MIT), `@mapbox/jsonlint-lines-primitives` (`2.0.3`, `Copyright (c) 2012 Zachary Carter`, MIT), `bidi-js` (`1.1.0`, `Copyright (c) 2021 Jason Johnston`, MIT), `gl-matrix` (`3.4.4`, `Copyright (c) 2015-2025, Brandon Jones, Colin MacKenzie IV.`, MIT), `json-stringify-pretty-compact` (`4.0.0`, `Copyright (c) 2014, 2016, 2017, 2019, 2021, 2022 Simon Lydell`, MIT), `minimist` (`1.2.8`, MIT), `murmurhash-js` (`1.0.0`, `Copyright (c) 2011 Gary Court`, MIT), `protocol-buffers-schema` (`3.6.1`, `Copyright (c) 2014 Mathias Buus`, MIT), `require-from-string` (`2.0.2`, `Copyright (c) Vsevolod Strukchinsky`, MIT), and `zustand` (`5.1.0`, `Copyright (c) 2019 Paul Henschel`, MIT)
+
 ---
 
-### MIT License Text (Applicable to `C360Studio/ateam`, `boxbotix/bbstack` MIT election, `C360Studio/semboids`, `C360Studio/semengine`, `C360Studio/semstreams-ui`, `bluenviron/gomavlib`, `sigma`, and `graphology*`)
+### BSD 3-Clause License Text (Applicable to `maplibre-gl`, `@maplibre/maplibre-gl-style-spec`, `mapbox-gl-js` v1.13 and `geojson_wrapper.js`, `d3-color`, `pmtiles`, `@mapbox/vector-tile`, and `pbf`)
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+---
+
+### BSD 2-Clause License Texts (Applicable to `@mapbox/tiny-sdf` and `@mapbox/unitbezier`)
+
+#### `@mapbox/tiny-sdf` (`Copyright (c) 2016-2024 Mapbox, Inc.`)
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+#### `@mapbox/unitbezier` (`Copyright (C) 2008 Apple Inc. All Rights Reserved.`)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL APPLE INC. OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Ported from Webkit
+http://svn.webkit.org/repository/webkit/trunk/Source/WebCore/platform/graphics/UnitBezier.h
+
+---
+
+### ISC License Text (Applicable to `@maplibre/geojson-vt`, `@mapbox/point-geometry`, `earcut`, `kdbush`, `potpack`, `quickselect`, and `tinyqueue`)
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+---
+
+### MIT License Text (Applicable to `C360Studio/ateam`, `boxbotix/bbstack` MIT election, `C360Studio/semboids`, `C360Studio/semengine`, `C360Studio/semstreams-ui`, `bluenviron/gomavlib`, `sigma`, `graphology*`, `fflate`, `gl-matrix`, `zustand`, and MIT MapLibre dependencies)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

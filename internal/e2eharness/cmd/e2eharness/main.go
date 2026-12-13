@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"github.com/boxbotix/bbops/internal/e2eharness"
+	"github.com/boxbotix/bbops/internal/host"
 )
 
 type commandRequest struct {
@@ -31,16 +33,59 @@ type commandReply struct {
 	Error string `json:"error,omitempty"`
 }
 
+func seedDemoTilesDir() (string, error) {
+	dir, err := os.MkdirTemp("", "bbops-e2e-tiles-*")
+	if err != nil {
+		return "", err
+	}
+	demBytes, err := host.BuildTerrariumDEMPMTiles(0, 3, 18.5)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "local-dem.pmtiles"), demBytes, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	roadsBytes, err := host.BuildSingleLayerVectorPMTiles("roads", 0, 14, [][][2]float64{
+		{{-122.4240, 37.7705}, {-122.4194, 37.7749}, {-122.4148, 37.7793}},
+		{{-122.4240, 37.7793}, {-122.4194, 37.7749}, {-122.4148, 37.7705}},
+	})
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_NorthSurvey.pmtiles"), roadsBytes, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
 func main() {
-	var uiDir string
+	var uiDir, tilesDir string
+	var seedDemoTiles bool
 	flag.StringVar(&uiDir, "ui-dir", "", "Path to compiled SvelteKit ui/build directory")
+	flag.StringVar(&tilesDir, "tiles-dir", "", "Optional directory of offline .pmtiles archives")
+	flag.BoolVar(&seedDemoTiles, "seed-demo-tiles", false, "Seed temporary Terrarium DEM and custom roads vector .pmtiles directory")
 	flag.Parse()
+
+	if seedDemoTiles && tilesDir == "" {
+		seeded, err := seedDemoTilesDir()
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "e2eharness seed demo tiles failed: %v\n", err)
+			os.Exit(1)
+		}
+		defer func() { _ = os.RemoveAll(seeded) }()
+		tilesDir = seeded
+	}
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
 	stack, err := e2eharness.StartStack(ctx, e2eharness.Options{
-		UIDir: uiDir,
+		UIDir:    uiDir,
+		TilesDir: tilesDir,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2eharness start failed: %v\n", err)
