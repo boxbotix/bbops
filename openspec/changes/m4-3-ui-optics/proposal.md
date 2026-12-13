@@ -13,6 +13,7 @@ Track: design (adds two new requirements to `openspec/specs/cop-ui/spec.md` cove
 Issue: #18
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: claude (claude-opus-5-5, medium) sha256:9cb5b8c77892
 
 ## Why
 
