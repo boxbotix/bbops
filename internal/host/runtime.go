@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/boxbotix/bbops/internal/control"
+	"github.com/boxbotix/bbops/internal/copfeeds"
+	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
@@ -48,6 +50,8 @@ type Options struct {
 	UIDir                  string
 	TilesDir               string
 	OGCSources             []OGCSourceConfig
+	COPFeedsPath           string
+	COPFeeds               []copfeeds.FeedConfig
 	AllowLoopbackUpstream  bool
 	Version                string
 	Overrides              PortOverrides
@@ -64,17 +68,18 @@ type Options struct {
 // Runtime owns a started bbops host instance (embedded NATS/JetStream,
 // ConfigManager, ServiceManager, MAVLink UDP ingest, UXS control service, and ADR-115 HTTP/WS surfaces).
 type Runtime struct {
-	endpoints      ResolvedEndpoints
-	natsURL        string
-	platform       types.PlatformMeta
-	natsServer     *natsserver.Server
-	natsClient     *natsclient.Client
-	configManager  *config.Manager
-	serviceManager atomic.Pointer[service.Manager]
-	mavlinkIngest  atomic.Pointer[mavlink.Component]
-	controlService *control.Service
-	serviceNames   []string
-	mutations      *projection.MutationClient
+	endpoints       ResolvedEndpoints
+	natsURL         string
+	platform        types.PlatformMeta
+	natsServer      *natsserver.Server
+	natsClient      *natsclient.Client
+	configManager   *config.Manager
+	serviceManager  atomic.Pointer[service.Manager]
+	mavlinkIngest   atomic.Pointer[mavlink.Component]
+	controlService  *control.Service
+	copFeedsService *copfeeds.Service
+	serviceNames    []string
+	mutations       *projection.MutationClient
 
 	onReadinessCheck atomic.Pointer[func()]
 	wsProxyCancel    context.CancelFunc
@@ -106,6 +111,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	if err := ValidateTilesDir(opts.TilesDir, opts.OGCSources); err != nil {
+		return nil, err
+	}
+	resolvedCOPFeeds, err := ValidateCOPFeeds(opts.COPFeedsPath, opts.COPFeeds)
+	if err != nil {
 		return nil, err
 	}
 	baseCfg := prepared.Base
@@ -292,6 +301,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err := uxsvocab.RegisterPayloads(payloadReg); err != nil {
 		return cleanup(fmt.Errorf("register uxs payloads: %w", err))
 	}
+	if err := copvocab.RegisterPayloads(payloadReg); err != nil {
+		return cleanup(fmt.Errorf("register cop payloads: %w", err))
+	}
 	if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
 		return cleanup(fmt.Errorf("register lifecycle payloads: %w", err))
 	}
@@ -351,6 +363,20 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	if err := ctrlSvc.Start(ctx); err != nil {
 		return cleanup(fmt.Errorf("start control service: %w", err))
+	}
+	copFeedsSvc, err := copfeeds.NewService(copfeeds.ServiceOptions{
+		Org:          rt.platform.Org,
+		Platform:     rt.platform.Platform,
+		Feeds:        resolvedCOPFeeds,
+		PublishBatch: client.PublishBatchToStream,
+		Logger:       logger,
+	})
+	if err != nil {
+		return cleanup(fmt.Errorf("create copfeeds service: %w", err))
+	}
+	rt.copFeedsService = copFeedsSvc
+	if err := copFeedsSvc.Start(ctx); err != nil {
+		return cleanup(fmt.Errorf("start copfeeds service: %w", err))
 	}
 	rt.started.Store(true)
 	_ = rt.checkLiveReadiness()
@@ -508,6 +534,27 @@ func (rt *Runtime) MAVLinkIngest() *mavlink.Component { return rt.mavlinkIngest.
 // ControlService returns the active UXS actuation/teleop control service.
 func (rt *Runtime) ControlService() *control.Service { return rt.controlService }
 
+// COPFeedsService returns the active multi-source COP edge feeds service.
+func (rt *Runtime) COPFeedsService() *copfeeds.Service { return rt.copFeedsService }
+
+// ValidateCOPFeeds loads optional copFeedsPath and validates the combined COP
+// feed configurations offline before any listeners or NATS directories start.
+func ValidateCOPFeeds(copFeedsPath string, extra []copfeeds.FeedConfig) ([]copfeeds.FeedConfig, error) {
+	var combined []copfeeds.FeedConfig
+	if strings.TrimSpace(copFeedsPath) != "" {
+		loaded, err := copfeeds.LoadConfigFile(copFeedsPath)
+		if err != nil {
+			return nil, err
+		}
+		combined = append(combined, loaded.Feeds...)
+	}
+	combined = append(combined, extra...)
+	if err := copfeeds.ValidateConfig(copfeeds.Config{Feeds: combined}); err != nil {
+		return nil, err
+	}
+	return combined, nil
+}
+
 // NATSURL returns the active NATS client URL with any credentials redacted.
 func (rt *Runtime) NATSURL() string { return rt.natsURL }
 
@@ -660,6 +707,13 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 	}
 
 	var errs []error
+	if rt.copFeedsService != nil {
+		if err := rt.copFeedsService.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("stop copfeeds service: %w", err))
+		} else {
+			rt.copFeedsService = nil
+		}
+	}
 	if rt.controlService != nil {
 		if err := rt.controlService.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("stop control service: %w", err))

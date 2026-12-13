@@ -752,6 +752,50 @@ func TestRunCLITilesDirValidation(t *testing.T) {
 	}
 }
 
+// spec: host-runtime / Optional host COP feed configuration validation, vocabulary registration, and lifecycle management
+func TestRunCLICOPFeedsValidation(t *testing.T) {
+	// 1. Zero-flag -validate succeeds cleanly.
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-validate"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("zero-flag -validate code = %d, stderr=%q", code, stderr.String())
+	}
+
+	// 2. Disallowed remote host in -cop-feeds fails both -validate and startup before creating dataDir.
+	dir := t.TempDir()
+	badFeedsPath := filepath.Join(dir, "bad-feeds.json")
+	if err := os.WriteFile(badFeedsPath, []byte(`{"feeds":[{"id":"remote","type":"csapi","url":"https://unlisted.example/csapi"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dir, "untouched-data")
+	stdout.Reset()
+	stderr.Reset()
+	valCode := run([]string{"-validate", "-cop-feeds", badFeedsPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	startCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var startOut, startErr bytes.Buffer
+	startCode := runContext(startCtx, []string{"-cop-feeds", badFeedsPath, "-data-dir", dataDir}, &startOut, &startErr, "v0.1.0-dev", "abc1234")
+	if valCode != 1 || startCode != 1 {
+		t.Fatalf("invalid -cop-feeds codes = (validate=%d, startup=%d), want (1, 1)", valCode, startCode)
+	}
+	if !strings.Contains(stderr.String(), "allowed_hosts") || !strings.Contains(startErr.String(), "allowed_hosts") {
+		t.Fatalf("missing allowed_hosts diagnostic: val=%q start=%q", stderr.String(), startErr.String())
+	}
+	if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
+		t.Fatalf("startup created dataDir %q despite invalid -cop-feeds", dataDir)
+	}
+
+	// 3. Valid loopback CS API -cop-feeds file passes offline -validate without dialing.
+	okFeedsPath := filepath.Join(dir, "ok-feeds.json")
+	if err := os.WriteFile(okFeedsPath, []byte(`{"feeds":[{"id":"local-csapi","type":"csapi","url":"http://127.0.0.1:18090","poll_interval":"1s"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-cop-feeds", okFeedsPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("valid -cop-feeds -validate code = %d, stderr=%q", code, stderr.String())
+	}
+}
+
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var doc map[string]any

@@ -14,7 +14,12 @@
     evaluateVehicleFreshness,
     resolveLiveVehiclePose,
   } from "$lib/hud/view-model";
-  import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
+  import {
+    type CopViewshedGeometry,
+    type SkgStore,
+    type VehicleEntityState,
+    deadReckonExternalContact,
+  } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import {
     COP_LAYERS,
@@ -696,31 +701,147 @@
     const showAlerts = viewportStore.isLayerVisible("alerts");
     const cam = adapter.getCamera();
 
-    // 1. External COP contacts (non-vehicle diamond markers + uncertainty ring).
-    if (showContacts) {
-      for (const contact of skgStore.externalContacts) {
-        activeIds.add(contact.id);
-        if (!contact.location) {
+    function drawViewshedRings(
+      ctx2d: CanvasRenderingContext2D,
+      rings: unknown,
+      fillStyle: string,
+      strokeStyle: string,
+      closeRing: boolean,
+    ): void {
+      if (!Array.isArray(rings)) {
+        return;
+      }
+      for (const ring of rings) {
+        if (!Array.isArray(ring) || ring.length < 2) {
           continue;
         }
-        const proj = adapter.project({
-          lla: [
-            contact.location.latitude,
-            contact.location.longitude,
-            contact.location.altitude,
-          ],
-          clampToGround: contact.location.altitude === null,
-        });
+        ctx2d.beginPath();
+        let started = false;
+        let visibleCount = 0;
+        for (const pt of ring) {
+          if (
+            !Array.isArray(pt) ||
+            typeof pt[0] !== "number" ||
+            typeof pt[1] !== "number"
+          ) {
+            continue;
+          }
+          const alt = typeof pt[2] === "number" ? pt[2] : null;
+          const p = adapter.project({
+            lla: [pt[1], pt[0], alt],
+            clampToGround: alt === null,
+          });
+          if (p.visible) {
+            visibleCount += 1;
+          }
+          if (!started) {
+            ctx2d.moveTo(p.x, p.y);
+            started = true;
+          } else {
+            ctx2d.lineTo(p.x, p.y);
+          }
+        }
+        if (started && visibleCount > 0) {
+          if (closeRing) {
+            ctx2d.closePath();
+            ctx2d.fillStyle = fillStyle;
+            ctx2d.fill();
+          }
+          ctx2d.strokeStyle = strokeStyle;
+          ctx2d.lineWidth = 1.25;
+          ctx2d.stroke();
+        }
+      }
+    }
+
+    function drawContactViewshed(
+      ctx2d: CanvasRenderingContext2D,
+      viewshed: CopViewshedGeometry,
+      stale: boolean,
+    ): void {
+      // Strictly non-safety cyan/slate palette (red/amber/green reserved for UXS vehicles).
+      const fillStyle = stale
+        ? "rgba(148, 163, 184, 0.08)"
+        : "rgba(34, 211, 238, 0.14)";
+      const strokeStyle = stale
+        ? "rgba(148, 163, 184, 0.35)"
+        : "rgba(34, 211, 238, 0.65)";
+      switch (viewshed.type) {
+        case "Polygon":
+          drawViewshedRings(
+            ctx2d,
+            viewshed.coordinates,
+            fillStyle,
+            strokeStyle,
+            true,
+          );
+          break;
+        case "MultiPolygon":
+          if (Array.isArray(viewshed.coordinates)) {
+            for (const poly of viewshed.coordinates) {
+              drawViewshedRings(ctx2d, poly, fillStyle, strokeStyle, true);
+            }
+          }
+          break;
+        case "LineString":
+          drawViewshedRings(
+            ctx2d,
+            [viewshed.coordinates],
+            fillStyle,
+            strokeStyle,
+            false,
+          );
+          break;
+        case "MultiLineString":
+          drawViewshedRings(
+            ctx2d,
+            viewshed.coordinates,
+            fillStyle,
+            strokeStyle,
+            false,
+          );
+          break;
+        default:
+          break;
+      }
+    }
+
+    // 1. External COP contacts (viewshed footprints, TTL-bounded rAF dead-reckoning, diamond markers + staleness UX).
+    if (showContacts) {
+      const frameNowMs = now();
+      for (const contact of skgStore.externalContacts) {
+        activeIds.add(contact.id);
+        const dr = deadReckonExternalContact(contact, frameNowMs);
+        const loc = dr.location;
+        if (!loc) {
+          continue;
+        }
+        const isStale = dr.freshness.stale;
+        if (contact.viewshed) {
+          ctx.save();
+          drawContactViewshed(ctx, contact.viewshed, isStale);
+          ctx.restore();
+        }
+        const anchorPoint: WorldPoint = {
+          lla: [loc.latitude, loc.longitude, loc.altitude],
+          clampToGround: loc.altitude === null,
+        };
+        const proj = adapter.project(anchorPoint);
         if (!proj.visible) {
           continue;
         }
-        const palette = resolveContactPalette(contact.feedStatus);
+        const palette = resolveContactPalette(dr.freshness.status);
         ctx.save();
+        if (isStale) {
+          ctx.globalAlpha = 0.48;
+        }
         if (
           contact.uncertaintyMeters !== null &&
           contact.uncertaintyMeters > 0
         ) {
-          ctx.strokeStyle = "rgba(34, 211, 238, 0.25)";
+          ctx.strokeStyle = isStale
+            ? "rgba(148, 163, 184, 0.22)"
+            : "rgba(34, 211, 238, 0.25)";
           ctx.lineWidth = 1;
           ctx.setLineDash([3, 3]);
           ctx.beginPath();
@@ -733,6 +854,28 @@
           );
           ctx.stroke();
           ctx.setLineDash([]);
+        }
+
+        if (
+          contact.courseDeg !== undefined &&
+          contact.courseDeg !== null &&
+          contact.speedMps !== undefined &&
+          contact.speedMps !== null &&
+          contact.speedMps > 0
+        ) {
+          const screenRad = adapter.screenCourseRad(
+            (contact.courseDeg * Math.PI) / 180,
+            anchorPoint,
+          );
+          const vecLen = Math.min(34, 14 + contact.speedMps * 0.4);
+          const vxPx = Math.sin(screenRad) * vecLen;
+          const vyPx = -Math.cos(screenRad) * vecLen;
+          ctx.strokeStyle = palette.strokeHex;
+          ctx.lineWidth = 1.75;
+          ctx.beginPath();
+          ctx.moveTo(proj.x, proj.y);
+          ctx.lineTo(proj.x + vxPx, proj.y + vyPx);
+          ctx.stroke();
         }
 
         ctx.strokeStyle = palette.strokeHex;
@@ -752,9 +895,10 @@
         drawReticle(ctx, proj.x, proj.y, isSelected, isTethered);
 
         if (declutter !== "tactical" || isSelected) {
-          ctx.fillStyle = "#cbd5e1";
+          ctx.fillStyle = isStale ? "#94a3b8" : "#cbd5e1";
           ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-          const label = contact.title ?? contact.contactType ?? "CONTACT";
+          const baseLabel = contact.title ?? contact.contactType ?? "CONTACT";
+          const label = isStale ? `${baseLabel} [STALE]` : baseLabel;
           ctx.fillText(label, proj.x + 14, proj.y + 4);
         }
         ctx.restore();

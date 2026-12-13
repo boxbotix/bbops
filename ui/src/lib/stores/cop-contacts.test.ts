@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 boxbotix
+
+import { flushSync, mount, unmount } from "svelte";
+import { describe, expect, it } from "vitest";
+import AuthorityBanner from "../components/AuthorityBanner.svelte";
+import { buildExternalContactSummary } from "../hud/view-model";
+import {
+  type CopContactCategory,
+  type ExternalContactEntityState,
+  createSkgStore,
+  deadReckonExternalContact,
+  evaluateExternalContactFreshness,
+} from "./skg.svelte";
+import { makeTriple } from "./test-helpers";
+
+const WGS84_A = 6_378_137.0;
+const WGS84_E2 = 6.69437999014e-3;
+
+/**
+ * Independent analytical reference model derived strictly from the cop-ui spec
+ * (WGS-84 meridian/prime-vertical radii + phenomenonTime TTL staleness rules).
+ */
+function referenceDeadReckon(
+  contact: ExternalContactEntityState,
+  nowMs: number,
+): {
+  stale: boolean;
+  extrapolated: boolean;
+  latDeg: number;
+  lonDeg: number;
+  dtSec: number;
+} {
+  const obsMs = contact.observedAt ? Date.parse(contact.observedAt) : NaN;
+  const ttlSec = contact.ttlSec ?? null;
+  const stale =
+    contact.staleFlag === true ||
+    contact.feedStatus === "stale" ||
+    (Number.isFinite(obsMs) &&
+      ttlSec !== null &&
+      nowMs - obsMs > ttlSec * 1000);
+
+  const staticCategories = new Set([
+    "geofence",
+    "infrastructure",
+    "camera-sensor",
+    "weather-cell",
+  ]);
+  const isStatic =
+    contact.category !== undefined &&
+    contact.category !== null &&
+    staticCategories.has(contact.category);
+  const isTak =
+    (contact.provenanceNetwork ?? "").toLowerCase().startsWith("tak:") ||
+    (contact.source ?? "").toLowerCase().startsWith("tak:");
+
+  const loc = contact.location!;
+  if (
+    isStatic ||
+    isTak ||
+    contact.staleFlag === true ||
+    contact.feedStatus === "stale" ||
+    !Number.isFinite(obsMs) ||
+    ttlSec === null ||
+    ttlSec <= 0 ||
+    contact.courseDeg === undefined ||
+    contact.courseDeg === null ||
+    contact.speedMps === undefined ||
+    contact.speedMps === null ||
+    contact.speedMps <= 0
+  ) {
+    return {
+      stale,
+      extrapolated: false,
+      latDeg: loc.latitude,
+      lonDeg: loc.longitude,
+      dtSec: 0,
+    };
+  }
+
+  const rawDt = (nowMs - obsMs) / 1000;
+  if (rawDt <= 0) {
+    return {
+      stale,
+      extrapolated: false,
+      latDeg: loc.latitude,
+      lonDeg: loc.longitude,
+      dtSec: 0,
+    };
+  }
+
+  const dtSec = Math.min(rawDt, ttlSec);
+  const rad = (contact.courseDeg * Math.PI) / 180;
+  const dNorth = contact.speedMps * dtSec * Math.cos(rad);
+  const dEast = contact.speedMps * dtSec * Math.sin(rad);
+  const lat0Rad = (loc.latitude * Math.PI) / 180;
+  const sinLat = Math.sin(lat0Rad);
+  const denom = Math.sqrt(1 - WGS84_E2 * sinLat * sinLat);
+  const rn = WGS84_A / denom;
+  const rm = (WGS84_A * (1 - WGS84_E2)) / (denom * denom * denom);
+  const alt0 = loc.altitude ?? 0;
+
+  return {
+    stale,
+    extrapolated: dtSec > 0,
+    latDeg: loc.latitude + (dNorth / (rm + alt0)) * (180 / Math.PI),
+    lonDeg:
+      loc.longitude +
+      (dEast / ((rn + alt0) * Math.cos(lat0Rad))) * (180 / Math.PI),
+    dtSec,
+  };
+}
+
+function makeAirTrafficContact(
+  overrides: Partial<ExternalContactEntityState> = {},
+): ExternalContactEntityState {
+  return {
+    id: "boxbotix.bbops.situational.cop.contact.adsb-0123456789abcdef",
+    kind: "external-contact",
+    contactType: "air-traffic",
+    category: "air-traffic",
+    provider: "adsb",
+    externalId: "a1b2c3",
+    sourceUri: "http://127.0.0.1:8080/data/aircraft.json",
+    title: "N12345",
+    location: { latitude: 37.75, longitude: -122.4, altitude: 1500 },
+    kvRevision: 1,
+    updatedAt: "2026-12-13T12:00:00.000Z",
+    poisoned: false,
+    poisonError: null,
+    poisonedAtMs: null,
+    indexingProfile: "signal",
+    source: "adsb",
+    observedAt: "2026-12-13T12:00:00.000Z",
+    resultTime: "2026-12-13T12:00:12.000Z",
+    receivedAt: null,
+    expiresAt: null,
+    ttlSec: 10,
+    staleFlag: false,
+    courseDeg: 90,
+    speedMps: 20,
+    viewshed: null,
+    provenanceNetwork: null,
+    uncertaintyMeters: null,
+    feedStatus: "unknown",
+    triples: [],
+    ...overrides,
+  };
+}
+
+describe("Canonical cop.* contact reconciliation, TTL-bounded DR, and staleness UX", () => {
+  // spec: cop-ui / Canonical cop.* contact reconciliation, TTL-bounded rAF dead-reckoning, viewshed rendering, and honest staleness UX
+  it("parses all 11 canonical cop.* predicates, preserves 2D omitted altitude and measured zero, and excludes contacts from commandableVehicles", () => {
+    const store = createSkgStore();
+    const airId =
+      "boxbotix.bbops.situational.cop.contact.adsb-1111222233334444";
+    const viewshedObj = {
+      type: "Polygon",
+      coordinates: [
+        [
+          [-122.4, 37.7],
+          [-122.39, 37.71],
+          [-122.38, 37.7],
+          [-122.4, 37.7],
+        ],
+      ],
+    };
+
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: airId,
+        revision: 1,
+        payload: {
+          id: airId,
+          updated_at: "2026-12-13T12:00:02Z",
+          triples: [
+            makeTriple(airId, "cop.contact.category", "air-traffic"),
+            makeTriple(airId, "cop.source.observedat", "2026-12-13T12:00:00Z"),
+            makeTriple(airId, "cop.source.resulttime", "2026-12-13T12:00:02Z"),
+            makeTriple(airId, "cop.source.ttlsec", 10),
+            makeTriple(airId, "cop.source.stale", false),
+            makeTriple(airId, "cop.source.provider", "adsb-local"),
+            makeTriple(airId, "cop.source.externalid", "a1b2c3"),
+            makeTriple(
+              airId,
+              "cop.source.uri",
+              "http://127.0.0.1:8080/aircraft.json",
+            ),
+            makeTriple(airId, "cop.kinematics.course", 90),
+            makeTriple(airId, "cop.kinematics.speedmps", 20),
+            makeTriple(airId, "cop.sensor.viewshed", viewshedObj),
+            makeTriple(airId, "geo.location.latitude", 37.75),
+            makeTriple(airId, "geo.location.longitude", -122.4),
+            makeTriple(airId, "dc.terms.title", "N12345"),
+          ],
+        },
+      }),
+    );
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    expect(store.commandableVehicles).toHaveLength(0);
+    expect(store.getCommandableVehicle(airId)).toBeNull();
+    expect(store.externalContacts).toHaveLength(1);
+
+    const contact = store.externalContacts[0]!;
+    expect(contact.category).toBe("air-traffic");
+    expect(contact.contactType).toBe("air-traffic");
+    expect(contact.provider).toBe("adsb-local");
+    expect(contact.source).toBe("adsb-local");
+    expect(contact.externalId).toBe("a1b2c3");
+    expect(contact.sourceUri).toBe("http://127.0.0.1:8080/aircraft.json");
+    expect(contact.observedAt).toBe("2026-12-13T12:00:00.000Z");
+    expect(contact.resultTime).toBe("2026-12-13T12:00:02.000Z");
+    expect(contact.ttlSec).toBe(10);
+    expect(contact.staleFlag).toBe(false);
+    expect(contact.courseDeg).toBe(90);
+    expect(contact.speedMps).toBe(20);
+    expect(contact.viewshed).toEqual(viewshedObj);
+    // 2D contact omits altitude -> null (never fabricated 0).
+    expect(contact.location).toEqual({
+      latitude: 37.75,
+      longitude: -122.4,
+      altitude: null,
+    });
+  });
+
+  // spec: cop-ui / Canonical cop.* contact reconciliation, TTL-bounded rAF dead-reckoning, viewshed rendering, and honest staleness UX
+  it("dead-reckons moving contacts within TTL, clamps future skew to 0, freezes past TTL despite recent resultTime, and never extrapolates static or tak:* contacts", () => {
+    const obsMs = Date.parse("2026-12-13T12:00:00.000Z");
+    // Notice resultTime is 12:00:12 (recent!), while observedAt is 12:00:00 with ttlSec=10.
+    const moving = makeAirTrafficContact({
+      observedAt: "2026-12-13T12:00:00.000Z",
+      resultTime: "2026-12-13T12:00:12.000Z",
+      ttlSec: 10,
+      courseDeg: 90,
+      speedMps: 20,
+    });
+
+    // 1. Clock skew (now < observedAt): clamps dt=0, never jumps backward.
+    const skewed = deadReckonExternalContact(moving, obsMs - 3000);
+    expect(skewed.dtSec).toBe(0);
+    expect(skewed.extrapolated).toBe(false);
+    expect(skewed.freshness.stale).toBe(false);
+    expect(skewed.location).toEqual(moving.location);
+
+    // 2. Halfway through TTL (dt=5s -> 100 m east).
+    const mid = deadReckonExternalContact(moving, obsMs + 5000);
+    const refMid = referenceDeadReckon(moving, obsMs + 5000);
+    expect(mid.dtSec).toBe(5);
+    expect(mid.extrapolated).toBe(true);
+    expect(mid.freshness.stale).toBe(false);
+    expect(mid.freshness.status).toBe("live");
+    expect(mid.location!.longitude).toBeGreaterThan(moving.location!.longitude);
+    expect(Math.abs(mid.location!.longitude - refMid.lonDeg)).toBeLessThan(
+      1e-7,
+    );
+    expect(Math.abs(mid.location!.latitude - refMid.latDeg)).toBeLessThan(1e-7);
+
+    // 3. Past TTL (12:00:15 -> 15s past observedAt, EVEN THOUGH resultTime was 12:00:12 = 3s ago!):
+    // Must be stale and frozen at dt=10s position (200 m east), NOT 300 m east.
+    const pastTtl = deadReckonExternalContact(moving, obsMs + 15000);
+    const atTtl = deadReckonExternalContact(moving, obsMs + 10000);
+    expect(pastTtl.freshness.stale).toBe(true);
+    expect(pastTtl.freshness.status).toBe("stale");
+    expect(pastTtl.dtSec).toBe(10);
+    expect(pastTtl.location).toEqual(atTtl.location);
+
+    // 4. Static geofence never extrapolates even if kinematics fields were present.
+    const geofence = makeAirTrafficContact({
+      category: "geofence",
+      contactType: "geofence",
+      courseDeg: 90,
+      speedMps: 50,
+    });
+    const geoDr = deadReckonExternalContact(geofence, obsMs + 5000);
+    expect(geoDr.extrapolated).toBe(false);
+    expect(geoDr.location).toEqual(geofence.location);
+
+    // 5. TAK responder provenance (tak:lab) never extrapolates (#20 invariant).
+    const takResponder = makeAirTrafficContact({
+      category: "csapi-system",
+      source: "tak:lab",
+      provenanceNetwork: "tak:lab",
+      courseDeg: 45,
+      speedMps: 15,
+    });
+    const takDr = deadReckonExternalContact(takResponder, obsMs + 5000);
+    expect(takDr.extrapolated).toBe(false);
+    expect(takDr.location).toEqual(takResponder.location);
+
+    // 6. AuthorityBanner renders STALE badge & resultTime with zero UXS authority elements.
+    const summary = buildExternalContactSummary(moving, obsMs + 15000);
+    expect(summary.stale).toBe(true);
+    expect(summary.feedStatus).toBe("stale");
+    expect(summary.resultTime).toBe("2026-12-13T12:00:12.000Z");
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = mount(AuthorityBanner, {
+      target: host,
+      props: {
+        entity: moving,
+        freshnessContext: {
+          nowMs: obsMs + 15000,
+          telemetryStatus: "connected",
+          graphStatus: "connected",
+          graphSynced: true,
+        },
+      },
+    });
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="contact-stale-badge"]')?.textContent,
+    ).toBe("STALE");
+    expect(host.textContent).toContain("2026-12-13T12:00:12.000Z");
+    expect(host.querySelector('[data-testid="authority-badge"]')).toBeNull();
+    expect(host.querySelector('[data-testid="armed-badge"]')).toBeNull();
+    unmount(app);
+    host.remove();
+  });
+
+  // spec: cop-ui / Canonical cop.* contact reconciliation, TTL-bounded rAF dead-reckoning, viewshed rendering, and honest staleness UX
+  it("matches the independent kinematic and freshness reference model across 200 seeded trials with full boundary reach", () => {
+    // Deterministic xorshift32 PRNG.
+    let seed = 0x51a7_4201;
+    const nextRand = (): number => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) / 0x1_0000_0000;
+    };
+
+    const categories: readonly CopContactCategory[] = [
+      "air-traffic",
+      "maritime-ais",
+      "csapi-system",
+      "geofence",
+      "infrastructure",
+      "camera-sensor",
+      "weather-cell",
+    ];
+    const baseObsMs = Date.parse("2026-12-13T12:00:00.000Z");
+
+    let sawSkew = 0;
+    let sawInTtlDr = 0;
+    let sawPastTtlFreeze = 0;
+    let sawStaticNonDr = 0;
+    let sawTakNonDr = 0;
+    let sawExplicitStale = 0;
+
+    for (let i = 0; i < 200; i += 1) {
+      const cat = categories[i % categories.length]!;
+      const isTak = i % 11 === 0;
+      const explicitStale = i % 13 === 0;
+      const ttlSec = 5 + Math.floor(nextRand() * 25);
+      const speedMps = i % 9 === 0 ? 0 : 1 + nextRand() * 80;
+      const courseDeg = nextRand() * 360;
+      const lat = -60 + nextRand() * 120;
+      const lon = -170 + nextRand() * 340;
+      const dtOffsetSec = -5 + nextRand() * (ttlSec + 15);
+      const nowMs = baseObsMs + Math.round(dtOffsetSec * 1000);
+
+      const contact = makeAirTrafficContact({
+        category: cat,
+        contactType: cat,
+        source: isTak ? "tak:alpha" : "feed-prop",
+        provenanceNetwork: isTak ? "tak:alpha" : null,
+        location: { latitude: lat, longitude: lon, altitude: null },
+        observedAt: new Date(baseObsMs).toISOString(),
+        resultTime: new Date(nowMs).toISOString(),
+        ttlSec,
+        staleFlag: explicitStale,
+        courseDeg,
+        speedMps,
+      });
+
+      const actual = deadReckonExternalContact(contact, nowMs);
+      const ref = referenceDeadReckon(contact, nowMs);
+      const freshOnly = evaluateExternalContactFreshness(contact, nowMs);
+
+      expect(actual.freshness.stale).toBe(ref.stale);
+      expect(freshOnly.stale).toBe(ref.stale);
+      expect(actual.extrapolated).toBe(ref.extrapolated);
+      expect(actual.dtSec).toBeCloseTo(ref.dtSec, 9);
+      expect(actual.location!.latitude).toBeCloseTo(ref.latDeg, 7);
+      expect(actual.location!.longitude).toBeCloseTo(ref.lonDeg, 7);
+      expect(actual.location!.altitude).toBeNull();
+
+      if (dtOffsetSec < 0) sawSkew += 1;
+      if (actual.extrapolated && !actual.freshness.stale) sawInTtlDr += 1;
+      if (actual.extrapolated && actual.freshness.stale) sawPastTtlFreeze += 1;
+      if (
+        (cat === "geofence" ||
+          cat === "infrastructure" ||
+          cat === "camera-sensor" ||
+          cat === "weather-cell") &&
+        !actual.extrapolated
+      ) {
+        sawStaticNonDr += 1;
+      }
+      if (isTak && !actual.extrapolated) sawTakNonDr += 1;
+      if (explicitStale && actual.freshness.stale) sawExplicitStale += 1;
+    }
+
+    // Prove every boundary class was actively reached.
+    expect(sawSkew).toBeGreaterThan(0);
+    expect(sawInTtlDr).toBeGreaterThan(0);
+    expect(sawPastTtlFreeze).toBeGreaterThan(0);
+    expect(sawStaticNonDr).toBeGreaterThan(0);
+    expect(sawTakNonDr).toBeGreaterThan(0);
+    expect(sawExplicitStale).toBeGreaterThan(0);
+  });
+});
