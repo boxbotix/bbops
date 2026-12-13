@@ -8,11 +8,13 @@ Approving accepts the recommended option of each decision unless you name anothe
 - When connecting to external connected-systems servers, aircraft, vessel, weather, or static zone feeds, poll and normalize them strictly inside the ground-station host using standard web protocols on local loopback addresses by default (requiring explicit host allowlisting for remote servers, capping payload sizes and update rates while processing every valid contact in an accepted payload, and keeping credentials off the browser), rather than importing an incompatible upstream server library, fetching feeds directly from the browser, or imposing an extra contact-count cutoff.
 - When starting the ground station, enable external contact feeds only through an optional host configuration file checked before startup while leaving the default offline boot completely quiet with zero outbound polling, rather than adding a mandatory component to the persisted flow configuration.
 - When displaying slow-updating external tracks on the tactical map, smoothly move live kinematic contacts between updates in the animation loop up to their time-to-live limit, freeze motion with faded styling and a stale badge once observation time expires, render sensor footprints in neutral colors, and never extrapolate static zones or tactical responder tracks, rather than extrapolating past expiry or running periodic reactive page updates.
+- When normalizing OGC Connected Systems feeds, take a contact's observation time, result time, position, and kinematics together from the single newest timed observation (ignoring resource validity windows and non-position event timestamps for freshness while still honoring explicit stale flags from the newest stale-bearing system event), rather than merging separate datastreams under one shared observation timestamp or letting future validity periods drop real observations.
+- When ingesting static GeoJSON packs whose features omit explicit identifiers, derive local contact identities from explicit feature or property identifiers first and fall back to positional feature indices (keeping display names strictly for titles so two id-less zones sharing a display name never overwrite each other), rather than hashing geometry coordinates and metadata.
 
 Track: design (adds `openspec/specs/cop-ingest/spec.md`, extends `openspec/specs/host-runtime/spec.md` and `openspec/specs/cop-ui/spec.md`, and touches `cmd/bbops` boot flags and `internal/host` runtime lifecycle).
 Issue: #17
 Author: gemini (gemini-4-neon, high)
-Approved-by: cglusky (2026-12-13) sha256:4e93237077da
+Approved-by:
 
 ## Why
 

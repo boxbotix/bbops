@@ -1,6 +1,7 @@
 ## Approval
 
-- [x] 1.1 Approve the proposal, design, and spec deltas at the current digest.
+- [ ] 1.1 Approve the proposal, design, and spec deltas at the current digest.
+  Hold: OPEN-Q proposal awaits owner approval
   Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/m4-2-cop-ingest/proposal.md` carries either owner approval on `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` or, under `"hold_my_beer": true`, a separate `Judged-by: <agent> (<model>, <effort>) sha256:<12 hex>` line below an unchanged empty `Approved-by:` line, matching `ateam state spec-queue`, and the proposal approval hold is removed in the same commit. Gate files this change will modify: none.
 
 ## Implementation and verification
@@ -28,6 +29,11 @@
 
 - [x] 2.7 Execute the round-3 mediation cut (`#issuecomment-7675118160`): remove the unrequested non-Unix test substitute (`TestNoFollowFailClosedWhenPlatformUnsupported` in `internal/copfeeds/copfeeds_test.go` and `var openRegularFileInRootFn` in `internal/copfeeds/config.go`), call `openRegularFileInRoot(dir, base)` directly, keep `internal/copfeeds/open_nofollow_other.go` unchanged, and track future non-Unix file-feed support + non-Unix test execution in follow-up issue #87.
   Premises: `internal/copfeeds/config.go:358-395`, `internal/copfeeds/open_nofollow_other.go`, `#issuecomment-7675118160`, issue `#87`. Acceptance: `GOOS=windows GOARCH=amd64 go test -c ./internal/copfeeds` compiles cleanly, `ateam mutate` returns `detection` on `open_nofollow_unix.go` and `config.go`, and full `task verify` exits `0`.
+
+## Round 4 review fixes
+
+- [ ] 2.8 Implement approved round-limit architect Decisions R1 Option A and R2 Option A (`openspec/changes/m4-2-cop-ingest/design.md` `## Round-limit read`) and close `#issuecomment-7675669447`: (a) in `internal/copfeeds/csapi.go`, remove `validTime` -> `ObservedAt` writes and `/systemEvents` `ObservedAt`/`ResultTime` writes, skip untimed `/observations` (`phenTime == nil`), select one winning timed observation per target contact (newest `phenomenonTime`, tie-broken by `resultTime`, lexical observation `id`, arrival order) before mutating `rec.snap`, and apply `/systemEvents` `stale` from the newest `stale`-bearing event per system (timed beating untimed, tie-broken by event `id` then arrival order); (b) in `internal/copfeeds/static_geojson.go`, drop `props["name"]` from the external ID chain (keeping `item["id"]`, `props["id"]`, `props["uid"]` -> `feature-%d`, and `props["name"]` for `Title` only); and (c) file follow-up GitHub issues for the non-blocking items listed in `#issuecomment-7675669447`.
+  Premises: `internal/copfeeds/csapi.go:150-355`, `internal/copfeeds/static_geojson.go:31-62`, `openspec/changes/m4-2-cop-ingest/design.md:72-104`, `#issuecomment-7675669447`. Acceptance: `go test -race -count=1 ./internal/copfeeds` verifies future-`validTime` system + timed observation, newer `/systemEvents` leaving `ObservedAt` unchanged, untimed observation after timed observation leaving position unchanged, generated `/observations` and `/systemEvents` permutation invariance against a max-`phenomenonTime` reference oracle, and two id-less same-named static GeoJSON features minting two distinct entity IDs; `ateam mutate` returns `detection` on `internal/copfeeds/csapi.go` and `internal/copfeeds/static_geojson.go`; follow-up issues are filed for `#issuecomment-7675669447`'s non-blocking items; full `task verify` exits `0`.
 
 ## Close
 
