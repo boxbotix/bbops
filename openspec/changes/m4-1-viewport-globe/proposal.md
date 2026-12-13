@@ -8,11 +8,12 @@ Approving accepts the recommended option of each decision unless you name anothe
 - When the ground station runs offline or on a tactical network, serve local map archives and a small built-in coastline map directly from the host binary alongside optional host-configured standard web map, tile, and feature layers, while rejecting incompatible legacy geographic tile grids with a clear diagnostic instead of shipping an unused server-side image warping layer.
 - When an operator tilts the camera, locks onto a vehicle in chase or cockpit view, or copies a shareable link, keep ground and surface craft anchored to surface height, report terrain clearance only when elevation data is loaded, keep heading vectors aligned with true world course under tilt, and round-trip camera view and active layers in the browser link without rewriting history on every animation frame.
 - When rendering the geospatial map beneath tactical symbols and vehicle status banners, isolate the map surface strictly under the safety overlay with no premature night-vision or thermal shader hooks so warning colors stay crisp and unaltered.
+- When an operator opens a shared link, switches between free view and heading-locked follow views, resets the compass to north, or reopens the map pane, drive the displayed map rotation and tilt directly from the current view state on every update while applying link zoom and pending geographic center once per link load, rather than tracking local transition latches or dropping shared free-view rotation.
 
 Track: design (touches `cmd/bbops` boot flags and `internal/host` HTTP routes, adds `BSD-3-Clause` UI runtime dependencies, and adds requirements across `openspec/specs/cop-ui/` and `openspec/specs/host-runtime/`).
 Issue: #16
 Author: gemini (gemini-4-carbon, medium)
-Approved-by: cglusky (2026-12-12) sha256:7eb498c6dcbd
+Approved-by:
 
 ## Why
 
