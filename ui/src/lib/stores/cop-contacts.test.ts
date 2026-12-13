@@ -418,4 +418,181 @@ describe("Canonical cop.* contact reconciliation, TTL-bounded DR, and staleness 
     expect(sawTakNonDr).toBeGreaterThan(0);
     expect(sawExplicitStale).toBeGreaterThan(0);
   });
+
+  // spec: cop-ui / Non-extrapolated TAK responder rendering, provenance badges, and clock-skew freshness indicators
+  it("reconciles TAK responder/marker contacts with last-known coordinates, expiry boundaries, vertical uncertainty, type updates, and delete eviction", () => {
+    const store = createSkgStore();
+    const takId = "boxbotix.bbops.situational.cop.contact.lab-0123456789abcdef";
+
+    // Initial arrival as unknown-type marker (a-u-X-custom), timely before expiresAt.
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: takId,
+        revision: 1,
+        payload: {
+          id: takId,
+          updated_at: "2026-12-13T12:00:02Z",
+          triples: [
+            makeTriple(takId, "dc.terms.title", "TRACK-9"),
+            makeTriple(takId, "cop.contact.type", "marker"),
+            makeTriple(takId, "cop.contact.cot-type", "a-u-X-custom"),
+            makeTriple(takId, "cop.provenance.network", "tak:lab"),
+            makeTriple(takId, "cop.provenance.source", "tak:lab"),
+            makeTriple(takId, "cop.provenance.external-id", "track-9"),
+            makeTriple(takId, "cop.time.observed", "2026-12-13T12:00:00Z"),
+            makeTriple(takId, "cop.time.received", "2026-12-13T12:00:02Z"),
+            makeTriple(takId, "cop.time.expires", "2026-12-13T12:05:00Z"),
+            makeTriple(takId, "cop.feed.status", "live"),
+            makeTriple(takId, "geo.location.latitude", 37.7749),
+            makeTriple(takId, "geo.location.longitude", -122.4194),
+            makeTriple(takId, "geo.location.altitude", 10000000.0),
+            makeTriple(takId, "cop.location.uncertainty-m", 9999998.0),
+            makeTriple(takId, "cop.kinematics.course", 90),
+            makeTriple(takId, "cop.kinematics.speed-mps", 15),
+          ],
+        },
+      }),
+    );
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    expect(store.getCommandableVehicle(takId)).toBeNull();
+    expect(store.commandableVehicles).toHaveLength(0);
+    expect(store.externalContacts).toHaveLength(1);
+
+    const marker = store.externalContacts[0]!;
+    expect(marker.contactType).toBe("marker");
+    expect(marker.cotType).toBe("a-u-X-custom");
+    expect(marker.provenanceNetwork).toBe("tak:lab");
+    expect(marker.source).toBe("tak:lab");
+    expect(marker.externalId).toBe("track-9");
+    expect(marker.uncertaintyMeters).toBe(9999998.0);
+    expect(marker.verticalUncertaintyMeters).toBeNull();
+    expect(marker.speedMps).toBe(15);
+
+    // Same-ID update transitions marker -> responder with vertical uncertainty.
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: takId,
+        revision: 2,
+        payload: {
+          id: takId,
+          updated_at: "2026-12-13T12:01:01Z",
+          triples: [
+            makeTriple(takId, "dc.terms.title", "RESPONDER-9"),
+            makeTriple(takId, "cop.contact.type", "responder"),
+            makeTriple(takId, "cop.contact.cot-type", "a-f-G-U-C"),
+            makeTriple(takId, "cop.provenance.network", "tak:lab"),
+            makeTriple(takId, "cop.provenance.source", "tak:lab"),
+            makeTriple(takId, "cop.provenance.external-id", "track-9"),
+            makeTriple(takId, "cop.time.observed", "2026-12-13T12:01:00Z"),
+            makeTriple(takId, "cop.time.received", "2026-12-13T12:01:01Z"),
+            makeTriple(takId, "cop.time.expires", "2026-12-13T12:06:00Z"),
+            makeTriple(takId, "cop.feed.status", "live"),
+            makeTriple(takId, "geo.location.latitude", 37.775),
+            makeTriple(takId, "geo.location.longitude", -122.419),
+            makeTriple(takId, "geo.location.altitude", -15.0),
+            makeTriple(takId, "cop.location.uncertainty-m", 4.5),
+            makeTriple(takId, "cop.location.vertical-uncertainty-m", 12.0),
+            makeTriple(takId, "cop.kinematics.course", 90),
+            makeTriple(takId, "cop.kinematics.speed-mps", 15),
+          ],
+        },
+      }),
+    );
+
+    expect(store.externalContacts).toHaveLength(1);
+    const responder = store.externalContacts[0]!;
+    expect(responder.contactType).toBe("responder");
+    expect(responder.cotType).toBe("a-f-G-U-C");
+    expect(responder.location?.altitude).toBe(-15.0);
+    expect(responder.verticalUncertaintyMeters).toBe(12.0);
+
+    // Non-extrapolated last-known coordinates even with non-zero course/speed.
+    const beforeExpMs = Date.parse("2026-12-13T12:05:59.000Z");
+    const exactExpMs = Date.parse("2026-12-13T12:06:00.000Z");
+    const afterExpMs = Date.parse("2026-12-13T12:06:01.000Z");
+
+    const drBefore = deadReckonExternalContact(responder, beforeExpMs);
+    expect(drBefore.extrapolated).toBe(false);
+    expect(drBefore.location).toEqual({
+      latitude: 37.775,
+      longitude: -122.419,
+      altitude: -15.0,
+    });
+    expect(drBefore.freshness.status).toBe("live");
+    expect(drBefore.freshness.stale).toBe(false);
+
+    // Exact expiry boundary (now === expiresAt) and after expiry must be "stale".
+    const atExp = evaluateExternalContactFreshness(responder, exactExpMs);
+    expect(atExp.status).toBe("stale");
+    expect(atExp.stale).toBe(true);
+
+    const afterExp = evaluateExternalContactFreshness(responder, afterExpMs);
+    expect(afterExp.status).toBe("stale");
+    expect(afterExp.stale).toBe(true);
+
+    const summary = buildExternalContactSummary(responder, beforeExpMs);
+    expect(summary.source).toBe("tak:lab");
+    expect(summary.contactType).toBe("responder");
+    expect(summary.feedStatus).toBe("live");
+    expect(summary.uncertaintyLabel).toBe("±4.5 m H / ±12.0 m V");
+
+    // Future-skewed contact stays "degraded" strictly while now < clamped expiresAt, then "stale".
+    const skewed: ExternalContactEntityState = {
+      ...responder,
+      observedAt: "2026-12-13T14:00:00.000Z",
+      receivedAt: "2026-12-13T12:00:00.000Z",
+      expiresAt: "2026-12-13T12:15:00.000Z",
+      feedStatus: "degraded",
+    };
+    expect(
+      evaluateExternalContactFreshness(
+        skewed,
+        Date.parse("2026-12-13T12:14:59.000Z"),
+      ).status,
+    ).toBe("degraded");
+    expect(
+      evaluateExternalContactFreshness(
+        skewed,
+        Date.parse("2026-12-13T12:15:00.000Z"),
+      ).status,
+    ).toBe("stale");
+
+    // Clock-corrected contact arriving already past expiresAt stays "stale", never "live".
+    const correctedExpired: ExternalContactEntityState = {
+      ...responder,
+      observedAt: "2026-12-13T12:00:00.000Z",
+      receivedAt: "2026-12-13T12:04:00.000Z",
+      expiresAt: "2026-12-13T12:01:00.000Z",
+      feedStatus: "stale",
+    };
+    expect(
+      evaluateExternalContactFreshness(
+        correctedExpired,
+        Date.parse("2026-12-13T12:04:00.000Z"),
+      ).status,
+    ).toBe("stale");
+
+    // Eviction delete frame removes the contact cleanly.
+    store.ingestRawFrame(
+      JSON.stringify({
+        type: "delete",
+        bucket: "ENTITY_STATES",
+        key: takId,
+        revision: 3,
+      }),
+    );
+    expect(store.externalContacts).toHaveLength(0);
+    expect(store.getEntity(takId)).toBeNull();
+  });
 });

@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 boxbotix
+
+package host_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/boxbotix/bbops/internal/control"
+	"github.com/boxbotix/bbops/internal/copvocab"
+	"github.com/boxbotix/bbops/internal/host"
+	"github.com/boxbotix/bbops/internal/mocksitl"
+	"github.com/boxbotix/bbops/internal/tak"
+	"github.com/c360studio/semengine/graph"
+	"github.com/c360studio/semengine/vocabulary"
+	"github.com/gorilla/websocket"
+)
+
+type hostTestPKI struct {
+	caCertPEM      []byte
+	serverCert     tls.Certificate
+	caFile         string
+	clientCertFile string
+	clientKeyFile  string
+	clientKeyPEM   []byte
+}
+
+func makeHostTAKPKI(t *testing.T, serverSAN string) hostTestPKI {
+	t.Helper()
+	dir := t.TempDir()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	now := time.Now()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "bbops-host-tak-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caFile := filepath.Join(dir, "secret-tak-ca.pem")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatalf("write caFile: %v", err)
+	}
+
+	issue := func(serial int64, cn string, dnsNames []string, ips []net.IP, usage x509.ExtKeyUsage) (tls.Certificate, []byte, []byte) {
+		key, kErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if kErr != nil {
+			t.Fatalf("generate key: %v", kErr)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			DNSNames:     dnsNames,
+			IPAddresses:  ips,
+		}
+		der, cErr := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if cErr != nil {
+			t.Fatalf("create cert: %v", cErr)
+		}
+		kDER, mErr := x509.MarshalECPrivateKey(key)
+		if mErr != nil {
+			t.Fatalf("marshal key: %v", mErr)
+		}
+		cPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		kPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kDER})
+		pair, pErr := tls.X509KeyPair(cPEM, kPEM)
+		if pErr != nil {
+			t.Fatalf("X509KeyPair: %v", pErr)
+		}
+		return pair, cPEM, kPEM
+	}
+
+	srvCert, _, _ := issue(2, serverSAN, []string{serverSAN}, []net.IP{net.ParseIP("127.0.0.1")}, x509.ExtKeyUsageServerAuth)
+	_, cPEM, kPEM := issue(3, "bbops-gcs-client", nil, nil, x509.ExtKeyUsageClientAuth)
+	certFile := filepath.Join(dir, "secret-tak-client.pem")
+	keyFile := filepath.Join(dir, "secret-tak-key.pem")
+	if err := os.WriteFile(certFile, cPEM, 0o600); err != nil {
+		t.Fatalf("write certFile: %v", err)
+	}
+	if err := os.WriteFile(keyFile, kPEM, 0o600); err != nil {
+		t.Fatalf("write keyFile: %v", err)
+	}
+
+	return hostTestPKI{
+		caCertPEM:      caPEM,
+		serverCert:     srvCert,
+		caFile:         caFile,
+		clientCertFile: certFile,
+		clientKeyFile:  keyFile,
+		clientKeyPEM:   kPEM,
+	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// spec: tak-interop / Clean-room CoT v2.0 XML over mTLS client profile and TLS credential isolation
+// spec: tak-interop / Source-scoped COP entity identity, provenance network tagging, and clock-skew-bounded freshness
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pki := makeHostTAKPKI(t, "tak.lab.internal")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	// Stream the exact spec scenario: t-x-takp-v control offer, responder with dotted UID,
+	// marker, track-9 marker updated in-place to responder, t-x-d-d control drop, and bbops. echo drop.
+	track9UpdateCh := make(chan struct{})
+	var serverClientBytes atomic.Int64
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		now := time.Now().UTC()
+		t0 := now.Format(time.RFC3339)
+		s0 := now.Add(5 * time.Minute).Format(time.RFC3339)
+		initial := strings.Join([]string{
+			fmt.Sprintf(`<event version="2.0" uid="srv-ctrl" type="t-x-takp-v" time="%s" stale="%s"><point lat="0" lon="0" hae="9999999" ce="9999999" le="9999999"/></event>`, t0, s0),
+			fmt.Sprintf(`<event version="2.0" uid="ANDROID.resp.1" type="a-f-G-U-C" time="%s" stale="%s"><!-- </event> --><point lat="37.7749" lon="-122.4194" hae="9999998.0" ce="9999999.0" le="10000000.0"/><detail><contact callsign="RESPONDER-1"/></detail></event >`, t0, s0),
+			fmt.Sprintf(`<event version="2.0" uid="marker.lz.1" type="b-m-p-s-m" time="%s" stale="%s"><point lat="37.7800" lon="-122.4100" hae="9999999.0" ce="10000000.0" le="9999998.0"/><detail><contact callsign="LZ-ALPHA"/></detail></event>`, t0, s0),
+			fmt.Sprintf(`<event version="2.0" uid="track-9" type="a-u-X-custom" time="%s" stale="%s"><point lat="37.7600" lon="-122.4300" hae="10000000.0" ce="9999998.0" le="9999999.0"/><detail><contact callsign="TRACK-9"/></detail></event>`, t0, s0),
+			fmt.Sprintf(`<event version="2.0" uid="ctrl-drop" type="t-x-d-d" time="%s" stale="%s"><point lat="37.7" lon="-122.4" hae="0" ce="1" le="1"/></event>`, t0, s0),
+			fmt.Sprintf(`<event version="2.0" uid="bbops.boxbotix.bbops.uxs.1" type="a-f-A-M-F-Q" time="%s" stale="%s"><point lat="37.7" lon="-122.4" hae="10" ce="9999999" le="9999999"/></event>`, t0, s0),
+		}, "")
+		_, _ = io.WriteString(conn, initial)
+
+		// Wait until test confirms track-9 materialized as marker, then send responder update.
+		select {
+		case <-track9UpdateCh:
+			t1 := now.Add(2 * time.Second).Format(time.RFC3339)
+			s1 := now.Add(6 * time.Minute).Format(time.RFC3339)
+			update := fmt.Sprintf(`<event version="2.0" uid="track-9" type="a-f-G-U-C" time="%s" stale="%s"><point lat="37.7610" lon="-122.4310" hae="-15.0" ce="3.5" le="6.0"/><detail><contact callsign="TRACK-9-RESP"/></detail></event>`, t1, s1)
+			_, _ = io.WriteString(conn, update)
+		case <-ctx.Done():
+			return
+		}
+
+		// Confirm client writes zero bytes on the receive-only socket.
+		_ = conn.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+		buf := make([]byte, 32)
+		n, _ := conn.Read(buf)
+		serverClientBytes.Add(int64(n))
+	}()
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-test",
+		Logger:  logger,
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "lab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.lab.internal",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     200,
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	platform := rt.Platform()
+	respID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "lab", "ANDROID.resp.1")
+	markerID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "lab", "marker.lz.1")
+	track9ID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "lab", "track-9")
+	ctrlID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "lab", "ctrl-drop")
+	echoID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "lab", "bbops.boxbotix.bbops.uxs.1")
+
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+
+	waitForCondition(t, 10*time.Second, "initial 3 TAK contacts materialized in GraphQL", func() bool {
+		_, ok1 := queryEntityTriples(ctx, gqlURL, respID)
+		_, ok2 := queryEntityTriples(ctx, gqlURL, markerID)
+		tr9, ok3 := queryEntityTriples(ctx, gqlURL, track9ID)
+		return ok1 && ok2 && ok3 && tr9[copvocab.PredicateContactType] == copvocab.ContactTypeMarker
+	})
+
+	// Verify independent 9999999.0 sentinel omission & preservation across all 3 contacts.
+	trResp, _ := queryEntityTriples(ctx, gqlURL, respID)
+	if trResp[copvocab.PredicateContactType] != copvocab.ContactTypeResponder {
+		t.Fatalf("resp contact.type = %v, want responder", trResp[copvocab.PredicateContactType])
+	}
+	if trResp[copvocab.PredicateProvenanceNetwork] != "tak:lab" || trResp[copvocab.PredicateProvenanceSource] != "tak:lab" {
+		t.Fatalf("resp provenance = (%v, %v), want tak:lab", trResp[copvocab.PredicateProvenanceNetwork], trResp[copvocab.PredicateProvenanceSource])
+	}
+	if trResp[copvocab.PredicateProvenanceExternalID] != "ANDROID.resp.1" {
+		t.Fatalf("resp external-id = %v, want ANDROID.resp.1", trResp[copvocab.PredicateProvenanceExternalID])
+	}
+	if trResp[vocabulary.GeoLocationAltitude] != 9999998.0 {
+		t.Fatalf("resp altitude = %v, want 9999998.0", trResp[vocabulary.GeoLocationAltitude])
+	}
+	if _, hasCE := trResp[copvocab.PredicateLocationUncertaintyM]; hasCE {
+		t.Fatalf("resp ce leaked 9999999.0 sentinel: %v", trResp[copvocab.PredicateLocationUncertaintyM])
+	}
+	if trResp[copvocab.PredicateLocationVerticalUncertaintyM] != 10000000.0 {
+		t.Fatalf("resp le = %v, want 10000000.0", trResp[copvocab.PredicateLocationVerticalUncertaintyM])
+	}
+
+	trMarker, _ := queryEntityTriples(ctx, gqlURL, markerID)
+	if trMarker[copvocab.PredicateContactType] != copvocab.ContactTypeMarker {
+		t.Fatalf("marker contact.type = %v, want marker", trMarker[copvocab.PredicateContactType])
+	}
+	if _, hasAlt := trMarker[vocabulary.GeoLocationAltitude]; hasAlt {
+		t.Fatalf("marker altitude leaked 9999999.0 sentinel")
+	}
+	if trMarker[copvocab.PredicateLocationUncertaintyM] != 10000000.0 || trMarker[copvocab.PredicateLocationVerticalUncertaintyM] != 9999998.0 {
+		t.Fatalf("marker uncertainties = (%v, %v), want (10000000, 9999998)", trMarker[copvocab.PredicateLocationUncertaintyM], trMarker[copvocab.PredicateLocationVerticalUncertaintyM])
+	}
+
+	tr9Init, _ := queryEntityTriples(ctx, gqlURL, track9ID)
+	if tr9Init[vocabulary.GeoLocationAltitude] != 10000000.0 || tr9Init[copvocab.PredicateLocationUncertaintyM] != 9999998.0 {
+		t.Fatalf("track-9 initial alt/ce = (%v, %v), want (10000000, 9999998)", tr9Init[vocabulary.GeoLocationAltitude], tr9Init[copvocab.PredicateLocationUncertaintyM])
+	}
+	if _, hasLE := tr9Init[copvocab.PredicateLocationVerticalUncertaintyM]; hasLE {
+		t.Fatalf("track-9 initial le leaked 9999999.0 sentinel")
+	}
+
+	// Trigger same-UID update: track-9 transitions marker -> responder with hae=-15.0.
+	close(track9UpdateCh)
+	waitForCondition(t, 10*time.Second, "track-9 updated in-place from marker to responder", func() bool {
+		tr9, ok := queryEntityTriples(ctx, gqlURL, track9ID)
+		return ok && tr9[copvocab.PredicateContactType] == copvocab.ContactTypeResponder && tr9[vocabulary.GeoLocationAltitude] == -15.0
+	})
+
+	// Control and bbops. echo events must never materialize in ENTITY_STATES.
+	if _, ok := queryEntityTriples(ctx, gqlURL, ctrlID); ok {
+		t.Fatal("control event t-x-d-d materialized in ENTITY_STATES")
+	}
+	if _, ok := queryEntityTriples(ctx, gqlURL, echoID); ok {
+		t.Fatal("inbound bbops. echo materialized in ENTITY_STATES")
+	}
+	if serverClientBytes.Load() != 0 {
+		t.Fatalf("client sent %d bytes on receive-only TAK link, want 0", serverClientBytes.Load())
+	}
+
+	// Secret-surface probe: ConfigManager KV, ENTITY_STATES, and host logs must contain zero TLS paths or PEM material.
+	secrets := []string{
+		pki.caFile,
+		pki.clientCertFile,
+		pki.clientKeyFile,
+		"secret-tak-ca.pem",
+		"secret-tak-client.pem",
+		"secret-tak-key.pem",
+		"BEGIN EC PRIVATE KEY",
+		"BEGIN PRIVATE KEY",
+	}
+	for _, bucketName := range []string{"semstreams_config", graph.BucketEntityStates} {
+		bucket, bErr := rt.NATSClient().GetKeyValueBucket(ctx, bucketName)
+		if bErr != nil {
+			continue
+		}
+		keys, kErr := bucket.Keys(ctx)
+		if kErr != nil {
+			continue
+		}
+		for _, k := range keys {
+			entry, gErr := bucket.Get(ctx, k)
+			if gErr != nil {
+				continue
+			}
+			val := string(entry.Value())
+			for _, secret := range secrets {
+				if strings.Contains(val, secret) {
+					t.Fatalf("KV bucket %s key %s leaked secret %q", bucketName, k, secret)
+				}
+			}
+		}
+	}
+	logged := logBuf.String()
+	for _, secret := range secrets {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("host log leaked secret %q", secret)
+		}
+	}
+}
+
+// spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
+func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	pki := makeHostTAKPKI(t, "tak.flood.local")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var clockUnixNs atomic.Int64
+	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clockUnixNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockUnixNs.Load()).UTC() }
+
+	// Controlled multi-session TAK peer:
+	// Session 1 sends 512 distinct contacts (uid-000 expires earliest), waits for materialization,
+	// then floods 550 more contacts (triggering overflow eviction), then sends a >64 KiB element
+	// to test stream drop + reconnect.
+	// Session 2 sends a DOCTYPE bomb (stream drop + reconnect).
+	// Session 3 stays idle while clock advances past expires + 60s grace to test post-expiry deletion.
+	floodTrigger := make(chan struct{})
+	var sessionNum atomic.Int32
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			s := sessionNum.Add(1)
+			go func(c net.Conn, sess int32) {
+				defer func() { _ = c.Close() }()
+				switch sess {
+				case 1:
+					// 512 initial contacts with ascending stale times (60s..571s).
+					var sb strings.Builder
+					for i := 0; i < tak.DefaultMaxContacts; i++ {
+						stale := baseNow.Add(time.Duration(60+i) * time.Second)
+						fmt.Fprintf(&sb,
+							`<event version="2.0" uid="flood-%04d" type="b-m-p-s-m" time="%s" stale="%s"><point lat="37.7" lon="-122.4" hae="10" ce="5" le="5"/></event>`,
+							i, baseNow.Format(time.RFC3339), stale.Format(time.RFC3339),
+						)
+					}
+					_, _ = io.WriteString(c, sb.String())
+
+					select {
+					case <-floodTrigger:
+					case <-ctx.Done():
+						return
+					}
+
+					// Stream 550 additional contacts (>1,000 total) with later expiry to evict earliest-expiring incumbents.
+					sb.Reset()
+					for i := tak.DefaultMaxContacts; i < 1062; i++ {
+						stale := baseNow.Add(time.Duration(1000+i) * time.Second)
+						fmt.Fprintf(&sb,
+							`<event version="2.0" uid="flood-%04d" type="a-f-G-U-C" time="%s" stale="%s"><!-- </event> --><point lat="37.8" lon="-122.3" hae="20" ce="4" le="4"/></event >`,
+							i, baseNow.Format(time.RFC3339), stale.Format(time.RFC3339),
+						)
+					}
+					_, _ = io.WriteString(c, sb.String())
+					time.Sleep(150 * time.Millisecond)
+
+					// Send oversized unclosed element (> 64 KiB) to verify bounded read + reconnect.
+					_, _ = io.WriteString(c, `<event version="2.0" uid="huge" type="a-f-G"><detail>`+strings.Repeat("X", tak.DefaultMaxEventBytes+1024))
+				case 2:
+					// Send DOCTYPE bomb to verify directive refusal + reconnect.
+					_, _ = io.WriteString(c, `<!DOCTYPE boom [<!ENTITY a "b">]><event version="2.0" uid="x" type="a-f-G" time="2026-12-13T12:00:00Z" stale="2026-12-13T12:05:00Z"><point lat="0" lon="0" hae="0" ce="1" le="1"/></event>`)
+				default:
+					<-ctx.Done()
+				}
+			}(conn, s)
+		}
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-flood",
+		Now:     nowFn,
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "flood",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.flood.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 40,
+			ReconnectMaxMs:     150,
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// Start a 20 Hz synthetic UXS vehicle concurrently alongside TAK traffic.
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:     rt.Endpoints().MAVLinkUDPAddr,
+		Vehicles:       1,
+		KinematicsHz:   20,
+		HeartbeatHz:    2,
+		DeadmanTimeout: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = swarm.Stop(context.Background()) })
+
+	// Connect WS #1 (telemetry) and WS #2 (graph kv-watch) to verify isolation and live delete frames.
+	telConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().TelemetryWS, nil)
+	if err != nil {
+		t.Fatalf("dial telemetry WS: %v", err)
+	}
+	defer func() { _ = telConn.Close() }()
+
+	graphConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().GraphWS, nil)
+	if err != nil {
+		t.Fatalf("dial graph WS: %v", err)
+	}
+	defer func() { _ = graphConn.Close() }()
+
+	var (
+		telFrames     atomic.Uint64
+		leakedOnTelWS atomic.Bool
+		wsDeletedMu   sync.Mutex
+		wsDeletedKeys = make(map[string]struct{})
+	)
+	go func() {
+		for {
+			_, raw, rErr := telConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			telFrames.Add(1)
+			if bytes.Contains(raw, []byte("tak:flood")) || bytes.Contains(raw, []byte("cop.contact")) {
+				leakedOnTelWS.Store(true)
+			}
+		}
+	}()
+	go func() {
+		for {
+			_, raw, rErr := graphConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			var frame struct {
+				Type string `json:"type"`
+				Key  string `json:"key"`
+			}
+			if json.Unmarshal(raw, &frame) == nil && frame.Type == "delete" && frame.Key != "" {
+				wsDeletedMu.Lock()
+				wsDeletedKeys[frame.Key] = struct{}{}
+				wsDeletedMu.Unlock()
+			}
+		}
+	}()
+
+	platform := rt.Platform()
+	earliestID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "flood", "flood-0000")
+	entityBucket, err := rt.NATSClient().GetKeyValueBucket(ctx, graph.BucketEntityStates)
+	if err != nil {
+		t.Fatalf("GetKeyValueBucket(ENTITY_STATES): %v", err)
+	}
+
+	// Wait until all 512 initial contacts are published to ENTITY_STATES (at <= 64/batch, <= 4 Hz).
+	waitForCondition(t, 15*time.Second, "512 initial TAK contacts published", func() bool {
+		return rt.TAKService().Stats().ContactsPublished >= tak.DefaultMaxContacts
+	})
+	waitForCondition(t, 5*time.Second, "flood-0000 materialized in ENTITY_STATES", func() bool {
+		_, gErr := entityBucket.Get(ctx, earliestID)
+		return gErr == nil
+	})
+
+	// Unleash the >1,000 contact flood + oversized element + DOCTYPE bomb while verifying < 250ms /control/teleop.
+	close(floodTrigger)
+
+	teleopStart := time.Now()
+	teleopPayload, _ := json.Marshal(map[string]any{
+		"sysid": 1, "frame": control.FrameLocalNED,
+		"vx": 2.5, "vy": 0.0, "vz": 0.0, "yaw_rate": 0.1, "engage": true,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.TeleopFrontDoorPath, bytes.NewReader(teleopPayload))
+	if err != nil {
+		t.Fatalf("NewRequest teleop: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /control/teleop during TAK flood: %v", err)
+	}
+	_ = resp.Body.Close()
+	teleopLatency := time.Since(teleopStart)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /control/teleop status = %d, want 200", resp.StatusCode)
+	}
+	if teleopLatency >= 250*time.Millisecond {
+		t.Fatalf("POST /control/teleop latency = %v under TAK flood, want < 250ms", teleopLatency)
+	}
+
+	// Confirm overflow eviction removed flood-0000 from ENTITY_STATES via MutationClient.Delete and WS #2 delete frame.
+	waitForCondition(t, 15*time.Second, "overflow eviction deletes flood-0000 from ENTITY_STATES", func() bool {
+		_, gErr := entityBucket.Get(ctx, earliestID)
+		return gErr != nil && rt.TAKService().Stats().ContactsDeleted >= 1
+	})
+	waitForCondition(t, 10*time.Second, "oversized and DOCTYPE stream errors counted and recovered", func() bool {
+		st := rt.TAKService().Stats()
+		return st.OversizedErrors >= 1 && st.DirectiveErrors >= 1 && st.ContactsActive <= tak.DefaultMaxContacts
+	})
+
+	// Advance clock past all remaining contacts' expires + 60s grace so post-expiry sweep deletes remaining keys.
+	clockUnixNs.Store(baseNow.Add(45 * time.Minute).UnixNano())
+	waitForCondition(t, 15*time.Second, "post-expiry sweep deletes remaining TAK contacts", func() bool {
+		st := rt.TAKService().Stats()
+		return st.ContactsActive == 0
+	})
+
+	// Verify WS #2 received delete frames for evicted TAK contacts.
+	waitForCondition(t, 10*time.Second, "WS #2 delivers delete frame for flood-0000", func() bool {
+		wsDeletedMu.Lock()
+		_, saw := wsDeletedKeys[earliestID]
+		wsDeletedMu.Unlock()
+		return saw
+	})
+
+	// Confirm 20 Hz UXS telemetry streamed unimpaired with zero TAK leakage.
+	if telFrames.Load() < 5 {
+		t.Fatalf("WS #1 received only %d UXS frames during TAK flood, want >= 5", telFrames.Load())
+	}
+	if leakedOnTelWS.Load() {
+		t.Fatal("TAK contact payload leaked onto 20 Hz bbops.telemetry.> WebSocket")
+	}
+}
+
+// spec: host-runtime / Disabled-by-default TAK client host composition and offline validation
+func TestHostTAKDefaultDisabledAndUnreachablePeerReadinessDecoupling(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	// 1. Default zero-TAK boot opens zero sockets and requires zero certs.
+	rtDefault, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-default-notak",
+	}, 3)
+	if err != nil {
+		t.Fatalf("default StartEphemeral: %v", err)
+	}
+	if err := rtDefault.WaitReady(ctx); err != nil {
+		t.Fatalf("default WaitReady: %v", err)
+	}
+	if rtDefault.TAKService() == nil || rtDefault.TAKService().Enabled() {
+		t.Fatalf("default boot enabled TAK unexpectedly")
+	}
+	if st := rtDefault.TAKService().Stats(); st.ConnectAttempts != 0 {
+		t.Fatalf("default boot attempted %d TAK connections, want 0", st.ConnectAttempts)
+	}
+	stopCtx1, stopCancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := rtDefault.Stop(stopCtx1); err != nil {
+		t.Fatalf("default Stop: %v", err)
+	}
+	stopCancel1()
+
+	// 2. Enabled TAK config pointing at an unreachable loopback port does NOT block readiness or clean shutdown.
+	deadPorts, err := host.AllocateLoopbackPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts: %v", err)
+	}
+	pki := makeHostTAKPKI(t, "tak.unreachable.local")
+	rtEnabled, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-unreachable",
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "unreachable",
+			Address:            fmt.Sprintf("127.0.0.1:%d", deadPorts[0]),
+			ServerName:         "tak.unreachable.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     200,
+			DialTimeoutMs:      500,
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("unreachable-TAK StartEphemeral: %v", err)
+	}
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer readyCancel()
+	if err := rtEnabled.WaitReady(readyCtx); err != nil {
+		t.Fatalf("host WaitReady blocked by unreachable TAK server: %v", err)
+	}
+	if !rtEnabled.TAKService().Enabled() {
+		t.Fatal("TAKService should be enabled")
+	}
+	stopStart := time.Now()
+	stopCtx2, stopCancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel2()
+	if err := rtEnabled.Stop(stopCtx2); err != nil {
+		t.Fatalf("Stop with unreachable TAK server failed: %v", err)
+	}
+	if time.Since(stopStart) > 8*time.Second {
+		t.Fatalf("Stop took %v, expected clean shutdown within shutdown-timeout", time.Since(stopStart))
+	}
+}
