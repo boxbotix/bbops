@@ -355,14 +355,29 @@ func ScrubURI(raw string) string {
 	return clean.String()
 }
 
-// openRegularFileNoFollow atomically opens absPath with O_NOFOLLOW (and
-// O_NONBLOCK on Unix) bound directly to the kernel open call (preventing
-// intra-directory or cross-directory symlink following, FIFO hangs, and
-// Lstat-then-Open TOCTOU), then verifies regular-file mode and byte-cap bounds
-// via f.Stat() on the opened file handle.
+// ErrAtomicNoFollowUnsupported is returned on platforms without atomic
+// rooted no-follow regular-file open support so local config and static-pack
+// reads fail closed rather than silently following symlinks.
+var ErrAtomicNoFollowUnsupported = errors.New("copfeeds: atomic no-follow regular-file open is unsupported on this platform")
+
+// openRegularFileInRootFn is the package-internal seam for platform-specific
+// rooted no-follow opens; tests override it to exercise the fail-closed
+// unsupported-platform branch deterministically.
+var openRegularFileInRootFn = openRegularFileInRoot
+
+// openRegularFileNoFollow scopes access to absPath's parent directory via
+// os.OpenRoot and atomically opens the leaf entry with O_NOFOLLOW (and
+// O_NONBLOCK|O_CLOEXEC on Unix) bound directly to the kernel openat call
+// (failing closed with ErrAtomicNoFollowUnsupported on platforms without
+// atomic no-follow support), then verifies regular-file mode and byte-cap
+// bounds via f.Stat() on the opened file handle.
 func openRegularFileNoFollow(absPath string, maxBytes int64) (*os.File, error) {
+	dir := filepath.Dir(absPath)
 	base := filepath.Base(absPath)
-	f, err := os.OpenFile(absPath, openRegularNoFollowFlags, 0)
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
+		return nil, fmt.Errorf("invalid regular file path %q", base)
+	}
+	f, err := openRegularFileInRootFn(dir, base)
 	if err != nil {
 		return nil, fmt.Errorf("open %q (no-follow): %w", base, err)
 	}

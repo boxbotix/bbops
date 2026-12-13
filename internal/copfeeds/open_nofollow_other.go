@@ -7,4 +7,9 @@ package copfeeds
 
 import "os"
 
-const openRegularNoFollowFlags = os.O_RDONLY
+// openRegularFileInRoot fails closed on non-Unix targets rather than falling
+// back to a symlink-following open. No file descriptor is opened and no bytes
+// are read.
+func openRegularFileInRoot(_, _ string) (*os.File, error) {
+	return nil, ErrAtomicNoFollowUnsupported
+}
