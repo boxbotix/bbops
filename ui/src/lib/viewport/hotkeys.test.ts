@@ -11,6 +11,7 @@ import {
   type ViewportSnapshot,
 } from "../stores/viewport.svelte";
 import { handleViewportHotkey, type HotkeyTargetLike } from "./hotkeys";
+import { declutterDensityFromPreset } from "./reticle-lod";
 
 describe("hotkeys.ts — view-only workspace, pilot swap, lights-out, camera, and filmstrip hotkeys", () => {
   // spec: cop-ui / Conventional keyboard traversal, WAI-ARIA tablist navigation, focus management, and character-key shortcut gating
@@ -431,9 +432,11 @@ describe("hotkeys.ts — view-only workspace, pilot swap, lights-out, camera, an
           if (nextIdx === 0) {
             sawDeclutterWrap += 1;
           }
+          const nextDeclutter = DECLUTTER_LEVELS[nextIdx] ?? "none";
           refSnap = {
             ...refSnap,
-            declutter: DECLUTTER_LEVELS[nextIdx] ?? "none",
+            declutter: nextDeclutter,
+            declutterDensity: declutterDensityFromPreset(nextDeclutter),
           };
           expectedHandled = true;
         }
@@ -462,5 +465,149 @@ describe("hotkeys.ts — view-only workspace, pilot swap, lights-out, camera, an
     expect(sawLightsOutToggled).toBeGreaterThan(0);
     expect(sawDeclutterWrap).toBeGreaterThan(0);
     expect(sawChaseAutoTether).toBeGreaterThan(0);
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("binds O and Shift+1..4 to optics presets without regressing 1-9 FleetFilmstrip and advances H from intermediate densities", () => {
+    const viewport = createViewportStore();
+    const filmstrip = [
+      "boxbotix.local.robotics.uxs.vehicle.1",
+      "boxbotix.local.robotics.uxs.vehicle.2",
+      "boxbotix.local.robotics.uxs.vehicle.3",
+      "boxbotix.local.robotics.uxs.vehicle.4",
+    ];
+    const hashes: string[] = [];
+
+    // Unmodified 1-4 MUST keep selecting FleetFilmstrip entities without changing opticsPreset.
+    expect(
+      handleViewportHotkey(
+        { key: "2", code: "Digit2" },
+        viewport,
+        (h) => hashes.push(h),
+        filmstrip,
+      ),
+    ).toBe(true);
+    expect(viewport.selectedEntityId).toBe(filmstrip[1]);
+    expect(viewport.opticsPreset).toBe("normal");
+
+    // O cycles normal -> nvg -> flir -> noir -> normal.
+    for (const expected of ["nvg", "flir", "noir", "normal"] as const) {
+      expect(
+        handleViewportHotkey(
+          { key: "o", code: "KeyO" },
+          viewport,
+          (h) => hashes.push(h),
+          filmstrip,
+        ),
+      ).toBe(true);
+      expect(viewport.opticsPreset).toBe(expected);
+    }
+
+    // Shift+Digit1..4 jumps directly to normal/nvg/flir/noir without changing selectedEntityId.
+    expect(
+      handleViewportHotkey(
+        { key: "#", code: "Digit3", shiftKey: true },
+        viewport,
+        (h) => hashes.push(h),
+        filmstrip,
+      ),
+    ).toBe(true);
+    expect(viewport.opticsPreset).toBe("flir");
+    expect(viewport.selectedEntityId).toBe(filmstrip[1]);
+
+    expect(
+      handleViewportHotkey(
+        { key: "$", code: "Digit4", shiftKey: true },
+        viewport,
+        (h) => hashes.push(h),
+        filmstrip,
+      ),
+    ).toBe(true);
+    expect(viewport.opticsPreset).toBe("noir");
+
+    // Fallback without event.code still works for Shift+2 / Shift+1.
+    expect(
+      handleViewportHotkey(
+        { key: "@", shiftKey: true },
+        viewport,
+        (h) => hashes.push(h),
+        filmstrip,
+      ),
+    ).toBe(true);
+    expect(viewport.opticsPreset).toBe("nvg");
+
+    // Shift+5 and Shift+letter stay unhandled.
+    expect(
+      handleViewportHotkey(
+        { key: "%", code: "Digit5", shiftKey: true },
+        viewport,
+        undefined,
+        filmstrip,
+      ),
+    ).toBe(false);
+    expect(
+      handleViewportHotkey(
+        { key: "O", code: "KeyO", shiftKey: true },
+        viewport,
+        undefined,
+        filmstrip,
+      ),
+    ).toBe(false);
+
+    // Editable targets and disabled characterShortcutsEnabled suppress O and Shift+1..4.
+    expect(
+      handleViewportHotkey(
+        { key: "o", target: { tagName: "INPUT" } },
+        viewport,
+        undefined,
+        filmstrip,
+      ),
+    ).toBe(false);
+    expect(
+      handleViewportHotkey(
+        {
+          key: "!",
+          code: "Digit1",
+          shiftKey: true,
+          target: { tagName: "INPUT" },
+        },
+        viewport,
+        undefined,
+        filmstrip,
+      ),
+    ).toBe(false);
+
+    viewport.setCharacterShortcutsEnabled(false);
+    expect(
+      handleViewportHotkey({ key: "o" }, viewport, undefined, filmstrip),
+    ).toBe(false);
+    expect(
+      handleViewportHotkey(
+        { key: "!", code: "Digit1", shiftKey: true },
+        viewport,
+        undefined,
+        filmstrip,
+      ),
+    ).toBe(false);
+    expect(viewport.opticsPreset).toBe("nvg");
+
+    // H from intermediate densities: 25 -> 50 (minimal), 75 -> 100 (tactical), 100 -> 0 (none).
+    viewport.setCharacterShortcutsEnabled(true);
+    viewport.setDeclutterDensity(25);
+    expect(viewport.declutter).toBe("none");
+    expect(handleViewportHotkey({ key: "h" }, viewport)).toBe(true);
+    expect(viewport.declutterDensity).toBe(50);
+    expect(viewport.declutter).toBe("minimal");
+
+    viewport.setDeclutterDensity(75);
+    expect(viewport.declutter).toBe("minimal");
+    expect(handleViewportHotkey({ key: "h" }, viewport)).toBe(true);
+    expect(viewport.declutterDensity).toBe(100);
+    expect(viewport.declutter).toBe("tactical");
+
+    expect(handleViewportHotkey({ key: "h" }, viewport)).toBe(true);
+    expect(viewport.declutterDensity).toBe(0);
+    expect(viewport.declutter).toBe("none");
   });
 });
