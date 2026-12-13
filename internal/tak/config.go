@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"slices"
@@ -77,6 +78,14 @@ const (
 	MinShareMaxExportAge = 200 * time.Millisecond
 	// MaxShareMaxExportAge is the maximum configurable sharing.max_export_age_ms (5m).
 	MaxShareMaxExportAge = 5 * time.Minute
+
+	minFlushIntervalMs      int64 = 250
+	minPerContactIntervalMs int64 = 1000
+	minShareMinIntervalMs   int64 = 1000
+	minShareMaxExportAgeMs  int64 = 200
+	maxShareMaxExportAgeMs  int64 = 300_000
+	minShareStaleSec        int64 = 5
+	maxShareStaleSec        int64 = 86_400
 
 	maxConfigFileBytes = 64 * 1024
 )
@@ -277,26 +286,14 @@ func (c Config) Validate() (ResolvedConfig, error) {
 		return ResolvedConfig{}, fmt.Errorf("tak: max_contacts %d out of [1, %d]", maxContacts, DefaultMaxContacts)
 	}
 
-	flushInterval := DefaultFlushInterval
-	if c.FlushIntervalMs < 0 {
-		return ResolvedConfig{}, errors.New("tak: flush_interval_ms must be non-negative")
-	}
-	if c.FlushIntervalMs > 0 {
-		flushInterval = time.Duration(c.FlushIntervalMs) * time.Millisecond
-		if flushInterval < DefaultFlushInterval {
-			return ResolvedConfig{}, fmt.Errorf("tak: flush_interval_ms %d must be >= %d (<= 4 Hz)", c.FlushIntervalMs, DefaultFlushInterval.Milliseconds())
-		}
+	flushInterval, err := parseBoundedDuration("flush_interval_ms", c.FlushIntervalMs, time.Millisecond, minFlushIntervalMs, 0, DefaultFlushInterval)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	perContactInterval := DefaultPerContactInterval
-	if c.PerContactIntervalMs < 0 {
-		return ResolvedConfig{}, errors.New("tak: per_contact_interval_ms must be non-negative")
-	}
-	if c.PerContactIntervalMs > 0 {
-		perContactInterval = time.Duration(c.PerContactIntervalMs) * time.Millisecond
-		if perContactInterval < DefaultPerContactInterval {
-			return ResolvedConfig{}, fmt.Errorf("tak: per_contact_interval_ms %d must be >= %d (<= 1 Hz)", c.PerContactIntervalMs, DefaultPerContactInterval.Milliseconds())
-		}
+	perContactInterval, err := parseBoundedDuration("per_contact_interval_ms", c.PerContactIntervalMs, time.Millisecond, minPerContactIntervalMs, 0, DefaultPerContactInterval)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
 	maxBatchSize := c.MaxBatchSize
@@ -307,55 +304,37 @@ func (c Config) Validate() (ResolvedConfig, error) {
 		return ResolvedConfig{}, fmt.Errorf("tak: max_batch_size %d out of [1, %d]", maxBatchSize, DefaultMaxBatchSize)
 	}
 
-	clockSkew := DefaultClockSkewWindow
-	if c.ClockSkewWindowSec < 0 {
-		return ResolvedConfig{}, errors.New("tak: clock_skew_window_sec must be non-negative")
-	}
-	if c.ClockSkewWindowSec > 0 {
-		clockSkew = time.Duration(c.ClockSkewWindowSec) * time.Second
+	clockSkew, err := parseBoundedDuration("clock_skew_window_sec", c.ClockSkewWindowSec, time.Second, 1, 0, DefaultClockSkewWindow)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	skewClamp := DefaultSkewClampTTL
-	if c.SkewClampTTLSec < 0 {
-		return ResolvedConfig{}, errors.New("tak: skew_clamp_ttl_sec must be non-negative")
-	}
-	if c.SkewClampTTLSec > 0 {
-		skewClamp = time.Duration(c.SkewClampTTLSec) * time.Second
+	skewClamp, err := parseBoundedDuration("skew_clamp_ttl_sec", c.SkewClampTTLSec, time.Second, 1, 0, DefaultSkewClampTTL)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	expiryGrace := DefaultExpiryGrace
-	if c.ExpiryGraceSec < 0 {
-		return ResolvedConfig{}, errors.New("tak: expiry_grace_sec must be non-negative")
-	}
-	if c.ExpiryGraceSec > 0 {
-		expiryGrace = time.Duration(c.ExpiryGraceSec) * time.Second
+	expiryGrace, err := parseBoundedDuration("expiry_grace_sec", c.ExpiryGraceSec, time.Second, 1, 0, DefaultExpiryGrace)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	reconnectInit := DefaultReconnectInitial
-	if c.ReconnectInitialMs < 0 {
-		return ResolvedConfig{}, errors.New("tak: reconnect_initial_ms must be non-negative")
-	}
-	if c.ReconnectInitialMs > 0 {
-		reconnectInit = time.Duration(c.ReconnectInitialMs) * time.Millisecond
+	reconnectInit, err := parseBoundedDuration("reconnect_initial_ms", c.ReconnectInitialMs, time.Millisecond, 1, 0, DefaultReconnectInitial)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	reconnectMax := DefaultReconnectMax
-	if c.ReconnectMaxMs < 0 {
-		return ResolvedConfig{}, errors.New("tak: reconnect_max_ms must be non-negative")
-	}
-	if c.ReconnectMaxMs > 0 {
-		reconnectMax = time.Duration(c.ReconnectMaxMs) * time.Millisecond
+	reconnectMax, err := parseBoundedDuration("reconnect_max_ms", c.ReconnectMaxMs, time.Millisecond, 1, 0, DefaultReconnectMax)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 	if reconnectMax < reconnectInit {
 		return ResolvedConfig{}, errors.New("tak: reconnect_max_ms must be >= reconnect_initial_ms")
 	}
 
-	dialTimeout := DefaultDialTimeout
-	if c.DialTimeoutMs < 0 {
-		return ResolvedConfig{}, errors.New("tak: dial_timeout_ms must be non-negative")
-	}
-	if c.DialTimeoutMs > 0 {
-		dialTimeout = time.Duration(c.DialTimeoutMs) * time.Millisecond
+	dialTimeout, err := parseBoundedDuration("dial_timeout_ms", c.DialTimeoutMs, time.Millisecond, 1, 0, DefaultDialTimeout)
+	if err != nil {
+		return ResolvedConfig{}, err
 	}
 
 	resolvedSharing, err := c.Sharing.Validate()
@@ -410,37 +389,19 @@ func (s SharingConfig) Validate() (ResolvedSharingConfig, error) {
 	}
 	slices.Sort(allow)
 
-	minInterval := DefaultShareMinInterval
-	if s.MinIntervalMs < 0 {
-		return ResolvedSharingConfig{}, errors.New("tak: sharing.min_interval_ms must be non-negative")
-	}
-	if s.MinIntervalMs > 0 {
-		minInterval = time.Duration(s.MinIntervalMs) * time.Millisecond
-		if minInterval < DefaultShareMinInterval {
-			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.min_interval_ms %d must be >= %d (<= 1 Hz)", s.MinIntervalMs, DefaultShareMinInterval.Milliseconds())
-		}
+	minInterval, err := parseBoundedDuration("sharing.min_interval_ms", s.MinIntervalMs, time.Millisecond, minShareMinIntervalMs, 0, DefaultShareMinInterval)
+	if err != nil {
+		return ResolvedSharingConfig{}, err
 	}
 
-	var maxExportAge time.Duration
-	if s.MaxExportAgeMs < 0 {
-		return ResolvedSharingConfig{}, errors.New("tak: sharing.max_export_age_ms must be non-negative")
-	}
-	if s.MaxExportAgeMs > 0 {
-		maxExportAge = time.Duration(s.MaxExportAgeMs) * time.Millisecond
-		if maxExportAge < MinShareMaxExportAge || maxExportAge > MaxShareMaxExportAge {
-			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.max_export_age_ms %d out of [%d, %d]", s.MaxExportAgeMs, MinShareMaxExportAge.Milliseconds(), MaxShareMaxExportAge.Milliseconds())
-		}
+	maxExportAge, err := parseBoundedDuration("sharing.max_export_age_ms", s.MaxExportAgeMs, time.Millisecond, minShareMaxExportAgeMs, maxShareMaxExportAgeMs, 0)
+	if err != nil {
+		return ResolvedSharingConfig{}, err
 	}
 
-	staleHorizon := DefaultShareStaleHorizon
-	if s.StaleSec < 0 {
-		return ResolvedSharingConfig{}, errors.New("tak: sharing.stale_sec must be non-negative")
-	}
-	if s.StaleSec > 0 {
-		staleHorizon = time.Duration(s.StaleSec) * time.Second
-		if staleHorizon < DefaultMinTTL || staleHorizon > DefaultMaxTTL {
-			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.stale_sec %d out of [%d, %d]", s.StaleSec, int(DefaultMinTTL.Seconds()), int(DefaultMaxTTL.Seconds()))
-		}
+	staleHorizon, err := parseBoundedDuration("sharing.stale_sec", s.StaleSec, time.Second, minShareStaleSec, maxShareStaleSec, DefaultShareStaleHorizon)
+	if err != nil {
+		return ResolvedSharingConfig{}, err
 	}
 
 	return ResolvedSharingConfig{
@@ -450,6 +411,27 @@ func (s SharingConfig) Validate() (ResolvedSharingConfig, error) {
 		MaxExportAge: maxExportAge,
 		StaleHorizon: staleHorizon,
 	}, nil
+}
+
+// parseBoundedDuration validates an integer duration setting in its declared
+// units against [minVal, maxVal] and time.Duration representability BEFORE
+// multiplying by unit so int64 overflow cannot silently wrap into a valid range.
+func parseBoundedDuration(name string, raw int, unit time.Duration, minVal, maxVal int64, defaultVal time.Duration) (time.Duration, error) {
+	if raw < 0 {
+		return 0, fmt.Errorf("tak: %s must be non-negative", name)
+	}
+	if raw == 0 {
+		return defaultVal, nil
+	}
+	maxRepresentable := int64(math.MaxInt64 / unit)
+	if maxVal <= 0 || maxVal > maxRepresentable {
+		maxVal = maxRepresentable
+	}
+	v := int64(raw)
+	if v < minVal || v > maxVal {
+		return 0, fmt.Errorf("tak: %s %d out of [%d, %d]", name, raw, minVal, maxVal)
+	}
+	return time.Duration(v) * unit, nil
 }
 
 // buildTLSConfig constructs a strict mutual-TLS 1.2+ configuration using only

@@ -26,7 +26,7 @@ const (
 	// cotHowMachineGPS is the MITRE Case #06-0249 §3 "how" atom for machine-generated GPS.
 	cotHowMachineGPS = "m-g"
 
-	// cotUnknownSentinelAttr formats the exact MITRE 9999999.0 unknown sentinel for unmeasured ce/le.
+	// cotUnknownSentinelAttr formats the exact MITRE 9999999.0 unknown sentinel for unmeasured hae/ce/le.
 	cotUnknownSentinelAttr = "9999999.0"
 
 	cotTimestampLayout = "2006-01-02T15:04:05.000Z"
@@ -73,12 +73,19 @@ type ShareCandidate struct {
 	GlobalPosObservedUnixNs int64
 	Latitude                float64
 	Longitude               float64
-	Altitude                float64
-	HasLocalPos             bool
-	Vx                      float64
-	Vy                      float64
-	HasHeading              bool
-	HeadingDeg              float64
+	// HasHAE indicates HAEMeters is a true WGS-84 ellipsoidal height above the
+	// ellipsoid (CoT hae). MAVLink GLOBAL_POSITION_INT.alt is MSL, not HAE, so
+	// MAVLink-sourced candidates leave HasHAE=false and emit hae="9999999.0".
+	HasHAE    bool
+	HAEMeters float64
+	// HasLocalPos and LocalPosObservedUnixNs carry the measured NED horizontal
+	// ground velocity (Vx north, Vy east, m/s) and its own observation timestamp.
+	// Optional CoT <track course speed> is emitted strictly when this ground
+	// velocity is measured, fresh (< max_export_age), and moving (> 0.05 m/s).
+	HasLocalPos            bool
+	LocalPosObservedUnixNs int64
+	Vx                     float64
+	Vy                     float64
 	// ProvenanceNetwork carries cop.provenance.network for imported external
 	// contacts (e.g. "tak:alpha"). Any non-empty value is unconditionally
 	// refused for outbound sharing (split-horizon invariant).
@@ -87,6 +94,8 @@ type ShareCandidate struct {
 
 // ShareCandidateFromSnapshot builds a local-origin ShareCandidate from a live
 // MAVLink VehicleSnapshot and its active link-tier freshness timeout.
+// MAVLink GLOBAL_POSITION_INT.alt is MSL (not WGS-84 ellipsoidal HAE), so
+// HasHAE is intentionally false and EncodeVehicleCoT emits hae="9999999.0".
 func ShareCandidateFromSnapshot(snap uxsvocab.VehicleSnapshot, activeLinkTimeout time.Duration) ShareCandidate {
 	return ShareCandidate{
 		EntityID:                snap.EntityID(),
@@ -101,12 +110,12 @@ func ShareCandidateFromSnapshot(snap uxsvocab.VehicleSnapshot, activeLinkTimeout
 		GlobalPosObservedUnixNs: snap.GlobalPosObservedUnixNs,
 		Latitude:                snap.Latitude,
 		Longitude:               snap.Longitude,
-		Altitude:                snap.Altitude,
+		HasHAE:                  false,
+		HAEMeters:               0,
 		HasLocalPos:             snap.HasLocalPos,
+		LocalPosObservedUnixNs:  snap.LocalPosObservedUnixNs,
 		Vx:                      snap.Vx,
 		Vy:                      snap.Vy,
-		HasHeading:              snap.HasHeading,
-		HeadingDeg:              snap.HeadingDeg,
 		ProvenanceNetwork:       "",
 	}
 }
@@ -125,7 +134,7 @@ type ShareDecision struct {
 	ObservedUnixNs int64
 	Domain         string
 	Callsign       string
-	SentAt         time.Time
+	EvaluatedAt    time.Time
 	Payload        []byte
 }
 
@@ -137,8 +146,9 @@ type sessionSentKey struct {
 
 // Exporter enforces opt-in allowlisting, split-horizon refusal of imported
 // contacts, fresh measured hasGlobalPos bounds, <= 1 Hz per-vehicle rate
-// capping, and current-state-only reconnect semantics. All methods are pure
-// with respect to supplied timestamps (not concurrency-safe; owned by one loop).
+// capping anchored to successful write completion, and current-state-only
+// reconnect semantics. All methods are pure with respect to supplied timestamps
+// (not concurrency-safe; owned by one loop).
 type Exporter struct {
 	org           string
 	platform      string
@@ -204,9 +214,10 @@ func (e *Exporter) ResetSession() {
 	clear(e.lastSessionObs)
 }
 
-// Evaluate checks all sharing invariants for cand at host time now and, when
-// eligible, encodes the clean-room CoT v2.0 XML frame without mutating
-// exporter send state. Call Commit after the socket write succeeds.
+// Evaluate checks all sharing invariants for cand at host time now (sampled
+// after fetching cand) and, when eligible, encodes the clean-room CoT v2.0 XML
+// frame without mutating exporter send state. Call Commit with the post-write
+// completion timestamp only after the socket write succeeds.
 func (e *Exporter) Evaluate(cand ShareCandidate, now time.Time) (ShareDecision, error) {
 	if e == nil || !e.cfg.Enabled {
 		return ShareDecision{Outcome: ShareSkipDisabled, SysID: cand.SysID}, nil
@@ -214,7 +225,7 @@ func (e *Exporter) Evaluate(cand ShareCandidate, now time.Time) (ShareDecision, 
 	if strings.TrimSpace(cand.ProvenanceNetwork) != "" {
 		return ShareDecision{Outcome: ShareSkipImported, SysID: cand.SysID}, nil
 	}
-	if cand.EntityID != "" && strings.Contains(cand.EntityID, ".cop.") {
+	if isExternalCOPContactID(cand.EntityID) {
 		return ShareDecision{Outcome: ShareSkipImported, SysID: cand.SysID}, nil
 	}
 
@@ -239,7 +250,7 @@ func (e *Exporter) Evaluate(cand ShareCandidate, now time.Time) (ShareDecision, 
 	}
 
 	callsign := sanitizeCallsign(cand.Title, cand.SysID)
-	uid, payload, err := EncodeVehicleCoT(e.org, e.platform, cand, e.cfg.StaleHorizon, e.maxEventBytes)
+	uid, payload, err := EncodeVehicleCoT(e.org, e.platform, cand, nowUTC, maxAge, e.cfg.StaleHorizon, e.maxEventBytes)
 	if err != nil {
 		return ShareDecision{Outcome: ShareSkipInvalid, SysID: cand.SysID}, err
 	}
@@ -263,17 +274,22 @@ func (e *Exporter) Evaluate(cand ShareCandidate, now time.Time) (ShareDecision, 
 		ObservedUnixNs: cand.GlobalPosObservedUnixNs,
 		Domain:         cand.Domain,
 		Callsign:       callsign,
-		SentAt:         nowUTC,
+		EvaluatedAt:    nowUTC,
 		Payload:        payload,
 	}, nil
 }
 
-// Commit records that an evaluated ShareEmit decision was written to the peer.
-func (e *Exporter) Commit(d ShareDecision) {
+// Commit records that an evaluated ShareEmit decision completed writing to the
+// peer at completedAt, anchoring the per-vehicle <= 1 Hz rate limit to write
+// completion rather than pre-write pass start.
+func (e *Exporter) Commit(d ShareDecision, completedAt time.Time) {
 	if e == nil || d.Outcome != ShareEmit {
 		return
 	}
-	e.lastSent[d.SysID] = d.SentAt
+	if completedAt.IsZero() {
+		completedAt = d.EvaluatedAt
+	}
+	e.lastSent[d.SysID] = completedAt.UTC()
 	e.lastSessionObs[d.SysID] = sessionSentKey{
 		obsNs:    d.ObservedUnixNs,
 		domain:   d.Domain,
@@ -281,13 +297,13 @@ func (e *Exporter) Commit(d ShareDecision) {
 	}
 }
 
-// Export evaluates cand at now and immediately commits send state on ShareEmit.
+// Export evaluates cand at now and commits write completion at now on ShareEmit.
 func (e *Exporter) Export(cand ShareCandidate, now time.Time) (ShareDecision, error) {
 	d, err := e.Evaluate(cand, now)
 	if err != nil || d.Outcome != ShareEmit {
 		return d, err
 	}
-	e.Commit(d)
+	e.Commit(d, now)
 	return d, nil
 }
 
@@ -334,6 +350,18 @@ func VehicleDomainCoTType(domain string) (string, error) {
 	}
 }
 
+// isExternalCOPContactID checks the canonical SemEngine 6-part domain segment
+// (parts[3] == "cop") rather than a raw substring match so a valid local
+// platform named "cop" (e.g. acme.cop.robotics.uxs.vehicle.1) is never
+// mistaken for an external COP contact.
+func isExternalCOPContactID(entityID string) bool {
+	if entityID == "" {
+		return false
+	}
+	parts := strings.Split(entityID, ".")
+	return len(parts) == 6 && parts[3] == "cop"
+}
+
 type cotEventXML struct {
 	XMLName xml.Name     `xml:"event"`
 	Version string       `xml:"version,attr"`
@@ -372,10 +400,16 @@ type cotTrackXML struct {
 // EncodeVehicleCoT serializes one allowlisted ownship vehicle position into a
 // clean-room MITRE CoT v2.0 UTF-8 XML <event> element terminated by '\n'.
 // Only allowlisted fields (<point>, <contact callsign>, optional <track>) are
-// emitted, with ce="9999999.0" le="9999999.0" for unmeasured 1-sigma bounds.
-func EncodeVehicleCoT(org, platform string, cand ShareCandidate, staleHorizon time.Duration, maxEventBytes int) (string, []byte, error) {
+// emitted: hae emits "9999999.0" unless cand.HasHAE attests a WGS-84 ellipsoidal
+// height, ce/le emit "9999999.0" for unmeasured 1-sigma bounds, and <track> is
+// emitted strictly when fresh measured ground velocity (< maxVelocityAge) has
+// nonzero horizontal motion (> 0.05 m/s).
+func EncodeVehicleCoT(org, platform string, cand ShareCandidate, now time.Time, maxVelocityAge, staleHorizon time.Duration, maxEventBytes int) (string, []byte, error) {
 	if strings.TrimSpace(cand.ProvenanceNetwork) != "" {
 		return "", nil, errors.New("tak: refusing to export entity with cop.provenance.network")
+	}
+	if isExternalCOPContactID(cand.EntityID) {
+		return "", nil, errors.New("tak: refusing to export external cop domain entity")
 	}
 	if err := validateCandidateIdentity(org, platform, cand); err != nil {
 		return "", nil, err
@@ -397,8 +431,12 @@ func EncodeVehicleCoT(org, platform string, cand ShareCandidate, staleHorizon ti
 	if !isValidLongitude(cand.Longitude) {
 		return "", nil, errors.New("tak: invalid vehicle longitude")
 	}
-	if !isFiniteFloat(cand.Altitude) {
-		return "", nil, errors.New("tak: non-finite vehicle altitude")
+	haeAttr := cotUnknownSentinelAttr
+	if cand.HasHAE {
+		if !isFiniteFloat(cand.HAEMeters) {
+			return "", nil, errors.New("tak: non-finite vehicle HAE")
+		}
+		haeAttr = strconv.FormatFloat(cand.HAEMeters, 'f', 2, 64)
 	}
 	if staleHorizon < DefaultMinTTL || staleHorizon > DefaultMaxTTL {
 		return "", nil, fmt.Errorf("tak: stale horizon %v out of [%v, %v]", staleHorizon, DefaultMinTTL, DefaultMaxTTL)
@@ -413,13 +451,10 @@ func EncodeVehicleCoT(org, platform string, cand ShareCandidate, staleHorizon ti
 	staleStr := stale.Format(cotTimestampLayout)
 
 	var track *cotTrackXML
-	if cand.HasHeading || cand.HasLocalPos {
-		course, speed, ok := deriveCoTTrack(cand)
-		if ok {
-			track = &cotTrackXML{
-				Course: strconv.FormatFloat(course, 'f', 2, 64),
-				Speed:  strconv.FormatFloat(speed, 'f', 2, 64),
-			}
+	if course, speed, ok := deriveFreshGroundTrack(cand, now, maxVelocityAge); ok {
+		track = &cotTrackXML{
+			Course: strconv.FormatFloat(course, 'f', 2, 64),
+			Speed:  strconv.FormatFloat(speed, 'f', 2, 64),
 		}
 	}
 
@@ -434,7 +469,7 @@ func EncodeVehicleCoT(org, platform string, cand ShareCandidate, staleHorizon ti
 		Point: cotPointXML{
 			Lat: strconv.FormatFloat(cand.Latitude, 'f', 7, 64),
 			Lon: strconv.FormatFloat(cand.Longitude, 'f', 7, 64),
-			HAE: strconv.FormatFloat(cand.Altitude, 'f', 2, 64),
+			HAE: haeAttr,
 			CE:  cotUnknownSentinelAttr,
 			LE:  cotUnknownSentinelAttr,
 		},
@@ -474,29 +509,28 @@ func validateCandidateIdentity(org, platform string, cand ShareCandidate) error 
 	return nil
 }
 
-func deriveCoTTrack(cand ShareCandidate) (courseDeg, speedMps float64, ok bool) {
-	hasSpeed := false
-	if cand.HasLocalPos && isFiniteFloat(cand.Vx) && isFiniteFloat(cand.Vy) {
-		speedMps = math.Hypot(cand.Vx, cand.Vy)
-		if isFiniteFloat(speedMps) && speedMps >= 0 {
-			hasSpeed = true
-		} else {
-			speedMps = 0
-		}
-	}
-
-	switch {
-	case hasSpeed && speedMps > minTrackCourseSpeedMps:
-		courseDeg = normalizeCourseDeg(math.Atan2(cand.Vy, cand.Vx) * (180.0 / math.Pi))
-		return courseDeg, speedMps, true
-	case cand.HasHeading && isFiniteFloat(cand.HeadingDeg) && cand.HeadingDeg >= 0 && cand.HeadingDeg <= 360:
-		courseDeg = normalizeCourseDeg(cand.HeadingDeg)
-		return courseDeg, speedMps, true
-	case hasSpeed:
-		return 0, speedMps, true
-	default:
+// deriveFreshGroundTrack computes CoT ground-track course and speed strictly
+// from a fresh measured horizontal velocity vector (Vx north, Vy east). Missing,
+// stale, non-finite, or stationary (<= 0.05 m/s) velocity omits <track> rather
+// than inventing speed="0.00" or substituting body heading for ground course.
+func deriveFreshGroundTrack(cand ShareCandidate, now time.Time, maxVelocityAge time.Duration) (courseDeg, speedMps float64, ok bool) {
+	if !cand.HasLocalPos || cand.LocalPosObservedUnixNs <= 0 || maxVelocityAge <= 0 {
 		return 0, 0, false
 	}
+	if !isFiniteFloat(cand.Vx) || !isFiniteFloat(cand.Vy) {
+		return 0, 0, false
+	}
+	velObs := time.Unix(0, cand.LocalPosObservedUnixNs).UTC()
+	velAge := now.UTC().Sub(velObs)
+	if velAge < 0 || velAge >= maxVelocityAge {
+		return 0, 0, false
+	}
+	speedMps = math.Hypot(cand.Vx, cand.Vy)
+	if !isFiniteFloat(speedMps) || speedMps <= minTrackCourseSpeedMps {
+		return 0, 0, false
+	}
+	courseDeg = normalizeCourseDeg(math.Atan2(cand.Vy, cand.Vx) * (180.0 / math.Pi))
+	return courseDeg, speedMps, true
 }
 
 func normalizeCourseDeg(deg float64) float64 {

@@ -551,7 +551,16 @@ func (s *Service) shareLoop(ctx context.Context, conn *tls.Conn) {
 }
 
 func (s *Service) sharePass(ctx context.Context, conn *tls.Conn) bool {
-	now := s.now().UTC()
+	return s.sharePassWithConn(ctx, conn)
+}
+
+type deadlineWriteCloser interface {
+	Write(p []byte) (int, error)
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
+func (s *Service) sharePassWithConn(ctx context.Context, conn deadlineWriteCloser) bool {
 	for _, sysid := range s.cfg.Sharing.AllowSysIDs {
 		if ctx.Err() != nil {
 			return false
@@ -560,7 +569,11 @@ func (s *Service) sharePass(ctx context.Context, conn *tls.Conn) bool {
 		if !ok {
 			continue
 		}
-		dec, err := s.exporter.Evaluate(cand, now)
+		// Sample host clock AFTER fetching this candidate's snapshot so earlier
+		// delayed writes cannot export an expired fix on a subsequent vehicle
+		// and observations arriving mid-pass never appear future-stamped.
+		evalNow := s.now().UTC()
+		dec, err := s.exporter.Evaluate(cand, evalNow)
 		switch dec.Outcome {
 		case ShareSkipImported:
 			s.shareImportedBlocked.Add(1)
@@ -582,7 +595,9 @@ func (s *Service) sharePass(ctx context.Context, conn *tls.Conn) bool {
 				_ = conn.Close()
 				return false
 			}
-			s.exporter.Commit(dec)
+			// Anchor per-vehicle rate limiting to successful write completion.
+			completedAt := s.now().UTC()
+			s.exporter.Commit(dec, completedAt)
 			s.shareEventsSent.Add(1)
 		default:
 			_ = err

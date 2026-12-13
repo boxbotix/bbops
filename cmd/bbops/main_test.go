@@ -943,6 +943,36 @@ func TestRunCLITAKValidateOffline(t *testing.T) {
 	if code := run([]string{"-validate", "-tak-config", badSharePath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 1 {
 		t.Fatalf("invalid sharing -tak-config -validate code=%d, want 1", code)
 	}
+
+	// 5. Overflowing integer duration fields must fail offline -validate (never wrap into valid time.Duration).
+	for _, tc := range []struct {
+		name    string
+		sharing map[string]any
+	}{
+		{name: "min_interval_ms overflow", sharing: map[string]any{"enabled": true, "min_interval_ms": 18446744074710}},
+		{name: "max_export_age_ms overflow", sharing: map[string]any{"enabled": true, "max_export_age_ms": 18446744074710}},
+		{name: "stale_sec overflow", sharing: map[string]any{"enabled": true, "stale_sec": 18446744089}},
+	} {
+		ovCfg, _ := json.Marshal(map[string]any{
+			"enabled":     true,
+			"server_slug": "lab",
+			"address":     "127.0.0.1:18089",
+			"server_name": "tak.lab.internal",
+			"ca_file":     caPath,
+			"cert_file":   certPath,
+			"key_file":    keyPath,
+			"sharing":     tc.sharing,
+		})
+		ovPath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".json")
+		if err := os.WriteFile(ovPath, ovCfg, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"-validate", "-tak-config", ovPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 1 {
+			t.Fatalf("%s -validate code=%d, want 1", tc.name, code)
+		}
+	}
 }
 
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
