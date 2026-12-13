@@ -42,5 +42,5 @@
 
 ## Close
 
-- [ ] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/{cop-ui,host-runtime}/spec.md` and archive `openspec/changes/m4-1-viewport-globe` in one docs-only commit, and arm squash auto-merge only after coordinator release.
+- [x] 3.1 Obtain cross-provider `Verdict: APPROVE`, promote `specs/{cop-ui,host-runtime}/spec.md` and archive `openspec/changes/m4-1-viewport-globe` in one docs-only commit, and arm squash auto-merge only after coordinator release.
   Premises: `.agents/protocol.md:29`, `.agents/contracts/developer.md:23`. Acceptance: PR squash-merged to `main`, `#16` closed, and worktree `.worktrees/agy-m4-1-viewport-globe` + remote branch `agy/m4-1-viewport-globe` removed.
