@@ -76,16 +76,14 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     );
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "normal");
 
-    // Helper sampling mean RGB of .optics-surface-canvas and counting exact green (#22c55e) HUD pixels.
-    const sampleSurfaceAndHud = async () =>
+    // Lightweight 64x64 probe of .optics-surface-canvas (16 KB readback) for polling
+    // without starving headless SwiftShader rAF on low-vCPU CI runners.
+    const sampleOpticsSurface = async () =>
       page.evaluate(() => {
         const optics = document.querySelector(
           '[data-testid="optics-surface-canvas"]',
         ) as HTMLCanvasElement | null;
-        const hud = document.querySelector(
-          ".safety-hud-canvas",
-        ) as HTMLCanvasElement | null;
-        if (!optics || !hud || optics.width === 0 || hud.width === 0) {
+        if (!optics || optics.width === 0 || optics.height === 0) {
           return null;
         }
         const probe = document.createElement("canvas");
@@ -106,30 +104,43 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
           sumG += optData[i + 1]!;
           sumB += optData[i + 2]!;
         }
-
-        // Sample safety HUD directly without downsampling so crisp strokes stay intact.
-        const hudCtx = hud.getContext("2d");
-        const hudData = hudCtx?.getImageData(0, 0, hud.width, hud.height).data;
-        let greenSafetyPixels = 0;
-        if (hudData) {
-          for (let i = 0; i < hudData.length; i += 4) {
-            const r = hudData[i]!;
-            const g = hudData[i + 1]!;
-            const b = hudData[i + 2]!;
-            const a = hudData[i + 3]!;
-            // #22c55e = (34, 197, 94) on armed healthy vehicles.
-            if (a > 120 && g > 160 && g > r + 80 && g > b + 40) {
-              greenSafetyPixels += 1;
-            }
-          }
-        }
         return {
           meanR: sumR / pxCount,
           meanG: sumG / pxCount,
           meanB: sumB / pxCount,
-          greenSafetyPixels,
         };
       });
+
+    // Separate one-shot HUD safety-green pixel count (never run inside high-frequency polls).
+    const countGreenSafetyHudPixels = async () =>
+      page.evaluate(() => {
+        const hud = document.querySelector(
+          ".safety-hud-canvas",
+        ) as HTMLCanvasElement | null;
+        if (!hud || hud.width === 0 || hud.height === 0) {
+          return 0;
+        }
+        const hudCtx = hud.getContext("2d");
+        if (!hudCtx) {
+          return 0;
+        }
+        const hudData = hudCtx.getImageData(0, 0, hud.width, hud.height).data;
+        let greenSafetyPixels = 0;
+        // Stride by 2 pixels (8 bytes) while preserving DPR-2 4px strokes.
+        for (let i = 0; i < hudData.length; i += 8) {
+          const r = hudData[i]!;
+          const g = hudData[i + 1]!;
+          const b = hudData[i + 2]!;
+          const a = hudData[i + 3]!;
+          // #22c55e = (34, 197, 94) on armed healthy vehicles.
+          if (a > 120 && g > 160 && g > r + 80 && g > b + 40) {
+            greenSafetyPixels += 1;
+          }
+        }
+        return greenSafetyPixels;
+      });
+
+    const pollOpts = { intervals: [250, 400, 500], timeout: 15_000 };
 
     // 3. Press O to activate NVG -> WebGL2 shader compiles and renders green-dominant phosphor pixels.
     await page.keyboard.press("o");
@@ -139,19 +150,12 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     });
     await expect(opticsCanvas).toHaveAttribute("data-optics-status", "active");
     await expect
-      .poll(
-        async () => {
-          const s = await sampleSurfaceAndHud();
-          return (
-            s !== null &&
-            s.meanG > s.meanR &&
-            s.meanG > s.meanB &&
-            s.greenSafetyPixels > 0
-          );
-        },
-        { timeout: 15_000 },
-      )
+      .poll(async () => {
+        const s = await sampleOpticsSurface();
+        return s !== null && s.meanG > s.meanR && s.meanG > s.meanB;
+      }, pollOpts)
       .toBe(true);
+    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
 
     // 4. Open compact Optics drawer, switch to FLIR white-hot vs black-hot, ironbow, and adjust declutter slider to 75%.
     const drawerToggle = page.getByTestId("optics-drawer-toggle");
@@ -161,24 +165,21 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
 
     await page.getByTestId("optics-preset-flir").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "flir");
-    let flirWhiteHot: Awaited<ReturnType<typeof sampleSurfaceAndHud>> = null;
+    let flirWhiteHot: Awaited<ReturnType<typeof sampleOpticsSurface>> = null;
     await expect
-      .poll(
-        async () => {
-          const s = await sampleSurfaceAndHud();
-          if (
-            s !== null &&
-            s.meanR > 0 &&
-            Math.abs(s.meanR - s.meanG) < 3 &&
-            Math.abs(s.meanG - s.meanB) < 3
-          ) {
-            flirWhiteHot = s;
-            return true;
-          }
-          return false;
-        },
-        { timeout: 15_000 },
-      )
+      .poll(async () => {
+        const s = await sampleOpticsSurface();
+        if (
+          s !== null &&
+          s.meanR > 0 &&
+          Math.abs(s.meanR - s.meanG) < 3 &&
+          Math.abs(s.meanG - s.meanB) < 3
+        ) {
+          flirWhiteHot = s;
+          return true;
+        }
+        return false;
+      }, pollOpts)
       .toBe(true);
     expect(flirWhiteHot).not.toBeNull();
 
@@ -187,18 +188,12 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     // On dark tactical basemaps, black-hot inversion raises mean pixel luminance dramatically above white-hot
     // while safety HUD armed green pixels remain strictly present and un-filtered.
     await expect
-      .poll(
-        async () => {
-          const s = await sampleSurfaceAndHud();
-          return (
-            s !== null &&
-            s.meanR > flirWhiteHot!.meanR + 80 &&
-            s.greenSafetyPixels > 0
-          );
-        },
-        { timeout: 15_000 },
-      )
+      .poll(async () => {
+        const s = await sampleOpticsSurface();
+        return s !== null && s.meanR > flirWhiteHot!.meanR + 80;
+      }, pollOpts)
       .toBe(true);
+    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
 
     await page.getByTestId("flir-ramp-ironbow").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-ramp", "ironbow");
@@ -226,19 +221,12 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "noir");
     await expect(page).toHaveURL(/optics=noir/);
     await expect
-      .poll(
-        async () => {
-          const s = await sampleSurfaceAndHud();
-          return (
-            s !== null &&
-            s.meanR > 0 &&
-            s.meanR < 110 &&
-            s.greenSafetyPixels > 0
-          );
-        },
-        { timeout: 15_000 },
-      )
+      .poll(async () => {
+        const s = await sampleOpticsSurface();
+        return s !== null && s.meanR > 0 && s.meanR < 110;
+      }, pollOpts)
       .toBe(true);
+    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
 
     const shareUrl = page.url();
     await page.reload();
