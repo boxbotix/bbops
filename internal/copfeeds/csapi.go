@@ -150,9 +150,6 @@ func ParseCSAPIBundle(
 				}
 			}
 		}
-		if obs := parseFlexibleTimestamp(props["validTime"]); obs != nil {
-			snap.ObservedAt = obs
-		}
 		applyCSAPIProperties(snap, props)
 
 		rec := &contactRecord{snap: snap}
@@ -197,11 +194,6 @@ func ParseCSAPIBundle(
 				}
 				if hasGeom && len(rec.snap.Viewshed) == 0 && isAreaOrLineGeometry(viewshed) {
 					rec.snap.Viewshed = viewshed
-				}
-				if rec.snap.ObservedAt == nil {
-					if obs := parseFlexibleTimestamp(props["validTime"]); obs != nil {
-						rec.snap.ObservedAt = obs
-					}
 				}
 			}
 		}
@@ -254,9 +246,6 @@ func ParseCSAPIBundle(
 				snap.Longitude = floatPtr(anchor.lon)
 				snap.Altitude = anchor.alt
 				snap.Viewshed = viewshed
-				if obs := parseFlexibleTimestamp(props["validTime"]); obs != nil {
-					snap.ObservedAt = obs
-				}
 				if _, exists := byUID[sfExtID]; !exists {
 					order = append(order, sfExtID)
 				}
@@ -284,12 +273,20 @@ func ParseCSAPIBundle(
 		}
 	}
 
-	// Apply Part 2 /observations (phenomenonTime -> ObservedAt, resultTime -> ResultTime).
+	// Apply Part 2 /observations (single winning position-bearing timed observation per contact).
 	if len(bytes.TrimSpace(bundle.Observations)) > 0 {
 		obsItems, oErr := decodeCSAPICollection(bundle.Observations)
 		if oErr != nil {
 			return nil, fmt.Errorf("copfeeds: csapi /observations: %w", oErr)
 		}
+		type obsWinner struct {
+			phenTime  time.Time
+			resTime   *time.Time
+			pos       crs84Point
+			viewshed  json.RawMessage
+			resultObj map[string]any
+		}
+		winners := make(map[*contactRecord]obsWinner)
 		for _, obs := range obsItems {
 			props := extractPropertiesMap(obs)
 			rec := resolveObservationTarget(obs, props, dsToSystem, byID, byUID)
@@ -297,32 +294,54 @@ func ParseCSAPIBundle(
 				continue
 			}
 			phenTime := parseFlexibleTimestamp(firstNonNil(obs["phenomenonTime"], props["phenomenonTime"]))
-			resTime := parseFlexibleTimestamp(firstNonNil(obs["resultTime"], props["resultTime"]))
-
-			// Keep newest observation by phenomenonTime (or accept first observation).
-			if phenTime != nil && rec.snap.ObservedAt != nil && phenTime.Before(*rec.snap.ObservedAt) {
+			if phenTime == nil {
 				continue
 			}
-			if phenTime != nil {
-				rec.snap.ObservedAt = phenTime
-			}
-			if resTime != nil {
-				rec.snap.ResultTime = resTime
-			}
-
 			resultObj, _ := firstNonNil(obs["result"], props["result"]).(map[string]any)
-			if resultObj != nil {
-				applyCSAPIResult(rec.snap, resultObj)
+			if resultObj == nil {
+				continue
 			}
+			pos, viewshed, hasPos := extractCSAPIResultPosition(resultObj)
+			if !hasPos {
+				continue
+			}
+			if prev, hasPrev := winners[rec]; hasPrev && phenTime.Before(prev.phenTime) {
+				continue
+			}
+			resTime := parseFlexibleTimestamp(firstNonNil(obs["resultTime"], props["resultTime"]))
+			winners[rec] = obsWinner{
+				phenTime:  *phenTime,
+				resTime:   resTime,
+				pos:       pos,
+				viewshed:  viewshed,
+				resultObj: resultObj,
+			}
+		}
+		for rec, win := range winners {
+			t := win.phenTime
+			rec.snap.ObservedAt = &t
+			rec.snap.ResultTime = win.resTime
+			rec.snap.Latitude = floatPtr(win.pos.lat)
+			rec.snap.Longitude = floatPtr(win.pos.lon)
+			rec.snap.Altitude = win.pos.alt
+			if isAreaOrLineGeometry(win.viewshed) {
+				rec.snap.Viewshed = win.viewshed
+			}
+			applyCSAPIResultMetadata(rec.snap, win.resultObj)
 		}
 	}
 
-	// Apply Part 2 /systemEvents.
+	// Apply Part 2 /systemEvents (explicit stale flag only from the latest stale-bearing event).
 	if len(bytes.TrimSpace(bundle.SystemEvents)) > 0 {
 		evItems, eErr := decodeCSAPICollection(bundle.SystemEvents)
 		if eErr != nil {
 			return nil, fmt.Errorf("copfeeds: csapi /systemEvents: %w", eErr)
 		}
+		type staleWinner struct {
+			evTime *time.Time
+			stale  bool
+		}
+		staleWinners := make(map[*contactRecord]staleWinner)
 		for _, ev := range evItems {
 			props := extractPropertiesMap(ev)
 			var rec *contactRecord
@@ -335,16 +354,23 @@ func ParseCSAPIBundle(
 			if rec == nil {
 				continue
 			}
+			stale, ok := firstNonNil(ev["stale"], props["stale"]).(bool)
+			if !ok {
+				continue
+			}
 			evTime := parseFlexibleTimestamp(firstNonNil(ev["time"], props["time"], ev["phenomenonTime"]))
-			if evTime != nil && (rec.snap.ObservedAt == nil || !evTime.Before(*rec.snap.ObservedAt)) {
-				rec.snap.ObservedAt = evTime
+			if prev, hasPrev := staleWinners[rec]; hasPrev {
+				if prev.evTime != nil && evTime == nil {
+					continue
+				}
+				if prev.evTime != nil && evTime != nil && evTime.Before(*prev.evTime) {
+					continue
+				}
 			}
-			if resTime := parseFlexibleTimestamp(firstNonNil(ev["resultTime"], props["resultTime"])); resTime != nil {
-				rec.snap.ResultTime = resTime
-			}
-			if stale, ok := firstNonNil(ev["stale"], props["stale"]).(bool); ok {
-				rec.snap.Stale = boolPtr(stale)
-			}
+			staleWinners[rec] = staleWinner{evTime: evTime, stale: stale}
+		}
+		for rec, win := range staleWinners {
+			rec.snap.Stale = boolPtr(win.stale)
 		}
 	}
 
@@ -585,41 +611,39 @@ func applyCSAPIProperties(snap *copvocab.ContactSnapshot, props map[string]any) 
 	}
 }
 
-func applyCSAPIResult(snap *copvocab.ContactSnapshot, res map[string]any) {
+func extractCSAPIResultPosition(res map[string]any) (crs84Point, json.RawMessage, bool) {
 	// Support GeoJSON geometry under result.location / result.geometry, or CRS84 array [lon, lat, alt?], or explicit lat/lon.
 	if locObj, ok := firstNonNil(res["location"], res["geometry"]).(map[string]any); ok {
 		if raw, err := json.Marshal(locObj); err == nil {
 			if anchor, viewshed, gErr := extractCRS84Anchor(raw); gErr == nil {
-				snap.Latitude = floatPtr(anchor.lat)
-				snap.Longitude = floatPtr(anchor.lon)
-				snap.Altitude = anchor.alt
-				if isAreaOrLineGeometry(viewshed) {
-					snap.Viewshed = viewshed
-				}
+				return anchor, viewshed, true
 			}
 		}
-	} else if coords, ok := res["location"].([]any); ok {
+		return crs84Point{}, nil, false
+	}
+	if coords, ok := res["location"].([]any); ok {
 		if pos, err := decodeCRS84Position(coords); err == nil {
-			snap.Longitude = floatPtr(pos[0])
-			snap.Latitude = floatPtr(pos[1])
+			anchor := crs84Point{lon: pos[0], lat: pos[1]}
 			if len(pos) == 3 {
-				snap.Altitude = floatPtr(pos[2])
-			} else {
-				snap.Altitude = nil
+				anchor.alt = floatPtr(pos[2])
 			}
+			return anchor, nil, true
 		}
-	} else if lat, okLat := floatFromAny(firstNonNil(res["lat"], res["latitude"])); okLat {
+		return crs84Point{}, nil, false
+	}
+	if lat, okLat := floatFromAny(firstNonNil(res["lat"], res["latitude"])); okLat {
 		if lon, okLon := floatFromAny(firstNonNil(res["lon"], res["longitude"])); okLon && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 {
-			snap.Latitude = floatPtr(lat)
-			snap.Longitude = floatPtr(lon)
+			anchor := crs84Point{lon: lon, lat: lat}
 			if alt, okAlt := floatFromAny(firstNonNil(res["alt"], res["altitude"])); okAlt {
-				snap.Altitude = floatPtr(alt)
-			} else {
-				snap.Altitude = nil
+				anchor.alt = floatPtr(alt)
 			}
+			return anchor, nil, true
 		}
 	}
+	return crs84Point{}, nil, false
+}
 
+func applyCSAPIResultMetadata(snap *copvocab.ContactSnapshot, res map[string]any) {
 	if vs, ok := res["viewshed"].(map[string]any); ok {
 		if raw, err := json.Marshal(vs); err == nil {
 			if _, vErr := copvocab.ValidateViewshedJSON(raw); vErr == nil {

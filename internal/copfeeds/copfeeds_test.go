@@ -102,14 +102,14 @@ func TestCSAPIParts1And2CRS84DualTimestampsAndViewshed(t *testing.T) {
 					"datastream@id": "ds-eo-pos",
 					"phenomenonTime": "2026-12-13T12:00:00Z",
 					"resultTime": "2026-12-13T12:00:01Z",
-					"result": { "course": 45.0, "speed_mps": 1.0 }
+					"result": { "location": [-122.4194, 37.7749, 125.5], "course": 45.0, "speed_mps": 1.0 }
 				},
 				{
 					"id": "obs-new",
 					"datastream@id": "ds-eo-pos",
 					"phenomenonTime": "2026-12-13T12:00:10Z",
 					"resultTime": "2026-12-13T12:00:14Z",
-					"result": { "course": 92.5, "speed_mps": 0.0, "ttl_sec": 20 }
+					"result": { "location": [-122.4194, 37.7749, 125.5], "course": 92.5, "speed_mps": 0.0, "ttl_sec": 20 }
 				},
 				{
 					"id": "obs-buoy",
@@ -722,6 +722,389 @@ func TestNoFollowAtomicOpenAndNameReplacementRefusal(t *testing.T) {
 	}
 	if svc.Stats().PollErrors == 0 {
 		t.Fatal("expected PollErrors > 0 after symlink replacement refusal")
+	}
+}
+
+// spec: cop-ingest / OGC API - Connected Systems (Parts 1 & 2) edge adapter
+func TestCSAPIObservationProvenanceAndSelectionRules(t *testing.T) {
+	baseSystems := []byte(`{
+		"type": "FeatureCollection",
+		"features": [
+			{
+				"type": "Feature",
+				"id": "sys-1",
+				"geometry": { "type": "Point", "coordinates": [-122.0, 37.0] },
+				"properties": {
+					"uid": "urn:csapi:sys-1",
+					"name": "Rover Alpha",
+					"validTime": ["2026-01-01T00:00:00Z", "2030-01-01T00:00:00Z"]
+				}
+			}
+		]
+	}`)
+	baseDeployments := []byte(`{
+		"type": "FeatureCollection",
+		"features": [
+			{
+				"type": "Feature",
+				"id": "dep-1",
+				"properties": {
+					"deployedSystems": ["sys-1"],
+					"validTime": ["2026-01-01T00:00:00Z", "2031-01-01T00:00:00Z"]
+				}
+			}
+		]
+	}`)
+	baseSampling := []byte(`{
+		"type": "FeatureCollection",
+		"features": [
+			{
+				"type": "Feature",
+				"id": "sf-standalone",
+				"geometry": { "type": "Point", "coordinates": [-122.2, 37.2] },
+				"properties": {
+					"uid": "urn:csapi:sf-standalone",
+					"name": "Fixed Camera",
+					"validTime": ["2026-01-01T00:00:00Z", "2032-01-01T00:00:00Z"]
+				}
+			}
+		]
+	}`)
+	baseDatastreams := []byte(`{
+		"items": [
+			{ "id": "ds-pos", "system@id": "sys-1" },
+			{ "id": "ds-bat", "system@id": "sys-1" }
+		]
+	}`)
+
+	findByExtID := func(t *testing.T, snaps []*copvocab.ContactSnapshot, extID string) *copvocab.ContactSnapshot {
+		t.Helper()
+		for _, s := range snaps {
+			if s.ExternalID == extID {
+				return s
+			}
+		}
+		t.Fatalf("missing snapshot for externalID %q", extID)
+		return nil
+	}
+
+	// 1. Future validTime on /systems, /deployments, and standalone /samplingFeatures never writes ObservedAt
+	// and never blocks a real timed position observation.
+	t.Run("future validTime ignored and real timed observation applied", func(t *testing.T) {
+		snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+			Systems:          baseSystems,
+			Deployments:      baseDeployments,
+			SamplingFeatures: baseSampling,
+			Datastreams:      baseDatastreams,
+			Observations: []byte(`{
+				"items": [
+					{
+						"id": "obs-real",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:00:00Z",
+						"resultTime": "2026-12-13T16:00:02Z",
+						"result": { "location": [-121.5, 37.5, 42.0], "speed_mps": 6.5, "course": 90 }
+					}
+				]
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("ParseCSAPIBundle: %v", err)
+		}
+		sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+		if sys.ObservedAt == nil || sys.ObservedAt.Format(time.RFC3339) != "2026-12-13T16:00:00Z" {
+			t.Fatalf("ObservedAt = %v, want 2026-12-13T16:00:00Z", sys.ObservedAt)
+		}
+		if sys.ResultTime == nil || sys.ResultTime.Format(time.RFC3339) != "2026-12-13T16:00:02Z" {
+			t.Fatalf("ResultTime = %v, want 2026-12-13T16:00:02Z", sys.ResultTime)
+		}
+		if math.Abs(*sys.Longitude-(-121.5)) > 1e-6 || math.Abs(*sys.Latitude-37.5) > 1e-6 {
+			t.Fatalf("position = [%v, %v], want [-121.5, 37.5]", *sys.Longitude, *sys.Latitude)
+		}
+		sf := findByExtID(t, snaps, "urn:csapi:sf-standalone")
+		if sf.ObservedAt != nil {
+			t.Fatalf("standalone samplingFeature ObservedAt = %v, want nil (validTime must not set ObservedAt)", sf.ObservedAt)
+		}
+	})
+
+	// 2. Newer /systemEvents leaves ObservedAt and ResultTime unchanged while still applying stale.
+	t.Run("newer systemEvents leaves ObservedAt and ResultTime unchanged", func(t *testing.T) {
+		snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+			Systems:     baseSystems,
+			Datastreams: baseDatastreams,
+			Observations: []byte(`{
+				"items": [
+					{
+						"id": "obs-1",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:00:00Z",
+						"resultTime": "2026-12-13T16:00:01Z",
+						"result": { "location": [-121.5, 37.5] }
+					}
+				]
+			}`),
+			SystemEvents: []byte(`{
+				"items": [
+					{
+						"id": "ev-newer",
+						"system@id": "sys-1",
+						"time": "2026-12-13T16:10:00Z",
+						"resultTime": "2026-12-13T16:10:05Z",
+						"stale": true
+					}
+				]
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("ParseCSAPIBundle: %v", err)
+		}
+		sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+		if sys.ObservedAt == nil || sys.ObservedAt.Format(time.RFC3339) != "2026-12-13T16:00:00Z" {
+			t.Fatalf("ObservedAt = %v, want 2026-12-13T16:00:00Z unchanged by /systemEvents", sys.ObservedAt)
+		}
+		if sys.ResultTime == nil || sys.ResultTime.Format(time.RFC3339) != "2026-12-13T16:00:01Z" {
+			t.Fatalf("ResultTime = %v, want 2026-12-13T16:00:01Z unchanged by /systemEvents", sys.ResultTime)
+		}
+		if sys.Stale == nil || !*sys.Stale {
+			t.Fatalf("Stale = %v, want true from /systemEvents", sys.Stale)
+		}
+	})
+
+	// 3. Untimed observation after a timed observation leaves ObservedAt, ResultTime, and position unchanged.
+	t.Run("untimed observation after timed observation leaves fix unchanged", func(t *testing.T) {
+		snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+			Systems:     baseSystems,
+			Datastreams: baseDatastreams,
+			Observations: []byte(`{
+				"items": [
+					{
+						"id": "obs-timed",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:00:00Z",
+						"resultTime": "2026-12-13T16:00:02Z",
+						"result": { "location": [-121.5, 37.5] }
+					},
+					{
+						"id": "obs-untimed",
+						"datastream@id": "ds-pos",
+						"resultTime": "2026-12-13T16:05:00Z",
+						"result": { "location": [-120.0, 38.0] }
+					}
+				]
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("ParseCSAPIBundle: %v", err)
+		}
+		sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+		if sys.ObservedAt == nil || sys.ObservedAt.Format(time.RFC3339) != "2026-12-13T16:00:00Z" {
+			t.Fatalf("ObservedAt = %v, want 2026-12-13T16:00:00Z", sys.ObservedAt)
+		}
+		if sys.ResultTime == nil || sys.ResultTime.Format(time.RFC3339) != "2026-12-13T16:00:02Z" {
+			t.Fatalf("ResultTime = %v, want 2026-12-13T16:00:02Z", sys.ResultTime)
+		}
+		if math.Abs(*sys.Longitude-(-121.5)) > 1e-6 || math.Abs(*sys.Latitude-37.5) > 1e-6 {
+			t.Fatalf("position = [%v, %v], want [-121.5, 37.5] unchanged by untimed obs", *sys.Longitude, *sys.Latitude)
+		}
+	})
+
+	// 4. Position-bearing observations served newest-first and oldest-first select the same winner
+	// without leaking older ResultTime/kinematics, and equal phenomenonTime breaks ties to the later item.
+	t.Run("newest-first and oldest-first select same winner and equal time picks later item", func(t *testing.T) {
+		olderObs := `{
+			"id": "obs-old",
+			"datastream@id": "ds-pos",
+			"phenomenonTime": "2026-12-13T16:00:00Z",
+			"resultTime": "2026-12-13T16:00:03Z",
+			"result": { "location": [-121.1, 37.1, 10.0], "course": 45 }
+		}`
+		newerObs := `{
+			"id": "obs-new",
+			"datastream@id": "ds-pos",
+			"phenomenonTime": "2026-12-13T16:02:00Z",
+			"result": { "location": [-121.8, 37.8] }
+		}`
+		for _, tc := range []struct {
+			name string
+			obs  string
+		}{
+			{name: "oldest-first", obs: `{"items":[` + olderObs + `,` + newerObs + `]}`},
+			{name: "newest-first", obs: `{"items":[` + newerObs + `,` + olderObs + `]}`},
+		} {
+			snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+				Systems:      baseSystems,
+				Datastreams:  baseDatastreams,
+				Observations: []byte(tc.obs),
+			})
+			if err != nil {
+				t.Fatalf("%s: ParseCSAPIBundle: %v", tc.name, err)
+			}
+			sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+			if sys.ObservedAt == nil || sys.ObservedAt.Format(time.RFC3339) != "2026-12-13T16:02:00Z" {
+				t.Fatalf("%s: ObservedAt = %v, want 2026-12-13T16:02:00Z", tc.name, sys.ObservedAt)
+			}
+			if sys.ResultTime != nil {
+				t.Fatalf("%s: ResultTime = %v, want nil (must not leak older observation ResultTime)", tc.name, sys.ResultTime)
+			}
+			if sys.Altitude != nil {
+				t.Fatalf("%s: Altitude = %v, want nil for 2D winner", tc.name, *sys.Altitude)
+			}
+			if sys.CourseDeg != nil {
+				t.Fatalf("%s: CourseDeg = %v, want nil (must not leak older observation course)", tc.name, *sys.CourseDeg)
+			}
+			if math.Abs(*sys.Longitude-(-121.8)) > 1e-6 || math.Abs(*sys.Latitude-37.8) > 1e-6 {
+				t.Fatalf("%s: position = [%v, %v], want [-121.8, 37.8]", tc.name, *sys.Longitude, *sys.Latitude)
+			}
+		}
+
+		// Equal phenomenonTime: later item in response wins.
+		tieSnaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+			Systems:     baseSystems,
+			Datastreams: baseDatastreams,
+			Observations: []byte(`{
+				"items": [
+					{
+						"id": "obs-tie-1",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:02:00Z",
+						"result": { "location": [-121.1, 37.1] }
+					},
+					{
+						"id": "obs-tie-2",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:02:00Z",
+						"result": { "location": [-121.9, 37.9] }
+					}
+				]
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("tie ParseCSAPIBundle: %v", err)
+		}
+		tieSys := findByExtID(t, tieSnaps, "urn:csapi:sys-1")
+		if math.Abs(*tieSys.Longitude-(-121.9)) > 1e-6 || math.Abs(*tieSys.Latitude-37.9) > 1e-6 {
+			t.Fatalf("equal-time position = [%v, %v], want later item [-121.9, 37.9]", *tieSys.Longitude, *tieSys.Latitude)
+		}
+	})
+
+	// 5. Newer observation without a position (e.g. battery/temperature) after a position fix
+	// leaves observedAt, resultTime, and position untouched at the position fix.
+	t.Run("newer non-position observation does not overwrite position fix", func(t *testing.T) {
+		snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+			Systems:     baseSystems,
+			Datastreams: baseDatastreams,
+			Observations: []byte(`{
+				"items": [
+					{
+						"id": "obs-pos",
+						"datastream@id": "ds-pos",
+						"phenomenonTime": "2026-12-13T16:00:00Z",
+						"resultTime": "2026-12-13T16:00:01Z",
+						"result": { "location": [-121.4, 37.4], "speed_mps": 4.2 }
+					},
+					{
+						"id": "obs-battery",
+						"datastream@id": "ds-bat",
+						"phenomenonTime": "2026-12-13T16:05:00Z",
+						"resultTime": "2026-12-13T16:05:01Z",
+						"result": { "battery_pct": 88.0, "temperature_c": 26.5 }
+					}
+				]
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("ParseCSAPIBundle: %v", err)
+		}
+		sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+		if sys.ObservedAt == nil || sys.ObservedAt.Format(time.RFC3339) != "2026-12-13T16:00:00Z" {
+			t.Fatalf("ObservedAt = %v, want 2026-12-13T16:00:00Z (non-position obs must not advance ObservedAt)", sys.ObservedAt)
+		}
+		if sys.ResultTime == nil || sys.ResultTime.Format(time.RFC3339) != "2026-12-13T16:00:01Z" {
+			t.Fatalf("ResultTime = %v, want 2026-12-13T16:00:01Z", sys.ResultTime)
+		}
+		if math.Abs(*sys.Longitude-(-121.4)) > 1e-6 || math.Abs(*sys.Latitude-37.4) > 1e-6 {
+			t.Fatalf("position = [%v, %v], want [-121.4, 37.4]", *sys.Longitude, *sys.Latitude)
+		}
+		if sys.SpeedMps == nil || math.Abs(*sys.SpeedMps-4.2) > 1e-6 {
+			t.Fatalf("SpeedMps = %v, want 4.2 from position fix", sys.SpeedMps)
+		}
+	})
+
+	// 6. Stale events served in both orders apply the latest stale; untimed sorts before every timed event.
+	t.Run("stale events in both orders apply latest stale and untimed sorts before timed", func(t *testing.T) {
+		evOlder := `{"id":"ev-1","system@id":"sys-1","time":"2026-12-13T16:01:00Z","stale":true}`
+		evNewer := `{"id":"ev-2","system@id":"sys-1","time":"2026-12-13T16:03:00Z","stale":false}`
+		evUntimed := `{"id":"ev-0","system@id":"sys-1","stale":true}`
+		evNoStale := `{"id":"ev-3","system@id":"sys-1","time":"2026-12-13T16:09:00Z","status":"ok"}`
+
+		for _, tc := range []struct {
+			name   string
+			events string
+			want   bool
+		}{
+			{name: "oldest-first", events: `{"items":[` + evUntimed + `,` + evOlder + `,` + evNewer + `,` + evNoStale + `]}`, want: false},
+			{name: "newest-first-with-trailing-untimed", events: `{"items":[` + evNoStale + `,` + evNewer + `,` + evOlder + `,` + evUntimed + `]}`, want: false},
+			{name: "equal-time-later-wins", events: `{"items":[` + evNewer + `,{"id":"ev-2b","system@id":"sys-1","time":"2026-12-13T16:03:00Z","stale":true}]}`, want: true},
+		} {
+			snaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-r1", "http://127.0.0.1:8080", intPtr(30), CSAPIBundle{
+				Systems:      baseSystems,
+				SystemEvents: []byte(tc.events),
+			})
+			if err != nil {
+				t.Fatalf("%s: ParseCSAPIBundle: %v", tc.name, err)
+			}
+			sys := findByExtID(t, snaps, "urn:csapi:sys-1")
+			if sys.Stale == nil || *sys.Stale != tc.want {
+				t.Fatalf("%s: Stale = %v, want %v", tc.name, sys.Stale, tc.want)
+			}
+		}
+	})
+}
+
+// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+func TestStaticGeoJSONIdlessSameNameDistinctEntityIDs(t *testing.T) {
+	raw := []byte(`{
+		"type": "FeatureCollection",
+		"features": [
+			{
+				"type": "Feature",
+				"geometry": { "type": "Polygon", "coordinates": [[[-122.42, 37.77], [-122.41, 37.77], [-122.41, 37.78], [-122.42, 37.77]]] },
+				"properties": { "name": "No-Fly Zone", "category": "geofence" }
+			},
+			{
+				"type": "Feature",
+				"geometry": { "type": "Polygon", "coordinates": [[[-122.39, 37.79], [-122.38, 37.79], [-122.38, 37.80], [-122.39, 37.79]]] },
+				"properties": { "name": "No-Fly Zone", "category": "geofence" }
+			},
+			{
+				"type": "Feature",
+				"id": "zone-explicit",
+				"geometry": { "type": "Point", "coordinates": [-122.35, 37.75] },
+				"properties": { "name": "No-Fly Zone", "category": "geofence" }
+			}
+		]
+	}`)
+
+	snaps, err := ParseStaticGeoJSON("boxbotix", "bbops", "zones", "file://zones.geojson", copvocab.CategoryGeofence, nil, raw)
+	if err != nil {
+		t.Fatalf("ParseStaticGeoJSON: %v", err)
+	}
+	if len(snaps) != 3 {
+		t.Fatalf("len(snaps) = %d, want 3", len(snaps))
+	}
+	ids := make(map[string]struct{}, len(snaps))
+	for i, s := range snaps {
+		if s.Title != "No-Fly Zone" {
+			t.Fatalf("snap[%d].Title = %q, want No-Fly Zone", i, s.Title)
+		}
+		ids[s.EntityID()] = struct{}{}
+	}
+	if len(ids) != 3 {
+		t.Fatalf("distinct entity IDs = %d, want 3 (id-less same-named features must not collide)", len(ids))
+	}
+	if snaps[0].ExternalID != "feature-1" || snaps[1].ExternalID != "feature-2" || snaps[2].ExternalID != "zone-explicit" {
+		t.Fatalf("ExternalIDs = [%q, %q, %q], want [feature-1, feature-2, zone-explicit]",
+			snaps[0].ExternalID, snaps[1].ExternalID, snaps[2].ExternalID)
 	}
 }
 

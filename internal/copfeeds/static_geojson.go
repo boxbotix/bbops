@@ -31,7 +31,7 @@ func ParseStaticGeoJSON(
 	out := make([]*copvocab.ContactSnapshot, 0, len(items))
 	for i, item := range items {
 		props := extractPropertiesMap(item)
-		extID := stringFromAny(firstNonNil(item["id"], props["id"], props["uid"], props["name"]))
+		extID := stringFromAny(firstNonNil(item["id"], props["id"], props["uid"]))
 		if extID == "" {
 			extID = fmt.Sprintf("feature-%d", i+1)
 		}

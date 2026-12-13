@@ -225,7 +225,7 @@ func TestHostConfiguredCOPFeedsCSAPIAndStaticGeoJSONMaterializeAndIsolateTelemet
 	})
 	mux.HandleFunc("/observations", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/om+json")
-		_, _ = w.Write([]byte(`{"items":[{"id":"obs-1","datastream@id":"ds-1","phenomenonTime":"2026-12-13T15:10:00Z","resultTime":"2026-12-13T15:10:03Z","result":{"course":120,"speed_mps":0}}]}`))
+		_, _ = w.Write([]byte(`{"items":[{"id":"obs-1","datastream@id":"ds-1","phenomenonTime":"2026-12-13T15:10:00Z","resultTime":"2026-12-13T15:10:03Z","result":{"location":[-122.40,37.78,42.0],"course":120,"speed_mps":0}}]}`))
 	})
 	csapiSrv := httptest.NewServer(mux)
 	defer csapiSrv.Close()
