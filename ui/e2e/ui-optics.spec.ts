@@ -34,10 +34,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await expect(opticsCanvas).toHaveAttribute("data-optics-active", "false");
     await expect(opticsCanvas).toHaveAttribute("data-optics-status", "idle");
 
-    // 1. Verify optics and MapLibre grid canvases sit strictly inside .viewport-surface beneath .safety-hud-canvas,
-    // with enabled MapLibre grid layered above .optics-surface-canvas.
-    const gridCanvas = page.getByTestId("surface-grid-canvas");
-    await expect(gridCanvas).toHaveAttribute("data-grid-layer", "above-optics");
+    // 1. Verify optics canvas sits strictly inside .viewport-surface beneath .safety-hud-canvas.
     const layering = await page.evaluate(() => {
       const surface = document.querySelector(
         '[data-layer="viewport-surface"]',
@@ -45,133 +42,26 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
       const optics = document.querySelector(
         '[data-testid="optics-surface-canvas"]',
       ) as HTMLCanvasElement | null;
-      const grid = document.querySelector(
-        '[data-testid="surface-grid-canvas"]',
-      ) as HTMLCanvasElement | null;
       const hud = document.querySelector(
         ".safety-hud-canvas",
       ) as HTMLCanvasElement | null;
-      if (!surface || !optics || !grid || !hud) {
+      if (!surface || !optics || !hud) {
         return null;
       }
       return {
         opticsInsideSurface: surface.contains(optics),
-        gridInsideSurface: surface.contains(grid),
         hudInsideSurface: surface.contains(hud),
         surfaceZ: Number.parseInt(
           window.getComputedStyle(surface).zIndex || "0",
           10,
         ),
-        opticsZ: Number.parseInt(
-          window.getComputedStyle(optics).zIndex || "0",
-          10,
-        ),
-        gridZ: Number.parseInt(window.getComputedStyle(grid).zIndex || "0", 10),
         hudZ: Number.parseInt(window.getComputedStyle(hud).zIndex || "0", 10),
       };
     });
     expect(layering).not.toBeNull();
     expect(layering!.opticsInsideSurface).toBe(true);
-    expect(layering!.gridInsideSurface).toBe(true);
     expect(layering!.hudInsideSurface).toBe(false);
-    expect(layering!.gridZ).toBeGreaterThan(layering!.opticsZ);
     expect(layering!.hudZ).toBeGreaterThan(layering!.surfaceZ);
-
-    // Samples the actual browser-composited screenshot around the North "N" marker (#60a5fa)
-    // immediately below the toolbar so MapLibre grid visibility is verified end-to-end.
-    const countDisplayedNorthGridPixels = async (): Promise<number> => {
-      const clip = await page.evaluate(() => {
-        const viewport = document.querySelector(
-          '[data-testid="tactical-viewport"]',
-        ) as HTMLElement | null;
-        const toolbar = document.querySelector(
-          '[data-testid="viewport-toolbar"]',
-        ) as HTMLElement | null;
-        if (!viewport) {
-          return null;
-        }
-        const vRect = viewport.getBoundingClientRect();
-        const toolbarBottom =
-          toolbar && toolbar.offsetHeight > 0
-            ? toolbar.offsetTop + toolbar.offsetHeight
-            : 46;
-        const cx = vRect.width * 0.5;
-        const cy = vRect.height * 0.5;
-        const axisLen = Math.min(vRect.width, vRect.height) * 0.46;
-        const ny = Math.max(toolbarBottom + 14, cy - (axisLen - 10));
-        return {
-          x: Math.max(0, Math.floor(vRect.left + cx - 32)),
-          y: Math.max(0, Math.floor(vRect.top + ny - 16)),
-          width: 64,
-          height: 36,
-        };
-      });
-      if (!clip) {
-        return 0;
-      }
-      const pngBytes = await page.screenshot({ clip });
-      const dataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
-      return page.evaluate(
-        (src) =>
-          new Promise<number>((resolve) => {
-            const img = new Image();
-            img.onload = () => {
-              const canvas = document.createElement("canvas");
-              canvas.width = img.width;
-              canvas.height = img.height;
-              const ctx = canvas.getContext("2d");
-              if (!ctx) {
-                resolve(0);
-                return;
-              }
-              ctx.drawImage(img, 0, 0);
-              const px = ctx.getImageData(0, 0, img.width, img.height).data;
-              let blueMarkerPixels = 0;
-              for (let i = 0; i < px.length; i += 4) {
-                const r = px[i]!;
-                const g = px[i + 1]!;
-                const b = px[i + 2]!;
-                // #60a5fa = (96, 165, 250) on the North marker "N".
-                if (b > 175 && b > r + 60 && b > g + 30) {
-                  blueMarkerPixels += 1;
-                }
-              }
-              resolve(blueMarkerPixels);
-            };
-            img.onerror = () => resolve(0);
-            img.src = src;
-          }),
-        dataUrl,
-      );
-    };
-
-    const gridToggleBtn = page.getByRole("button", {
-      name: "grid",
-      exact: true,
-    });
-    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBeGreaterThan(0);
-    await gridToggleBtn.click();
-    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBe(0);
-    await gridToggleBtn.click();
-    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBeGreaterThan(0);
 
     // 2. Unmodified 1-3 MUST keep selecting FleetFilmstrip vehicles without changing optics preset.
     await page.keyboard.press("1");
@@ -326,8 +216,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await page.keyboard.press("h");
     await expect(page).not.toHaveURL(/declutter=/);
 
-    // 6. Shift+Digit4 jumps directly to High-Contrast Noir; verify enabled MapLibre grid remains visible
-    // in the actual browser-composited output (and hides when Grid is toggled off), plus reload hash sync.
+    // 6. Shift+Digit4 jumps directly to High-Contrast Noir, then reload preserves optics state from #... hash.
     await page.keyboard.press("Shift+Digit4");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "noir");
     await expect(page).toHaveURL(/optics=noir/);
@@ -338,43 +227,6 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
       }, pollOpts)
       .toBe(true);
     expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
-    await expect(gridCanvas).toHaveAttribute("data-grid-layer", "above-optics");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBeGreaterThan(0);
-    await gridToggleBtn.click();
-    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBe(0);
-    await gridToggleBtn.click();
-    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
-    await expect
-      .poll(async () => countDisplayedNorthGridPixels(), {
-        intervals: [200, 300],
-        timeout: 10_000,
-      })
-      .toBeGreaterThan(0);
-
-    // Verify Escape from the open Optics toggle button closes the drawer without untethering,
-    // while Escape after closing untethers normally.
-    const tetherBtn = page.getByRole("button", { name: /^Tether/ });
-    await tetherBtn.click();
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
-    await drawerToggle.click();
-    await expect(drawer).toBeVisible();
-    await expect(drawerToggle).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(drawer).toBeHidden();
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
-    await page.keyboard.press("Escape");
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
 
     const shareUrl = page.url();
     await page.reload();
@@ -400,5 +252,200 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflow).toBeLessThanOrEqual(0);
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  test("keeps enabled MapLibre grid composited above active WebGL2 optics and preserves tether on Escape from the open Optics toggle", async ({
+    copStack,
+  }) => {
+    const { page, info } = copStack;
+
+    await page.goto(info.baseURL);
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+      "Fleet data: Live · synced",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+      "data-webgl-active",
+      "true",
+      { timeout: 15_000 },
+    );
+
+    const gridCanvas = page.getByTestId("surface-grid-canvas");
+    const opticsCanvas = page.getByTestId("optics-surface-canvas");
+    await expect(gridCanvas).toHaveAttribute("data-grid-layer", "above-optics");
+
+    // Verify z-index layering inside .viewport-surface and strict isolation beneath .safety-hud-canvas.
+    const layering = await page.evaluate(() => {
+      const surface = document.querySelector(
+        '[data-layer="viewport-surface"]',
+      ) as HTMLElement | null;
+      const optics = document.querySelector(
+        '[data-testid="optics-surface-canvas"]',
+      ) as HTMLCanvasElement | null;
+      const grid = document.querySelector(
+        '[data-testid="surface-grid-canvas"]',
+      ) as HTMLCanvasElement | null;
+      const hud = document.querySelector(
+        ".safety-hud-canvas",
+      ) as HTMLCanvasElement | null;
+      if (!surface || !optics || !grid || !hud) {
+        return null;
+      }
+      return {
+        gridInsideSurface: surface.contains(grid),
+        hudInsideSurface: surface.contains(hud),
+        surfaceZ: Number.parseInt(
+          window.getComputedStyle(surface).zIndex || "0",
+          10,
+        ),
+        opticsZ: Number.parseInt(
+          window.getComputedStyle(optics).zIndex || "0",
+          10,
+        ),
+        gridZ: Number.parseInt(window.getComputedStyle(grid).zIndex || "0", 10),
+        hudZ: Number.parseInt(window.getComputedStyle(hud).zIndex || "0", 10),
+      };
+    });
+    expect(layering).not.toBeNull();
+    expect(layering!.gridInsideSurface).toBe(true);
+    expect(layering!.hudInsideSurface).toBe(false);
+    expect(layering!.gridZ).toBeGreaterThan(layering!.opticsZ);
+    expect(layering!.hudZ).toBeGreaterThan(layering!.surfaceZ);
+
+    const waitTwoFrames = async () =>
+      page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+
+    // Sample the actual browser-composited screenshot around the North "N" marker (#60a5fa).
+    const countDisplayedNorthGridPixels = async (): Promise<number> => {
+      await waitTwoFrames();
+      const clip = await page.evaluate(() => {
+        const viewport = document.querySelector(
+          '[data-testid="tactical-viewport"]',
+        ) as HTMLElement | null;
+        const toolbar = document.querySelector(
+          '[data-testid="viewport-toolbar"]',
+        ) as HTMLElement | null;
+        if (!viewport) {
+          return null;
+        }
+        const vRect = viewport.getBoundingClientRect();
+        const toolbarBottom =
+          toolbar && toolbar.offsetHeight > 0
+            ? toolbar.offsetTop + toolbar.offsetHeight
+            : 46;
+        const cx = vRect.width * 0.5;
+        const cy = vRect.height * 0.5;
+        const axisLen = Math.min(vRect.width, vRect.height) * 0.46;
+        const ny = Math.max(toolbarBottom + 14, cy - (axisLen - 10));
+        return {
+          x: Math.max(0, Math.floor(vRect.left + cx - 32)),
+          y: Math.max(0, Math.floor(vRect.top + ny - 16)),
+          width: 64,
+          height: 36,
+        };
+      });
+      if (!clip) {
+        return 0;
+      }
+      const pngBytes = await page.screenshot({ clip });
+      const dataUrl = `data:image/png;base64,${pngBytes.toString("base64")}`;
+      return page.evaluate(
+        (src) =>
+          new Promise<number>((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              const canvas = document.createElement("canvas");
+              canvas.width = img.width;
+              canvas.height = img.height;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) {
+                resolve(0);
+                return;
+              }
+              ctx.drawImage(img, 0, 0);
+              const px = ctx.getImageData(0, 0, img.width, img.height).data;
+              let blueMarkerPixels = 0;
+              for (let i = 0; i < px.length; i += 4) {
+                const r = px[i]!;
+                const g = px[i + 1]!;
+                const b = px[i + 2]!;
+                // #60a5fa = (96, 165, 250) on the North marker "N".
+                if (b > 175 && b > r + 60 && b > g + 30) {
+                  blueMarkerPixels += 1;
+                }
+              }
+              resolve(blueMarkerPixels);
+            };
+            img.onerror = () => resolve(0);
+            img.src = src;
+          }),
+        dataUrl,
+      );
+    };
+
+    const gridToggleBtn = page.getByRole("button", {
+      name: "grid",
+      exact: true,
+    });
+    const gridPollOpts = { intervals: [300, 500], timeout: 10_000 };
+
+    // 1. Normal mode + MapLibre: Grid ON renders #60a5fa North marker in composited output; OFF clears it.
+    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
+      .toBeGreaterThan(0);
+    await gridToggleBtn.click();
+    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
+    await expect
+      .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
+      .toBe(0);
+    await gridToggleBtn.click();
+    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 2. Active Noir WebGL2 optics + MapLibre: enabled Grid stays visible above .optics-surface-canvas
+    // and disappears when toggled off.
+    await page.keyboard.press("Shift+Digit4");
+    await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "noir");
+    await expect(opticsCanvas).toHaveAttribute("data-optics-active", "true", {
+      timeout: 10_000,
+    });
+    await expect(gridCanvas).toHaveAttribute("data-grid-layer", "above-optics");
+    await expect
+      .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
+      .toBeGreaterThan(0);
+    await gridToggleBtn.click();
+    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
+    await expect
+      .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
+      .toBe(0);
+    await gridToggleBtn.click();
+    await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 3. Escape on the open Optics toggle button closes the drawer without untethering;
+    // pressing Escape again once closed untethers normally.
+    await page.keyboard.press("1");
+    const tetherBtn = page.getByRole("button", { name: /^Tether/ });
+    await tetherBtn.click();
+    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+    const drawerToggle = page.getByTestId("optics-drawer-toggle");
+    const drawer = page.getByTestId("optics-drawer");
+    await drawerToggle.click();
+    await expect(drawer).toBeVisible();
+    await expect(drawerToggle).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(drawer).toBeHidden();
+    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+    await page.keyboard.press("Escape");
+    await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
   });
 });
