@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/c360studio/semengine/pkg/projection"
 	semtypes "github.com/c360studio/semengine/pkg/types"
 	"github.com/c360studio/semengine/vocabulary"
 )
@@ -51,6 +52,49 @@ const (
 
 	// PredicateSensorViewshed records a GeoJSON viewing-frustum, viewing-sector, or area geometry.
 	PredicateSensorViewshed = "cop.sensor.viewshed"
+
+	// PredicateContactType records external contact classification ("responder" or "marker").
+	PredicateContactType = "cop.contact.type"
+	// PredicateContactCoTType records the raw Cursor on Target @type atom string.
+	PredicateContactCoTType = "cop.contact.cot-type"
+	// PredicateProvenanceNetwork records the originating external network (e.g. "tak:<server-slug>").
+	PredicateProvenanceNetwork = "cop.provenance.network"
+	// PredicateProvenanceSource records the originating external source (e.g. "tak:<server-slug>").
+	PredicateProvenanceSource = "cop.provenance.source"
+	// PredicateProvenanceExternalID records the lossless raw external UID (e.g. raw CoT uid).
+	PredicateProvenanceExternalID = "cop.provenance.external-id"
+	// PredicateTimeObserved records raw source observation time (RFC3339 UTC).
+	PredicateTimeObserved = "cop.time.observed"
+	// PredicateTimeReceived records host arrival receipt time (RFC3339 UTC).
+	PredicateTimeReceived = "cop.time.received"
+	// PredicateTimeExpires records computed contact freshness expiry time (RFC3339 UTC).
+	PredicateTimeExpires = "cop.time.expires"
+	// PredicateLocationUncertaintyM records horizontal 1-sigma circular error in meters.
+	PredicateLocationUncertaintyM = "cop.location.uncertainty-m"
+	// PredicateLocationVerticalUncertaintyM records vertical 1-sigma linear error in meters.
+	PredicateLocationVerticalUncertaintyM = "cop.location.vertical-uncertainty-m"
+	// PredicateFeedStatus records contact feed freshness status ("live", "stale", "degraded", "disconnected", "unknown").
+	PredicateFeedStatus = "cop.feed.status"
+	// PredicateKinematicsSpeedMPS records contact groundspeed in meters per second (lower-kebab COP track form).
+	PredicateKinematicsSpeedMPS = "cop.kinematics.speed-mps"
+)
+
+const (
+	// ContactTypeResponder identifies a recognized tactical responder PLI contact.
+	ContactTypeResponder = "responder"
+	// ContactTypeMarker identifies a generic or point-marker contact.
+	ContactTypeMarker = "marker"
+
+	// FeedStatusLive indicates a timely, unexpired observation.
+	FeedStatusLive = "live"
+	// FeedStatusStale indicates an expired observation (now >= expires).
+	FeedStatusStale = "stale"
+	// FeedStatusDegraded indicates a clock-skewed observation clamped before expiry.
+	FeedStatusDegraded = "degraded"
+	// FeedStatusDisconnected indicates a disconnected feed.
+	FeedStatusDisconnected = "disconnected"
+	// FeedStatusUnknown indicates an unknown feed status.
+	FeedStatusUnknown = "unknown"
 )
 
 const (
@@ -78,7 +122,7 @@ var ContactDomainDelegation = semtypes.EntityDomainDelegation{
 	Type:     "contact",
 }
 
-// COPPredicates returns a fresh copy of all 11 canonical cop.* predicates in
+// COPPredicates returns a fresh copy of all 23 canonical cop.* predicates in
 // deterministic order.
 func COPPredicates() []string {
 	return []string{
@@ -93,6 +137,31 @@ func COPPredicates() []string {
 		PredicateKinematicsCourse,
 		PredicateKinematicsSpeedMps,
 		PredicateSensorViewshed,
+		PredicateContactType,
+		PredicateContactCoTType,
+		PredicateProvenanceNetwork,
+		PredicateProvenanceSource,
+		PredicateProvenanceExternalID,
+		PredicateTimeObserved,
+		PredicateTimeReceived,
+		PredicateTimeExpires,
+		PredicateLocationUncertaintyM,
+		PredicateLocationVerticalUncertaintyM,
+		PredicateFeedStatus,
+		PredicateKinematicsSpeedMPS,
+	}
+}
+
+// ContactProjectionContract returns the SemEngine projection.Contract covering
+// local-authority COP contacts so host runtimes can wire a revision-fenced
+// projection.MutationClient (for ReadAuthoritative and Delete eviction).
+func ContactProjectionContract(org, platform string) projection.Contract {
+	return projection.Contract{
+		Name:            "bbops-cop-contact",
+		MessageType:     ContactPayloadType,
+		EntityPattern:   org + "." + platform + "." + contactSystemSegment + "." + contactDomainSegment + "." + contactTypeSegment + ".*",
+		BirthPredicates: []string{PredicateProvenanceNetwork},
+		IndexingProfile: vocabulary.IndexingProfileSignal,
 	}
 }
 
@@ -144,6 +213,25 @@ func IsValidCategory(v string) bool {
 		CategoryGeofence,
 		CategoryCameraSensor,
 		CategoryInfrastructure:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidContactType reports whether v is a canonical COP contact type ("responder" or "marker").
+func IsValidContactType(v string) bool {
+	return v == ContactTypeResponder || v == ContactTypeMarker
+}
+
+// IsValidFeedStatus reports whether v is a canonical COP feed freshness status.
+func IsValidFeedStatus(v string) bool {
+	switch v {
+	case FeedStatusLive,
+		FeedStatusStale,
+		FeedStatusDegraded,
+		FeedStatusDisconnected,
+		FeedStatusUnknown:
 		return true
 	default:
 		return false

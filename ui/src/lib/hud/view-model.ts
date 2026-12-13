@@ -1175,6 +1175,20 @@ export function buildExternalContactSummary(
     isFiniteNumber(contact.uncertaintyMeters)
       ? contact.uncertaintyMeters
       : null;
+  const verticalUncertaintyMeters =
+    contact.verticalUncertaintyMeters !== undefined &&
+    contact.verticalUncertaintyMeters !== null &&
+    isFiniteNumber(contact.verticalUncertaintyMeters)
+      ? contact.verticalUncertaintyMeters
+      : null;
+  let uncertaintyLabel = "unknown";
+  if (uncertaintyMeters !== null && verticalUncertaintyMeters !== null) {
+    uncertaintyLabel = `±${uncertaintyMeters.toFixed(1)} m H / ±${verticalUncertaintyMeters.toFixed(1)} m V`;
+  } else if (uncertaintyMeters !== null) {
+    uncertaintyLabel = `±${uncertaintyMeters.toFixed(1)} m`;
+  } else if (verticalUncertaintyMeters !== null) {
+    uncertaintyLabel = `±${verticalUncertaintyMeters.toFixed(1)} m V`;
+  }
   const freshness =
     nowMs !== undefined && isFiniteNumber(nowMs)
       ? evaluateExternalContactFreshness(contact, nowMs)
@@ -1193,10 +1207,7 @@ export function buildExternalContactSummary(
     receivedAt: contact.receivedAt ?? "unknown",
     expiresAt: contact.expiresAt ?? "unknown",
     uncertaintyMeters,
-    uncertaintyLabel:
-      uncertaintyMeters !== null
-        ? `±${uncertaintyMeters.toFixed(1)} m`
-        : "unknown",
+    uncertaintyLabel,
     feedStatus,
     location: contact.location
       ? {

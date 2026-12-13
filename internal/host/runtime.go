@@ -20,6 +20,7 @@ import (
 	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
+	"github.com/boxbotix/bbops/internal/tak"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/config"
@@ -52,6 +53,8 @@ type Options struct {
 	OGCSources             []OGCSourceConfig
 	COPFeedsPath           string
 	COPFeeds               []copfeeds.FeedConfig
+	TAKConfigPath          string
+	TAKConfig              *tak.Config
 	AllowLoopbackUpstream  bool
 	Version                string
 	Overrides              PortOverrides
@@ -78,6 +81,7 @@ type Runtime struct {
 	mavlinkIngest   atomic.Pointer[mavlink.Component]
 	controlService  *control.Service
 	copFeedsService *copfeeds.Service
+	takService      *tak.Service
 	serviceNames    []string
 	mutations       *projection.MutationClient
 
@@ -117,6 +121,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	resolvedTAKCfg, err := ValidateTAKConfig(opts.TAKConfigPath, opts.TAKConfig)
+	if err != nil {
+		return nil, err
+	}
 	baseCfg := prepared.Base
 
 	wsProxyCtx, wsProxyCancel := context.WithCancel(context.Background())
@@ -143,6 +151,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	redactedNATSURL := RedactNATSURL(rawNATSURL)
 	secrets := extractNATSURLSecrets(rawNATSURL)
+	secrets = append(secrets, resolvedTAKCfg.SecretStrings()...)
 	logger := newRedactingLogger(baseLogger, secrets)
 
 	rt.natsURL = redactedNATSURL
@@ -256,8 +265,22 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
-	if len(opts.Contracts) > 0 {
-		mutClient, err := service.WireGraphRuntime(ctx, client, logger, opts.Contracts...)
+	contracts := append([]projection.Contract(nil), opts.Contracts...)
+	if resolvedTAKCfg.Enabled {
+		copContract := copvocab.ContactProjectionContract(rt.platform.Org, rt.platform.Platform)
+		hasCOPContract := false
+		for _, existing := range contracts {
+			if existing.Name == copContract.Name {
+				hasCOPContract = true
+				break
+			}
+		}
+		if !hasCOPContract {
+			contracts = append(contracts, copContract)
+		}
+	}
+	if len(contracts) > 0 {
+		mutClient, err := service.WireGraphRuntime(ctx, client, logger, contracts...)
 		if err != nil {
 			return cleanup(fmt.Errorf("wire graph runtime: %w", err))
 		}
@@ -377,6 +400,22 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	rt.copFeedsService = copFeedsSvc
 	if err := copFeedsSvc.Start(ctx); err != nil {
 		return cleanup(fmt.Errorf("start copfeeds service: %w", err))
+	}
+	takSvc, err := tak.NewService(tak.ServiceOptions{
+		Org:          rt.platform.Org,
+		Platform:     rt.platform.Platform,
+		Config:       resolvedTAKCfg,
+		PublishBatch: client.PublishBatchToStream,
+		Mutations:    rt.mutations,
+		Logger:       logger,
+		Now:          opts.Now,
+	})
+	if err != nil {
+		return cleanup(fmt.Errorf("create tak service: %w", err))
+	}
+	rt.takService = takSvc
+	if err := takSvc.Start(ctx); err != nil {
+		return cleanup(fmt.Errorf("start tak service: %w", err))
 	}
 	rt.started.Store(true)
 	_ = rt.checkLiveReadiness()
@@ -536,6 +575,33 @@ func (rt *Runtime) ControlService() *control.Service { return rt.controlService 
 
 // COPFeedsService returns the active multi-source COP edge feeds service.
 func (rt *Runtime) COPFeedsService() *copfeeds.Service { return rt.copFeedsService }
+
+// TAKService returns the receive-only outbound mTLS TAK client service (disabled by default).
+func (rt *Runtime) TAKService() *tak.Service { return rt.takService }
+
+// ValidateTAKConfig loads an optional TAK JSON config file and validates the
+// resulting TAK client configuration offline (without dialing TCP) before any
+// listeners or NATS directories start.
+func ValidateTAKConfig(takConfigPath string, override *tak.Config) (tak.Config, error) {
+	trimmed := strings.TrimSpace(takConfigPath)
+	if trimmed != "" && override != nil {
+		return tak.Config{}, errors.New("host: specify either TAKConfigPath or TAKConfig, not both")
+	}
+	var cfg tak.Config
+	if trimmed != "" {
+		loaded, err := tak.LoadConfigFile(trimmed)
+		if err != nil {
+			return tak.Config{}, err
+		}
+		cfg = loaded
+	} else if override != nil {
+		cfg = *override
+	}
+	if _, err := cfg.Validate(); err != nil {
+		return tak.Config{}, err
+	}
+	return cfg, nil
+}
 
 // ValidateCOPFeeds loads optional copFeedsPath and validates the combined COP
 // feed configurations offline before any listeners or NATS directories start.
@@ -707,6 +773,13 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 	}
 
 	var errs []error
+	if rt.takService != nil {
+		if err := rt.takService.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("stop tak service: %w", err))
+		} else {
+			rt.takService = nil
+		}
+	}
 	if rt.copFeedsService != nil {
 		if err := rt.copFeedsService.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("stop copfeeds service: %w", err))
