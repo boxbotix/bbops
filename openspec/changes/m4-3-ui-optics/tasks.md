@@ -1,6 +1,7 @@
 ## Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval. Approve the proposal, design, and spec deltas at the current digest.
+- [ ] 1.1 Approve the proposal, design, and spec deltas at the current digest.
+  Hold: OPEN-Q proposal awaits owner approval
   Premises: `.agents/protocol.md:23`, `.agents/contracts/developer.md:13-15`, `openspec/config.yaml:7-16`. Acceptance: `openspec/changes/m4-3-ui-optics/proposal.md` carries either owner approval on `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` or, under `"hold_my_beer": true`, a separate `Judged-by: <agent> (<model>, <effort>) sha256:<12 hex>` line below an unchanged empty `Approved-by:` line, matching `ateam state spec-queue`, and this hold is removed in the same commit. Gate files this change will modify: none.
 
 ## Implementation and verification
