@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
-// Package tak implements a clean-room receive-only outbound mTLS 1.2+
-// Cursor on Target (CoT) v2.0 XML client for bbops, derived from MITRE Case
-// #06-0249 / DTIC ADA637348 (event.xsd v2.0, _contact.xsd, _track.xsd) and
-// MIL-STD-2525C/D.
+// Package tak implements a clean-room outbound mTLS 1.2+ Cursor on Target
+// (CoT) v2.0 XML client and opt-in vehicle position sharing exporter for bbops,
+// derived from MITRE Case #06-0249 / DTIC ADA637348 (event.xsd v2.0,
+// _contact.xsd, _track.xsd) and MIL-STD-2525C/D.
 package tak
 
 import (
@@ -17,11 +17,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/boxbotix/bbops/internal/copvocab"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 )
 
 const (
@@ -63,8 +65,41 @@ const (
 	// DefaultDialTimeout is the TCP/TLS dial and handshake timeout.
 	DefaultDialTimeout = 10 * time.Second
 
+	// DefaultShareMinInterval is the <= 1 Hz per-vehicle outbound CoT export rate cap.
+	DefaultShareMinInterval = time.Second
+	// DefaultShareStaleHorizon is the default CoT stale - time horizon for exported ownship vehicles.
+	DefaultShareStaleHorizon = 15 * time.Second
+	// DefaultBenchMaxExportAge is the default max_export_age (3s) for non-supervisory link tiers.
+	DefaultBenchMaxExportAge = 3 * time.Second
+	// DefaultSupervisoryMaxExportAge is the default max_export_age (10s) for mesh-supervisory links.
+	DefaultSupervisoryMaxExportAge = 10 * time.Second
+	// MinShareMaxExportAge is the minimum configurable sharing.max_export_age_ms (200ms).
+	MinShareMaxExportAge = 200 * time.Millisecond
+	// MaxShareMaxExportAge is the maximum configurable sharing.max_export_age_ms (5m).
+	MaxShareMaxExportAge = 5 * time.Minute
+
 	maxConfigFileBytes = 64 * 1024
 )
+
+// SharingConfig configures opt-in outbound CoT v2.0 XML position sharing for
+// explicitly allowlisted local UXS vehicles. Disabled by default with an empty
+// allowlist so receive-only deployments transmit zero vehicle markers.
+type SharingConfig struct {
+	Enabled        bool  `json:"enabled"`
+	AllowSysIDs    []int `json:"allow_sysids,omitempty"`
+	MinIntervalMs  int   `json:"min_interval_ms,omitempty"`
+	MaxExportAgeMs int   `json:"max_export_age_ms,omitempty"`
+	StaleSec       int   `json:"stale_sec,omitempty"`
+}
+
+// ResolvedSharingConfig carries validated opt-in outbound sharing settings.
+type ResolvedSharingConfig struct {
+	Enabled      bool
+	AllowSysIDs  []uint8
+	MinInterval  time.Duration
+	MaxExportAge time.Duration // 0 uses each vehicle's active mavlink link-tier timeout (3s bench / 10s supervisory)
+	StaleHorizon time.Duration
+}
 
 // Config configures the optional, disabled-by-default outbound mTLS TAK client.
 // TLS file paths and PEM credentials stay strictly inside the Go host process
@@ -87,9 +122,10 @@ type Config struct {
 	ClockSkewWindowSec   int `json:"clock_skew_window_sec,omitempty"`
 	SkewClampTTLSec      int `json:"skew_clamp_ttl_sec,omitempty"`
 	ExpiryGraceSec       int `json:"expiry_grace_sec,omitempty"`
-	ReconnectInitialMs   int `json:"reconnect_initial_ms,omitempty"`
-	ReconnectMaxMs       int `json:"reconnect_max_ms,omitempty"`
-	DialTimeoutMs        int `json:"dial_timeout_ms,omitempty"`
+	ReconnectInitialMs   int           `json:"reconnect_initial_ms,omitempty"`
+	ReconnectMaxMs       int           `json:"reconnect_max_ms,omitempty"`
+	DialTimeoutMs        int           `json:"dial_timeout_ms,omitempty"`
+	Sharing              SharingConfig `json:"sharing,omitempty"`
 }
 
 // ResolvedConfig carries validated TAK settings with all defaults applied.
@@ -113,6 +149,7 @@ type ResolvedConfig struct {
 	ReconnectInitial   time.Duration
 	ReconnectMax       time.Duration
 	DialTimeout        time.Duration
+	Sharing            ResolvedSharingConfig
 }
 
 // LoadConfigFile reads and strictly decodes a JSON TAK client config file
@@ -321,6 +358,11 @@ func (c Config) Validate() (ResolvedConfig, error) {
 		dialTimeout = time.Duration(c.DialTimeoutMs) * time.Millisecond
 	}
 
+	resolvedSharing, err := c.Sharing.Validate()
+	if err != nil {
+		return ResolvedConfig{}, err
+	}
+
 	resolved := ResolvedConfig{
 		Enabled:            true,
 		ServerSlug:         slug,
@@ -341,12 +383,73 @@ func (c Config) Validate() (ResolvedConfig, error) {
 		ReconnectInitial:   reconnectInit,
 		ReconnectMax:       reconnectMax,
 		DialTimeout:        dialTimeout,
+		Sharing:            resolvedSharing,
 	}
 
 	if _, err := buildTLSConfig(resolved); err != nil {
 		return ResolvedConfig{}, err
 	}
 	return resolved, nil
+}
+
+// Validate checks opt-in outbound sharing configuration bounds and returns a
+// deterministic ResolvedSharingConfig with deduplicated sorted allow_sysids.
+func (s SharingConfig) Validate() (ResolvedSharingConfig, error) {
+	seen := make(map[uint8]struct{}, len(s.AllowSysIDs))
+	allow := make([]uint8, 0, len(s.AllowSysIDs))
+	for _, rawID := range s.AllowSysIDs {
+		if rawID < int(uxsvocab.MinSysID) || rawID > int(uxsvocab.MaxSysID) {
+			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.allow_sysids entry %d out of [%d, %d]", rawID, uxsvocab.MinSysID, uxsvocab.MaxSysID)
+		}
+		id := uint8(rawID)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		allow = append(allow, id)
+	}
+	slices.Sort(allow)
+
+	minInterval := DefaultShareMinInterval
+	if s.MinIntervalMs < 0 {
+		return ResolvedSharingConfig{}, errors.New("tak: sharing.min_interval_ms must be non-negative")
+	}
+	if s.MinIntervalMs > 0 {
+		minInterval = time.Duration(s.MinIntervalMs) * time.Millisecond
+		if minInterval < DefaultShareMinInterval {
+			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.min_interval_ms %d must be >= %d (<= 1 Hz)", s.MinIntervalMs, DefaultShareMinInterval.Milliseconds())
+		}
+	}
+
+	var maxExportAge time.Duration
+	if s.MaxExportAgeMs < 0 {
+		return ResolvedSharingConfig{}, errors.New("tak: sharing.max_export_age_ms must be non-negative")
+	}
+	if s.MaxExportAgeMs > 0 {
+		maxExportAge = time.Duration(s.MaxExportAgeMs) * time.Millisecond
+		if maxExportAge < MinShareMaxExportAge || maxExportAge > MaxShareMaxExportAge {
+			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.max_export_age_ms %d out of [%d, %d]", s.MaxExportAgeMs, MinShareMaxExportAge.Milliseconds(), MaxShareMaxExportAge.Milliseconds())
+		}
+	}
+
+	staleHorizon := DefaultShareStaleHorizon
+	if s.StaleSec < 0 {
+		return ResolvedSharingConfig{}, errors.New("tak: sharing.stale_sec must be non-negative")
+	}
+	if s.StaleSec > 0 {
+		staleHorizon = time.Duration(s.StaleSec) * time.Second
+		if staleHorizon < DefaultMinTTL || staleHorizon > DefaultMaxTTL {
+			return ResolvedSharingConfig{}, fmt.Errorf("tak: sharing.stale_sec %d out of [%d, %d]", s.StaleSec, int(DefaultMinTTL.Seconds()), int(DefaultMaxTTL.Seconds()))
+		}
+	}
+
+	return ResolvedSharingConfig{
+		Enabled:      s.Enabled,
+		AllowSysIDs:  allow,
+		MinInterval:  minInterval,
+		MaxExportAge: maxExportAge,
+		StaleHorizon: staleHorizon,
+	}, nil
 }
 
 // buildTLSConfig constructs a strict mutual-TLS 1.2+ configuration using only
