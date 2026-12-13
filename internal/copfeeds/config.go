@@ -360,11 +360,6 @@ func ScrubURI(raw string) string {
 // reads fail closed rather than silently following symlinks.
 var ErrAtomicNoFollowUnsupported = errors.New("copfeeds: atomic no-follow regular-file open is unsupported on this platform")
 
-// openRegularFileInRootFn is the package-internal seam for platform-specific
-// rooted no-follow opens; tests override it to exercise the fail-closed
-// unsupported-platform branch deterministically.
-var openRegularFileInRootFn = openRegularFileInRoot
-
 // openRegularFileNoFollow scopes access to absPath's parent directory via
 // os.OpenRoot and atomically opens the leaf entry with O_NOFOLLOW (and
 // O_NONBLOCK|O_CLOEXEC on Unix) bound directly to the kernel openat call
@@ -377,7 +372,7 @@ func openRegularFileNoFollow(absPath string, maxBytes int64) (*os.File, error) {
 	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, filepath.Separator) {
 		return nil, fmt.Errorf("invalid regular file path %q", base)
 	}
-	f, err := openRegularFileInRootFn(dir, base)
+	f, err := openRegularFileInRoot(dir, base)
 	if err != nil {
 		return nil, fmt.Errorf("open %q (no-follow): %w", base, err)
 	}

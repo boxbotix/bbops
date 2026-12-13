@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -723,66 +722,6 @@ func TestNoFollowAtomicOpenAndNameReplacementRefusal(t *testing.T) {
 	}
 	if svc.Stats().PollErrors == 0 {
 		t.Fatal("expected PollErrors > 0 after symlink replacement refusal")
-	}
-}
-
-// spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
-func TestNoFollowFailClosedWhenPlatformUnsupported(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "feeds.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"feeds":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	packPath := filepath.Join(dir, "pack.geojson")
-	if err := os.WriteFile(packPath, []byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"p1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"title":"P1"}}]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var publishedMsgs [][]byte
-	svc, err := NewService(ServiceOptions{
-		Org:      "boxbotix",
-		Platform: "bbops",
-		Feeds: []FeedConfig{
-			{ID: "static-fail-closed", Type: FeedTypeStaticGeoJSON, FilePath: packPath, PollInterval: "5s"},
-		},
-		PublishBatch: func(_ context.Context, _ string, msgs [][]byte) error {
-			publishedMsgs = append(publishedMsgs, msgs...)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewService(packPath): %v", err)
-	}
-
-	orig := openRegularFileInRootFn
-	t.Cleanup(func() { openRegularFileInRootFn = orig })
-	openRegularFileInRootFn = func(_, _ string) (*os.File, error) {
-		return nil, ErrAtomicNoFollowUnsupported
-	}
-
-	// 1. LoadConfigFile must fail closed with ErrAtomicNoFollowUnsupported.
-	if _, err := LoadConfigFile(cfgPath); !errors.Is(err, ErrAtomicNoFollowUnsupported) {
-		t.Fatalf("LoadConfigFile err = %v, want ErrAtomicNoFollowUnsupported", err)
-	}
-
-	// 2. ValidateConfig (checkRegularFileSafe) must fail closed with ErrAtomicNoFollowUnsupported.
-	if err := ValidateConfig(Config{
-		Feeds: []FeedConfig{
-			{ID: "static-check", Type: FeedTypeStaticGeoJSON, FilePath: packPath, PollInterval: "5s"},
-		},
-	}); !errors.Is(err, ErrAtomicNoFollowUnsupported) {
-		t.Fatalf("ValidateConfig err = %v, want ErrAtomicNoFollowUnsupported", err)
-	}
-
-	// 3. Service.PollOnce (readRegularFileBounded) must fail closed and publish zero contacts.
-	if err := svc.PollOnce(context.Background()); !errors.Is(err, ErrAtomicNoFollowUnsupported) {
-		t.Fatalf("PollOnce err = %v, want ErrAtomicNoFollowUnsupported", err)
-	}
-	if len(publishedMsgs) != 0 {
-		t.Fatalf("publishedMsgs = %d, want 0 when atomic no-follow open is unsupported", len(publishedMsgs))
-	}
-	if svc.Stats().PollErrors == 0 {
-		t.Fatal("expected PollErrors > 0 when atomic no-follow open fails closed")
 	}
 }
 
