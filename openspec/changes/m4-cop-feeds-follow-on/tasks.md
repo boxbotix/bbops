@@ -1,6 +1,6 @@
 # Tasks: M4 Follow-On ADS-B, AIS, Weather & Static COP Layers (#23)
 
-- [ ] 1.1 Obtain owner approval on `proposal.md`, `design.md`, and `specs/{cop-ingest,host-runtime,cop-ui}/spec.md` — Hold: OPEN-Q proposal awaits owner approval (premise: `openspec/changes/m4-cop-feeds-follow-on/proposal.md:1-27`, `openspec/changes/m4-cop-feeds-follow-on/design.md:1-57`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
+- [ ] 1.1 Obtain owner approval on `proposal.md`, `design.md`, and `specs/{cop-ingest,host-runtime,cop-ui}/spec.md` (premise: `openspec/changes/m4-cop-feeds-follow-on/proposal.md:1-27`, `openspec/changes/m4-cop-feeds-follow-on/design.md:1-57`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
 
 - [ ] 2. Add `header_env` server-side credential brokering and `Config.SecretStrings()` to `internal/copfeeds`, and wire `SecretStrings()` into `internal/host/runtime.go` redacting logger (premise: `internal/copfeeds/config.go:53-70,121-238`, `internal/copmcp/copilot.go:60-97`, `internal/host/runtime.go:160-164`; check: `go test -race ./internal/copfeeds/... ./internal/host/...` verifies `header_env` validation, upstream auth delivery, and zero secret leaks in logs, errors, `cop.source.uri`, and GraphQL).
 

@@ -12,6 +12,7 @@ Track: design (extends `openspec/specs/cop-ingest/spec.md`, `openspec/specs/host
 Issue: #23
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: claude (claude-opus-5-5, medium) sha256:b6d184dc7bfa
 
 ## Why
 
