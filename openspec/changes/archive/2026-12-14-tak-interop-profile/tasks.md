@@ -34,5 +34,5 @@
 
 ## 5. Close and archive (after #22)
 
-- [ ] 5.1 Promote `specs/{tak-interop,host-runtime,cop-ui}/spec.md` into `openspec/specs/` and archive `openspec/changes/tak-interop-profile/` to `openspec/changes/archive/<YYYY-MM-DD>-tak-interop-profile/` in one documents-only commit after cross-provider `Verdict: APPROVE` on `#22`.
+- [x] 5.1 Promote `specs/{tak-interop,host-runtime,cop-ui}/spec.md` into `openspec/specs/` and archive `openspec/changes/tak-interop-profile/` to `openspec/changes/archive/<YYYY-MM-DD>-tak-interop-profile/` in one documents-only commit after cross-provider `Verdict: APPROVE` on `#22`.
   Premises: `.agents/protocol.md:29`. Acceptance: `task spec:check` passes with zero open tasks in the archived change.
