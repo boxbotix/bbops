@@ -908,6 +908,213 @@ describe("Canonical cop.* contact reconciliation, TTL-bounded DR, and staleness 
       expect(dr.dtSec).toBe(0);
     }
 
+    // Entity-ID-typed responders and markers (sixParts[3]==="cop" and legacy sixParts[2]==="cop")
+    // NEVER extrapolate across staged snapshot, live updates (csapi-system, air-traffic, maritime-ais),
+    // or poisoned-retained state, while keeping display contactType independent (e.g. "landing-zone")
+    // and keeping an ordinary moving contact (.cop.contact.) extrapolating as positive control.
+    const idKindStore = createSkgStore();
+    const idKindStagedCases: Array<{
+      label: string;
+      id: string;
+      category: CopContactCategory;
+      explicitType?: string;
+      wantDisplayType: string;
+    }> = [
+      {
+        label:
+          "staged ID responder bravo2 with csapi-system and no type predicate",
+        id: "boxbotix.local.tak.cop.responder.bravo2",
+        category: "csapi-system",
+        wantDisplayType: "csapi-system",
+      },
+      {
+        label: "staged ID marker lz1 with landing-zone type and csapi-system",
+        id: "boxbotix.local.ogc.cop.marker.lz1",
+        category: "csapi-system",
+        explicitType: "landing-zone",
+        wantDisplayType: "landing-zone",
+      },
+      {
+        label:
+          "staged legacy sixParts[2]=cop responder alpha1 with csapi-system",
+        id: "boxbotix.local.cop.ground.responder.alpha1",
+        category: "csapi-system",
+        wantDisplayType: "csapi-system",
+      },
+      {
+        label:
+          "staged legacy sixParts[2]=cop marker lz2 with custom display type",
+        id: "boxbotix.local.cop.ground.marker.lz2",
+        category: "air-traffic",
+        explicitType: "drop-zone",
+        wantDisplayType: "drop-zone",
+      },
+    ];
+    const positiveControlId =
+      "boxbotix.bbops.situational.cop.contact.move-ctrl-0001";
+
+    const buildMovingContactTriples = (
+      id: string,
+      category: CopContactCategory,
+      explicitType?: string,
+    ) => {
+      const t = [
+        makeTriple(id, "cop.contact.category", category),
+        makeTriple(id, "cop.source.provider", "csapi-ems"),
+        makeTriple(id, "cop.source.observedat", "2026-12-13T12:00:00.000Z"),
+        makeTriple(id, "cop.source.ttlsec", 120),
+        makeTriple(id, "cop.kinematics.course", 90),
+        makeTriple(id, "cop.kinematics.speedmps", 15),
+        makeTriple(id, "geo.location.latitude", 37.75),
+        makeTriple(id, "geo.location.longitude", -122.4),
+        makeTriple(id, "dc.terms.title", id),
+      ];
+      if (explicitType) {
+        t.push(makeTriple(id, "cop.contact.type", explicitType));
+      }
+      return t;
+    };
+
+    let rev = 1;
+    for (const ic of idKindStagedCases) {
+      idKindStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: ic.id,
+          revision: rev++,
+          payload: {
+            id: ic.id,
+            updated_at: "2026-12-13T12:00:00.000Z",
+            triples: buildMovingContactTriples(
+              ic.id,
+              ic.category,
+              ic.explicitType,
+            ),
+          },
+        }),
+      );
+    }
+    idKindStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: positiveControlId,
+        revision: rev++,
+        payload: {
+          id: positiveControlId,
+          updated_at: "2026-12-13T12:00:00.000Z",
+          triples: buildMovingContactTriples(positiveControlId, "csapi-system"),
+        },
+      }),
+    );
+    idKindStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    // Positive control extrapolates 15 s eastward from -122.4.
+    const posCtrl = idKindStore.getEntity(positiveControlId);
+    expect(posCtrl?.kind).toBe("external-contact");
+    if (posCtrl?.kind === "external-contact") {
+      const dr = deadReckonExternalContact(posCtrl, obsMs + 15_000);
+      expect(dr.extrapolated).toBe(true);
+      expect(dr.dtSec).toBe(15);
+      expect(dr.location!.longitude).toBeGreaterThan(-122.4);
+    }
+
+    // Staged snapshot assertions for ID-typed responders/markers.
+    for (const ic of idKindStagedCases) {
+      const entity = idKindStore.getEntity(ic.id);
+      expect(entity?.kind, ic.label).toBe("external-contact");
+      if (entity?.kind !== "external-contact") {
+        continue;
+      }
+      expect(entity.contactType, ic.label).toBe(ic.wantDisplayType);
+      const dr = deadReckonExternalContact(entity, obsMs + 15_000);
+      expect(dr.extrapolated, ic.label).toBe(false);
+      expect(dr.dtSec, ic.label).toBe(0);
+      expect(dr.location, ic.label).toEqual({
+        latitude: 37.75,
+        longitude: -122.4,
+        altitude: null,
+      });
+    }
+
+    // Live-update path across all 3 allowlisted moving categories + poisoned-retained state.
+    for (const cat of [
+      "csapi-system",
+      "air-traffic",
+      "maritime-ais",
+    ] as const) {
+      for (const ic of idKindStagedCases.slice(0, 2)) {
+        idKindStore.ingestRawFrame(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: ic.id,
+            revision: rev++,
+            payload: {
+              id: ic.id,
+              updated_at: "2026-12-13T12:00:01.000Z",
+              triples: buildMovingContactTriples(ic.id, cat, ic.explicitType),
+            },
+          }),
+        );
+        const liveEnt = idKindStore.getEntity(ic.id);
+        expect(liveEnt?.kind, `live ${ic.id} (${cat})`).toBe(
+          "external-contact",
+        );
+        if (liveEnt?.kind === "external-contact") {
+          if (ic.explicitType) {
+            expect(liveEnt.contactType, `live display ${ic.id} (${cat})`).toBe(
+              ic.explicitType,
+            );
+          }
+          const dr = deadReckonExternalContact(liveEnt, obsMs + 15_000);
+          expect(dr.extrapolated, `live ${ic.id} (${cat})`).toBe(false);
+          expect(dr.dtSec, `live ${ic.id} (${cat})`).toBe(0);
+          expect(dr.location, `live ${ic.id} (${cat})`).toEqual({
+            latitude: 37.75,
+            longitude: -122.4,
+            altitude: null,
+          });
+        }
+      }
+    }
+
+    for (const ic of idKindStagedCases.slice(0, 2)) {
+      idKindStore.ingestRawFrame(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: ic.id,
+          revision: rev++,
+          error: "corrupt kv frame",
+        }),
+      );
+      const poisEnt = idKindStore.getEntity(ic.id);
+      expect(poisEnt?.kind, `poisoned ${ic.id}`).toBe("external-contact");
+      if (poisEnt?.kind === "external-contact") {
+        if (ic.explicitType) {
+          expect(poisEnt.contactType, `poisoned display ${ic.id}`).toBe(
+            ic.explicitType,
+          );
+        }
+        const dr = deadReckonExternalContact(poisEnt, obsMs + 15_000);
+        expect(dr.extrapolated, `poisoned ${ic.id}`).toBe(false);
+        expect(dr.dtSec, `poisoned ${ic.id}`).toBe(0);
+        expect(dr.location, `poisoned ${ic.id}`).toEqual({
+          latitude: 37.75,
+          longitude: -122.4,
+          altitude: null,
+        });
+      }
+    }
+
     const nonExtrapolatingCases: Array<{
       label: string;
       contact: ExternalContactEntityState;

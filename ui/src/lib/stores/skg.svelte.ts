@@ -421,6 +421,15 @@ function isNonExtrapolatingContactType(
   return norm === "responder" || norm === "marker";
 }
 
+function hasNonExtrapolatingCopEntityIdKind(entityId: string): boolean {
+  const sixParts = parseSixPartEntityId(entityId);
+  if (sixParts === null) {
+    return false;
+  }
+  const hasCopDomain = sixParts[3] === "cop" || sixParts[2] === "cop";
+  return hasCopDomain && isNonExtrapolatingContactType(sixParts[4]);
+}
+
 /**
  * Explicit moving-contact dead-reckoning allowlist and per-category bounded
  * prediction horizon caps (seconds). Categories absent from this map (static
@@ -563,9 +572,9 @@ export function deadReckonExternalContact(
     contact.category !== undefined && contact.category !== null
       ? MAX_DEAD_RECKONING_HORIZON_SEC[contact.category]
       : undefined;
-  const isResponderOrMarker = isNonExtrapolatingContactType(
-    contact.contactType,
-  );
+  const isResponderOrMarker =
+    isNonExtrapolatingContactType(contact.contactType) ||
+    hasNonExtrapolatingCopEntityIdKind(contact.id);
   const isTakProvenance =
     (contact.provenanceNetwork !== undefined &&
       contact.provenanceNetwork !== null &&
