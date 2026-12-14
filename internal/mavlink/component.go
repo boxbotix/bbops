@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/types"
 )
@@ -214,6 +215,12 @@ func (c *Component) Peers() map[uint8]netip.AddrPort {
 // ActuationTarget returns the pinned UDP endpoint and current safety state for sysid.
 func (c *Component) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 	return c.tracker.ActuationTarget(sysid)
+}
+
+// ShareSnapshot returns a value copy of the current VehicleSnapshot and its
+// active link-tier freshness timeout for sysid, if admitted.
+func (c *Component) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
+	return c.tracker.ShareSnapshot(sysid)
 }
 
 // ResolveObservation resolves an inbound operator observation against the underlying Tracker.

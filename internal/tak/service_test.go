@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/pkg/projection"
 )
@@ -654,5 +655,572 @@ func TestPublishFailureRequeuesAndTLS13ClientCertRejectionBacksOff(t *testing.T)
 	// attempts stay bounded well below constant-40ms hammering (~11 attempts).
 	if st13.ConnectAttempts > 8 {
 		t.Fatalf("TLS 1.3 client-cert rejection defeated backoff: ConnectAttempts=%d in 450ms", st13.ConnectAttempts)
+	}
+}
+
+type fakeVehicleSource struct {
+	mu    sync.RWMutex
+	cands map[uint8]ShareCandidate
+}
+
+func (f *fakeVehicleSource) Set(sysid uint8, c ShareCandidate) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cands == nil {
+		f.cands = make(map[uint8]ShareCandidate)
+	}
+	f.cands[sysid] = c
+}
+
+func (f *fakeVehicleSource) ShareCandidate(sysid uint8) (ShareCandidate, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	c, ok := f.cands[sysid]
+	return c, ok
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+func TestServiceOutboundSharingAllowlistEchoReconnectAndOptOut(t *testing.T) {
+	pki := generateTestPKI(t, "tak.share.local")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	// Verify NewService fails closed when sharing is enabled without Vehicles source.
+	if _, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:    true,
+			ServerSlug: "sharelab",
+			Address:    "127.0.0.1:8089",
+			ServerName: "tak.share.local",
+			CAFile:     pki.caFile,
+			CertFile:   pki.clientCert,
+			KeyFile:    pki.clientKey,
+			Sharing:    SharingConfig{Enabled: true, AllowSysIDs: []int{1}},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+		Mutations:    noopDeleter{},
+	}); err == nil {
+		t.Fatal("expected NewService error when sharing.enabled=true and Vehicles=nil")
+	}
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	type receivedShare struct {
+		session int
+		raw     RawEvent
+	}
+	var recMu sync.Mutex
+	var received []receivedShare
+	session1DropCh := make(chan struct{})
+	session1DoneCh := make(chan struct{})
+	session2ReadyCh := make(chan struct{})
+	var sessionNum atomic.Int32
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			sess := int(sessionNum.Add(1))
+			go func(c net.Conn, s int) {
+				defer func() { _ = c.Close() }()
+				if hErr := c.(*tls.Conn).Handshake(); hErr != nil {
+					return
+				}
+				if s == 2 {
+					select {
+					case <-session2ReadyCh:
+					default:
+						close(session2ReadyCh)
+					}
+				}
+				if s == 1 {
+					go func() {
+						<-session1DropCh
+						_ = c.Close()
+					}()
+				}
+				sr := NewStreamReader(c, DefaultMaxEventBytes)
+				for {
+					ev, rErr := sr.Next()
+					if rErr != nil {
+						if s == 1 {
+							select {
+							case <-session1DoneCh:
+							default:
+								close(session1DoneCh)
+							}
+						}
+						return
+					}
+					recMu.Lock()
+					received = append(received, receivedShare{session: s, raw: ev})
+					recMu.Unlock()
+					// Echo our own bbops.* event right back to verify echo suppression.
+					echo := fmt.Sprintf(
+						`<event version="2.0" uid="%s" type="%s" time="%s" start="%s" stale="%s" how="m-g"><point lat="%s" lon="%s" hae="%s" ce="%s" le="%s"/><detail><contact callsign="%s"/></detail></event>`+"\n",
+						ev.UID, ev.Type, ev.Time, ev.Start, ev.Stale,
+						ev.PointLat, ev.PointLon, ev.PointHAE, ev.PointCE, ev.PointLE, ev.Callsign,
+					)
+					_, _ = io.WriteString(c, echo)
+				}
+			}(conn, sess)
+		}
+	}()
+
+	baseNow := time.Date(2026, 12, 13, 19, 0, 0, 0, time.UTC)
+	var clockNs atomic.Int64
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	vehicles := &fakeVehicleSource{}
+	vehicles.Set(1, ShareCandidate{
+		Org:                     "boxbotix",
+		Platform:                "bbops",
+		SysID:                   1,
+		Domain:                  uxsvocab.DomainQuadcopter,
+		Title:                   "UXS-1",
+		LinkTier:                uxsvocab.LinkTierDirectBench,
+		HasGlobalPos:            true,
+		GlobalPosObservedUnixNs: baseNow.UnixNano(),
+		Latitude:                37.7000000,
+		Longitude:               -122.4000000,
+		HasLocalPos:             true,
+		LocalPosObservedUnixNs:  baseNow.UnixNano(),
+		Vx:                      3.0,
+		Vy:                      4.0,
+	})
+	// Unlisted vehicle #2 MUST never export.
+	vehicles.Set(2, ShareCandidate{
+		Org:                     "boxbotix",
+		Platform:                "bbops",
+		SysID:                   2,
+		Domain:                  uxsvocab.DomainRover,
+		Title:                   "UXS-2",
+		LinkTier:                uxsvocab.LinkTierDirectBench,
+		HasGlobalPos:            true,
+		GlobalPosObservedUnixNs: baseNow.UnixNano(),
+		Latitude:                37.8000000,
+		Longitude:               -122.5000000,
+	})
+	// Allowlisted slot #3 carrying cop.provenance.network MUST be blocked by split-horizon guard.
+	vehicles.Set(3, ShareCandidate{
+		Org:                     "boxbotix",
+		Platform:                "bbops",
+		SysID:                   3,
+		Domain:                  uxsvocab.DomainSurfaceBoat,
+		Title:                   "IMPORTED-3",
+		LinkTier:                uxsvocab.LinkTierDirectBench,
+		HasGlobalPos:            true,
+		GlobalPosObservedUnixNs: baseNow.UnixNano(),
+		Latitude:                37.8500000,
+		Longitude:               -122.5500000,
+		ProvenanceNetwork:       "tak:upstream",
+	})
+
+	var publishedCount atomic.Int64
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:            true,
+			ServerSlug:         "sharelab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.share.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCert,
+			KeyFile:            pki.clientKey,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     100,
+			Sharing: SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1, 3},
+				MinIntervalMs: 1000,
+				StaleSec:      15,
+			},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error {
+			publishedCount.Add(1)
+			return nil
+		},
+		Mutations: noopDeleter{},
+		Vehicles:  vehicles,
+		Now:       nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Stop(stopCtx)
+	}()
+
+	// Wait for session 1 export + server echo drop.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		st := svc.Stats()
+		if st.ShareEventsSent >= 1 && st.EchoDropped >= 1 && st.ShareImportedBlocked >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st1 := svc.Stats()
+	if st1.ShareEventsSent < 1 || st1.EchoDropped < 1 || st1.ShareImportedBlocked < 1 {
+		t.Fatalf("session 1 stats = %+v, want ShareEventsSent>=1 EchoDropped>=1 ShareImportedBlocked>=1", st1)
+	}
+	if publishedCount.Load() != 0 {
+		t.Fatalf("echoed bbops.* event leaked into PublishBatch: count=%d", publishedCount.Load())
+	}
+
+	// Disconnect session 1, advance through 10 position updates while disconnected, then let session 2 connect.
+	close(session1DropCh)
+	<-session1DoneCh
+
+	for i := 1; i <= 10; i++ {
+		tStep := baseNow.Add(time.Duration(1000+i*100) * time.Millisecond)
+		clockNs.Store(tStep.UnixNano())
+		vehicles.Set(1, ShareCandidate{
+			Org:                     "boxbotix",
+			Platform:                "bbops",
+			SysID:                   1,
+			Domain:                  uxsvocab.DomainQuadcopter,
+			Title:                   "UXS-1",
+			LinkTier:                uxsvocab.LinkTierDirectBench,
+			HasGlobalPos:            true,
+			GlobalPosObservedUnixNs: tStep.UnixNano(),
+			Latitude:                37.7000000 + float64(i)*0.001,
+			Longitude:               -122.4000000,
+			HasLocalPos:             true,
+			LocalPosObservedUnixNs:  tStep.UnixNano(),
+			Vx:                      2.0,
+			Vy:                      0.0,
+		})
+	}
+
+	select {
+	case <-session2ReadyCh:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for TAK reconnect session 2")
+	}
+
+	// Wait for session 2 to receive the current eligible state (update #10 -> lat 37.7100000).
+	deadline2 := time.Now().Add(4 * time.Second)
+	var sess2 []RawEvent
+	for time.Now().Before(deadline2) {
+		recMu.Lock()
+		sess2 = sess2[:0]
+		for _, r := range received {
+			if r.session == 2 {
+				sess2 = append(sess2, r.raw)
+			}
+		}
+		recMu.Unlock()
+		if len(sess2) >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	recMu.Lock()
+	allReceived := append([]receivedShare(nil), received...)
+	recMu.Unlock()
+
+	var sess2Final []RawEvent
+	for _, r := range allReceived {
+		if r.raw.UID != "bbops.boxbotix.bbops.uxs.1" {
+			t.Fatalf("unexpected exported UID %q (unlisted or imported leaked)", r.raw.UID)
+		}
+		if r.raw.PointCE != "9999999.0" || r.raw.PointLE != "9999999.0" {
+			t.Fatalf("unexpected ce/le = (%q, %q)", r.raw.PointCE, r.raw.PointLE)
+		}
+		if r.session == 2 {
+			sess2Final = append(sess2Final, r.raw)
+		}
+	}
+	if len(sess2Final) != 1 {
+		t.Fatalf("session 2 received %d events, want exactly 1 current-state event (no backlog replay)", len(sess2Final))
+	}
+	if sess2Final[0].PointLat != "37.7100000" {
+		t.Fatalf("session 2 lat = %q, want 37.7100000 (update #10, not stale backlog)", sess2Final[0].PointLat)
+	}
+
+	// Verify opt-out: sharing.enabled=false with non-empty allow_sysids writes zero bytes on the wire.
+	var optOutBytes atomic.Int64
+	lnOptOut, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen(opt-out): %v", err)
+	}
+	defer func() { _ = lnOptOut.Close() }()
+	go func() {
+		conn, aErr := lnOptOut.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if hErr := conn.(*tls.Conn).Handshake(); hErr != nil {
+			return
+		}
+		buf := make([]byte, 256)
+		for {
+			n, rErr := conn.Read(buf)
+			if n > 0 {
+				optOutBytes.Add(int64(n))
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
+
+	svcOptOut, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:            true,
+			ServerSlug:         "optout",
+			Address:            lnOptOut.Addr().String(),
+			ServerName:         "tak.share.local",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCert,
+			KeyFile:            pki.clientKey,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     100,
+			Sharing:            SharingConfig{Enabled: false, AllowSysIDs: []int{1}},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+		Mutations:    noopDeleter{},
+		Vehicles:     vehicles,
+		Now:          nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewService(opt-out): %v", err)
+	}
+	if err := svcOptOut.Start(context.Background()); err != nil {
+		t.Fatalf("Start(opt-out): %v", err)
+	}
+	deadlineOptOut := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineOptOut) && !svcOptOut.Stats().Connected {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	stopOptOutCtx, stopOptOutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = svcOptOut.Stop(stopOptOutCtx)
+	stopOptOutCancel()
+	if optOutBytes.Load() != 0 || svcOptOut.Stats().ShareEventsSent != 0 {
+		t.Fatalf("sharing.enabled=false wrote %d bytes (ShareEventsSent=%d), want 0", optOutBytes.Load(), svcOptOut.Stats().ShareEventsSent)
+	}
+}
+
+type delayedTLSWriteConn struct {
+	net.Conn
+	onWrite func(p []byte)
+}
+
+func (d *delayedTLSWriteConn) Write(p []byte) (int, error) {
+	if d.onWrite != nil {
+		d.onWrite(p)
+	}
+	return d.Conn.Write(p)
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+func TestServiceSharePassDelayedWriteClockAndCompletionRateLimit(t *testing.T) {
+	pki := generateTestPKI(t, "tak.delay.local")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	baseNow := time.Date(2026, 12, 13, 21, 0, 0, 0, time.UTC)
+	var clockNs atomic.Int64
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	vehicles := &fakeVehicleSource{}
+	// Vehicle 1 has a fresh fix at t0; Vehicle 2 enters the pass with a 2s-old fix (t0 - 2s).
+	vehicles.Set(1, ShareCandidate{
+		Org:                     "boxbotix",
+		Platform:                "bbops",
+		SysID:                   1,
+		Domain:                  uxsvocab.DomainQuadcopter,
+		Title:                   "UXS-1",
+		LinkTier:                uxsvocab.LinkTierDirectBench,
+		HasGlobalPos:            true,
+		GlobalPosObservedUnixNs: baseNow.UnixNano(),
+		Latitude:                37.70,
+		Longitude:               -122.40,
+	})
+	vehicles.Set(2, ShareCandidate{
+		Org:                     "boxbotix",
+		Platform:                "bbops",
+		SysID:                   2,
+		Domain:                  uxsvocab.DomainRover,
+		Title:                   "UXS-2",
+		LinkTier:                uxsvocab.LinkTierDirectBench,
+		HasGlobalPos:            true,
+		GlobalPosObservedUnixNs: baseNow.Add(-2 * time.Second).UnixNano(),
+		Latitude:                37.71,
+		Longitude:               -122.41,
+	})
+
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Config: Config{
+			Enabled:    true,
+			ServerSlug: "delaylab",
+			Address:    "127.0.0.1:8089",
+			ServerName: "tak.delay.local",
+			CAFile:     pki.caFile,
+			CertFile:   pki.clientCert,
+			KeyFile:    pki.clientKey,
+			Sharing: SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1, 2},
+				MinIntervalMs: 1000,
+				StaleSec:      15,
+			},
+		},
+		PublishBatch: func(context.Context, string, [][]byte) error { return nil },
+		Mutations:    noopDeleter{},
+		Vehicles:     vehicles,
+		Now:          nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Build a real in-memory TLS pipe (net.Pipe + tls.Client/tls.Server) so sharePassWithConn
+	// exercises TLS framing while advancing the controlled clock by 2s during vehicle 1's write.
+	cPipe, sPipe := net.Pipe()
+	serverTLS := tls.Server(sPipe, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	clientTLS := tls.Client(cPipe, svc.tlsCfg.Clone())
+
+	var readMu sync.Mutex
+	var wireEvents []RawEvent
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		defer func() { _ = serverTLS.Close() }()
+		if hErr := serverTLS.Handshake(); hErr != nil {
+			return
+		}
+		sr := NewStreamReader(serverTLS, DefaultMaxEventBytes)
+		for {
+			ev, rErr := sr.Next()
+			if rErr != nil {
+				return
+			}
+			readMu.Lock()
+			wireEvents = append(wireEvents, ev)
+			readMu.Unlock()
+		}
+	}()
+	if err := clientTLS.Handshake(); err != nil {
+		t.Fatalf("client TLS pipe handshake: %v", err)
+	}
+
+	var firstWriteDelayed atomic.Bool
+	wrapped := &delayedTLSWriteConn{
+		Conn: clientTLS,
+		onWrite: func([]byte) {
+			if firstWriteDelayed.CompareAndSwap(false, true) {
+				// Simulate a 2-second blocking socket write on vehicle 1.
+				clockNs.Store(baseNow.Add(2 * time.Second).UnixNano())
+			}
+		},
+	}
+
+	// Pass 1 starts at t0. Vehicle 1 writes and completes at t0+2s.
+	// Vehicle 2 must be evaluated at t0+2s (age 4s >= 3s) and MUST NOT be written.
+	if ok := svc.sharePassWithConn(context.Background(), wrapped); !ok {
+		t.Fatal("pass 1 returned false")
+	}
+	if st := svc.Stats(); st.ShareEventsSent != 1 || st.ShareStaleSkipped != 1 {
+		t.Fatalf("after pass 1: stats = (sent=%d stale=%d), want (1, 1)", st.ShareEventsSent, st.ShareStaleSkipped)
+	}
+
+	// Pass 2 at t0+2.25s (only 250ms after vehicle 1's write completed at t0+2s):
+	// Vehicle 1 gets a brand-new fix, MUST be rate-limited; Vehicle 2 gets a fresh fix and MUST emit.
+	t225 := baseNow.Add(2250 * time.Millisecond)
+	clockNs.Store(t225.UnixNano())
+	vehicles.Set(1, ShareCandidate{
+		Org: "boxbotix", Platform: "bbops", SysID: 1, Domain: uxsvocab.DomainQuadcopter, Title: "UXS-1",
+		LinkTier: uxsvocab.LinkTierDirectBench, HasGlobalPos: true, GlobalPosObservedUnixNs: t225.UnixNano(),
+		Latitude: 37.705, Longitude: -122.405,
+	})
+	vehicles.Set(2, ShareCandidate{
+		Org: "boxbotix", Platform: "bbops", SysID: 2, Domain: uxsvocab.DomainRover, Title: "UXS-2",
+		LinkTier: uxsvocab.LinkTierDirectBench, HasGlobalPos: true, GlobalPosObservedUnixNs: t225.UnixNano(),
+		Latitude: 37.715, Longitude: -122.415,
+	})
+	if ok := svc.sharePassWithConn(context.Background(), wrapped); !ok {
+		t.Fatal("pass 2 returned false")
+	}
+	if st := svc.Stats(); st.ShareEventsSent != 2 {
+		t.Fatalf("after pass 2 (+250ms post-completion): sent=%d, want 2 (v1 rate-limited, v2 emitted)", st.ShareEventsSent)
+	}
+
+	// Simulate reconnect at t0+2.5s (500ms after v1 completion): ResetSession must NOT defeat v1's 1 Hz completion cap.
+	t250 := baseNow.Add(2500 * time.Millisecond)
+	clockNs.Store(t250.UnixNano())
+	svc.exporter.ResetSession()
+	if ok := svc.sharePassWithConn(context.Background(), wrapped); !ok {
+		t.Fatal("pass 3 (reconnect +500ms) returned false")
+	}
+	if st := svc.Stats(); st.ShareEventsSent != 2 {
+		t.Fatalf("after pass 3 (reconnect +500ms): sent=%d, want 2 (both v1 and v2 still < 1s from completion)", st.ShareEventsSent)
+	}
+
+	// Pass 4 at t0+3.0s (exactly 1000ms after v1 write completion at t0+2s): v1 emits cleanly.
+	t300 := baseNow.Add(3 * time.Second)
+	clockNs.Store(t300.UnixNano())
+	if ok := svc.sharePassWithConn(context.Background(), wrapped); !ok {
+		t.Fatal("pass 4 (+1000ms) returned false")
+	}
+	if st := svc.Stats(); st.ShareEventsSent != 3 {
+		t.Fatalf("after pass 4 (+1000ms): sent=%d, want 3 (v1 emitted after 1s completion gap)", st.ShareEventsSent)
+	}
+
+	_ = clientTLS.Close()
+	<-serverDone
+
+	readMu.Lock()
+	defer readMu.Unlock()
+	if len(wireEvents) != 3 {
+		t.Fatalf("wireEvents len = %d, want 3", len(wireEvents))
+	}
+	if wireEvents[0].UID != "bbops.boxbotix.bbops.uxs.1" || wireEvents[0].PointLat != "37.7000000" {
+		t.Fatalf("wireEvents[0] = %+v, want v1 at 37.70", wireEvents[0])
+	}
+	if wireEvents[1].UID != "bbops.boxbotix.bbops.uxs.2" || wireEvents[1].PointLat != "37.7150000" {
+		t.Fatalf("wireEvents[1] = %+v, want fresh v2 at 37.715 (not expired 37.71)", wireEvents[1])
+	}
+	if wireEvents[2].UID != "bbops.boxbotix.bbops.uxs.1" || wireEvents[2].PointLat != "37.7050000" {
+		t.Fatalf("wireEvents[2] = %+v, want v1 at 37.705 after 1s post-completion", wireEvents[2])
 	}
 }

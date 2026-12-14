@@ -2238,6 +2238,23 @@ func (t *Tracker) Snapshot(sysid uint8) (uxsvocab.VehicleSnapshot, bool) {
 	return sess.snap, true
 }
 
+// ShareSnapshot returns a value copy of the current VehicleSnapshot and the
+// active link-tier freshness timeout (LinkTimeout or SupervisoryTimeout) for
+// sysid, if admitted.
+func (t *Tracker) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.sessions[sysid]
+	if !ok {
+		return uxsvocab.VehicleSnapshot{}, 0, false
+	}
+	timeout := t.linkTimeout
+	if sess.snap.LinkTier == uxsvocab.LinkTierMeshSupervisory {
+		timeout = t.supervisoryTimeout
+	}
+	return sess.snap, timeout, true
+}
+
 func (t *Tracker) lastPacketSample(sysid uint8) (time.Time, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

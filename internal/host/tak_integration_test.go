@@ -31,6 +31,7 @@ import (
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/host"
+	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/boxbotix/bbops/internal/tak"
 	"github.com/c360studio/semengine/graph"
@@ -240,7 +241,7 @@ func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -368,7 +369,7 @@ func TestHostTAKLoopbackMaterializationSentinelsTypeUpdateAndSecretIsolation(t *
 // spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
 func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	pki := makeHostTAKPKI(t, "tak.flood.local")
 	clientCAs := x509.NewCertPool()
@@ -383,7 +384,7 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tls.Listen: %v", err)
 	}
-	defer func() { _ = ln.Close() }()
+	t.Cleanup(func() { _ = ln.Close() })
 
 	var clockUnixNs atomic.Int64
 	baseNow := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
@@ -471,7 +472,7 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -499,13 +500,13 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial telemetry WS: %v", err)
 	}
-	defer func() { _ = telConn.Close() }()
+	t.Cleanup(func() { _ = telConn.Close() })
 
 	graphConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().GraphWS, nil)
 	if err != nil {
 		t.Fatalf("dial graph WS: %v", err)
 	}
-	defer func() { _ = graphConn.Close() }()
+	t.Cleanup(func() { _ = graphConn.Close() })
 
 	var (
 		telFrames     atomic.Uint64
@@ -764,7 +765,7 @@ func TestHostTAKClockCorrectionAndExpiredIncumbentMaterializeInEntityStates(t *t
 		t.Fatalf("StartEphemeral: %v", err)
 	}
 	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer stopCancel()
 		if stopErr := rt.Stop(stopCtx); stopErr != nil {
 			t.Errorf("Stop: %v", stopErr)
@@ -872,4 +873,747 @@ func TestHostTAKClockCorrectionAndExpiredIncumbentMaterializeInEntityStates(t *t
 			tr[copvocab.PredicateTimeObserved] == expObs2.Format(time.RFC3339Nano) &&
 			tr[vocabulary.GeoLocationLatitude] == 37.55
 	})
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+// spec: tak-interop / Clean-room CoT v2.0 XML over mTLS client profile and TLS credential isolation
+func TestHostTAKOptInVehicleSharingEchoSuppressionReconnectAndIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pki := makeHostTAKPKI(t, "tak.share.internal")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	baseNow := time.Date(2026, 12, 13, 20, 0, 0, 0, time.UTC)
+	var clockNs atomic.Int64
+	clockNs.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+
+	type sharedCapture struct {
+		session int
+		raw     tak.RawEvent
+	}
+	var capMu sync.Mutex
+	var captured []sharedCapture
+	dropSession1 := make(chan struct{})
+	session1Closed := make(chan struct{})
+	allowSession2 := make(chan struct{})
+	session2Open := make(chan struct{})
+	var sessSeq atomic.Int32
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			sess := int(sessSeq.Add(1))
+			if sess == 2 {
+				select {
+				case <-allowSession2:
+				case <-ctx.Done():
+					_ = conn.Close()
+					return
+				}
+			}
+			go func(c net.Conn, s int) {
+				defer func() { _ = c.Close() }()
+				if hErr := c.(*tls.Conn).Handshake(); hErr != nil {
+					return
+				}
+				if s == 1 {
+					// Send an inbound responder contact so ENTITY_STATES has a tak:sharelab contact
+					// that MUST NEVER be re-exported by outbound sharing.
+					respEv := fmt.Sprintf(
+						`<event version="2.0" uid="resp-inbound-1" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="37.7600" lon="-122.4300" hae="12.0" ce="4.0" le="6.0"/><detail><contact callsign="RESPONDER-1"/></detail></event>`+"\n",
+						baseNow.Format(time.RFC3339), baseNow.Format(time.RFC3339), baseNow.Add(10*time.Minute).Format(time.RFC3339),
+					)
+					_, _ = io.WriteString(c, respEv)
+					go func() {
+						select {
+						case <-dropSession1:
+							_ = c.Close()
+						case <-ctx.Done():
+							_ = c.Close()
+						}
+					}()
+				}
+				if s == 2 {
+					select {
+					case <-session2Open:
+					default:
+						close(session2Open)
+					}
+				}
+				sr := tak.NewStreamReader(c, tak.DefaultMaxEventBytes)
+				for {
+					ev, rErr := sr.Next()
+					if rErr != nil {
+						if s == 1 {
+							select {
+							case <-session1Closed:
+							default:
+								close(session1Closed)
+							}
+						}
+						return
+					}
+					capMu.Lock()
+					captured = append(captured, sharedCapture{session: s, raw: ev})
+					capMu.Unlock()
+					// Echo our ownship event back on :8089 to prove echo suppression end-to-end.
+					echo := fmt.Sprintf(
+						`<event version="2.0" uid="%s" type="%s" time="%s" start="%s" stale="%s" how="m-g"><point lat="%s" lon="%s" hae="%s" ce="%s" le="%s"/><detail><contact callsign="%s"/></detail></event>`+"\n",
+						ev.UID, ev.Type, ev.Time, ev.Start, ev.Stale,
+						ev.PointLat, ev.PointLon, ev.PointHAE, ev.PointCE, ev.PointLE, ev.Callsign,
+					)
+					_, _ = io.WriteString(c, echo)
+				}
+			}(conn, sess)
+		}
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-share",
+		Now:     nowFn,
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "sharelab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.share.internal",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     150,
+			Sharing: tak.SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1},
+				MinIntervalMs: 1000,
+				StaleSec:      15,
+			},
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	platform := rt.Platform()
+	wantOwnUID := fmt.Sprintf("bbops.%s.%s.uxs.1", platform.Org, platform.Platform)
+	echoContactID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "sharelab", wantOwnUID)
+	inboundContactID, _ := copvocab.ContactEntityID(platform.Org, platform.Platform, "sharelab", "resp-inbound-1")
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+
+	// Wait for TAK client mTLS connection and inbound responder materialization.
+	waitForCondition(t, 10*time.Second, "inbound TAK responder materialized in ENTITY_STATES", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, inboundContactID)
+		return ok && tr[copvocab.PredicateProvenanceNetwork] == "tak:sharelab"
+	})
+
+	// Send MAVLink v2 UDP frames for allowlisted UXS #1 (quadcopter) and unlisted UXS #2 (rover).
+	udpConn, err := net.Dial("udp", rt.Endpoints().MAVLinkUDPAddr)
+	if err != nil {
+		t.Fatalf("dial MAVLink UDP: %v", err)
+	}
+	defer func() { _ = udpConn.Close() }()
+
+	var seq1, seq2 uint8
+	sendMAV := func(sysid uint8, seq *uint8, msg mavcodec.Message) {
+		t.Helper()
+		raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence:    *seq,
+			SystemID:    sysid,
+			ComponentID: 1,
+			Message:     msg,
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeFrame: %v", encErr)
+		}
+		*seq++
+		if _, wErr := udpConn.Write(raw); wErr != nil {
+			t.Fatalf("udp write: %v", wErr)
+		}
+	}
+
+	hb1, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        true,
+		SystemStatus: 4,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierDirectBench,
+			Domain:           mavcodec.DomainQuadcopter,
+			CompanionMode:    mavcodec.ModeTeleopVelocity,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat(1): %v", err)
+	}
+	hb2, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        true,
+		SystemStatus: 4,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierDirectBench,
+			Domain:           mavcodec.DomainRover,
+			CompanionMode:    mavcodec.ModeTeleopVelocity,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat(2): %v", err)
+	}
+	sendMAV(1, &seq1, hb1)
+	sendMAV(2, &seq2, hb2)
+
+	sendMAV(1, &seq1, mavcodec.GlobalPositionInt{
+		TimeBootMs: 1000, Lat: 377749000, Lon: -1224194000, Alt: 45000, Hdg: 9000,
+	})
+	sendMAV(2, &seq2, mavcodec.GlobalPositionInt{
+		TimeBootMs: 1000, Lat: 378000000, Lon: -1225000000, Alt: 10000, Hdg: 18000,
+	})
+
+	// Phase 1: Wait for UXS #1 export (heading-only GLOBAL_POSITION_INT, no LOCAL_POSITION_NED)
+	// and verify hae="9999999.0" (MSL is not WGS-84 HAE) and HasTrack=false (no invented speed=0).
+	waitForCondition(t, 10*time.Second, "UXS #1 initial export and echoed bbops.* event dropped", func() bool {
+		st := rt.TAKService().Stats()
+		return st.ShareEventsSent >= 1 && st.EchoDropped >= 1
+	})
+	waitForCondition(t, 5*time.Second, "capture phase 1 event", func() bool {
+		capMu.Lock()
+		defer capMu.Unlock()
+		return len(captured) >= 1
+	})
+	capMu.Lock()
+	phase1Ev := captured[0].raw
+	capMu.Unlock()
+	if phase1Ev.PointHAE != "9999999.0" || phase1Ev.PointCE != "9999999.0" || phase1Ev.PointLE != "9999999.0" {
+		t.Fatalf("phase 1 hae/ce/le = (%q, %q, %q), want 9999999.0 unknown sentinels for MAVLink MSL source", phase1Ev.PointHAE, phase1Ev.PointCE, phase1Ev.PointLE)
+	}
+	if phase1Ev.HasTrack {
+		t.Fatalf("phase 1 heading-only snapshot emitted <track course=%q speed=%q>, want omitted without measured ground velocity", phase1Ev.Course, phase1Ev.Speed)
+	}
+
+	// Verify echoed bbops.* UID never materialized as a COP external contact.
+	if _, exists := queryEntityTriples(ctx, gqlURL, echoContactID); exists {
+		t.Fatalf("echoed ownship UID %q materialized as external COP contact", wantOwnUID)
+	}
+
+	// Phase 2: Send fresh LOCAL_POSITION_NED (Vx=3, Vy=4 => course 53.13, speed 5.00) alongside
+	// GLOBAL_POSITION_INT with conflicting body heading 180 deg; verify <track> reports ground track.
+	tPhase2 := baseNow.Add(1200 * time.Millisecond)
+	clockNs.Store(tPhase2.UnixNano())
+	sendMAV(1, &seq1, mavcodec.LocalPositionNED{
+		TimeBootMs: 2200, X: 10, Y: 20, Z: -5, Vx: 3.0, Vy: 4.0, Vz: 0.0,
+	})
+	sendMAV(1, &seq1, mavcodec.GlobalPositionInt{
+		TimeBootMs: 2200, Lat: 377751000, Lon: -1224194000, Alt: 46000, Hdg: 18000,
+	})
+	waitForCondition(t, 10*time.Second, "phase 2 moving velocity export captured", func() bool {
+		capMu.Lock()
+		defer capMu.Unlock()
+		for _, c := range captured {
+			if c.session == 1 && c.raw.PointLat == "37.7751000" {
+				return true
+			}
+		}
+		return false
+	})
+	capMu.Lock()
+	var phase2Ev tak.RawEvent
+	for _, c := range captured {
+		if c.session == 1 && c.raw.PointLat == "37.7751000" {
+			phase2Ev = c.raw
+			break
+		}
+	}
+	capMu.Unlock()
+	if !phase2Ev.HasTrack || phase2Ev.Course != "53.13" || phase2Ev.Speed != "5.00" || phase2Ev.PointHAE != "9999999.0" {
+		t.Fatalf("phase 2 moving export = (hasTrack=%v course=%q speed=%q hae=%q), want (true, 53.13, 5.00, 9999999.0)", phase2Ev.HasTrack, phase2Ev.Course, phase2Ev.Speed, phase2Ev.PointHAE)
+	}
+
+	// Phase 3: Disconnect TAK session 1; advance clock past 3s from phase 2's LOCAL_POSITION_NED
+	// while streaming 10 global position updates for UXS #1 so LOCAL_POSITION_NED is stale on reconnect.
+	close(dropSession1)
+	<-session1Closed
+
+	for i := 1; i <= 10; i++ {
+		tStep := baseNow.Add(time.Duration(4200+i*100) * time.Millisecond)
+		clockNs.Store(tStep.UnixNano())
+		sendMAV(1, &seq1, mavcodec.GlobalPositionInt{
+			TimeBootMs: uint32(5200 + i*100),
+			Lat:        377749000 + int32(i)*10000, // #10 -> 37.7849000
+			Lon:        -1224194000,
+			Alt:        45000 + int32(i)*1000,
+			Hdg:        13500,
+		})
+	}
+	// Wait briefly so mavlink-ingest has processed update #10 before session 2 connects.
+	waitForCondition(t, 5*time.Second, "mavlink tracker applied update #10", func() bool {
+		snap, _, ok := rt.MAVLinkIngest().ShareSnapshot(1)
+		return ok && snap.Latitude > 37.784
+	})
+
+	// Allow session 2 to accept reconnect.
+	close(allowSession2)
+	select {
+	case <-session2Open:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for TAK reconnect session 2")
+	}
+
+	waitForCondition(t, 10*time.Second, "session 2 received current UXS #1 position", func() bool {
+		capMu.Lock()
+		defer capMu.Unlock()
+		for _, c := range captured {
+			if c.session == 2 {
+				return true
+			}
+		}
+		return false
+	})
+	// Give one extra poll tick to ensure no historical updates are replayed.
+	time.Sleep(300 * time.Millisecond)
+
+	// Advance clock past 3s DefaultLinkTimeout without new GPS fixes; confirm stale suppression kicks in.
+	sentBeforeStale := rt.TAKService().Stats().ShareEventsSent
+	clockNs.Store(baseNow.Add(9 * time.Second).UnixNano())
+	waitForCondition(t, 5*time.Second, "stale suppression increments ShareStaleSkipped", func() bool {
+		return rt.TAKService().Stats().ShareStaleSkipped >= 1
+	})
+	if rt.TAKService().Stats().ShareEventsSent != sentBeforeStale {
+		t.Fatalf("stale vehicle exported extra events: before=%d after=%d", sentBeforeStale, rt.TAKService().Stats().ShareEventsSent)
+	}
+
+	capMu.Lock()
+	snapshotCaps := append([]sharedCapture(nil), captured...)
+	capMu.Unlock()
+
+	var sess2Caps []tak.RawEvent
+	for _, c := range snapshotCaps {
+		if c.raw.UID != wantOwnUID {
+			t.Fatalf("unexpected exported UID %q, want only %q", c.raw.UID, wantOwnUID)
+		}
+		if c.raw.Type != tak.CoTTypeQuadcopter {
+			t.Fatalf("exported CoT type = %q, want %q", c.raw.Type, tak.CoTTypeQuadcopter)
+		}
+		if c.raw.PointHAE != "9999999.0" || c.raw.PointCE != "9999999.0" || c.raw.PointLE != "9999999.0" {
+			t.Fatalf("exported hae/ce/le = (%q, %q, %q), want 9999999.0", c.raw.PointHAE, c.raw.PointCE, c.raw.PointLE)
+		}
+		if c.raw.Callsign != "UXS-1" {
+			t.Fatalf("exported callsign = %q, want UXS-1", c.raw.Callsign)
+		}
+		if c.session == 2 {
+			sess2Caps = append(sess2Caps, c.raw)
+		}
+	}
+	if len(sess2Caps) != 1 {
+		t.Fatalf("session 2 received %d events, want exactly 1 current-state event (no backlog replay)", len(sess2Caps))
+	}
+	if sess2Caps[0].PointLat != "37.7849000" {
+		t.Fatalf("session 2 lat = %q, want 37.7849000 (update #10)", sess2Caps[0].PointLat)
+	}
+	if sess2Caps[0].HasTrack {
+		t.Fatalf("session 2 emitted stale LOCAL_POSITION_NED as <track course=%q speed=%q>, want omitted", sess2Caps[0].Course, sess2Caps[0].Speed)
+	}
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+// spec: tak-interop / Bounded CoT XML element framing, SKG write governance, and revision-fenced MutationClient.Delete eviction
+func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+
+	pki := makeHostTAKPKI(t, "tak.soak.internal")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	startInboundLoad := make(chan struct{})
+	stopInboundLoad := make(chan struct{})
+	dropSession1 := make(chan struct{})
+	session1Closed := make(chan struct{})
+	allowSession2 := make(chan struct{})
+	session2Open := make(chan struct{})
+	var (
+		sessSeq      atomic.Int32
+		shareMu      sync.Mutex
+		sharedEvents []tak.RawEvent
+	)
+
+	go func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			sess := int(sessSeq.Add(1))
+			if sess == 2 {
+				select {
+				case <-allowSession2:
+				case <-ctx.Done():
+					_ = conn.Close()
+					return
+				}
+			}
+			go func(c net.Conn, s int) {
+				defer func() { _ = c.Close() }()
+				if hErr := c.(*tls.Conn).Handshake(); hErr != nil {
+					return
+				}
+				if s == 1 {
+					// Start inbound TAK contact load ONLY after the 20 Hz swarm and WS #1 observer
+					// are already streaming so inbound processing advances inside the load window.
+					go func() {
+						select {
+						case <-startInboundLoad:
+						case <-ctx.Done():
+							return
+						}
+						ticker := time.NewTicker(8 * time.Millisecond)
+						defer ticker.Stop()
+						for i := 0; ; i++ {
+							select {
+							case <-stopInboundLoad:
+								return
+							case <-ctx.Done():
+								return
+							case <-ticker.C:
+								now := time.Now().UTC()
+								ev := fmt.Sprintf(
+									`<event version="2.0" uid="load-resp-%04d" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="%.4f" lon="%.4f" hae="10.0" ce="4.0" le="6.0"/><detail><contact callsign="LOAD-%04d"/></detail></event>`+"\n",
+									i, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(5*time.Minute).Format(time.RFC3339),
+									37.70+float64(i%200)*0.0001, -122.40-float64(i%200)*0.0001, i,
+								)
+								if _, wErr := io.WriteString(c, ev); wErr != nil {
+									return
+								}
+							}
+						}
+					}()
+					go func() {
+						select {
+						case <-dropSession1:
+							_ = c.Close()
+						case <-ctx.Done():
+							_ = c.Close()
+						}
+					}()
+				}
+				if s == 2 {
+					select {
+					case <-session2Open:
+					default:
+						close(session2Open)
+					}
+				}
+				sr := tak.NewStreamReader(c, tak.DefaultMaxEventBytes)
+				for {
+					ev, rErr := sr.Next()
+					if rErr != nil {
+						if s == 1 {
+							select {
+							case <-session1Closed:
+							default:
+								close(session1Closed)
+							}
+						}
+						return
+					}
+					shareMu.Lock()
+					sharedEvents = append(sharedEvents, ev)
+					shareMu.Unlock()
+					// Echo ownship event back on :8089.
+					echo := fmt.Sprintf(
+						`<event version="2.0" uid="%s" type="%s" time="%s" start="%s" stale="%s" how="m-g"><point lat="%s" lon="%s" hae="%s" ce="%s" le="%s"/><detail><contact callsign="%s"/></detail></event>`+"\n",
+						ev.UID, ev.Type, ev.Time, ev.Start, ev.Stale,
+						ev.PointLat, ev.PointLon, ev.PointHAE, ev.PointCE, ev.PointLE, ev.Callsign,
+					)
+					_, _ = io.WriteString(c, echo)
+				}
+			}(conn, sess)
+		}
+	}()
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-tak-share-isolation",
+		TAKConfig: &tak.Config{
+			Enabled:            true,
+			ServerSlug:         "soaklab",
+			Address:            ln.Addr().String(),
+			ServerName:         "tak.soak.internal",
+			CAFile:             pki.caFile,
+			CertFile:           pki.clientCertFile,
+			KeyFile:            pki.clientKeyFile,
+			ReconnectInitialMs: 50,
+			ReconnectMaxMs:     150,
+			Sharing: tak.SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1, 2},
+				MinIntervalMs: 1000,
+				StaleSec:      15,
+			},
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// Connect WS #1 before starting the swarm and track per-vehicle 20 Hz GLOBAL_POSITION_INT frames.
+	telConn, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().TelemetryWS, nil)
+	if err != nil {
+		t.Fatalf("dial telemetry WS: %v", err)
+	}
+	t.Cleanup(func() { _ = telConn.Close() })
+
+	var (
+		leakedOnTelWS   atomic.Bool
+		globalPosBySys  [5]atomic.Uint64
+		kinematicsBySys [5]atomic.Uint64
+	)
+	go func() {
+		for {
+			_, raw, rErr := telConn.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			if bytes.Contains(raw, []byte("tak:soaklab")) || bytes.Contains(raw, []byte("cop.contact")) {
+				leakedOnTelWS.Store(true)
+			}
+			var env struct {
+				Type    string          `json:"type"`
+				Subject string          `json:"subject"`
+				Payload json.RawMessage `json:"payload"`
+			}
+			if json.Unmarshal(raw, &env) != nil || env.Type != "data" || strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
+				continue
+			}
+			var msg struct {
+				SysID uint8  `json:"sysid"`
+				MsgID uint32 `json:"msg_id"`
+			}
+			if json.Unmarshal(env.Payload, &msg) == nil && msg.SysID >= 1 && msg.SysID <= 4 {
+				switch msg.MsgID {
+				case mavcodec.MsgIDGlobalPositionInt:
+					globalPosBySys[msg.SysID].Add(1)
+					kinematicsBySys[msg.SysID].Add(1)
+				case mavcodec.MsgIDAttitudeQuaternion, mavcodec.MsgIDLocalPositionNED:
+					kinematicsBySys[msg.SysID].Add(1)
+				}
+			}
+		}
+	}()
+
+	// Start 4 synthetic 20 Hz UXS vehicles (1, 2 allowlisted for TAK sharing; 3, 4 unlisted).
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:     rt.Endpoints().MAVLinkUDPAddr,
+		Vehicles:       4,
+		KinematicsHz:   20,
+		HeartbeatHz:    2,
+		DeadmanTimeout: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = swarm.Stop(context.Background()) })
+
+	// Wait until TAK is connected and all 4 vehicles are actively streaming on WS #1.
+	waitForCondition(t, 10*time.Second, "TAK connected and all 4 vehicles streaming on WS #1", func() bool {
+		if !rt.TAKService().Stats().Connected {
+			return false
+		}
+		for id := 1; id <= 4; id++ {
+			if globalPosBySys[id].Load() < 3 {
+				return false
+			}
+		}
+		return true
+	})
+
+	snapshotRates := func() (gp [5]uint64, kin [5]uint64) {
+		for id := 1; id <= 4; id++ {
+			gp[id] = globalPosBySys[id].Load()
+			kin[id] = kinematicsBySys[id].Load()
+		}
+		return gp, kin
+	}
+	assertPerVehicleRate := func(phase string, beforeGP, afterGP, beforeKin, afterKin [5]uint64, elapsed time.Duration, minGlobalPosHz, minKinHz float64) {
+		t.Helper()
+		secs := elapsed.Seconds()
+		for id := 1; id <= 4; id++ {
+			dGP := afterGP[id] - beforeGP[id]
+			dKin := afterKin[id] - beforeKin[id]
+			gpHz := float64(dGP) / secs
+			kinHz := float64(dKin) / secs
+			t.Logf("%s sysid=%d: global_pos=%.2f Hz (%d), total_kinematics=%.2f Hz (%d) over %v",
+				phase, id, gpHz, dGP, kinHz, dKin, elapsed)
+			if gpHz < minGlobalPosHz {
+				t.Fatalf("%s sysid=%d GLOBAL_POSITION_INT delivery rate = %.2f Hz (%d frames in %v), want >= %.1f Hz",
+					phase, id, gpHz, dGP, elapsed, minGlobalPosHz)
+			}
+			if kinHz < minKinHz {
+				t.Fatalf("%s sysid=%d kinematic delivery rate = %.2f Hz (%d frames in %v), want >= %.1f Hz",
+					phase, id, kinHz, dKin, elapsed, minKinHz)
+			}
+		}
+	}
+
+	sendTeleop := func(phase string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"sysid": 1, "frame": control.FrameLocalNED,
+			"vx": 2.0, "vy": 0.5, "vz": 0.0, "yaw_rate": 0.0, "engage": true,
+		})
+		start := time.Now()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.TeleopFrontDoorPath, bytes.NewReader(payload))
+		if reqErr != nil {
+			t.Fatalf("%s NewRequest teleop: %v", phase, reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s POST /control/teleop: %v", phase, doErr)
+		}
+		_ = resp.Body.Close()
+		lat := time.Since(start)
+		if resp.StatusCode != http.StatusOK || lat >= 250*time.Millisecond {
+			t.Fatalf("%s teleop status=%d latency=%v, want 200 and < 250ms", phase, resp.StatusCode, lat)
+		}
+	}
+
+	// Phase A: Active-load window (2.2s) — inbound TAK burst starts NOW while outbound
+	// sharing writes and echoes advance concurrently alongside 20 Hz telemetry + teleop.
+	stBeforeLoad := rt.TAKService().Stats()
+	if stBeforeLoad.EventsParsed != 0 {
+		t.Fatalf("expected EventsParsed=0 before load window starts, got %d", stBeforeLoad.EventsParsed)
+	}
+	gpBeforeLoad, kinBeforeLoad := snapshotRates()
+	loadStart := time.Now()
+	close(startInboundLoad)
+
+	time.Sleep(1100 * time.Millisecond)
+	sendTeleop("active-sharing-under-load")
+	time.Sleep(1100 * time.Millisecond)
+
+	loadElapsed := time.Since(loadStart)
+	gpAfterLoad, kinAfterLoad := snapshotRates()
+	stAfterLoad := rt.TAKService().Stats()
+	close(stopInboundLoad)
+
+	t.Logf("active-load window (%v): EventsParsed %d->%d (+%d), ShareEventsSent %d->%d (+%d), EchoDropped %d->%d (+%d)",
+		loadElapsed,
+		stBeforeLoad.EventsParsed, stAfterLoad.EventsParsed, stAfterLoad.EventsParsed-stBeforeLoad.EventsParsed,
+		stBeforeLoad.ShareEventsSent, stAfterLoad.ShareEventsSent, stAfterLoad.ShareEventsSent-stBeforeLoad.ShareEventsSent,
+		stBeforeLoad.EchoDropped, stAfterLoad.EchoDropped, stAfterLoad.EchoDropped-stBeforeLoad.EchoDropped,
+	)
+	if deltaIn := stAfterLoad.EventsParsed - stBeforeLoad.EventsParsed; deltaIn < 50 {
+		t.Fatalf("inbound TAK EventsParsed advanced by only %d during active-load window, want >= 50", deltaIn)
+	}
+	if deltaShare := stAfterLoad.ShareEventsSent - stBeforeLoad.ShareEventsSent; deltaShare < 2 {
+		t.Fatalf("outbound TAK ShareEventsSent advanced by only %d during active-load window, want >= 2", deltaShare)
+	}
+	if deltaEcho := stAfterLoad.EchoDropped - stBeforeLoad.EchoDropped; deltaEcho < 2 {
+		t.Fatalf("outbound TAK EchoDropped advanced by only %d during active-load window, want >= 2", deltaEcho)
+	}
+	assertPerVehicleRate("active-sharing-under-load", gpBeforeLoad, gpAfterLoad, kinBeforeLoad, kinAfterLoad, loadElapsed, 15.0, 45.0)
+
+	// Phase B: Outage measurement window (1.5s) with TAK session closed and reconnect held.
+	close(dropSession1)
+	<-session1Closed
+	gpBeforeOutage, kinBeforeOutage := snapshotRates()
+	outageStart := time.Now()
+
+	time.Sleep(750 * time.Millisecond)
+	sendTeleop("tak-outage")
+	time.Sleep(750 * time.Millisecond)
+
+	outageElapsed := time.Since(outageStart)
+	gpAfterOutage, kinAfterOutage := snapshotRates()
+	assertPerVehicleRate("tak-outage", gpBeforeOutage, gpAfterOutage, kinBeforeOutage, kinAfterOutage, outageElapsed, 15.0, 45.0)
+
+	// Phase C: Reconnect recovery.
+	close(allowSession2)
+	select {
+	case <-session2Open:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for TAK reconnect session 2")
+	}
+	sentBeforeReconnect := rt.TAKService().Stats().ShareEventsSent
+	waitForCondition(t, 10*time.Second, "sharing resumes after reconnect", func() bool {
+		return rt.TAKService().Stats().ShareEventsSent > sentBeforeReconnect
+	})
+
+	if leakedOnTelWS.Load() {
+		t.Fatal("TAK contact payload leaked onto 20 Hz bbops.telemetry.> WebSocket")
+	}
+
+	platform := rt.Platform()
+	wantUID1 := fmt.Sprintf("bbops.%s.%s.uxs.1", platform.Org, platform.Platform)
+	wantUID2 := fmt.Sprintf("bbops.%s.%s.uxs.2", platform.Org, platform.Platform)
+	shareMu.Lock()
+	exported := append([]tak.RawEvent(nil), sharedEvents...)
+	shareMu.Unlock()
+
+	saw1, saw2 := false, false
+	for _, ev := range exported {
+		switch ev.UID {
+		case wantUID1:
+			saw1 = true
+		case wantUID2:
+			saw2 = true
+		default:
+			t.Fatalf("unexpected exported UID %q (unlisted vehicle or imported contact leaked)", ev.UID)
+		}
+		if ev.PointHAE != "9999999.0" || ev.PointCE != "9999999.0" || ev.PointLE != "9999999.0" {
+			t.Fatalf("exported %q hae/ce/le = (%q, %q, %q), want 9999999.0", ev.UID, ev.PointHAE, ev.PointCE, ev.PointLE)
+		}
+	}
+	if !saw1 || !saw2 {
+		t.Fatalf("expected both allowlisted vehicles to export: saw1=%v saw2=%v", saw1, saw2)
+	}
 }

@@ -25,12 +25,15 @@ import (
 )
 
 const (
-	tripleSource       = "bbops-tak-ingest"
-	deleteOpTimeout    = 3 * time.Second
-	publishOpTimeout   = 5 * time.Second
-	maxDeleteRetries   = 3
-	maxDeleteTickTries = 4
-	tcpKeepAlivePeriod = 30 * time.Second
+	tripleSource         = "bbops-tak-ingest"
+	deleteOpTimeout      = 3 * time.Second
+	publishOpTimeout     = 5 * time.Second
+	shareWriteTimeout    = 3 * time.Second
+	minSharePollInterval = 50 * time.Millisecond
+	maxSharePollInterval = 250 * time.Millisecond
+	maxDeleteRetries     = 3
+	maxDeleteTickTries   = 4
+	tcpKeepAlivePeriod   = 30 * time.Second
 )
 
 // BatchPublishFunc publishes a batch of serialized SemEngine BaseMessages onto
@@ -47,38 +50,45 @@ type EntityDeleter interface {
 
 var _ EntityDeleter = (*projection.MutationClient)(nil)
 
-// ServiceOptions configures a managed receive-only outbound mTLS TAK client.
+// ServiceOptions configures a managed outbound mTLS TAK client with optional
+// opt-in vehicle position sharing.
 type ServiceOptions struct {
 	Org          string
 	Platform     string
 	Config       Config
 	PublishBatch BatchPublishFunc
 	Mutations    EntityDeleter
+	Vehicles     VehicleSource
 	Logger       *slog.Logger
 	Now          func() time.Time
 }
 
 // Stats reports non-blocking operational counters for the TAK client service.
 type Stats struct {
-	Enabled            bool
-	Connected          bool
-	ConnectAttempts    uint64
-	ConnectErrors      uint64
-	TLSHandshakeErrors uint64
-	EventsParsed       uint64
-	ControlDropped     uint64
-	EchoDropped        uint64
-	MalformedDropped   uint64
-	OversizedErrors    uint64
-	DirectiveErrors    uint64
-	QueueDropped       uint64
-	OutOfOrderDropped  uint64
-	DuplicatesDropped  uint64
-	ContactsActive     int
-	ContactsPublished  uint64
-	ContactsDeleted    uint64
-	DeleteErrors       uint64
-	PublishErrors      uint64
+	Enabled              bool
+	SharingEnabled       bool
+	Connected            bool
+	ConnectAttempts      uint64
+	ConnectErrors        uint64
+	TLSHandshakeErrors   uint64
+	EventsParsed         uint64
+	ControlDropped       uint64
+	EchoDropped          uint64
+	MalformedDropped     uint64
+	OversizedErrors      uint64
+	DirectiveErrors      uint64
+	QueueDropped         uint64
+	OutOfOrderDropped    uint64
+	DuplicatesDropped    uint64
+	ContactsActive       int
+	ContactsPublished    uint64
+	ContactsDeleted      uint64
+	DeleteErrors         uint64
+	PublishErrors        uint64
+	ShareEventsSent      uint64
+	ShareWriteErrors     uint64
+	ShareStaleSkipped    uint64
+	ShareImportedBlocked uint64
 }
 
 type queuedEvent struct {
@@ -145,8 +155,9 @@ func (q *boundedEventQueue) Drain(dst []queuedEvent) []queuedEvent {
 }
 
 // Service manages a single disabled-by-default outbound mTLS CoT v2.0 XML
-// receive-only connection, bounded decode queue, contact tracker, <= 4 Hz
-// entity.cop.upsert publisher, and revision-fenced MutationClient.Delete evictor.
+// connection, bounded decode queue, contact tracker, <= 4 Hz entity.cop.upsert
+// publisher, revision-fenced MutationClient.Delete evictor, and optional
+// opt-in vehicle position exporter.
 type Service struct {
 	org          string
 	platform     string
@@ -154,30 +165,36 @@ type Service struct {
 	tlsCfg       *tls.Config
 	publishBatch BatchPublishFunc
 	mutations    EntityDeleter
+	vehicles     VehicleSource
 	logger       *slog.Logger
 	now          func() time.Time
 
-	queue   *boundedEventQueue
-	tracker *Tracker
+	queue    *boundedEventQueue
+	tracker  *Tracker
+	exporter *Exporter
 
-	connected          atomic.Bool
-	connectAttempts    atomic.Uint64
-	connectErrors      atomic.Uint64
-	tlsHandshakeErrors atomic.Uint64
-	eventsParsed       atomic.Uint64
-	controlDropped     atomic.Uint64
-	echoDropped        atomic.Uint64
-	malformedDropped   atomic.Uint64
-	oversizedErrors    atomic.Uint64
-	directiveErrors    atomic.Uint64
-	queueDropped       atomic.Uint64
-	outOfOrderDropped  atomic.Uint64
-	duplicatesDropped  atomic.Uint64
-	contactsActive     atomic.Int64
-	contactsPublished  atomic.Uint64
-	contactsDeleted    atomic.Uint64
-	deleteErrors       atomic.Uint64
-	publishErrors      atomic.Uint64
+	connected            atomic.Bool
+	connectAttempts      atomic.Uint64
+	connectErrors        atomic.Uint64
+	tlsHandshakeErrors   atomic.Uint64
+	eventsParsed         atomic.Uint64
+	controlDropped       atomic.Uint64
+	echoDropped          atomic.Uint64
+	malformedDropped     atomic.Uint64
+	oversizedErrors      atomic.Uint64
+	directiveErrors      atomic.Uint64
+	queueDropped         atomic.Uint64
+	outOfOrderDropped    atomic.Uint64
+	duplicatesDropped    atomic.Uint64
+	contactsActive       atomic.Int64
+	contactsPublished    atomic.Uint64
+	contactsDeleted      atomic.Uint64
+	deleteErrors         atomic.Uint64
+	publishErrors        atomic.Uint64
+	shareEventsSent      atomic.Uint64
+	shareWriteErrors     atomic.Uint64
+	shareStaleSkipped    atomic.Uint64
+	shareImportedBlocked atomic.Uint64
 
 	mu      sync.Mutex
 	started bool
@@ -225,6 +242,18 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		return nil, errors.New("tak: nil Mutations client")
 	}
 
+	var exporter *Exporter
+	if resolved.Sharing.Enabled {
+		if opts.Vehicles == nil {
+			return nil, errors.New("tak: nil Vehicles source when sharing is enabled")
+		}
+		var expErr error
+		exporter, expErr = NewExporter(opts.Org, opts.Platform, resolved.Sharing, resolved.MaxEventBytes)
+		if expErr != nil {
+			return nil, expErr
+		}
+	}
+
 	tlsCfg, err := buildTLSConfig(resolved)
 	if err != nil {
 		return nil, err
@@ -251,10 +280,12 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		tlsCfg:       tlsCfg,
 		publishBatch: opts.PublishBatch,
 		mutations:    opts.Mutations,
+		vehicles:     opts.Vehicles,
 		logger:       logger,
 		now:          nowFn,
 		queue:        newBoundedEventQueue(resolved.QueueSize),
 		tracker:      tracker,
+		exporter:     exporter,
 	}, nil
 }
 
@@ -280,25 +311,30 @@ func (s *Service) Stats() Stats {
 		return Stats{}
 	}
 	return Stats{
-		Enabled:            s.cfg.Enabled,
-		Connected:          s.connected.Load(),
-		ConnectAttempts:    s.connectAttempts.Load(),
-		ConnectErrors:      s.connectErrors.Load(),
-		TLSHandshakeErrors: s.tlsHandshakeErrors.Load(),
-		EventsParsed:       s.eventsParsed.Load(),
-		ControlDropped:     s.controlDropped.Load(),
-		EchoDropped:        s.echoDropped.Load(),
-		MalformedDropped:   s.malformedDropped.Load(),
-		OversizedErrors:    s.oversizedErrors.Load(),
-		DirectiveErrors:    s.directiveErrors.Load(),
-		QueueDropped:       s.queueDropped.Load(),
-		OutOfOrderDropped:  s.outOfOrderDropped.Load(),
-		DuplicatesDropped:  s.duplicatesDropped.Load(),
-		ContactsActive:     int(s.contactsActive.Load()),
-		ContactsPublished:  s.contactsPublished.Load(),
-		ContactsDeleted:    s.contactsDeleted.Load(),
-		DeleteErrors:       s.deleteErrors.Load(),
-		PublishErrors:      s.publishErrors.Load(),
+		Enabled:              s.cfg.Enabled,
+		SharingEnabled:       s.cfg.Sharing.Enabled,
+		Connected:            s.connected.Load(),
+		ConnectAttempts:      s.connectAttempts.Load(),
+		ConnectErrors:        s.connectErrors.Load(),
+		TLSHandshakeErrors:   s.tlsHandshakeErrors.Load(),
+		EventsParsed:         s.eventsParsed.Load(),
+		ControlDropped:       s.controlDropped.Load(),
+		EchoDropped:          s.echoDropped.Load(),
+		MalformedDropped:     s.malformedDropped.Load(),
+		OversizedErrors:      s.oversizedErrors.Load(),
+		DirectiveErrors:      s.directiveErrors.Load(),
+		QueueDropped:         s.queueDropped.Load(),
+		OutOfOrderDropped:    s.outOfOrderDropped.Load(),
+		DuplicatesDropped:    s.duplicatesDropped.Load(),
+		ContactsActive:       int(s.contactsActive.Load()),
+		ContactsPublished:    s.contactsPublished.Load(),
+		ContactsDeleted:      s.contactsDeleted.Load(),
+		DeleteErrors:         s.deleteErrors.Load(),
+		PublishErrors:        s.publishErrors.Load(),
+		ShareEventsSent:      s.shareEventsSent.Load(),
+		ShareWriteErrors:     s.shareWriteErrors.Load(),
+		ShareStaleSkipped:    s.shareStaleSkipped.Load(),
+		ShareImportedBlocked: s.shareImportedBlocked.Load(),
 	}
 }
 
@@ -458,22 +494,33 @@ func (s *Service) runConnection(ctx context.Context) bool {
 	s.connected.Store(true)
 	connectedAt := time.Now()
 	receivedEvent := false
+	connCtx, connCancel := context.WithCancel(ctx)
+	var connWG sync.WaitGroup
 	defer func() {
+		connCancel()
+		_ = tlsConn.Close()
+		connWG.Wait()
 		s.connected.Store(false)
+	}()
+
+	// Close the TLS connection promptly on context cancellation so blocked Reads/Writes unblock immediately.
+	connWG.Add(1)
+	go func() {
+		defer connWG.Done()
+		<-connCtx.Done()
+		_ = tlsConn.SetReadDeadline(time.Now())
+		_ = tlsConn.SetWriteDeadline(time.Now())
 		_ = tlsConn.Close()
 	}()
 
-	// Close the TLS connection promptly on context cancellation so blocked Reads unblock immediately.
-	readDone := make(chan struct{})
-	defer close(readDone)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = tlsConn.SetReadDeadline(time.Now())
-			_ = tlsConn.Close()
-		case <-readDone:
-		}
-	}()
+	if s.cfg.Sharing.Enabled && len(s.cfg.Sharing.AllowSysIDs) > 0 && s.exporter != nil && s.vehicles != nil {
+		s.exporter.ResetSession()
+		connWG.Add(1)
+		go func() {
+			defer connWG.Done()
+			s.shareLoop(connCtx, tlsConn)
+		}()
+	}
 
 	reader := NewStreamReader(tlsConn, s.cfg.MaxEventBytes)
 	for {
@@ -510,6 +557,88 @@ func (s *Service) runConnection(ctx context.Context) bool {
 			s.queueDropped.Add(1)
 		}
 	}
+}
+
+func (s *Service) shareLoop(ctx context.Context, conn *tls.Conn) {
+	pollInterval := s.cfg.Sharing.MinInterval / 4
+	if pollInterval < minSharePollInterval {
+		pollInterval = minSharePollInterval
+	}
+	if pollInterval > maxSharePollInterval {
+		pollInterval = maxSharePollInterval
+	}
+
+	if !s.sharePass(ctx, conn) {
+		return
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !s.sharePass(ctx, conn) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Service) sharePass(ctx context.Context, conn *tls.Conn) bool {
+	return s.sharePassWithConn(ctx, conn)
+}
+
+type deadlineWriteCloser interface {
+	Write(p []byte) (int, error)
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
+func (s *Service) sharePassWithConn(ctx context.Context, conn deadlineWriteCloser) bool {
+	for _, sysid := range s.cfg.Sharing.AllowSysIDs {
+		if ctx.Err() != nil {
+			return false
+		}
+		cand, ok := s.vehicles.ShareCandidate(sysid)
+		if !ok {
+			continue
+		}
+		// Sample host clock AFTER fetching this candidate's snapshot so earlier
+		// delayed writes cannot export an expired fix on a subsequent vehicle
+		// and observations arriving mid-pass never appear future-stamped.
+		evalNow := s.now().UTC()
+		dec, err := s.exporter.Evaluate(cand, evalNow)
+		switch dec.Outcome {
+		case ShareSkipImported:
+			s.shareImportedBlocked.Add(1)
+			continue
+		case ShareSkipNoGlobalPos, ShareSkipStale:
+			s.shareStaleSkipped.Add(1)
+			continue
+		case ShareEmit:
+			_ = conn.SetWriteDeadline(time.Now().Add(shareWriteTimeout))
+			if _, wErr := conn.Write(dec.Payload); wErr != nil {
+				if ctx.Err() == nil {
+					var alertErr tls.AlertError
+					if errors.As(wErr, &alertErr) {
+						s.tlsHandshakeErrors.Add(1)
+					}
+					s.shareWriteErrors.Add(1)
+					s.logger.Warn("tak outbound share write failed", "server_slug", s.cfg.ServerSlug, "sysid", sysid, "error", wErr.Error())
+				}
+				_ = conn.Close()
+				return false
+			}
+			// Anchor per-vehicle rate limiting to successful write completion.
+			completedAt := s.now().UTC()
+			s.exporter.Commit(dec, completedAt)
+			s.shareEventsSent.Add(1)
+		default:
+			_ = err
+		}
+	}
+	return true
 }
 
 func (s *Service) processLoop(ctx context.Context) {

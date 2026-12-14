@@ -4911,3 +4911,32 @@ func TestTrackerGapAndWrapSuspensionPersistenceAndRegularCadenceRecovery(t *test
 		}
 	})
 }
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+func TestTrackerShareSnapshotActiveLinkTierTimeout(t *testing.T) {
+	tr, err := NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewTrackerWithTimeouts: %v", err)
+	}
+	if _, _, ok := tr.ShareSnapshot(1); ok {
+		t.Fatal("expected ShareSnapshot(1) false before admission")
+	}
+
+	peer := netip.MustParseAddrPort("127.0.0.1:14555")
+	t0 := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+
+	hbBench := makeVehicleHB(mavcodec.DomainQuadcopter, true, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeTeleopVelocity, mavcodec.LinkTierDirectBench, uxsvocab.HealthFlags{})
+	hbSup := makeVehicleHB(mavcodec.DomainSurfaceBoat, true, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeTeleopVelocity, mavcodec.LinkTierMeshSupervisory, uxsvocab.HealthFlags{})
+
+	_ = tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbBench}, peer, t0)
+	_ = tr.IngestFrame(mavcodec.Frame{SystemID: 2, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbSup}, peer, t0)
+
+	snap1, to1, ok1 := tr.ShareSnapshot(1)
+	if !ok1 || to1 != 3*time.Second || snap1.HasGlobalPos {
+		t.Fatalf("ShareSnapshot(1 bench) = (ok=%v timeout=%v hasGlobalPos=%v), want (true, 3s, false)", ok1, to1, snap1.HasGlobalPos)
+	}
+	snap2, to2, ok2 := tr.ShareSnapshot(2)
+	if !ok2 || to2 != 10*time.Second || snap2.LinkTier != uxsvocab.LinkTierMeshSupervisory {
+		t.Fatalf("ShareSnapshot(2 supervisory) = (ok=%v timeout=%v tier=%q), want (true, 10s, mesh-supervisory)", ok2, to2, snap2.LinkTier)
+	}
+}

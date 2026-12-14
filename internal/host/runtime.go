@@ -388,6 +388,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Config:       resolvedTAKCfg,
 		PublishBatch: client.PublishBatchToStream,
 		Mutations:    rt.mutations,
+		Vehicles:     mavBridge,
 		Logger:       logger,
 		Now:          opts.Now,
 	})
@@ -616,7 +617,7 @@ func (rt *Runtime) ControlService() *control.Service { return rt.controlService 
 // COPFeedsService returns the active multi-source COP edge feeds service.
 func (rt *Runtime) COPFeedsService() *copfeeds.Service { return rt.copFeedsService }
 
-// TAKService returns the receive-only outbound mTLS TAK client service (disabled by default).
+// TAKService returns the outbound mTLS TAK client service (disabled by default).
 func (rt *Runtime) TAKService() *tak.Service { return rt.takService }
 
 // COPMCPServer returns the firewalled MCP COP analyst, viewport director,
@@ -743,6 +744,7 @@ var (
 	_ control.TargetSource        = runtimeMAVLinkBridge{}
 	_ control.ObservationResolver = runtimeMAVLinkBridge{}
 	_ control.FrameSender         = runtimeMAVLinkBridge{}
+	_ tak.VehicleSource           = runtimeMAVLinkBridge{}
 )
 
 func (b runtimeMAVLinkBridge) ActuationTarget(sysid uint8) (mavlink.ActuationTarget, bool) {
@@ -776,6 +778,21 @@ func (b runtimeMAVLinkBridge) SendFrame(frame mavcodec.Frame, peer netip.AddrPor
 		return errors.New("mavlink-ingest component is unavailable")
 	}
 	return c.SendFrame(frame, peer)
+}
+
+func (b runtimeMAVLinkBridge) ShareCandidate(sysid uint8) (tak.ShareCandidate, bool) {
+	if b.comp == nil {
+		return tak.ShareCandidate{}, false
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return tak.ShareCandidate{}, false
+	}
+	snap, timeout, ok := c.ShareSnapshot(sysid)
+	if !ok {
+		return tak.ShareCandidate{}, false
+	}
+	return tak.ShareCandidateFromSnapshot(snap, timeout), true
 }
 
 // IsReady reports whether all composed SemEngine services and SKG/WebSocket
