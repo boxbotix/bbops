@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import TacticalCanvas from "../components/TacticalCanvas.svelte";
 import { createSkgStore } from "../stores/skg.svelte";
 import { createTelemetryStore } from "../stores/telemetry.svelte";
+import { buildVehicleStoredPayload } from "../stores/test-helpers";
 import { COP_LAYERS, createViewportStore } from "../stores/viewport.svelte";
 import { handleViewportHotkey } from "../viewport/hotkeys";
 import { NedGridAdapter } from "../viewport/ned-grid";
@@ -189,8 +190,40 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
   });
 
   // spec: cop-ui / Tactical geo-whiteboard overlays, SSE viewport director consumer, and compact Copilot drawer
-  it("applies validated SSE viewport directives and drops malformed, annotation, or actuation payloads safely", () => {
-    const viewport = createViewportStore();
+  it("applies validated SSE viewport directives without mutating selectedEntityId or selectedCommandableVehicle and drops malformed, annotation, or actuation payloads safely", () => {
+    const skgStore = createSkgStore();
+    const veh1 = buildVehicleStoredPayload(1, {
+      "uxs.domain.kind": "quadcopter",
+    });
+    const veh2 = buildVehicleStoredPayload(2, {
+      "uxs.domain.kind": "rover",
+    });
+    const veh1Id = veh1.id;
+    const veh2Id = veh2.id;
+    const contactId =
+      "boxbotix.bbops.situational.cop.contact.adsb-0123456789abcdef";
+    const annId =
+      "boxbotix.bbops.situational.cop.annotation.pin-0123456789abcdef";
+    for (const [idx, payload] of [veh1, veh2].entries()) {
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: payload.id,
+          revision: idx + 1,
+          payload,
+        }),
+      );
+    }
+    skgStore.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 2 }),
+    );
+
+    const viewport = createViewportStore({ skgStore });
+    viewport.selectEntity(veh1Id);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
+
     const hashes: string[] = [];
     const sync = (h: string) => hashes.push(h);
 
@@ -212,6 +245,8 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
     ).toBe(true);
     expect(viewport.cameraPose?.latDeg).toBeCloseTo(37.7749, 4);
     expect(viewport.pitchDeg).toBe(35);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
 
     expect(
       applyViewportDirective(
@@ -231,6 +266,8 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
     expect(viewport.opticsPreset).toBe("flir");
     expect(viewport.flirRamp).toBe("ironbow");
     expect(viewport.opticsContrast).toBe(1.25);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
 
     expect(
       applyViewportDirective(
@@ -243,20 +280,58 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
       ).applied,
     ).toBe(true);
     expect(viewport.isLayerVisible("annotations")).toBe(false);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
 
-    const vehId = "boxbotix.bbops.uxs.vehicle.quadcopter.1";
+    // Tether camera to another vehicle (chase lock + cockpit lock), external contact, annotation, and null:
+    // selectedEntityId and selectedCommandableVehicle MUST remain untouched across every tether directive.
     expect(
       applyViewportDirective(
         {
           kind: "tetherEntity",
-          payload: { entity_id: vehId, chase_lock: true },
+          payload: { entity_id: veh2Id, chase_lock: true },
         },
         viewport,
         sync,
       ).applied,
     ).toBe(true);
-    expect(viewport.tetheredEntityId).toBe(vehId);
+    expect(viewport.tetheredEntityId).toBe(veh2Id);
     expect(viewport.chaseLock).toBe(true);
+    expect(viewport.cockpitLock).toBe(false);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
+
+    expect(
+      applyViewportDirective(
+        {
+          kind: "tetherEntity",
+          payload: { entity_id: veh2Id, cockpit_lock: true },
+        },
+        viewport,
+        sync,
+      ).applied,
+    ).toBe(true);
+    expect(viewport.tetheredEntityId).toBe(veh2Id);
+    expect(viewport.cockpitLock).toBe(true);
+    expect(viewport.chaseLock).toBe(false);
+    expect(viewport.selectedEntityId).toBe(veh1Id);
+    expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
+
+    for (const targetId of [contactId, annId, null]) {
+      expect(
+        applyViewportDirective(
+          {
+            kind: "tetherEntity",
+            payload: { entity_id: targetId },
+          },
+          viewport,
+          sync,
+        ).applied,
+      ).toBe(true);
+      expect(viewport.tetheredEntityId).toBe(targetId);
+      expect(viewport.selectedEntityId).toBe(veh1Id);
+      expect(viewport.selectedCommandableVehicle?.sysid).toBe(1);
+    }
 
     // Malformed, out-of-bounds, annotation, or actuation payloads are dropped safely.
     for (const bad of [

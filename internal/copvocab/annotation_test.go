@@ -115,7 +115,8 @@ func TestAnnotationSnapshotKindsOraclesAndBounds(t *testing.T) {
 		t.Fatalf("unexpected kind/author triples: %+v", byPred)
 	}
 
-	// 2. Pin annotation: exact anchor, zero range/bearing emitted.
+	// 2. Pin annotation: exact anchor, zero range/bearing emitted, empty role/notes explicitly emitted,
+	// and extra top-level GeoJSON keys stripped from stored geometry object.
 	pin := &AnnotationSnapshot{
 		Org:          "boxbotix",
 		Platform:     "bbops",
@@ -123,7 +124,7 @@ func TestAnnotationSnapshotKindsOraclesAndBounds(t *testing.T) {
 		Kind:         AnnotationKindPin,
 		Title:        "LZ Alpha",
 		Author:       AnnotationAuthorMCP,
-		Geometry:     json.RawMessage(`{"type":"Point","coordinates":[-122.4194,37.7749]}`),
+		Geometry:     json.RawMessage(`{"type":"Point","coordinates":[-122.4194,37.7749],"extra_untrusted":"drop-me"}`),
 		CreatedAt:    &created,
 	}
 	if err := pin.Validate(); err != nil {
@@ -138,6 +139,19 @@ func TestAnnotationSnapshotKindsOraclesAndBounds(t *testing.T) {
 	}
 	if _, hasBearing := pinPreds[PredicateAnnotationBearingDeg]; hasBearing {
 		t.Fatal("pin should not emit cop.annotation.bearingdeg")
+	}
+	if roleVal, hasRole := pinPreds[PredicateAnnotationRole]; !hasRole || roleVal != "" {
+		t.Fatalf("pin should always emit empty cop.annotation.role to clear prior values on upsert, got (%v, %v)", roleVal, hasRole)
+	}
+	if notesVal, hasNotes := pinPreds[PredicateAnnotationNotes]; !hasNotes || notesVal != "" {
+		t.Fatalf("pin should always emit empty cop.annotation.notes to clear prior values on upsert, got (%v, %v)", notesVal, hasNotes)
+	}
+	geomObj, ok := pinPreds[PredicateAnnotationGeometry].(map[string]any)
+	if !ok || len(geomObj) != 2 {
+		t.Fatalf("stored geometry should contain only canonical type and coordinates keys, got %+v", pinPreds[PredicateAnnotationGeometry])
+	}
+	if _, hasExtra := geomObj["extra_untrusted"]; hasExtra {
+		t.Fatalf("stored geometry retained unexpected extra key: %+v", geomObj)
 	}
 	if math.Abs(pinPreds[vocabulary.GeoLocationLatitude].(float64)-37.7749) > 1e-9 {
 		t.Fatalf("pin lat = %v, want 37.7749", pinPreds[vocabulary.GeoLocationLatitude])

@@ -108,9 +108,8 @@ export function applyViewportDirective(
       if (payload.chase_lock === true && payload.cockpit_lock === true) {
         return { applied: false, reason: "conflicting_locks" };
       }
-      if (entityId !== null) {
-        viewportStore.selectEntity(entityId);
-      }
+      // Camera tether MUST NOT mutate selectedEntityId or selectedCommandableVehicle,
+      // which drives PilotWorkspace/ControlPanel actuation and teleop reconciliation.
       viewportStore.tetherEntity(entityId);
       if (entityId !== null) {
         if (payload.cockpit_lock === true) {

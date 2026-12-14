@@ -99,7 +99,6 @@ func TestCOPDirectorAnnotationsMCPSSEAndOfflineBootIntegration(t *testing.T) {
 
 	// Create tactical measure annotation via POST /cop/annotations and verify it materializes in ENTITY_STATES + MCP query.
 	createPayload := `{
-		"id": "harbor-leg-1",
 		"kind": "measure",
 		"title": "Harbor Measure",
 		"role": "range-bearing",
@@ -208,6 +207,40 @@ func TestCOPDirectorAnnotationsMCPSSEAndOfflineBootIntegration(t *testing.T) {
 		t.Fatalf("DELETE annotation status = %d, want 200", delResp.StatusCode)
 	}
 
+	// Confirm the deleted annotation actually disappeared from ENTITY_STATES via MCP query.
+	deleteDeadline := time.Now().Add(5 * time.Second)
+	annotationGone := false
+	for time.Now().Before(deleteDeadline) {
+		mcpReq := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_entities_by_prefix","arguments":{"prefix":"` + annPrefix + `","limit":10}}}`
+		resp, postErr := client.Post(baseURL+copmcp.MCPFrontDoorPath, "application/json", strings.NewReader(mcpReq))
+		if postErr == nil {
+			var env struct {
+				Result struct {
+					StructuredContent struct {
+						Entities []copmcp.AnalystEntity `json:"entities"`
+					} `json:"structuredContent"`
+				} `json:"result"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&env)
+			_ = resp.Body.Close()
+			stillPresent := false
+			for _, ent := range env.Result.StructuredContent.Entities {
+				if ent.ID == annEntityID {
+					stillPresent = true
+					break
+				}
+			}
+			if !stillPresent {
+				annotationGone = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !annotationGone {
+		t.Fatalf("deleted annotation %q still returned by query_entities_by_prefix after DELETE", annEntityID)
+	}
+
 	// Non-annotation delete is refused with 403.
 	badDelReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, baseURL+copmcp.AnnotationsPrefixPath+"boxbotix.bbops.uxs.vehicle.quadcopter.1", nil)
 	badDelResp, err := client.Do(badDelReq)
@@ -219,10 +252,28 @@ func TestCOPDirectorAnnotationsMCPSSEAndOfflineBootIntegration(t *testing.T) {
 		t.Fatalf("DELETE vehicle status = %d, want 403", badDelResp.StatusCode)
 	}
 
-	// Runtime.Stop disconnects active SSE clients cleanly without hanging.
+	// Runtime.Stop disconnects active SSE clients cleanly without hanging, and SSE stream reaches EOF.
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopCancel()
 	if err := rt.Stop(stopCtx); err != nil {
 		t.Fatalf("Runtime.Stop with active SSE client: %v", err)
+	}
+	sseClosed := make(chan error, 1)
+	go func() {
+		for {
+			_, rErr := sseReader.ReadString('\n')
+			if rErr != nil {
+				sseClosed <- rErr
+				return
+			}
+		}
+	}()
+	select {
+	case rErr := <-sseClosed:
+		if rErr == nil {
+			t.Fatal("expected SSE stream error/EOF after Runtime.Stop")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE reader did not observe stream close after Runtime.Stop")
 	}
 }

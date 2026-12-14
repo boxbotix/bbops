@@ -209,13 +209,10 @@ func (a *AnnotationSnapshot) Triples() []message.Triple {
 		makeTriple(PredicateAnnotationKind, a.Kind),
 		makeTriple(PredicateAnnotationGeometry, metrics.Object),
 		makeTriple(PredicateAnnotationAuthor, a.Author),
+		// Always emit role and notes (empty string clears any prior value on upsert).
+		makeTriple(PredicateAnnotationRole, strings.TrimSpace(a.Role)),
+		makeTriple(PredicateAnnotationNotes, strings.TrimSpace(a.Notes)),
 	)
-	if role := strings.TrimSpace(a.Role); role != "" {
-		triples = append(triples, makeTriple(PredicateAnnotationRole, role))
-	}
-	if notes := strings.TrimSpace(a.Notes); notes != "" {
-		triples = append(triples, makeTriple(PredicateAnnotationNotes, notes))
-	}
 	if a.CreatedAt != nil {
 		triples = append(triples, makeTriple(PredicateAnnotationCreatedAt, a.CreatedAt.UTC().Format(time.RFC3339Nano)))
 	}
@@ -271,6 +268,10 @@ func ValidateAnnotationGeometry(kind string, raw []byte) (AnnotationGeometryMetr
 	if !hasCoords {
 		return AnnotationGeometryMetrics{}, fmt.Errorf("copvocab: annotation geometry %q missing coordinates", geomType)
 	}
+	canonicalObj := map[string]any{
+		"type":        geomType,
+		"coordinates": coords,
+	}
 
 	switch kind {
 	case AnnotationKindPin:
@@ -282,7 +283,7 @@ func ValidateAnnotationGeometry(kind string, raw []byte) (AnnotationGeometryMetr
 			return AnnotationGeometryMetrics{}, err
 		}
 		return AnnotationGeometryMetrics{
-			Object:      obj,
+			Object:      canonicalObj,
 			AnchorLat:   pt.lat,
 			AnchorLon:   pt.lon,
 			VertexCount: 1,
@@ -298,7 +299,7 @@ func ValidateAnnotationGeometry(kind string, raw []byte) (AnnotationGeometryMetr
 		}
 		anchorLat, anchorLon := averagePositions(pts)
 		return AnnotationGeometryMetrics{
-			Object:      obj,
+			Object:      canonicalObj,
 			AnchorLat:   anchorLat,
 			AnchorLon:   anchorLon,
 			VertexCount: len(pts),
@@ -316,7 +317,7 @@ func ValidateAnnotationGeometry(kind string, raw []byte) (AnnotationGeometryMetr
 		}
 		anchorLat, anchorLon := averagePositions(pts)
 		return AnnotationGeometryMetrics{
-			Object:      obj,
+			Object:      canonicalObj,
 			AnchorLat:   anchorLat,
 			AnchorLon:   anchorLon,
 			VertexCount: 2,
@@ -352,7 +353,7 @@ func ValidateAnnotationGeometry(kind string, raw []byte) (AnnotationGeometryMetr
 		}
 		anchorLat, anchorLon := averagePositions(outer)
 		return AnnotationGeometryMetrics{
-			Object:      obj,
+			Object:      canonicalObj,
 			AnchorLat:   anchorLat,
 			AnchorLon:   anchorLon,
 			VertexCount: totalVertices,

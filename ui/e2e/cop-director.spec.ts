@@ -102,6 +102,19 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
       () => document.documentElement.scrollWidth - window.innerWidth,
     );
     expect(overflow).toBeLessThanOrEqual(0);
+
+    // 5. Verify 200% zoom equivalents (720x450 and 512x384 CSS px) maintain zero horizontal overflow with drawers open.
+    for (const [zoomW, zoomH] of [
+      [720, 450],
+      [512, 384],
+    ] as const) {
+      await page.setViewportSize({ width: zoomW, height: zoomH });
+      const zoomOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(zoomOverflow).toBeLessThanOrEqual(0);
+    }
+
     expect(pageErrors).toEqual([]);
   });
 });

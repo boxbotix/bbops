@@ -43,10 +43,11 @@ type EntityDeleter interface {
 
 var _ EntityDeleter = (*projection.MutationClient)(nil)
 
-// DrawAnnotationRequest is the strict input payload shared by operator
-// POST /cop/annotations and the MCP draw_annotation tool.
+// DrawAnnotationRequest is the strict create-only input payload shared by
+// operator POST /cop/annotations and the MCP draw_annotation tool. Callers
+// cannot supply an entity ID so no agent or request can overwrite an existing
+// annotation.
 type DrawAnnotationRequest struct {
-	ID       string          `json:"id,omitempty"`
 	Kind     string          `json:"kind"`
 	Title    string          `json:"title"`
 	Role     string          `json:"role,omitempty"`
@@ -75,30 +76,29 @@ type DeleteAnnotationResult struct {
 	Revision uint64 `json:"revision"`
 }
 
-// CreateOrUpdateAnnotation validates req, persists cop.annotation.v1 into
-// ENTITY_STATES via entity.cop.annotation.upsert, and returns the persisted summary.
-func (s *Server) CreateOrUpdateAnnotation(ctx context.Context, req DrawAnnotationRequest, author string) (AnnotationResult, error) {
+// CreateAnnotation validates req, mints a fresh server-assigned annotation ID,
+// persists cop.annotation.v1 into ENTITY_STATES via entity.cop.annotation.upsert,
+// and returns the persisted summary.
+func (s *Server) CreateAnnotation(ctx context.Context, req DrawAnnotationRequest, author string) (AnnotationResult, error) {
 	if s.publishBatch == nil {
 		return AnnotationResult{}, errors.New("copmcp: annotation publisher unavailable")
 	}
 	if !copvocab.IsValidAnnotationAuthor(author) {
 		return AnnotationResult{}, fmt.Errorf("copmcp: invalid annotation author %q", author)
 	}
+	kind := strings.TrimSpace(req.Kind)
 	now := s.now().UTC()
-	annID := strings.TrimSpace(req.ID)
-	if annID == "" {
-		randSuffix, err := randomHexBytes(8)
-		if err != nil {
-			return AnnotationResult{}, fmt.Errorf("copmcp: mint annotation id: %w", err)
-		}
-		annID = fmt.Sprintf("%s-%s", req.Kind, randSuffix)
+	randSuffix, err := randomHexBytes(8)
+	if err != nil {
+		return AnnotationResult{}, fmt.Errorf("copmcp: mint annotation id: %w", err)
 	}
+	annID := fmt.Sprintf("%s-%s", kind, randSuffix)
 
 	snap := &copvocab.AnnotationSnapshot{
 		Org:          s.org,
 		Platform:     s.platform,
 		AnnotationID: annID,
-		Kind:         strings.TrimSpace(req.Kind),
+		Kind:         kind,
 		Title:        strings.TrimSpace(req.Title),
 		Role:         strings.TrimSpace(req.Role),
 		Author:       author,
@@ -206,7 +206,7 @@ func (s *Server) ServeCreateAnnotation(w http.ResponseWriter, r *http.Request, s
 	reqCtx, cleanup := bindShutdownContext(r.Context(), shutdownCtx)
 	defer cleanup()
 
-	res, err := s.CreateOrUpdateAnnotation(reqCtx, req, copvocab.AnnotationAuthorOperator)
+	res, err := s.CreateAnnotation(reqCtx, req, copvocab.AnnotationAuthorOperator)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid_annotation", err.Error())
 		return

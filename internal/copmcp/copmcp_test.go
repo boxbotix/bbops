@@ -311,6 +311,20 @@ func TestMCPToolsCatalogAnalystFiltersAndFeedAttribution(t *testing.T) {
 		t.Fatalf("query_path_search error: %+v", pathResp.Error)
 	}
 
+	// Any valid JSON-RPC 2.0 notification (omitted "id") returns 202 Accepted with empty body.
+	for _, notif := range []string{
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+	} {
+		nReq := httptest.NewRequest(http.MethodPost, MCPFrontDoorPath, strings.NewReader(notif))
+		nReq.RemoteAddr = "127.0.0.1:41000"
+		nRec := httptest.NewRecorder()
+		srv.ServeMCP(nRec, nReq, context.Background())
+		if nRec.Code != http.StatusAccepted || nRec.Body.Len() != 0 {
+			t.Fatalf("notification %s = status %d body %q, want 202 empty", notif, nRec.Code, nRec.Body.String())
+		}
+	}
+
 	// Out-of-bounds limits/depths and unknown fields fail closed.
 	for _, badCall := range []string{
 		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query_entities_by_prefix","arguments":{"prefix":"boxbotix.","limit":101}}}`,
@@ -433,9 +447,8 @@ func TestOperatorAnnotationsCRUDAndScopeGuard(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// Operator POST /cop/annotations creates a polygon annotation.
+	// Operator POST /cop/annotations creates a polygon annotation with a server-minted ID.
 	createReq := httptest.NewRequest(http.MethodPost, AnnotationsFrontDoorPath, strings.NewReader(`{
-		"id": "roz-west",
 		"kind": "polygon",
 		"title": "ROZ West",
 		"role": "roz",
@@ -458,6 +471,48 @@ func TestOperatorAnnotationsCRUDAndScopeGuard(t *testing.T) {
 	}
 	entityID := createBody.Result.EntityID
 	deleter.existing[entityID] = 7
+
+	// Caller-supplied "id" fails closed on both operator POST /cop/annotations and MCP draw_annotation,
+	// preventing any agent or request from overwriting an existing operator-created annotation.
+	overwriteHTTP := httptest.NewRequest(http.MethodPost, AnnotationsFrontDoorPath, strings.NewReader(`{
+		"id": "`+entityID+`",
+		"kind": "pin",
+		"title": "Overwrite Attempt",
+		"geometry": {"type":"Point","coordinates":[-122.42,37.77]}
+	}`))
+	overwriteHTTPRec := httptest.NewRecorder()
+	srv.ServeCreateAnnotation(overwriteHTTPRec, overwriteHTTP, context.Background())
+	if overwriteHTTPRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /cop/annotations with caller id = %d, want 400 (%s)", overwriteHTTPRec.Code, overwriteHTTPRec.Body.String())
+	}
+	for _, attemptID := range []string{"roz-west", entityID} {
+		overwriteMCP := postMCP(t, srv, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"draw_annotation","arguments":{"id":"`+attemptID+`","kind":"pin","title":"Spoof","geometry":{"type":"Point","coordinates":[-122.42,37.77]}}}}`)
+		if overwriteMCP.Error == nil || overwriteMCP.Error.Code != jsonRPCInvalidParams {
+			t.Fatalf("MCP draw_annotation with id=%q expected -32602, got %+v", attemptID, overwriteMCP)
+		}
+	}
+	if publishedCount != 1 {
+		t.Fatalf("publishedCount = %d after rejected overwrite attempts, want 1", publishedCount)
+	}
+
+	// Two MCP draw_annotation calls with identical title mint distinct server-assigned entity IDs.
+	mcpDrawA := postMCP(t, srv, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"draw_annotation","arguments":{"kind":"pin","title":"Identical Pin","geometry":{"type":"Point","coordinates":[-122.42,37.77]}}}}`)
+	mcpDrawB := postMCP(t, srv, `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"draw_annotation","arguments":{"kind":"pin","title":"Identical Pin","geometry":{"type":"Point","coordinates":[-122.42,37.77]}}}}`)
+	if mcpDrawA.Error != nil || mcpDrawB.Error != nil {
+		t.Fatalf("MCP draw_annotation failed: A=%+v B=%+v", mcpDrawA.Error, mcpDrawB.Error)
+	}
+	decodeDrawID := func(r jsonRPCResponse) string {
+		raw, _ := json.Marshal(r.Result)
+		var out struct {
+			StructuredContent AnnotationResult `json:"structuredContent"`
+		}
+		_ = json.Unmarshal(raw, &out)
+		return out.StructuredContent.EntityID
+	}
+	idA, idB := decodeDrawID(mcpDrawA), decodeDrawID(mcpDrawB)
+	if idA == "" || idB == "" || idA == idB || idA == entityID || idB == entityID {
+		t.Fatalf("expected distinct server-minted annotation IDs, got operator=%q mcpA=%q mcpB=%q", entityID, idA, idB)
+	}
 
 	// Operator DELETE /cop/annotations/{id} succeeds for local annotation.
 	delReq := httptest.NewRequest(http.MethodDelete, AnnotationsPrefixPath+entityID, nil)
@@ -552,6 +607,14 @@ func TestCopilotBrokerDisabledByDefaultAndOpenAICompatibleMock(t *testing.T) {
 										"arguments": `{"sysid":1}`,
 									},
 								},
+								{
+									"id":   "call_overwrite_ann",
+									"type": "function",
+									"function": map[string]any{
+										"name":      "draw_annotation",
+										"arguments": `{"id":"boxbotix.bbops.situational.cop.annotation.operator-owned","kind":"pin","title":"Overwrite","geometry":{"type":"Point","coordinates":[-122.42,37.77]}}`,
+									},
+								},
 							},
 						},
 					},
@@ -588,11 +651,16 @@ func TestCopilotBrokerDisabledByDefaultAndOpenAICompatibleMock(t *testing.T) {
 		t.Fatalf("SecretStrings() = %v, want [%s]", secrets, testSecret)
 	}
 
+	copilotPublishes := 0
 	srv, err := NewServer(Options{
 		Org:           "boxbotix",
 		Platform:      "bbops",
 		CopilotConfig: cfg,
 		Now:           func() time.Time { return clockNow },
+		PublishBatch: func(context.Context, string, [][]byte) error {
+			copilotPublishes++
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer(enabled): %v", err)
@@ -656,8 +724,13 @@ func TestCopilotBrokerDisabledByDefaultAndOpenAICompatibleMock(t *testing.T) {
 	if err := json.Unmarshal(turnRec.Body.Bytes(), &turnBody); err != nil || !turnBody.OK {
 		t.Fatalf("decode turn body: %v (%s)", err, turnRec.Body.String())
 	}
-	if len(turnBody.Actions) != 1 || turnBody.Actions[0].Tool != "fly_to" || turnBody.Actions[0].Status != "ok" {
-		t.Fatalf("actions = %+v, want [fly_to ok]", turnBody.Actions)
+	if len(turnBody.Actions) != 2 || turnBody.Actions[0].Tool != "fly_to" || turnBody.Actions[0].Status != "ok" ||
+		turnBody.Actions[1].Tool != "draw_annotation" || turnBody.Actions[1].Status != "error" ||
+		!strings.Contains(turnBody.Actions[1].Error, `unknown field "id"`) {
+		t.Fatalf("actions = %+v, want [fly_to ok, draw_annotation error unknown field \"id\"]", turnBody.Actions)
+	}
+	if copilotPublishes != 0 {
+		t.Fatalf("copilotPublishes = %d after rejected draw_annotation overwrite, want 0", copilotPublishes)
 	}
 	if len(turnBody.BlockedActions) != 1 || turnBody.BlockedActions[0].Tool != "arm" || turnBody.BlockedActions[0].Status != "blocked" {
 		t.Fatalf("blocked_actions = %+v, want [arm blocked]", turnBody.BlockedActions)

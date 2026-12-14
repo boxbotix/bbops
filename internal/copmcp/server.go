@@ -166,7 +166,7 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        ToolQueryEntitiesByPrefix,
-			Description: "Query SKG entities by canonical ID prefix with optional spatial (bbox/near) and freshness filters and feed-staleness attribution.",
+			Description: "Query SKG entities by canonical ID prefix with optional per-page spatial (bbox/near) and freshness filters and feed-staleness attribution; follow next_cursor when attribution.truncated is true.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -183,7 +183,7 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        ToolQueryEntitiesByPredicate,
-			Description: "Query SKG entities carrying a canonical predicate (uxs.*, cop.*, geo.*, dcterms.*) with optional value, spatial, and freshness filters.",
+			Description: "Query SKG entities carrying a canonical predicate (uxs.*, cop.*, geo.*, dcterms.*) with optional value and per-page spatial/freshness filters; attribution.truncated indicates additional pages.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -273,13 +273,12 @@ func (s *Server) ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        ToolDrawAnnotation,
-			Description: "Persist a tactical geo-whiteboard polygon, polyline, pin, or range/bearing measure annotation into ENTITY_STATES.",
+			Description: "Create a new tactical geo-whiteboard polygon, polyline, pin, or range/bearing measure annotation in ENTITY_STATES with a server-assigned ID.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"kind", "title", "geometry"},
 				"properties": map[string]any{
-					"id":       map[string]any{"type": "string", "maxLength": 128},
 					"kind":     map[string]any{"type": "string", "enum": []string{"polygon", "polyline", "pin", "measure"}},
 					"title":    map[string]any{"type": "string", "minLength": 1, "maxLength": copvocab.MaxAnnotationTitleBytes},
 					"role":     map[string]any{"type": "string", "maxLength": copvocab.MaxAnnotationRoleBytes},
@@ -650,7 +649,7 @@ func (s *Server) callDrawAnnotation(ctx context.Context, rawArgs json.RawMessage
 	if !copvocab.IsValidAnnotationAuthor(author) {
 		author = copvocab.AnnotationAuthorMCP
 	}
-	res, err := s.CreateOrUpdateAnnotation(ctx, req, author)
+	res, err := s.CreateAnnotation(ctx, req, author)
 	if err != nil {
 		return nil, &ToolError{Code: jsonRPCInvalidParams, Reason: "invalid_annotation", Message: err.Error()}
 	}
@@ -705,14 +704,12 @@ func (s *Server) ServeMCP(w http.ResponseWriter, r *http.Request, shutdownCtx co
 		return
 	}
 
-	if req.Method == "notifications/initialized" && len(req.ID) == 0 {
+	// JSON-RPC 2.0 notifications omit "id" and receive 202 Accepted with no body.
+	if len(req.ID) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 	id := req.ID
-	if len(id) == 0 {
-		id = json.RawMessage("null")
-	}
 
 	reqCtx, cleanup := bindShutdownContext(r.Context(), shutdownCtx)
 	defer cleanup()
