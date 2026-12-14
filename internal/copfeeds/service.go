@@ -396,25 +396,25 @@ func (s *Service) pollFeed(ctx context.Context, feed activeFeed) ([]*copvocab.Co
 	case FeedTypeCSAPI:
 		return pollCSAPI(ctx, feed.client, rf, s.org, s.platform)
 	case FeedTypeADSBDump1090:
-		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.raw.Headers, "application/json", rf.maxBodyBytes)
+		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.headers, "application/json", rf.maxBodyBytes)
 		if err != nil {
 			return nil, err
 		}
 		return ParseADSBDump1090(s.org, s.platform, rf.providerSlug, rf.scrubbedURI, rf.defaultTTL, body)
 	case FeedTypeADSBOpenSky:
-		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.raw.Headers, "application/json", rf.maxBodyBytes)
+		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.headers, "application/json", rf.maxBodyBytes)
 		if err != nil {
 			return nil, err
 		}
 		return ParseADSBOpenSky(s.org, s.platform, rf.providerSlug, rf.scrubbedURI, rf.defaultTTL, body)
 	case FeedTypeAISJSON:
-		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.raw.Headers, "application/json", rf.maxBodyBytes)
+		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.headers, "application/json", rf.maxBodyBytes)
 		if err != nil {
 			return nil, err
 		}
 		return ParseAISJSON(s.org, s.platform, rf.providerSlug, rf.scrubbedURI, rf.defaultTTL, body)
 	case FeedTypeWeatherGeoJSON:
-		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.raw.Headers, "application/geo+json, application/json", rf.maxBodyBytes)
+		body, err := fetchBoundedJSON(ctx, feed.client, rf.raw.URL, rf.headers, "application/geo+json, application/json", rf.maxBodyBytes)
 		if err != nil {
 			return nil, err
 		}

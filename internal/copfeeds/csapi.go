@@ -54,7 +54,7 @@ func pollCSAPI(
 	if err != nil {
 		return nil, errors.New("copfeeds: invalid csapi base url")
 	}
-	systems, err := fetchBoundedJSON(ctx, client, systemsURL, feed.raw.Headers, csapiGeoJSONAccept, feed.maxBodyBytes)
+	systems, err := fetchBoundedJSON(ctx, client, systemsURL, feed.headers, csapiGeoJSONAccept, feed.maxBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +64,7 @@ func pollCSAPI(
 		if pErr != nil {
 			return nil, errors.New("copfeeds: invalid csapi base url")
 		}
-		body, fErr := fetchBoundedJSON(ctx, client, targetURL, feed.raw.Headers, accept, feed.maxBodyBytes)
+		body, fErr := fetchBoundedJSON(ctx, client, targetURL, feed.headers, accept, feed.maxBodyBytes)
 		if errors.Is(fErr, ErrHTTPNotFound) {
 			return nil, nil
 		}

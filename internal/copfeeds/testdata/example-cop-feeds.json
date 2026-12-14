@@ -1,0 +1,50 @@
+{
+  "feeds": [
+    {
+      "id": "adsb-local",
+      "type": "adsb-dump1090",
+      "url": "http://127.0.0.1:8080/data/aircraft.json",
+      "poll_interval": "2s",
+      "ttl_sec": 30
+    },
+    {
+      "id": "adsb-opensky",
+      "type": "adsb-opensky",
+      "url": "https://opensky-network.org/api/states/all",
+      "allowed_hosts": ["opensky-network.org"],
+      "header_env": {
+        "Authorization": "BBOPS_OPENSKY_AUTH_HEADER"
+      },
+      "poll_interval": "10s",
+      "ttl_sec": 30
+    },
+    {
+      "id": "ais-local",
+      "type": "ais-json",
+      "url": "http://127.0.0.1:9001/vessels",
+      "poll_interval": "5s",
+      "ttl_sec": 60
+    },
+    {
+      "id": "weather-local",
+      "type": "weather-geojson",
+      "url": "http://127.0.0.1:9002/alerts",
+      "poll_interval": "30s",
+      "ttl_sec": 300
+    },
+    {
+      "id": "static-zones",
+      "type": "static-geojson",
+      "file_path": "internal/copfeeds/testdata/static-geofence-infra.geojson",
+      "category": "geofence",
+      "poll_interval": "60s"
+    },
+    {
+      "id": "static-cameras",
+      "type": "static-geojson",
+      "file_path": "internal/copfeeds/testdata/static-camera-viewshed.geojson",
+      "category": "camera-sensor",
+      "poll_interval": "60s"
+    }
+  ]
+}

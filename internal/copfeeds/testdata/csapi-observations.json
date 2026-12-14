@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "obs-eo-1",
+      "datastream@id": "ds-eo-pos",
+      "phenomenonTime": "2026-12-13T12:00:10Z",
+      "resultTime": "2026-12-13T12:00:14Z",
+      "result": {
+        "location": [-122.4194, 37.7749, 125.5],
+        "course": 92.5,
+        "speed_mps": 0.0,
+        "ttl_sec": 20
+      }
+    }
+  ]
+}

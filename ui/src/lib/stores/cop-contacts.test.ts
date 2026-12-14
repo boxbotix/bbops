@@ -595,4 +595,228 @@ describe("Canonical cop.* contact reconciliation, TTL-bounded DR, and staleness 
     expect(store.externalContacts).toHaveLength(0);
     expect(store.getEntity(takId)).toBeNull();
   });
+
+  // spec: cop-ui / Allowlist dead reckoning with bounded prediction horizons and default responder non-extrapolation
+  it("caps long-TTL moving contacts at per-category prediction horizons, blocks responders and untyped contacts, and preserves source/freshness banner display", () => {
+    const obsMs = Date.parse("2026-12-13T12:00:00.000Z");
+
+    // 1. Long-TTL (300 s) air-traffic contact (100 m/s due North from equator/prime meridian):
+    // Hand-derived WGS-84 meridian radius at lat=0: Rm = a*(1-e^2) = 6_335_439.327 m -> 1 deg lat = 110_574.276 m.
+    const airLong = makeAirTrafficContact({
+      category: "air-traffic",
+      contactType: "air-traffic",
+      source: "adsb-local",
+      location: { latitude: 0, longitude: 0, altitude: 0 },
+      observedAt: "2026-12-13T12:00:00.000Z",
+      ttlSec: 300,
+      courseDeg: 0,
+      speedMps: 100,
+    });
+    // Skewed before observedAt -> dt=0, raw fix, live.
+    const airSkew = deadReckonExternalContact(airLong, obsMs - 5_000);
+    expect(airSkew.dtSec).toBe(0);
+    expect(airSkew.extrapolated).toBe(false);
+    expect(airSkew.location).toEqual({
+      latitude: 0,
+      longitude: 0,
+      altitude: 0,
+    });
+    expect(airSkew.freshness.status).toBe("live");
+
+    // Inside 30 s horizon (t = +15 s -> 1500 m North -> +0.01356554 deg lat).
+    const airMid = deadReckonExternalContact(airLong, obsMs + 15_000);
+    expect(airMid.dtSec).toBe(15);
+    expect(airMid.extrapolated).toBe(true);
+    expect(airMid.freshness.status).toBe("live");
+    expect(airMid.location!.latitude).toBeCloseTo(1500 / 110_574.276, 6);
+
+    // Past 30 s horizon but still before 300 s TTL (t = +120 s):
+    // MUST hold position at 30 s (3000 m North = +0.02713108 deg lat), staying "live".
+    const airAt30 = deadReckonExternalContact(airLong, obsMs + 30_000);
+    const airAt120 = deadReckonExternalContact(airLong, obsMs + 120_000);
+    expect(airAt30.dtSec).toBe(30);
+    expect(airAt120.dtSec).toBe(30);
+    expect(airAt120.location).toEqual(airAt30.location);
+    expect(airAt120.location!.latitude).toBeCloseTo(3000 / 110_574.276, 6);
+    expect(airAt120.freshness.status).toBe("live");
+    expect(airAt120.freshness.stale).toBe(false);
+
+    // Past 300 s TTL (t = +350 s): still held at 30 s position, now "stale".
+    const airPastTtl = deadReckonExternalContact(airLong, obsMs + 350_000);
+    expect(airPastTtl.dtSec).toBe(30);
+    expect(airPastTtl.location).toEqual(airAt30.location);
+    expect(airPastTtl.freshness.status).toBe("stale");
+    expect(airPastTtl.freshness.stale).toBe(true);
+
+    // 2. Long-TTL (300 s) maritime-ais contact (10 m/s due North from equator):
+    // Capped at 60 s (600 m North), NOT 30 s and NOT 300 s.
+    const aisLong = makeAirTrafficContact({
+      category: "maritime-ais",
+      contactType: "maritime-ais",
+      source: "ais-local",
+      location: { latitude: 0, longitude: 0, altitude: null },
+      observedAt: "2026-12-13T12:00:00.000Z",
+      ttlSec: 300,
+      courseDeg: 0,
+      speedMps: 10,
+    });
+    const aisAt45 = deadReckonExternalContact(aisLong, obsMs + 45_000);
+    const aisAt60 = deadReckonExternalContact(aisLong, obsMs + 60_000);
+    const aisAt180 = deadReckonExternalContact(aisLong, obsMs + 180_000);
+    const aisPastTtl = deadReckonExternalContact(aisLong, obsMs + 360_000);
+    expect(aisAt45.dtSec).toBe(45);
+    expect(aisAt60.dtSec).toBe(60);
+    expect(aisAt180.dtSec).toBe(60);
+    expect(aisAt180.location).toEqual(aisAt60.location);
+    expect(aisAt180.location!.latitude).toBeCloseTo(600 / 110_574.276, 6);
+    expect(aisAt180.freshness.status).toBe("live");
+    expect(aisPastTtl.dtSec).toBe(60);
+    expect(aisPastTtl.location).toEqual(aisAt60.location);
+    expect(aisPastTtl.freshness.status).toBe("stale");
+
+    // 3. Non-responder csapi-system caps at 30 s; non-TAK responder, TAK responder, marker, static, and untyped NEVER extrapolate.
+    const csapiMoving = makeAirTrafficContact({
+      category: "csapi-system",
+      contactType: "csapi-system",
+      source: "semconnect-local",
+      provenanceNetwork: null,
+      ttlSec: 120,
+      courseDeg: 90,
+      speedMps: 10,
+    });
+    expect(deadReckonExternalContact(csapiMoving, obsMs + 20_000).dtSec).toBe(
+      20,
+    );
+    expect(deadReckonExternalContact(csapiMoving, obsMs + 90_000).dtSec).toBe(
+      30,
+    );
+
+    const nonExtrapolatingCases: Array<{
+      label: string;
+      contact: ExternalContactEntityState;
+    }> = [
+      {
+        label: "non-TAK responder with csapi-system category",
+        contact: makeAirTrafficContact({
+          category: "csapi-system",
+          contactType: "responder",
+          source: "csapi-ems",
+          provenanceNetwork: null,
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 15,
+        }),
+      },
+      {
+        label: "TAK responder",
+        contact: makeAirTrafficContact({
+          category: "air-traffic",
+          contactType: "responder",
+          source: "tak:lab",
+          provenanceNetwork: "tak:lab",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 15,
+        }),
+      },
+      {
+        label: "non-TAK marker",
+        contact: makeAirTrafficContact({
+          category: "csapi-system",
+          contactType: "marker",
+          source: "csapi-local",
+          provenanceNetwork: null,
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 15,
+        }),
+      },
+      {
+        label: "untyped contact (category null)",
+        contact: makeAirTrafficContact({
+          category: null,
+          contactType: "custom-track",
+          source: "generic-feed",
+          provenanceNetwork: null,
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static geofence",
+        contact: makeAirTrafficContact({
+          category: "geofence",
+          contactType: "geofence",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static infrastructure",
+        contact: makeAirTrafficContact({
+          category: "infrastructure",
+          contactType: "infrastructure",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static camera-sensor",
+        contact: makeAirTrafficContact({
+          category: "camera-sensor",
+          contactType: "camera-sensor",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "weather-cell",
+        contact: makeAirTrafficContact({
+          category: "weather-cell",
+          contactType: "weather-cell",
+          ttlSec: 300,
+          courseDeg: 75,
+          speedMps: 12,
+        }),
+      },
+    ];
+
+    for (const tc of nonExtrapolatingCases) {
+      const dr = deadReckonExternalContact(tc.contact, obsMs + 15_000);
+      expect(dr.extrapolated, tc.label).toBe(false);
+      expect(dr.dtSec, tc.label).toBe(0);
+      expect(dr.location, tc.label).toEqual(tc.contact.location);
+    }
+
+    // 4. AuthorityBanner continues showing source and freshness without authority badges
+    // both while horizon-held ("live") and once past TTL ("stale").
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = mount(AuthorityBanner, {
+      target: host,
+      props: {
+        entity: airLong,
+        freshnessContext: {
+          nowMs: obsMs + 120_000,
+          telemetryStatus: "connected",
+          graphStatus: "connected",
+          graphSynced: true,
+        },
+      },
+    });
+    flushSync();
+    expect(host.textContent).toContain("adsb-local");
+    expect(host.textContent).toContain("feed: live");
+    expect(
+      host.querySelector('[data-testid="contact-stale-badge"]'),
+    ).toBeNull();
+    expect(host.querySelector('[data-testid="authority-badge"]')).toBeNull();
+    expect(host.querySelector('[data-testid="armed-badge"]')).toBeNull();
+    unmount(app);
+    host.remove();
+  });
 });

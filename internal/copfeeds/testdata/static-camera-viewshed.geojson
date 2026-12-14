@@ -1,0 +1,28 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "eo-mast-north",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-122.4194, 37.7749, 42.0]
+      },
+      "properties": {
+        "title": "North Pier EO/IR Camera",
+        "category": "camera-sensor",
+        "viewshed": {
+          "type": "Polygon",
+          "coordinates": [
+            [
+              [-122.4194, 37.7749],
+              [-122.4100, 37.7820],
+              [-122.4050, 37.7760],
+              [-122.4194, 37.7749]
+            ]
+          ]
+        }
+      }
+    }
+  ]
+}

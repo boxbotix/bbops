@@ -6,19 +6,28 @@ package host_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/boxbotix/bbops/internal/copfeeds"
 	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/host"
+	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/tak"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/message"
 	"github.com/c360studio/semengine/vocabulary"
@@ -389,5 +398,283 @@ func TestHostConfiguredCOPFeedsCSAPIAndStaticGeoJSONMaterializeAndIsolateTelemet
 	_ = ws1.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
 	if _, msg, readErr := ws1.ReadMessage(); readErr == nil {
 		t.Fatalf("unexpected frame on 20 Hz UXS telemetry WS #1 from COP feeds: %s", string(msg))
+	}
+}
+
+// spec: host-runtime / Host COP feed secret redaction and fault isolation from GCS and TAK
+func TestHostOfflineAndFailingCOPFeedsDoNotImpairGCSOrTAK(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	const feedEnvSecret = "HOST_ENV_FEED_SECRET_774411"
+	t.Setenv("BBOPS_TEST_HOST_FEED_SECRET", "Bearer "+feedEnvSecret)
+
+	// 1. Failing/offline optional COP feed endpoints: unreachable port, HTTP 500, malformed JSON, oversized body.
+	closedSrv := httptest.NewServer(http.NewServeMux())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+
+	err500Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "upstream failure", http.StatusInternalServerError)
+	}))
+	defer err500Srv.Close()
+
+	malformedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{{{malformed-json`))
+	}))
+	defer malformedSrv.Close()
+
+	oversizeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.Repeat(" ", 2048)))
+	}))
+	defer oversizeSrv.Close()
+
+	// 2. Live loopback mTLS TAK mock server: streams inbound responder and captures outbound shared CoT.
+	pki := makeHostTAKPKI(t, "tak.iso.internal")
+	clientCAs := x509.NewCertPool()
+	clientCAs.AppendCertsFromPEM(pki.caCertPEM)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAs,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var (
+		sharedMu     sync.Mutex
+		sharedEvents []tak.RawEvent
+	)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if hErr := conn.(*tls.Conn).Handshake(); hErr != nil {
+			return
+		}
+		now := time.Now().UTC()
+		inbound := fmt.Sprintf(
+			`<event version="2.0" uid="resp-tak-iso-1" type="a-f-G-U-C" time="%s" start="%s" stale="%s" how="m-g"><point lat="37.7650" lon="-122.4250" hae="15.0" ce="4.0" le="6.0"/><detail><contact callsign="ISO-RESPONDER"/></detail></event>`+"\n",
+			now.Format(time.RFC3339), now.Format(time.RFC3339), now.Add(10*time.Minute).Format(time.RFC3339),
+		)
+		_, _ = io.WriteString(conn, inbound)
+		sr := tak.NewStreamReader(conn, tak.DefaultMaxEventBytes)
+		for {
+			ev, rErr := sr.Next()
+			if rErr != nil {
+				return
+			}
+			sharedMu.Lock()
+			sharedEvents = append(sharedEvents, ev)
+			sharedMu.Unlock()
+		}
+	}()
+
+	var logBuf syncLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir: t.TempDir(),
+		UIDir:   t.TempDir(),
+		Version: "v0.1.0-copfeeds-iso",
+		Logger:  logger,
+		COPFeeds: []copfeeds.FeedConfig{
+			{
+				ID:           "offline-adsb",
+				Type:         copfeeds.FeedTypeADSBDump1090,
+				URL:          closedURL + "/aircraft.json",
+				PollInterval: "300ms",
+				HeaderEnv:    map[string]string{"Authorization": "BBOPS_TEST_HOST_FEED_SECRET"},
+			},
+			{
+				ID:           "err500-ais",
+				Type:         copfeeds.FeedTypeAISJSON,
+				URL:          err500Srv.URL + "/vessels",
+				PollInterval: "300ms",
+				HeaderEnv:    map[string]string{"Authorization": "BBOPS_TEST_HOST_FEED_SECRET"},
+			},
+			{
+				ID:           "malformed-wx",
+				Type:         copfeeds.FeedTypeWeatherGeoJSON,
+				URL:          malformedSrv.URL + "/alerts",
+				PollInterval: "300ms",
+			},
+			{
+				ID:           "oversize-opensky",
+				Type:         copfeeds.FeedTypeADSBOpenSky,
+				URL:          oversizeSrv.URL + "/states",
+				PollInterval: "300ms",
+				MaxBodyBytes: 512,
+			},
+		},
+		TAKConfig: &tak.Config{
+			Enabled:    true,
+			ServerSlug: "isolab",
+			Address:    ln.Addr().String(),
+			ServerName: "tak.iso.internal",
+			CAFile:     pki.caFile,
+			CertFile:   pki.clientCertFile,
+			KeyFile:    pki.clientKeyFile,
+			Sharing: tak.SharingConfig{
+				Enabled:       true,
+				AllowSysIDs:   []int{1},
+				MinIntervalMs: 1000,
+			},
+		},
+	}, 3)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer stopCancel()
+		if stopErr := rt.Stop(stopCtx); stopErr != nil {
+			t.Errorf("Stop: %v", stopErr)
+		}
+	})
+
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer readyCancel()
+	if err := rt.WaitReady(readyCtx); err != nil {
+		t.Fatalf("WaitReady failed despite optional COP feed errors: %v", err)
+	}
+
+	// Confirm HTTP readiness endpoint reports 200.
+	resp, err := http.Get(rt.Endpoints().HTTPBaseURL + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status = %d, want 200", resp.StatusCode)
+	}
+
+	// Connect WS #1 (bbops.telemetry.>) and stream live 0xB1 MAVLink v2 UDP frames for UXS #1.
+	ws1, _, err := websocket.DefaultDialer.DialContext(ctx, rt.Endpoints().TelemetryWS, nil)
+	if err != nil {
+		t.Fatalf("dial TelemetryWS: %v", err)
+	}
+	defer func() { _ = ws1.Close() }()
+
+	udpConn, err := net.Dial("udp", rt.Endpoints().MAVLinkUDPAddr)
+	if err != nil {
+		t.Fatalf("dial MAVLink UDP: %v", err)
+	}
+	defer func() { _ = udpConn.Close() }()
+
+	var seq uint8
+	sendMAV := func(msg mavcodec.Message) {
+		t.Helper()
+		raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence:    seq,
+			SystemID:    1,
+			ComponentID: 1,
+			Message:     msg,
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeFrame: %v", encErr)
+		}
+		seq++
+		if _, wErr := udpConn.Write(raw); wErr != nil {
+			t.Fatalf("udp write: %v", wErr)
+		}
+	}
+	hb, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        true,
+		SystemStatus: 4,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierSITLLocal,
+			Domain:           mavcodec.DomainQuadcopter,
+			CompanionMode:    mavcodec.ModeTeleopVelocity,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeVehicleHeartbeat: %v", err)
+	}
+	sendMAV(hb)
+	sendMAV(mavcodec.AttitudeQuaternion{TimeBootMs: 100, Q1: 1, Q2: 0, Q3: 0, Q4: 0})
+	sendMAV(mavcodec.LocalPositionNED{TimeBootMs: 100, X: 1, Y: 2, Z: -3})
+	sendMAV(mavcodec.GlobalPositionInt{TimeBootMs: 100, Lat: 377749000, Lon: -1224194000, Alt: 50000, RelativeAlt: 15000, Hdg: 9000})
+
+	// WS #1 must deliver live UXS #1 telemetry and never deliver COP feed frames.
+	_ = ws1.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sawTelemetry := false
+	for !sawTelemetry {
+		_, payload, rErr := ws1.ReadMessage()
+		if rErr != nil {
+			t.Fatalf("read TelemetryWS: %v", rErr)
+		}
+		text := string(payload)
+		if strings.Contains(text, "entity.cop") || strings.Contains(text, "offline-adsb") {
+			t.Fatalf("unexpected COP feed payload on TelemetryWS: %s", text)
+		}
+		if strings.Contains(text, "bbops.telemetry.1") {
+			sawTelemetry = true
+		}
+	}
+
+	// ENTITY_STATES / GraphQL must materialize both ownship UXS #1 and inbound TAK responder.
+	platform := rt.Platform()
+	wantVehID, err := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTAKID, err := copvocab.ContactEntityID(platform.Org, platform.Platform, "isolab", "resp-tak-iso-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+	waitForCondition(t, 10*time.Second, "UXS #1 materialized despite failing COP feeds", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, wantVehID)
+		return ok && tr[uxsvocab.PredicateDomainKind] == uxsvocab.DomainQuadcopter
+	})
+	waitForCondition(t, 10*time.Second, "inbound TAK responder materialized despite failing COP feeds", func() bool {
+		tr, ok := queryEntityTriples(ctx, gqlURL, wantTAKID)
+		return ok && tr[copvocab.PredicateProvenanceNetwork] == "tak:isolab"
+	})
+
+	// Outbound TAK opt-in sharing must emit CoT XML for UXS #1 despite failing COP feeds.
+	wantOwnUID := fmt.Sprintf("bbops.%s.%s.uxs.1", platform.Org, platform.Platform)
+	waitForCondition(t, 10*time.Second, "outbound TAK sharing emitted CoT XML for UXS #1", func() bool {
+		sendMAV(mavcodec.GlobalPositionInt{TimeBootMs: 200, Lat: 377750000, Lon: -1224193000, Alt: 50000, RelativeAlt: 15000, Hdg: 9000})
+		sharedMu.Lock()
+		defer sharedMu.Unlock()
+		for _, ev := range sharedEvents {
+			if ev.UID == wantOwnUID {
+				return true
+			}
+		}
+		return false
+	})
+
+	// FeedStatuses must honestly report all 4 failing feeds as offline with scrubbed errors.
+	waitForCondition(t, 5*time.Second, "all 4 failing COP feeds reported offline with last_error", func() bool {
+		statuses := rt.COPFeedsService().FeedStatuses(time.Now().UTC())
+		if len(statuses) != 4 {
+			return false
+		}
+		for _, st := range statuses {
+			if st.Status != "offline" || st.LastError == "" {
+				return false
+			}
+		}
+		return true
+	})
+
+	for _, st := range rt.COPFeedsService().FeedStatuses(time.Now().UTC()) {
+		if strings.Contains(st.LastError, feedEnvSecret) {
+			t.Fatalf("FeedStatus[%s].LastError leaked env secret: %s", st.ID, st.LastError)
+		}
+	}
+	if logs := logBuf.String(); strings.Contains(logs, feedEnvSecret) {
+		t.Fatalf("host runtime logs leaked feed header_env secret: %s", logs)
 	}
 }

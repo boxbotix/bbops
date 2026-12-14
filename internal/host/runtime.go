@@ -159,6 +159,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	redactedNATSURL := RedactNATSURL(rawNATSURL)
 	secrets := extractNATSURLSecrets(rawNATSURL)
+	secrets = append(secrets, copfeeds.Config{Feeds: resolvedCOPFeeds}.SecretStrings()...)
 	secrets = append(secrets, resolvedTAKCfg.SecretStrings()...)
 	secrets = append(secrets, resolvedCopilotCfg.SecretStrings()...)
 	logger := newRedactingLogger(baseLogger, secrets)

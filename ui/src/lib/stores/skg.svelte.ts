@@ -414,12 +414,19 @@ function parseCopViewshedGeometry(value: unknown): CopViewshedGeometry | null {
   };
 }
 
-const STATIC_NON_DR_CATEGORIES = new Set<string>([
-  "geofence",
-  "infrastructure",
-  "camera-sensor",
-  "weather-cell",
-]);
+/**
+ * Explicit moving-contact dead-reckoning allowlist and per-category bounded
+ * prediction horizon caps (seconds). Categories absent from this map (static
+ * geofence, infrastructure, camera-sensor, weather-cell, or untyped contacts)
+ * never extrapolate.
+ */
+export const MAX_DEAD_RECKONING_HORIZON_SEC: Readonly<
+  Partial<Record<CopContactCategory, number>>
+> = {
+  "air-traffic": 30,
+  "maritime-ais": 60,
+  "csapi-system": 30,
+};
 
 /**
  * Evaluates external COP contact staleness strictly from source observation time
@@ -523,11 +530,13 @@ export function evaluateExternalContactFreshness(
 }
 
 /**
- * Computes smoothly dead-reckoned WGS-84 position for live moving external contacts
- * in `rAF`, bounded strictly to `[0, ttlSec]`. Future-skewed timestamps clamp to `0`,
- * expired contacts freeze at `ttlSec` without jumping backward, and static categories,
- * zero-speed contacts, explicitly stale tracks, and `tak:*` provenance contacts never
- * extrapolate.
+ * Computes smoothly dead-reckoned WGS-84 position for allowlisted live moving
+ * external contacts (`air-traffic` <= 30 s, `maritime-ais` <= 60 s, non-responder
+ * `csapi-system` <= 30 s) in `rAF`, bounded strictly to `[0, min(ttlSec, maxHorizonSec)]`.
+ * Future-skewed timestamps clamp to `0`, contacts hold position at the horizon
+ * without jumping backward, and responders (TAK or non-TAK), markers, untyped
+ * contacts, static categories, zero-speed contacts, and explicitly stale tracks
+ * never extrapolate.
  */
 export function deadReckonExternalContact(
   contact: ExternalContactEntityState,
@@ -543,16 +552,19 @@ export function deadReckonExternalContact(
     };
   }
 
+  const maxHorizonSec =
+    contact.category !== undefined && contact.category !== null
+      ? MAX_DEAD_RECKONING_HORIZON_SEC[contact.category]
+      : undefined;
+  const normalizedContactType = contact.contactType?.trim().toLowerCase() ?? "";
+  const isResponderOrMarker =
+    normalizedContactType === "responder" || normalizedContactType === "marker";
   const isTakProvenance =
     (contact.provenanceNetwork !== undefined &&
       contact.provenanceNetwork !== null &&
       contact.provenanceNetwork.toLowerCase().startsWith("tak:")) ||
     (contact.source !== null &&
       contact.source.toLowerCase().startsWith("tak:"));
-  const isStaticCategory =
-    contact.category !== undefined &&
-    contact.category !== null &&
-    STATIC_NON_DR_CATEGORIES.has(contact.category);
 
   const courseDeg =
     contact.courseDeg !== undefined &&
@@ -569,8 +581,9 @@ export function deadReckonExternalContact(
       : null;
 
   if (
+    maxHorizonSec === undefined ||
+    isResponderOrMarker ||
     isTakProvenance ||
-    isStaticCategory ||
     contact.staleFlag === true ||
     contact.feedStatus === "stale" ||
     freshness.observedAtMs === null ||
@@ -598,7 +611,8 @@ export function deadReckonExternalContact(
     };
   }
 
-  const dtSec = Math.min(rawDtSec, freshness.ttlSec);
+  const horizonSec = Math.min(freshness.ttlSec, maxHorizonSec);
+  const dtSec = Math.min(rawDtSec, horizonSec);
   const courseRad = (courseDeg * Math.PI) / 180;
   const distM = speedMps * dtSec;
   const northM = distM * Math.cos(courseRad);
