@@ -414,12 +414,35 @@ function parseCopViewshedGeometry(value: unknown): CopViewshedGeometry | null {
   };
 }
 
-const STATIC_NON_DR_CATEGORIES = new Set<string>([
-  "geofence",
-  "infrastructure",
-  "camera-sensor",
-  "weather-cell",
-]);
+function isNonExtrapolatingContactType(
+  value: string | null | undefined,
+): boolean {
+  const norm = value?.trim().toLowerCase() ?? "";
+  return norm === "responder" || norm === "marker";
+}
+
+function hasNonExtrapolatingCopEntityIdKind(entityId: string): boolean {
+  const sixParts = parseSixPartEntityId(entityId);
+  if (sixParts === null) {
+    return false;
+  }
+  const hasCopDomain = sixParts[3] === "cop" || sixParts[2] === "cop";
+  return hasCopDomain && isNonExtrapolatingContactType(sixParts[4]);
+}
+
+/**
+ * Explicit moving-contact dead-reckoning allowlist and per-category bounded
+ * prediction horizon caps (seconds). Categories absent from this map (static
+ * geofence, infrastructure, camera-sensor, weather-cell, or untyped contacts)
+ * never extrapolate.
+ */
+export const MAX_DEAD_RECKONING_HORIZON_SEC: Readonly<
+  Partial<Record<CopContactCategory, number>>
+> = {
+  "air-traffic": 30,
+  "maritime-ais": 60,
+  "csapi-system": 30,
+};
 
 /**
  * Evaluates external COP contact staleness strictly from source observation time
@@ -523,11 +546,13 @@ export function evaluateExternalContactFreshness(
 }
 
 /**
- * Computes smoothly dead-reckoned WGS-84 position for live moving external contacts
- * in `rAF`, bounded strictly to `[0, ttlSec]`. Future-skewed timestamps clamp to `0`,
- * expired contacts freeze at `ttlSec` without jumping backward, and static categories,
- * zero-speed contacts, explicitly stale tracks, and `tak:*` provenance contacts never
- * extrapolate.
+ * Computes smoothly dead-reckoned WGS-84 position for allowlisted live moving
+ * external contacts (`air-traffic` <= 30 s, `maritime-ais` <= 60 s, non-responder
+ * `csapi-system` <= 30 s) in `rAF`, bounded strictly to `[0, min(ttlSec, maxHorizonSec)]`.
+ * Future-skewed timestamps clamp to `0`, contacts hold position at the horizon
+ * without jumping backward, and responders (TAK or non-TAK), markers, untyped
+ * contacts, static categories, zero-speed contacts, and explicitly stale tracks
+ * never extrapolate.
  */
 export function deadReckonExternalContact(
   contact: ExternalContactEntityState,
@@ -543,16 +568,19 @@ export function deadReckonExternalContact(
     };
   }
 
+  const maxHorizonSec =
+    contact.category !== undefined && contact.category !== null
+      ? MAX_DEAD_RECKONING_HORIZON_SEC[contact.category]
+      : undefined;
+  const isResponderOrMarker =
+    isNonExtrapolatingContactType(contact.contactType) ||
+    hasNonExtrapolatingCopEntityIdKind(contact.id);
   const isTakProvenance =
     (contact.provenanceNetwork !== undefined &&
       contact.provenanceNetwork !== null &&
       contact.provenanceNetwork.toLowerCase().startsWith("tak:")) ||
     (contact.source !== null &&
       contact.source.toLowerCase().startsWith("tak:"));
-  const isStaticCategory =
-    contact.category !== undefined &&
-    contact.category !== null &&
-    STATIC_NON_DR_CATEGORIES.has(contact.category);
 
   const courseDeg =
     contact.courseDeg !== undefined &&
@@ -569,8 +597,9 @@ export function deadReckonExternalContact(
       : null;
 
   if (
+    maxHorizonSec === undefined ||
+    isResponderOrMarker ||
     isTakProvenance ||
-    isStaticCategory ||
     contact.staleFlag === true ||
     contact.feedStatus === "stale" ||
     freshness.observedAtMs === null ||
@@ -598,7 +627,8 @@ export function deadReckonExternalContact(
     };
   }
 
-  const dtSec = Math.min(rawDtSec, freshness.ttlSec);
+  const horizonSec = Math.min(freshness.ttlSec, maxHorizonSec);
+  const dtSec = Math.min(rawDtSec, horizonSec);
   const courseRad = (courseDeg * Math.PI) / 180;
   const distM = speedMps * dtSec;
   const northM = distM * Math.cos(courseRad);
@@ -1190,11 +1220,20 @@ export function parseCopEntityState(
     const provenanceNetwork = normalizeNonEmptyString(
       byPredicate["cop.provenance.network"]?.object,
     );
-    const contactType =
-      category ??
-      normalizeNonEmptyString(byPredicate["cop.contact.type"]?.object) ??
-      normalizeNonEmptyString(byPredicate["cop.marker.type"]?.object) ??
-      (hasCopDomain && sixParts ? sixParts[4] : null);
+    const rawContactType = normalizeNonEmptyString(
+      byPredicate["cop.contact.type"]?.object,
+    );
+    const rawMarkerType = normalizeNonEmptyString(
+      byPredicate["cop.marker.type"]?.object,
+    );
+    const contactType = isNonExtrapolatingContactType(rawContactType)
+      ? rawContactType
+      : isNonExtrapolatingContactType(rawMarkerType)
+        ? rawMarkerType
+        : (rawContactType ??
+          rawMarkerType ??
+          category ??
+          (hasCopDomain && sixParts ? sixParts[4] : null));
     return {
       ...base,
       kind: "external-contact",

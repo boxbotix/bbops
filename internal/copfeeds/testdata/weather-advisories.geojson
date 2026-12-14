@@ -1,0 +1,44 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "wx-gale-01",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-122.50, 37.70],
+            [-122.30, 37.70],
+            [-122.30, 37.90],
+            [-122.50, 37.90],
+            [-122.50, 37.70]
+          ]
+        ]
+      },
+      "properties": {
+        "headline": "Gale Warning",
+        "onset": "2026-12-13T12:00:00Z",
+        "sent": "2026-12-13T12:01:00Z",
+        "expires": "2026-12-13T12:30:00Z",
+        "wind_direction": 315.0,
+        "wind_speed_mps": 18.5
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "wx-cell-02",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-122.42, 37.76]
+      },
+      "properties": {
+        "headline": "Squall Line Cell",
+        "observed_at": "2026-12-13T12:05:00Z",
+        "ttl_sec": 600,
+        "course": 75.0,
+        "speed_mps": 12.0
+      }
+    }
+  ]
+}

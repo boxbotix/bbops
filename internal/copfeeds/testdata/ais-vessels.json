@@ -1,0 +1,32 @@
+{
+  "vessels": [
+    {
+      "mmsi": 366999111,
+      "name": "USCG CUTTER",
+      "lat": 37.8100,
+      "lon": -122.4800,
+      "cog": 115.0,
+      "sog": 12.0,
+      "timestamp": "2026-12-13T12:05:00Z"
+    },
+    {
+      "mmsi": 366000222,
+      "name": "MOORED BARGE",
+      "lat": 37.8050,
+      "lon": -122.4200,
+      "cog": 360.0,
+      "heading": 511,
+      "sog": 102.3,
+      "timestamp": "2026-12-13T12:05:00Z"
+    },
+    {
+      "mmsi": 366000333,
+      "name": "ANCHORED PILOT",
+      "lat": 37.7950,
+      "lon": -122.4100,
+      "cog": 0.0,
+      "sog": 0.0,
+      "timestamp": "2026-12-13T12:05:00Z"
+    }
+  ]
+}

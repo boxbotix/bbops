@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -66,6 +68,7 @@ type FeedConfig struct {
 	TTLSec       *int              `json:"ttl_sec,omitempty"`
 	AllowedHosts []string          `json:"allowed_hosts,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
+	HeaderEnv    map[string]string `json:"header_env,omitempty"`
 	MaxBodyBytes int64             `json:"max_body_bytes,omitempty"`
 }
 
@@ -78,6 +81,55 @@ type resolvedFeed struct {
 	defaultCat   string
 	scrubbedURI  string
 	allowedHosts []string
+	headers      map[string]string
+}
+
+// SecretStrings returns deduplicated secret values configured across all feeds
+// (resolved header_env values, literal headers values, URL credentials, and
+// URL query values) so the host runtime can redact them from diagnostic logs.
+func (c Config) SecretStrings() []string {
+	seen := make(map[string]struct{})
+	add := func(v string) {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return
+		}
+		seen[trimmed] = struct{}{}
+	}
+	for _, f := range c.Feeds {
+		for _, v := range f.Headers {
+			add(v)
+		}
+		for _, envName := range f.HeaderEnv {
+			trimmedEnv := strings.TrimSpace(envName)
+			if isValidEnvVarName(trimmedEnv) {
+				add(os.Getenv(trimmedEnv))
+			}
+		}
+		if u, err := url.Parse(strings.TrimSpace(f.URL)); err == nil {
+			if u.User != nil {
+				if pass, hasPass := u.User.Password(); hasPass {
+					add(pass)
+				} else {
+					add(u.User.Username())
+				}
+			}
+			for _, vals := range u.Query() {
+				for _, v := range vals {
+					add(v)
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // LoadConfigFile reads and strictly validates a JSON COP feed configuration file.
@@ -196,6 +248,11 @@ func resolveFeedConfig(f FeedConfig) (resolvedFeed, error) {
 
 	allowedHosts := normalizeAllowedHosts(f.AllowedHosts)
 
+	resolvedHeaders, err := resolveFeedHeaders(f, isFileFeed)
+	if err != nil {
+		return resolvedFeed{}, err
+	}
+
 	var scrubbedURI string
 	if isFileFeed {
 		if strings.TrimSpace(f.URL) != "" {
@@ -234,7 +291,115 @@ func resolveFeedConfig(f FeedConfig) (resolvedFeed, error) {
 		defaultCat:   defaultCat,
 		scrubbedURI:  scrubbedURI,
 		allowedHosts: allowedHosts,
+		headers:      resolvedHeaders,
 	}, nil
+}
+
+func resolveFeedHeaders(f FeedConfig, isFileFeed bool) (map[string]string, error) {
+	if isFileFeed {
+		if len(f.Headers) > 0 || len(f.HeaderEnv) > 0 {
+			return nil, errors.New("static-geojson feed must not set headers or header_env")
+		}
+		return nil, nil
+	}
+	if len(f.Headers) == 0 && len(f.HeaderEnv) == 0 {
+		return nil, nil
+	}
+
+	out := make(map[string]string, len(f.Headers)+len(f.HeaderEnv))
+	seenLiteral := make(map[string]struct{}, len(f.Headers))
+	literalKeys := make([]string, 0, len(f.Headers))
+	for k := range f.Headers {
+		literalKeys = append(literalKeys, k)
+	}
+	sort.Strings(literalKeys)
+	for _, rawKey := range literalKeys {
+		trimmedKey := strings.TrimSpace(rawKey)
+		if !isValidHeaderName(trimmedKey) {
+			return nil, fmt.Errorf("invalid header name %q", rawKey)
+		}
+		canon := http.CanonicalHeaderKey(trimmedKey)
+		if _, dup := seenLiteral[canon]; dup {
+			return nil, fmt.Errorf("duplicate header name %q", canon)
+		}
+		seenLiteral[canon] = struct{}{}
+		val := f.Headers[rawKey]
+		if strings.ContainsAny(val, "\r\n") {
+			return nil, fmt.Errorf("header %q value contains forbidden CR/LF", canon)
+		}
+		out[canon] = val
+	}
+
+	seenEnv := make(map[string]struct{}, len(f.HeaderEnv))
+	envKeys := make([]string, 0, len(f.HeaderEnv))
+	for k := range f.HeaderEnv {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, rawKey := range envKeys {
+		trimmedKey := strings.TrimSpace(rawKey)
+		if !isValidHeaderName(trimmedKey) {
+			return nil, fmt.Errorf("invalid header_env header name %q", rawKey)
+		}
+		canon := http.CanonicalHeaderKey(trimmedKey)
+		if _, dup := seenEnv[canon]; dup {
+			return nil, fmt.Errorf("duplicate header_env header name %q", canon)
+		}
+		seenEnv[canon] = struct{}{}
+		envName := strings.TrimSpace(f.HeaderEnv[rawKey])
+		if !isValidEnvVarName(envName) {
+			return nil, fmt.Errorf("invalid header_env variable name %q for header %q", f.HeaderEnv[rawKey], canon)
+		}
+		val := strings.TrimSpace(os.Getenv(envName))
+		if val == "" {
+			continue
+		}
+		if strings.ContainsAny(val, "\r\n") {
+			return nil, fmt.Errorf("header_env variable %q for header %q contains forbidden CR/LF", envName, canon)
+		}
+		out[canon] = val
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func isValidHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func resolvePollInterval(feedType, raw string) (time.Duration, error) {

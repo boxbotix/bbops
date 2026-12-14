@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "id": "ds-eo-pos",
+      "system@link": {
+        "href": "/systems/sys-eo-1"
+      }
+    }
+  ]
+}

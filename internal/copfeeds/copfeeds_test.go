@@ -269,8 +269,8 @@ func TestMultiSourceAdaptersAndOver512StaticGeoJSON(t *testing.T) {
 	if adsbSnaps[0].ObservedAt.Unix() != 1765629998 || adsbSnaps[0].ResultTime.Unix() != 1765630000 {
 		t.Fatalf("adsb[0] timestamps obs=%v res=%v", adsbSnaps[0].ObservedAt, adsbSnaps[0].ResultTime)
 	}
-	if adsbSnaps[1].Altitude == nil || *adsbSnaps[1].Altitude != 0.0 {
-		t.Fatalf("ground aircraft alt = %v, want 0.0", adsbSnaps[1].Altitude)
+	if adsbSnaps[1].Altitude != nil {
+		t.Fatalf("ground aircraft alt = %v, want nil (unknown altitude omitted)", *adsbSnaps[1].Altitude)
 	}
 	if adsbSnaps[2].Altitude != nil {
 		t.Fatalf("aircraft without alt fabricated %v", *adsbSnaps[2].Altitude)
@@ -1108,12 +1108,369 @@ func TestStaticGeoJSONIdlessSameNameDistinctEntityIDs(t *testing.T) {
 	}
 }
 
+// spec: cop-ingest / Server-side feed credential brokering, measurement-honest adapter hardening, and documented representative fixtures
+func TestHeaderEnvCredentialBrokeringAndSecretStrings(t *testing.T) {
+	const (
+		envSecret     = "ENV_BEARER_TOKEN_847291"
+		literalSecret = "LITERAL_FALLBACK_192837"
+		urlPass       = "URL_PASS_556677"
+		urlQuery      = "QUERY_KEY_998877"
+	)
+	t.Setenv("BBOPS_TEST_FEED_AUTH", "Bearer "+envSecret)
+	t.Setenv("BBOPS_TEST_FEED_CRLF", "Bearer bad\r\nInjected: 1")
+
+	var gotAuth string
+	var gotExtra string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotExtra = r.Header.Get("X-Feed-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"now":1765630000,"aircraft":[{"hex":"a1b2c3","flight":"N100","lat":37.75,"lon":-122.4}]}`))
+	}))
+	defer srv.Close()
+
+	feedURL := strings.Replace(srv.URL, "http://", "http://svc:"+urlPass+"@", 1) + "/aircraft.json?api_key=" + urlQuery
+	cfg := Config{
+		Feeds: []FeedConfig{
+			{
+				ID:   "adsb-brokered",
+				Type: FeedTypeADSBDump1090,
+				URL:  feedURL,
+				Headers: map[string]string{
+					"authorization": "Bearer " + literalSecret,
+					"X-Feed-Key":    literalSecret,
+				},
+				HeaderEnv: map[string]string{
+					"Authorization": "BBOPS_TEST_FEED_AUTH",
+					"X-Optional":    "BBOPS_TEST_UNSET_ENV_VAR_XYZ",
+				},
+			},
+		},
+	}
+
+	// SecretStrings returns every resolved env secret, literal header, URL password, and URL query value.
+	secrets := cfg.SecretStrings()
+	wantSecrets := []string{"Bearer " + envSecret, "Bearer " + literalSecret, literalSecret, urlPass, urlQuery}
+	for _, want := range wantSecrets {
+		found := false
+		for _, got := range secrets {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("SecretStrings() = %v, missing %q", secrets, want)
+		}
+	}
+
+	var published [][]byte
+	svc, err := NewService(ServiceOptions{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Feeds:    cfg.Feeds,
+		PublishBatch: func(_ context.Context, _ string, msgs [][]byte) error {
+			published = append(published, msgs...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if err := svc.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if gotAuth != "Bearer "+envSecret {
+		t.Fatalf("upstream Authorization = %q, want env-brokered %q", gotAuth, "Bearer "+envSecret)
+	}
+	if gotExtra != literalSecret {
+		t.Fatalf("upstream X-Feed-Key = %q, want %q", gotExtra, literalSecret)
+	}
+	if len(published) != 1 {
+		t.Fatalf("published = %d, want 1", len(published))
+	}
+	for _, secret := range []string{envSecret, literalSecret, urlPass, urlQuery} {
+		if strings.Contains(string(published[0]), secret) {
+			t.Fatalf("published payload leaked secret %q", secret)
+		}
+	}
+
+	// Validation rejections: invalid header name, invalid env var name, CR/LF in env value,
+	// canonical duplicate keys, and headers/header_env on static-geojson.
+	dir := t.TempDir()
+	geoPath := filepath.Join(dir, "ok.geojson")
+	if err := os.WriteFile(geoPath, []byte(`{"type":"FeatureCollection","features":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badCases := []struct {
+		name string
+		feed FeedConfig
+	}{
+		{
+			name: "invalid header_env var name",
+			feed: FeedConfig{ID: "bad1", Type: FeedTypeADSBDump1090, URL: srv.URL, HeaderEnv: map[string]string{"Authorization": "123-BAD"}},
+		},
+		{
+			name: "invalid header_env header name",
+			feed: FeedConfig{ID: "bad2", Type: FeedTypeADSBDump1090, URL: srv.URL, HeaderEnv: map[string]string{"Bad Header:": "BBOPS_TEST_FEED_AUTH"}},
+		},
+		{
+			name: "CRLF in resolved env value",
+			feed: FeedConfig{ID: "bad3", Type: FeedTypeADSBDump1090, URL: srv.URL, HeaderEnv: map[string]string{"Authorization": "BBOPS_TEST_FEED_CRLF"}},
+		},
+		{
+			name: "CRLF in literal header value",
+			feed: FeedConfig{ID: "bad4", Type: FeedTypeADSBDump1090, URL: srv.URL, Headers: map[string]string{"X-Bad": "ok\nInjected: 1"}},
+		},
+		{
+			name: "duplicate canonical header_env keys",
+			feed: FeedConfig{ID: "bad5", Type: FeedTypeADSBDump1090, URL: srv.URL, HeaderEnv: map[string]string{"Authorization": "BBOPS_TEST_FEED_AUTH", "authorization": "BBOPS_TEST_FEED_AUTH"}},
+		},
+		{
+			name: "header_env on static-geojson",
+			feed: FeedConfig{ID: "bad6", Type: FeedTypeStaticGeoJSON, FilePath: geoPath, HeaderEnv: map[string]string{"Authorization": "BBOPS_TEST_FEED_AUTH"}},
+		},
+	}
+	for _, tc := range badCases {
+		if err := ValidateConfig(Config{Feeds: []FeedConfig{tc.feed}}); err == nil {
+			t.Fatalf("%s: ValidateConfig succeeded, want error", tc.name)
+		}
+	}
+}
+
+// spec: cop-ingest / Server-side feed credential brokering, measurement-honest adapter hardening, and documented representative fixtures
+func TestRepresentativeFixturesAndMeasurementHonesty(t *testing.T) {
+	readFixture := func(name string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatalf("read fixture %s: %v", name, err)
+		}
+		return b
+	}
+
+	// 1. adsb-dump1090.json: airborne baro, ground omitted alt, geom alt preference.
+	dumpSnaps, err := ParseADSBDump1090("boxbotix", "bbops", "adsb-local", "http://127.0.0.1:8080/data/aircraft.json", intPtr(30), readFixture("adsb-dump1090.json"))
+	if err != nil || len(dumpSnaps) != 3 {
+		t.Fatalf("adsb-dump1090 fixture: len=%d err=%v, want 3", len(dumpSnaps), err)
+	}
+	if dumpSnaps[0].Title != "N12345" || dumpSnaps[0].Altitude == nil || math.Abs(*dumpSnaps[0].Altitude-3048.0) > 1e-6 {
+		t.Fatalf("adsb-dump1090[0] = %+v", dumpSnaps[0])
+	}
+	if dumpSnaps[1].Title != "TAXI01" || dumpSnaps[1].Altitude != nil {
+		t.Fatalf("adsb-dump1090[1] ground alt = %v, want nil", dumpSnaps[1].Altitude)
+	}
+	if dumpSnaps[2].Title != "MEDEVAC2" || dumpSnaps[2].Altitude == nil || math.Abs(*dumpSnaps[2].Altitude-487.68) > 1e-6 {
+		t.Fatalf("adsb-dump1090[2] alt_geom = %v, want 487.68 m", dumpSnaps[2].Altitude)
+	}
+
+	// 2. adsb-opensky.json: 3D geometric alt + 2D omitted alt.
+	osSnaps, err := ParseADSBOpenSky("boxbotix", "bbops", "adsb-opensky", "https://opensky-network.org/api/states/all", intPtr(30), readFixture("adsb-opensky.json"))
+	if err != nil || len(osSnaps) != 2 {
+		t.Fatalf("adsb-opensky fixture: len=%d err=%v, want 2", len(osSnaps), err)
+	}
+	if osSnaps[0].Altitude == nil || *osSnaps[0].Altitude != 3100.0 || osSnaps[1].Altitude != nil {
+		t.Fatalf("adsb-opensky altitudes = (%v, %v), want (3100.0, nil)", osSnaps[0].Altitude, osSnaps[1].Altitude)
+	}
+
+	// 3. ais-vessels.json: underway, ITU-R M.1371 unavailable sentinels omitted, measured zeros preserved.
+	aisSnaps, err := ParseAISJSON("boxbotix", "bbops", "ais-local", "http://127.0.0.1:9001/vessels", intPtr(60), readFixture("ais-vessels.json"))
+	if err != nil || len(aisSnaps) != 3 {
+		t.Fatalf("ais-vessels fixture: len=%d err=%v, want 3", len(aisSnaps), err)
+	}
+	if aisSnaps[0].CourseDeg == nil || *aisSnaps[0].CourseDeg != 115.0 || aisSnaps[0].SpeedMps == nil || math.Abs(*aisSnaps[0].SpeedMps-12.0*knotsToMps) > 1e-6 {
+		t.Fatalf("ais[0] = %+v", aisSnaps[0])
+	}
+	if aisSnaps[1].CourseDeg != nil || aisSnaps[1].SpeedMps != nil {
+		t.Fatalf("ais[1] ITU-R M.1371 sentinels leaked: course=%v speed=%v, want nil/nil", aisSnaps[1].CourseDeg, aisSnaps[1].SpeedMps)
+	}
+	if aisSnaps[2].CourseDeg == nil || *aisSnaps[2].CourseDeg != 0.0 || aisSnaps[2].SpeedMps == nil || *aisSnaps[2].SpeedMps != 0.0 {
+		t.Fatalf("ais[2] measured zeros lost: course=%v speed=%v", aisSnaps[2].CourseDeg, aisSnaps[2].SpeedMps)
+	}
+
+	// 4. weather-advisories.geojson: wind_direction omitted from CourseDeg; explicit course preserved.
+	wxSnaps, err := ParseWeatherGeoJSON("boxbotix", "bbops", "weather-local", "http://127.0.0.1:9002/alerts", intPtr(300), readFixture("weather-advisories.geojson"))
+	if err != nil || len(wxSnaps) != 2 {
+		t.Fatalf("weather-advisories fixture: len=%d err=%v, want 2", len(wxSnaps), err)
+	}
+	if wxSnaps[0].CourseDeg != nil {
+		t.Fatalf("weather[0] mapped wind_direction to CourseDeg = %v, want nil", *wxSnaps[0].CourseDeg)
+	}
+	if len(wxSnaps[0].Viewshed) == 0 || *wxSnaps[0].TTLSec != 1800 {
+		t.Fatalf("weather[0] viewshed/TTL wrong: ttl=%v viewshed=%d", wxSnaps[0].TTLSec, len(wxSnaps[0].Viewshed))
+	}
+	if wxSnaps[1].CourseDeg == nil || *wxSnaps[1].CourseDeg != 75.0 || wxSnaps[1].SpeedMps == nil || *wxSnaps[1].SpeedMps != 12.0 {
+		t.Fatalf("weather[1] explicit course/speed = (%v, %v), want (75.0, 12.0)", wxSnaps[1].CourseDeg, wxSnaps[1].SpeedMps)
+	}
+
+	// 5. static-geofence-infra.geojson: polygon geofence + 3D point infrastructure.
+	staticSnaps, err := ParseStaticGeoJSON("boxbotix", "bbops", "static-zones", "file://static-geofence-infra.geojson", copvocab.CategoryGeofence, nil, readFixture("static-geofence-infra.geojson"))
+	if err != nil || len(staticSnaps) != 2 {
+		t.Fatalf("static-geofence-infra fixture: len=%d err=%v, want 2", len(staticSnaps), err)
+	}
+	if staticSnaps[0].Category != copvocab.CategoryGeofence || len(staticSnaps[0].Viewshed) == 0 {
+		t.Fatalf("static[0] = %+v", staticSnaps[0])
+	}
+	if staticSnaps[1].Category != copvocab.CategoryInfrastructure || staticSnaps[1].Altitude == nil || *staticSnaps[1].Altitude != 4.5 || len(staticSnaps[1].Viewshed) != 0 {
+		t.Fatalf("static[1] = %+v", staticSnaps[1])
+	}
+
+	// 6. static-camera-viewshed.geojson: Point camera-sensor carrying properties.viewshed Polygon.
+	camSnaps, err := ParseStaticGeoJSON("boxbotix", "bbops", "static-cameras", "file://static-camera-viewshed.geojson", copvocab.CategoryCameraSensor, nil, readFixture("static-camera-viewshed.geojson"))
+	if err != nil || len(camSnaps) != 1 {
+		t.Fatalf("static-camera-viewshed fixture: len=%d err=%v, want 1", len(camSnaps), err)
+	}
+	if camSnaps[0].Category != copvocab.CategoryCameraSensor || camSnaps[0].Altitude == nil || *camSnaps[0].Altitude != 42.0 {
+		t.Fatalf("camera[0] = %+v", camSnaps[0])
+	}
+	if len(camSnaps[0].Viewshed) == 0 {
+		t.Fatal("camera[0] properties.viewshed omitted, want validated Polygon")
+	}
+	if _, err := copvocab.ValidateViewshedJSON(camSnaps[0].Viewshed); err != nil {
+		t.Fatalf("camera[0] viewshed invalid: %v", err)
+	}
+	// Malformed properties.viewshed on a Point camera fails closed (omits viewshed, preserves valid anchor).
+	badViewshedRaw := []byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"cam-bad-vs","geometry":{"type":"Point","coordinates":[-122.4,37.77]},"properties":{"category":"camera-sensor","viewshed":{"type":"Polygon","coordinates":[[[-999,37.77],[-122.4,37.78],[-122.4,37.77]]]}}}]}`)
+	badCamSnaps, err := ParseStaticGeoJSON("boxbotix", "bbops", "static-cameras", "file://bad.geojson", copvocab.CategoryCameraSensor, nil, badViewshedRaw)
+	if err != nil || len(badCamSnaps) != 1 || len(badCamSnaps[0].Viewshed) != 0 {
+		t.Fatalf("malformed properties.viewshed should omit viewshed and keep valid point: snaps=%+v err=%v", badCamSnaps, err)
+	}
+
+	// 7. CS API fixture bundle.
+	csapiSnaps, err := ParseCSAPIBundle("boxbotix", "bbops", "csapi-fixture", "http://127.0.0.1:8090", intPtr(30), CSAPIBundle{
+		Systems:          readFixture("csapi-systems.geojson"),
+		SamplingFeatures: readFixture("csapi-sampling-features.geojson"),
+		Datastreams:      readFixture("csapi-datastreams.json"),
+		Observations:     readFixture("csapi-observations.json"),
+	})
+	if err != nil || len(csapiSnaps) != 1 || len(csapiSnaps[0].Viewshed) == 0 || csapiSnaps[0].ObservedAt == nil || csapiSnaps[0].ResultTime == nil {
+		t.Fatalf("csapi fixture bundle: snaps=%+v err=%v", csapiSnaps, err)
+	}
+
+	// 8. example-cop-feeds.json decodes strictly and validates when file_paths resolve from repo root.
+	var exCfg Config
+	dec := json.NewDecoder(bytes.NewReader(readFixture("example-cop-feeds.json")))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&exCfg); err != nil {
+		t.Fatalf("decode example-cop-feeds.json: %v", err)
+	}
+	if len(exCfg.Feeds) != 6 {
+		t.Fatalf("example-cop-feeds.json feeds = %d, want 6", len(exCfg.Feeds))
+	}
+	for i := range exCfg.Feeds {
+		if exCfg.Feeds[i].Type == FeedTypeStaticGeoJSON {
+			exCfg.Feeds[i].FilePath = filepath.Join("testdata", filepath.Base(exCfg.Feeds[i].FilePath))
+		}
+	}
+	if err := ValidateConfig(exCfg); err != nil {
+		t.Fatalf("ValidateConfig(example-cop-feeds.json): %v", err)
+	}
+}
+
+// spec: cop-ingest / Server-side feed credential brokering, measurement-honest adapter hardening, and documented representative fixtures
+func TestAISAndWeatherPropertyBounds(t *testing.T) {
+	// Deterministic xorshift32 PRNG covering valid/boundary/unavailable AIS sentinels and weather wind_direction.
+	seed := uint32(0x7a31_9c45)
+	nextFloat := func(minVal, maxVal float64) float64 {
+		seed ^= seed << 13
+		seed ^= seed >> 17
+		seed ^= seed << 5
+		u := float64(seed) / float64(math.MaxUint32)
+		return minVal + u*(maxVal-minVal)
+	}
+
+	sawCogValid, sawCogUnavailable, sawHeadingFallback, sawHeadingUnavailable := 0, 0, 0, 0
+	sawSogValid, sawSogUnavailable := 0, 0
+
+	aisCases := []struct {
+		cog     float64
+		heading float64
+		sog     float64
+	}{
+		{0.0, 511, 0.0},
+		{359.9, 511, 102.2},
+		{360.0, 511, 102.3},
+		{360.0, 120.0, 102.3},
+		{-1.0, 511, -0.1},
+		{400.0, 360.0, 150.0},
+	}
+	for i := 0; i < 100; i++ {
+		aisCases = append(aisCases, struct {
+			cog     float64
+			heading float64
+			sog     float64
+		}{
+			cog:     nextFloat(-10, 420),
+			heading: nextFloat(-10, 540),
+			sog:     nextFloat(-5, 130),
+		})
+	}
+	for i, tc := range aisCases {
+		body := []byte(fmt.Sprintf(`{"vessels":[{"mmsi":"%d","lat":37.75,"lon":-122.4,"cog":%.4f,"heading":%.4f,"sog":%.4f}]}`, 366000000+i, tc.cog, tc.heading, tc.sog))
+		snaps, err := ParseAISJSON("boxbotix", "bbops", "ais-prop", "http://127.0.0.1:9001", intPtr(60), body)
+		if err != nil || len(snaps) != 1 {
+			t.Fatalf("case %d: len=%d err=%v", i, len(snaps), err)
+		}
+		got := snaps[0]
+		switch {
+		case tc.cog >= 0 && tc.cog < 360.0:
+			sawCogValid++
+			if got.CourseDeg == nil || math.Abs(*got.CourseDeg-tc.cog) > 1e-4 {
+				t.Fatalf("case %d: cog=%.4f got CourseDeg=%v", i, tc.cog, got.CourseDeg)
+			}
+		case tc.heading >= 0 && tc.heading < 360.0:
+			sawHeadingFallback++
+			if got.CourseDeg == nil || math.Abs(*got.CourseDeg-tc.heading) > 1e-4 {
+				t.Fatalf("case %d: fallback heading=%.4f got CourseDeg=%v", i, tc.heading, got.CourseDeg)
+			}
+		default:
+			sawCogUnavailable++
+			if tc.heading >= 360.0 {
+				sawHeadingUnavailable++
+			}
+			if got.CourseDeg != nil {
+				t.Fatalf("case %d: unavailable cog=%.4f heading=%.4f leaked CourseDeg=%v", i, tc.cog, tc.heading, *got.CourseDeg)
+			}
+		}
+		if tc.sog >= 0 && tc.sog < 102.3 {
+			sawSogValid++
+			if got.SpeedMps == nil || math.Abs(*got.SpeedMps-tc.sog*knotsToMps) > 1e-4 {
+				t.Fatalf("case %d: sog=%.4f got SpeedMps=%v", i, tc.sog, got.SpeedMps)
+			}
+		} else {
+			sawSogUnavailable++
+			if got.SpeedMps != nil {
+				t.Fatalf("case %d: unavailable sog=%.4f leaked SpeedMps=%v", i, tc.sog, *got.SpeedMps)
+			}
+		}
+	}
+	if sawCogValid == 0 || sawCogUnavailable == 0 || sawHeadingFallback == 0 || sawHeadingUnavailable == 0 || sawSogValid == 0 || sawSogUnavailable == 0 {
+		t.Fatalf("property boundary reach incomplete: %d %d %d %d %d %d", sawCogValid, sawCogUnavailable, sawHeadingFallback, sawHeadingUnavailable, sawSogValid, sawSogUnavailable)
+	}
+
+	// Weather property: wind_direction never populates CourseDeg when course is absent.
+	for i := 0; i < 40; i++ {
+		wd := nextFloat(-360, 720)
+		body := []byte(fmt.Sprintf(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"wx-%d","geometry":{"type":"Point","coordinates":[-122.4,37.75]},"properties":{"headline":"Wind","wind_direction":%.2f,"wind_speed_mps":10.5}}]}`, i, wd))
+		snaps, err := ParseWeatherGeoJSON("boxbotix", "bbops", "wx-prop", "http://127.0.0.1:9002", intPtr(300), body)
+		if err != nil || len(snaps) != 1 {
+			t.Fatalf("wx case %d: len=%d err=%v", i, len(snaps), err)
+		}
+		if snaps[0].CourseDeg != nil {
+			t.Fatalf("wx case %d: wind_direction=%.2f populated CourseDeg=%v, want nil", i, wd, *snaps[0].CourseDeg)
+		}
+	}
+}
+
 // spec: cop-ingest / Pluggable multi-source COP adapters, SSRF allowlists, byte caps, and rate governance
+// spec: cop-ingest / Server-side feed credential brokering, measurement-honest adapter hardening, and documented representative fixtures
 func FuzzCopFeedParsers(f *testing.F) {
 	f.Add([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"s1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"name":"S1"}}]}`))
-	f.Add([]byte(`{"now":1765630000,"aircraft":[{"hex":"abc","lat":37.7,"lon":-122.4,"alt_baro":1000}]}`))
+	f.Add([]byte(`{"now":1765630000,"aircraft":[{"hex":"abc","lat":37.7,"lon":-122.4,"alt_baro":"ground"}]}`))
 	f.Add([]byte(`{"time":1765630000,"states":[["abc","CALL","US",1765630000,1765630000,-122.4,37.7,100,false,20,90]]}`))
-	f.Add([]byte(`{"vessels":[{"mmsi":"123456","lat":37.7,"lon":-122.4,"sog":5,"cog":45}]}`))
+	f.Add([]byte(`{"vessels":[{"mmsi":"123456","lat":37.7,"lon":-122.4,"sog":102.3,"cog":360,"heading":511}]}`))
+	f.Add([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"c1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"category":"camera-sensor","viewshed":{"type":"Polygon","coordinates":[[[-122.4,37.7],[-122.3,37.7],[-122.3,37.8],[-122.4,37.7]]]}}}]}`))
+	f.Add([]byte(`{"type":"FeatureCollection","features":[{"type":"Feature","id":"w1","geometry":{"type":"Point","coordinates":[-122.4,37.7]},"properties":{"wind_direction":270}}]}`))
 	f.Add([]byte(`not-json`))
 
 	f.Fuzz(func(t *testing.T, data []byte) {

@@ -1,0 +1,18 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "sys-eo-1",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-122.4194, 37.7749, 125.5]
+      },
+      "properties": {
+        "uid": "urn:ogc:semconnect:eo-cam-01",
+        "name": "Harbor EO/IR Mast",
+        "systemType": "camera-optic"
+      }
+    }
+  ]
+}

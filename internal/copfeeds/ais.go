@@ -12,7 +12,28 @@ import (
 	"github.com/boxbotix/bbops/internal/copvocab"
 )
 
-const aisSourceTag = "bbops-copfeeds-ais"
+const (
+	aisSourceTag           = "bbops-copfeeds-ais"
+	aisCOGUnavailableDeg   = 360.0
+	aisSOGUnavailableKnots = 102.3
+)
+
+func parseAISCourseDeg(props map[string]any) (float64, bool) {
+	for _, key := range []string{"cog", "course", "course_deg"} {
+		if v, ok := floatFromAny(props[key]); ok {
+			if v >= 0 && v < aisCOGUnavailableDeg {
+				return v, true
+			}
+		}
+	}
+	if hdg, ok := floatFromAny(props["heading"]); ok {
+		// ITU-R M.1371 true heading is [0, 359]; 511 (and >= 360) is "not available".
+		if hdg >= 0 && hdg < aisCOGUnavailableDeg {
+			return hdg, true
+		}
+	}
+	return 0, false
+}
 
 // ParseAISJSON normalizes a clean-room AIS JSON vessel feed (JSON array,
 // `{"vessels":[...]}`, or GeoJSON `FeatureCollection` in CRS84) into
@@ -82,14 +103,14 @@ func ParseAISJSON(
 		snap.Longitude = floatPtr(lon)
 		snap.Altitude = alt
 
-		if cog, ok := floatFromAny(firstNonNil(props["cog"], props["course"], props["course_deg"], props["heading"])); ok {
-			if norm, valid := normalizeCourseDeg(cog); valid {
-				snap.CourseDeg = floatPtr(norm)
-			}
+		// ITU-R M.1371 unavailable sentinels: COG >= 360.0 (360.0 = not available),
+		// True Heading == 511 (outside [0, 360)), and SOG >= 102.3 kn (102.3 = not available).
+		if cog, ok := parseAISCourseDeg(props); ok {
+			snap.CourseDeg = floatPtr(cog)
 		}
 		if spdMps, ok := floatFromAny(firstNonNil(props["speed_mps"], props["speedMps"])); ok && spdMps >= 0 {
 			snap.SpeedMps = floatPtr(spdMps)
-		} else if sog, ok := floatFromAny(firstNonNil(props["sog"], props["speed_kn"])); ok && sog >= 0 {
+		} else if sog, ok := floatFromAny(firstNonNil(props["sog"], props["speed_kn"])); ok && sog >= 0 && sog < aisSOGUnavailableKnots {
 			snap.SpeedMps = floatPtr(sog * knotsToMps)
 		}
 

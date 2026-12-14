@@ -325,3 +325,10 @@ The `+page.svelte` shell, `WorkspaceShell.svelte`, `tuning-rack.ts`, `BenchWorks
 #### Scenario: TAK responder and marker contacts render last-known positions, enforce expiry boundaries, and prune on eviction without entering vehicle selectors
 - **WHEN** `ENTITY_STATES` delivers `put` frames for `tak:lab` contacts (`<org>.<platform>.situational.cop.contact.<slug>`) covering `now < expiresAt`, `now == expiresAt`, `now > expiresAt` (including a clock-corrected update arriving already past `expiresAt`), and future-skewed `cop.feed.status = "degraded"`, followed by a `delete` frame from `projection.MutationClient.Delete` eviction
 - **THEN** `skgStore.externalContacts` exposes each contact at its exact last-known coordinates with zero dead-reckoning drift, displays `"live"` only while `now < expiresAt` (`"stale"` at and after `expiresAt`, `"degraded"` while future-skewed before clamped expiry), removes the evicted contact on `delete`, and returns `null` from `getCommandableVehicle` with zero actuation controls shown
+
+### Requirement: Allowlist dead reckoning with bounded prediction horizons and default responder non-extrapolation
+`skg.svelte.ts` and `AuthorityBanner.svelte` SHALL allowlist dead reckoning (`air-traffic` `30 s`, `maritime-ais` `60 s`, non-responder/non-`tak:*` `csapi-system` `30 s`, capped at `min(ttlSec, maxHorizonSec)`), block `"responder"`, static, and untyped extrapolation, and expose source and freshness without vehicle authority badges.
+
+#### Scenario: Moving contacts stop extrapolating at bounded prediction horizons and responders never extrapolate
+- **WHEN** `skg.svelte.ts` and `AuthorityBanner.svelte` evaluate long-TTL (`300 s`) `air-traffic` and `maritime-ais` tracks across skew, horizon, and expiry alongside TAK and non-TAK `"responder"`, static, and untyped contacts
+- **THEN** `air-traffic` stops extrapolating at `30 s` and `maritime-ais` at `60 s` (position held, freshness `"live"` until TTL, then `"stale"`), responders, static, and untyped contacts never extrapolate, and `AuthorityBanner` shows source and freshness without authority badges

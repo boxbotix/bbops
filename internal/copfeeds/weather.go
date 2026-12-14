@@ -79,7 +79,9 @@ func ParseWeatherGeoJSON(
 		if stale, ok := props["stale"].(bool); ok {
 			snap.Stale = boolPtr(stale)
 		}
-		if dir, ok := floatFromAny(firstNonNil(props["course"], props["wind_direction"])); ok {
+		// Map only explicit storm-cell travel course; never map meteorological
+		// wind_direction ("blowing from") directly into travel cop.kinematics.course.
+		if dir, ok := floatFromAny(props["course"]); ok {
 			if norm, valid := normalizeCourseDeg(dir); valid {
 				snap.CourseDeg = floatPtr(norm)
 			}

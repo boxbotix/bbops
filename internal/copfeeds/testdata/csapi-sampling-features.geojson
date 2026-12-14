@@ -1,0 +1,26 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "sf-frustum-1",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-122.4194, 37.7749],
+            [-122.4100, 37.7820],
+            [-122.4050, 37.7760],
+            [-122.4194, 37.7749]
+          ]
+        ]
+      },
+      "properties": {
+        "featureType": "viewing-frustum",
+        "system@link": {
+          "href": "/systems/sys-eo-1"
+        }
+      }
+    }
+  ]
+}

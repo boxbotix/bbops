@@ -595,4 +595,616 @@ describe("Canonical cop.* contact reconciliation, TTL-bounded DR, and staleness 
     expect(store.externalContacts).toHaveLength(0);
     expect(store.getEntity(takId)).toBeNull();
   });
+
+  // spec: cop-ui / Allowlist dead reckoning with bounded prediction horizons and default responder non-extrapolation
+  it("caps long-TTL moving contacts at per-category prediction horizons, blocks responders and untyped contacts, and preserves source/freshness banner display", () => {
+    const obsMs = Date.parse("2026-12-13T12:00:00.000Z");
+
+    // 1. Long-TTL (300 s) air-traffic contact (100 m/s due North from equator/prime meridian):
+    // Hand-derived WGS-84 meridian radius at lat=0: Rm = a*(1-e^2) = 6_335_439.327 m -> 1 deg lat = 110_574.276 m.
+    const airLong = makeAirTrafficContact({
+      category: "air-traffic",
+      contactType: "air-traffic",
+      source: "adsb-local",
+      location: { latitude: 0, longitude: 0, altitude: 0 },
+      observedAt: "2026-12-13T12:00:00.000Z",
+      ttlSec: 300,
+      courseDeg: 0,
+      speedMps: 100,
+    });
+    // Skewed before observedAt -> dt=0, raw fix, live.
+    const airSkew = deadReckonExternalContact(airLong, obsMs - 5_000);
+    expect(airSkew.dtSec).toBe(0);
+    expect(airSkew.extrapolated).toBe(false);
+    expect(airSkew.location).toEqual({
+      latitude: 0,
+      longitude: 0,
+      altitude: 0,
+    });
+    expect(airSkew.freshness.status).toBe("live");
+
+    // Inside 30 s horizon (t = +15 s -> 1500 m North -> +0.01356554 deg lat).
+    const airMid = deadReckonExternalContact(airLong, obsMs + 15_000);
+    expect(airMid.dtSec).toBe(15);
+    expect(airMid.extrapolated).toBe(true);
+    expect(airMid.freshness.status).toBe("live");
+    expect(airMid.location!.latitude).toBeCloseTo(1500 / 110_574.276, 6);
+
+    // Past 30 s horizon but still before 300 s TTL (t = +120 s):
+    // MUST hold position at 30 s (3000 m North = +0.02713108 deg lat), staying "live".
+    const airAt30 = deadReckonExternalContact(airLong, obsMs + 30_000);
+    const airAt120 = deadReckonExternalContact(airLong, obsMs + 120_000);
+    expect(airAt30.dtSec).toBe(30);
+    expect(airAt120.dtSec).toBe(30);
+    expect(airAt120.location).toEqual(airAt30.location);
+    expect(airAt120.location!.latitude).toBeCloseTo(3000 / 110_574.276, 6);
+    expect(airAt120.freshness.status).toBe("live");
+    expect(airAt120.freshness.stale).toBe(false);
+
+    // Past 300 s TTL (t = +350 s): still held at 30 s position, now "stale".
+    const airPastTtl = deadReckonExternalContact(airLong, obsMs + 350_000);
+    expect(airPastTtl.dtSec).toBe(30);
+    expect(airPastTtl.location).toEqual(airAt30.location);
+    expect(airPastTtl.freshness.status).toBe("stale");
+    expect(airPastTtl.freshness.stale).toBe(true);
+
+    // 2. Long-TTL (300 s) maritime-ais contact (10 m/s due North from equator):
+    // Capped at 60 s (600 m North), NOT 30 s and NOT 300 s.
+    const aisLong = makeAirTrafficContact({
+      category: "maritime-ais",
+      contactType: "maritime-ais",
+      source: "ais-local",
+      location: { latitude: 0, longitude: 0, altitude: null },
+      observedAt: "2026-12-13T12:00:00.000Z",
+      ttlSec: 300,
+      courseDeg: 0,
+      speedMps: 10,
+    });
+    const aisAt45 = deadReckonExternalContact(aisLong, obsMs + 45_000);
+    const aisAt60 = deadReckonExternalContact(aisLong, obsMs + 60_000);
+    const aisAt180 = deadReckonExternalContact(aisLong, obsMs + 180_000);
+    const aisPastTtl = deadReckonExternalContact(aisLong, obsMs + 360_000);
+    expect(aisAt45.dtSec).toBe(45);
+    expect(aisAt60.dtSec).toBe(60);
+    expect(aisAt180.dtSec).toBe(60);
+    expect(aisAt180.location).toEqual(aisAt60.location);
+    expect(aisAt180.location!.latitude).toBeCloseTo(600 / 110_574.276, 6);
+    expect(aisAt180.freshness.status).toBe("live");
+    expect(aisPastTtl.dtSec).toBe(60);
+    expect(aisPastTtl.location).toEqual(aisAt60.location);
+    expect(aisPastTtl.freshness.status).toBe("stale");
+
+    // 3. Non-responder csapi-system caps at 30 s; wire-ingested responders and markers
+    // NEVER extrapolate regardless of category (csapi-system, air-traffic, maritime-ais)
+    // or whether typed via cop.contact.type or cop.marker.type.
+    const csapiMoving = makeAirTrafficContact({
+      category: "csapi-system",
+      contactType: "csapi-system",
+      source: "semconnect-local",
+      provenanceNetwork: null,
+      ttlSec: 120,
+      courseDeg: 90,
+      speedMps: 10,
+    });
+    expect(deadReckonExternalContact(csapiMoving, obsMs + 20_000).dtSec).toBe(
+      20,
+    );
+    expect(deadReckonExternalContact(csapiMoving, obsMs + 90_000).dtSec).toBe(
+      30,
+    );
+
+    // Drive real createSkgStore().ingestRawFrame parsing (initial snapshot + live update + poisoned).
+    const wireStore = createSkgStore();
+    const wireCases: Array<{
+      label: string;
+      id: string;
+      category: CopContactCategory;
+      typePredicates: Array<{ predicate: string; value: string }>;
+      provenanceNetwork?: string;
+    }> = [
+      {
+        label: "non-TAK csapi-system with cop.contact.type=responder",
+        id: "boxbotix.bbops.situational.cop.contact.csapi-resp-0001",
+        category: "csapi-system",
+        typePredicates: [{ predicate: "cop.contact.type", value: "responder" }],
+      },
+      {
+        label: "non-TAK air-traffic with cop.contact.type=responder",
+        id: "boxbotix.bbops.situational.cop.contact.air-resp-0002",
+        category: "air-traffic",
+        typePredicates: [{ predicate: "cop.contact.type", value: "responder" }],
+      },
+      {
+        label: "non-TAK maritime-ais with cop.contact.type=responder",
+        id: "boxbotix.bbops.situational.cop.contact.ais-resp-0003",
+        category: "maritime-ais",
+        typePredicates: [{ predicate: "cop.contact.type", value: "responder" }],
+      },
+      {
+        label: "non-TAK csapi-system with cop.contact.type=marker",
+        id: "boxbotix.bbops.situational.cop.contact.csapi-mark-0004",
+        category: "csapi-system",
+        typePredicates: [{ predicate: "cop.contact.type", value: "marker" }],
+      },
+      {
+        label: "non-TAK csapi-system with cop.marker.type=responder",
+        id: "boxbotix.bbops.situational.cop.contact.mkr-resp-0005",
+        category: "csapi-system",
+        typePredicates: [{ predicate: "cop.marker.type", value: "responder" }],
+      },
+      {
+        label: "non-TAK air-traffic with cop.marker.type=marker",
+        id: "boxbotix.bbops.situational.cop.contact.mkr-mark-0006",
+        category: "air-traffic",
+        typePredicates: [{ predicate: "cop.marker.type", value: "marker" }],
+      },
+      {
+        label:
+          "non-TAK air-traffic with custom cop.contact.type + cop.marker.type=responder",
+        id: "boxbotix.bbops.situational.cop.contact.both-resp-0007",
+        category: "air-traffic",
+        typePredicates: [
+          { predicate: "cop.contact.type", value: "custom-unit" },
+          { predicate: "cop.marker.type", value: "responder" },
+        ],
+      },
+      {
+        label: "TAK air-traffic responder",
+        id: "boxbotix.bbops.situational.cop.contact.tak-resp-0008",
+        category: "air-traffic",
+        typePredicates: [{ predicate: "cop.contact.type", value: "responder" }],
+        provenanceNetwork: "tak:lab",
+      },
+    ];
+
+    for (let i = 0; i < wireCases.length; i += 1) {
+      const wc = wireCases[i]!;
+      const triples = [
+        makeTriple(wc.id, "cop.contact.category", wc.category),
+        ...wc.typePredicates.map((tp) =>
+          makeTriple(wc.id, tp.predicate, tp.value),
+        ),
+        makeTriple(
+          wc.id,
+          "cop.source.provider",
+          wc.provenanceNetwork ?? "csapi-ems",
+        ),
+        makeTriple(wc.id, "cop.source.observedat", "2026-12-13T12:00:00.000Z"),
+        makeTriple(wc.id, "cop.source.ttlsec", 120),
+        makeTriple(wc.id, "cop.kinematics.course", 90),
+        makeTriple(wc.id, "cop.kinematics.speedmps", 15),
+        makeTriple(wc.id, "geo.location.latitude", 37.75),
+        makeTriple(wc.id, "geo.location.longitude", -122.4),
+        makeTriple(wc.id, "dc.terms.title", wc.label),
+      ];
+      if (wc.provenanceNetwork) {
+        triples.push(
+          makeTriple(wc.id, "cop.provenance.network", wc.provenanceNetwork),
+        );
+      }
+      wireStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: wc.id,
+          revision: i + 1,
+          payload: {
+            id: wc.id,
+            updated_at: "2026-12-13T12:00:00.000Z",
+            triples,
+          },
+        }),
+      );
+    }
+    wireStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: wireCases.length,
+      }),
+    );
+
+    for (const wc of wireCases) {
+      const entity = wireStore.getEntity(wc.id);
+      expect(entity?.kind, wc.label).toBe("external-contact");
+      if (!entity || entity.kind !== "external-contact") {
+        continue;
+      }
+      expect(entity.category, wc.label).toBe(wc.category);
+      const dr = deadReckonExternalContact(entity, obsMs + 15_000);
+      expect(dr.extrapolated, wc.label).toBe(false);
+      expect(dr.dtSec, wc.label).toBe(0);
+      expect(dr.location, wc.label).toEqual({
+        latitude: 37.75,
+        longitude: -122.4,
+        altitude: null,
+      });
+    }
+
+    // Live post-synced put reclassifying a moving csapi-system to responder stops extrapolation,
+    // and a subsequent poisoned frame preserves non-extrapolation.
+    const liveId = "boxbotix.bbops.situational.cop.contact.csapi-live-0009";
+    wireStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: liveId,
+        revision: 20,
+        payload: {
+          id: liveId,
+          updated_at: "2026-12-13T12:00:00.000Z",
+          triples: [
+            makeTriple(liveId, "cop.contact.category", "csapi-system"),
+            makeTriple(liveId, "cop.source.provider", "csapi-ems"),
+            makeTriple(
+              liveId,
+              "cop.source.observedat",
+              "2026-12-13T12:00:00.000Z",
+            ),
+            makeTriple(liveId, "cop.source.ttlsec", 120),
+            makeTriple(liveId, "cop.kinematics.course", 90),
+            makeTriple(liveId, "cop.kinematics.speedmps", 15),
+            makeTriple(liveId, "geo.location.latitude", 37.75),
+            makeTriple(liveId, "geo.location.longitude", -122.4),
+          ],
+        },
+      }),
+    );
+    const liveBefore = wireStore.getEntity(liveId);
+    expect(liveBefore?.kind).toBe("external-contact");
+    if (liveBefore?.kind === "external-contact") {
+      expect(deadReckonExternalContact(liveBefore, obsMs + 15_000).dtSec).toBe(
+        15,
+      );
+    }
+    wireStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: liveId,
+        revision: 21,
+        payload: {
+          id: liveId,
+          updated_at: "2026-12-13T12:00:01.000Z",
+          triples: [
+            makeTriple(liveId, "cop.contact.category", "csapi-system"),
+            makeTriple(liveId, "cop.contact.type", "responder"),
+            makeTriple(liveId, "cop.source.provider", "csapi-ems"),
+            makeTriple(
+              liveId,
+              "cop.source.observedat",
+              "2026-12-13T12:00:00.000Z",
+            ),
+            makeTriple(liveId, "cop.source.ttlsec", 120),
+            makeTriple(liveId, "cop.kinematics.course", 90),
+            makeTriple(liveId, "cop.kinematics.speedmps", 15),
+            makeTriple(liveId, "geo.location.latitude", 37.75),
+            makeTriple(liveId, "geo.location.longitude", -122.4),
+          ],
+        },
+      }),
+    );
+    const liveAfter = wireStore.getEntity(liveId);
+    expect(liveAfter?.kind).toBe("external-contact");
+    if (liveAfter?.kind === "external-contact") {
+      const dr = deadReckonExternalContact(liveAfter, obsMs + 15_000);
+      expect(dr.extrapolated).toBe(false);
+      expect(dr.dtSec).toBe(0);
+    }
+    wireStore.ingestRawFrame(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: liveId,
+        revision: 22,
+        error: "corrupt kv frame",
+      }),
+    );
+    const livePoisoned = wireStore.getEntity(liveId);
+    expect(livePoisoned?.kind).toBe("external-contact");
+    if (livePoisoned?.kind === "external-contact") {
+      const dr = deadReckonExternalContact(livePoisoned, obsMs + 15_000);
+      expect(dr.extrapolated).toBe(false);
+      expect(dr.dtSec).toBe(0);
+    }
+
+    // Entity-ID-typed responders and markers (sixParts[3]==="cop" and legacy sixParts[2]==="cop")
+    // NEVER extrapolate across staged snapshot, live updates (csapi-system, air-traffic, maritime-ais),
+    // or poisoned-retained state, while keeping display contactType independent (e.g. "landing-zone")
+    // and keeping an ordinary moving contact (.cop.contact.) extrapolating as positive control.
+    const idKindStore = createSkgStore();
+    const idKindStagedCases: Array<{
+      label: string;
+      id: string;
+      category: CopContactCategory;
+      explicitType?: string;
+      wantDisplayType: string;
+    }> = [
+      {
+        label:
+          "staged ID responder bravo2 with csapi-system and no type predicate",
+        id: "boxbotix.local.tak.cop.responder.bravo2",
+        category: "csapi-system",
+        wantDisplayType: "csapi-system",
+      },
+      {
+        label: "staged ID marker lz1 with landing-zone type and csapi-system",
+        id: "boxbotix.local.ogc.cop.marker.lz1",
+        category: "csapi-system",
+        explicitType: "landing-zone",
+        wantDisplayType: "landing-zone",
+      },
+      {
+        label:
+          "staged legacy sixParts[2]=cop responder alpha1 with csapi-system",
+        id: "boxbotix.local.cop.ground.responder.alpha1",
+        category: "csapi-system",
+        wantDisplayType: "csapi-system",
+      },
+      {
+        label:
+          "staged legacy sixParts[2]=cop marker lz2 with custom display type",
+        id: "boxbotix.local.cop.ground.marker.lz2",
+        category: "air-traffic",
+        explicitType: "drop-zone",
+        wantDisplayType: "drop-zone",
+      },
+    ];
+    const positiveControlId =
+      "boxbotix.bbops.situational.cop.contact.move-ctrl-0001";
+
+    const buildMovingContactTriples = (
+      id: string,
+      category: CopContactCategory,
+      explicitType?: string,
+    ) => {
+      const t = [
+        makeTriple(id, "cop.contact.category", category),
+        makeTriple(id, "cop.source.provider", "csapi-ems"),
+        makeTriple(id, "cop.source.observedat", "2026-12-13T12:00:00.000Z"),
+        makeTriple(id, "cop.source.ttlsec", 120),
+        makeTriple(id, "cop.kinematics.course", 90),
+        makeTriple(id, "cop.kinematics.speedmps", 15),
+        makeTriple(id, "geo.location.latitude", 37.75),
+        makeTriple(id, "geo.location.longitude", -122.4),
+        makeTriple(id, "dc.terms.title", id),
+      ];
+      if (explicitType) {
+        t.push(makeTriple(id, "cop.contact.type", explicitType));
+      }
+      return t;
+    };
+
+    let rev = 1;
+    for (const ic of idKindStagedCases) {
+      idKindStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: ic.id,
+          revision: rev++,
+          payload: {
+            id: ic.id,
+            updated_at: "2026-12-13T12:00:00.000Z",
+            triples: buildMovingContactTriples(
+              ic.id,
+              ic.category,
+              ic.explicitType,
+            ),
+          },
+        }),
+      );
+    }
+    idKindStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: positiveControlId,
+        revision: rev++,
+        payload: {
+          id: positiveControlId,
+          updated_at: "2026-12-13T12:00:00.000Z",
+          triples: buildMovingContactTriples(positiveControlId, "csapi-system"),
+        },
+      }),
+    );
+    idKindStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    // Positive control extrapolates 15 s eastward from -122.4.
+    const posCtrl = idKindStore.getEntity(positiveControlId);
+    expect(posCtrl?.kind).toBe("external-contact");
+    if (posCtrl?.kind === "external-contact") {
+      const dr = deadReckonExternalContact(posCtrl, obsMs + 15_000);
+      expect(dr.extrapolated).toBe(true);
+      expect(dr.dtSec).toBe(15);
+      expect(dr.location!.longitude).toBeGreaterThan(-122.4);
+    }
+
+    // Staged snapshot assertions for ID-typed responders/markers.
+    for (const ic of idKindStagedCases) {
+      const entity = idKindStore.getEntity(ic.id);
+      expect(entity?.kind, ic.label).toBe("external-contact");
+      if (entity?.kind !== "external-contact") {
+        continue;
+      }
+      expect(entity.contactType, ic.label).toBe(ic.wantDisplayType);
+      const dr = deadReckonExternalContact(entity, obsMs + 15_000);
+      expect(dr.extrapolated, ic.label).toBe(false);
+      expect(dr.dtSec, ic.label).toBe(0);
+      expect(dr.location, ic.label).toEqual({
+        latitude: 37.75,
+        longitude: -122.4,
+        altitude: null,
+      });
+    }
+
+    // Live-update path across all 3 allowlisted moving categories + poisoned-retained state.
+    for (const cat of [
+      "csapi-system",
+      "air-traffic",
+      "maritime-ais",
+    ] as const) {
+      for (const ic of idKindStagedCases.slice(0, 2)) {
+        idKindStore.ingestRawFrame(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: ic.id,
+            revision: rev++,
+            payload: {
+              id: ic.id,
+              updated_at: "2026-12-13T12:00:01.000Z",
+              triples: buildMovingContactTriples(ic.id, cat, ic.explicitType),
+            },
+          }),
+        );
+        const liveEnt = idKindStore.getEntity(ic.id);
+        expect(liveEnt?.kind, `live ${ic.id} (${cat})`).toBe(
+          "external-contact",
+        );
+        if (liveEnt?.kind === "external-contact") {
+          if (ic.explicitType) {
+            expect(liveEnt.contactType, `live display ${ic.id} (${cat})`).toBe(
+              ic.explicitType,
+            );
+          }
+          const dr = deadReckonExternalContact(liveEnt, obsMs + 15_000);
+          expect(dr.extrapolated, `live ${ic.id} (${cat})`).toBe(false);
+          expect(dr.dtSec, `live ${ic.id} (${cat})`).toBe(0);
+          expect(dr.location, `live ${ic.id} (${cat})`).toEqual({
+            latitude: 37.75,
+            longitude: -122.4,
+            altitude: null,
+          });
+        }
+      }
+    }
+
+    for (const ic of idKindStagedCases.slice(0, 2)) {
+      idKindStore.ingestRawFrame(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: ic.id,
+          revision: rev++,
+          error: "corrupt kv frame",
+        }),
+      );
+      const poisEnt = idKindStore.getEntity(ic.id);
+      expect(poisEnt?.kind, `poisoned ${ic.id}`).toBe("external-contact");
+      if (poisEnt?.kind === "external-contact") {
+        if (ic.explicitType) {
+          expect(poisEnt.contactType, `poisoned display ${ic.id}`).toBe(
+            ic.explicitType,
+          );
+        }
+        const dr = deadReckonExternalContact(poisEnt, obsMs + 15_000);
+        expect(dr.extrapolated, `poisoned ${ic.id}`).toBe(false);
+        expect(dr.dtSec, `poisoned ${ic.id}`).toBe(0);
+        expect(dr.location, `poisoned ${ic.id}`).toEqual({
+          latitude: 37.75,
+          longitude: -122.4,
+          altitude: null,
+        });
+      }
+    }
+
+    const nonExtrapolatingCases: Array<{
+      label: string;
+      contact: ExternalContactEntityState;
+    }> = [
+      {
+        label: "untyped contact (category null)",
+        contact: makeAirTrafficContact({
+          category: null,
+          contactType: "custom-track",
+          source: "generic-feed",
+          provenanceNetwork: null,
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static geofence",
+        contact: makeAirTrafficContact({
+          category: "geofence",
+          contactType: "geofence",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static infrastructure",
+        contact: makeAirTrafficContact({
+          category: "infrastructure",
+          contactType: "infrastructure",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "static camera-sensor",
+        contact: makeAirTrafficContact({
+          category: "camera-sensor",
+          contactType: "camera-sensor",
+          ttlSec: 120,
+          courseDeg: 90,
+          speedMps: 25,
+        }),
+      },
+      {
+        label: "weather-cell",
+        contact: makeAirTrafficContact({
+          category: "weather-cell",
+          contactType: "weather-cell",
+          ttlSec: 300,
+          courseDeg: 75,
+          speedMps: 12,
+        }),
+      },
+    ];
+
+    for (const tc of nonExtrapolatingCases) {
+      const dr = deadReckonExternalContact(tc.contact, obsMs + 15_000);
+      expect(dr.extrapolated, tc.label).toBe(false);
+      expect(dr.dtSec, tc.label).toBe(0);
+      expect(dr.location, tc.label).toEqual(tc.contact.location);
+    }
+
+    // 4. AuthorityBanner continues showing source and freshness without authority badges
+    // both while horizon-held ("live") and once past TTL ("stale").
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const app = mount(AuthorityBanner, {
+      target: host,
+      props: {
+        entity: airLong,
+        freshnessContext: {
+          nowMs: obsMs + 120_000,
+          telemetryStatus: "connected",
+          graphStatus: "connected",
+          graphSynced: true,
+        },
+      },
+    });
+    flushSync();
+    expect(host.textContent).toContain("adsb-local");
+    expect(host.textContent).toContain("feed: live");
+    expect(
+      host.querySelector('[data-testid="contact-stale-badge"]'),
+    ).toBeNull();
+    expect(host.querySelector('[data-testid="authority-badge"]')).toBeNull();
+    expect(host.querySelector('[data-testid="armed-badge"]')).toBeNull();
+    unmount(app);
+    host.remove();
+  });
 });

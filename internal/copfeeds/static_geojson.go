@@ -4,6 +4,7 @@
 package copfeeds
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -65,6 +66,8 @@ func ParseStaticGeoJSON(
 		snap.Altitude = anchor.alt
 		if isAreaOrLineGeometry(viewshed) {
 			snap.Viewshed = viewshed
+		} else if propViewshed := extractPropertyViewshed(props); len(propViewshed) > 0 {
+			snap.Viewshed = propViewshed
 		}
 		if obs := parseFlexibleTimestamp(firstNonNil(props["observed_at"], props["observedAt"], props["phenomenonTime"])); obs != nil {
 			snap.ObservedAt = obs
@@ -86,4 +89,37 @@ func ParseStaticGeoJSON(
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+func extractPropertyViewshed(props map[string]any) json.RawMessage {
+	raw, ok := props["viewshed"]
+	if !ok || raw == nil {
+		return nil
+	}
+	var encoded []byte
+	switch v := raw.(type) {
+	case string:
+		encoded = []byte(strings.TrimSpace(v))
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil
+		}
+		encoded = b
+	}
+	if len(encoded) == 0 {
+		return nil
+	}
+	obj, err := copvocab.ValidateViewshedJSON(encoded)
+	if err != nil {
+		return nil
+	}
+	canonical, err := json.Marshal(obj)
+	if err != nil {
+		return nil
+	}
+	if !isAreaOrLineGeometry(canonical) {
+		return nil
+	}
+	return json.RawMessage(canonical)
 }

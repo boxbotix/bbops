@@ -119,9 +119,9 @@ func parseDump1090AltBaro(raw any) (float64, bool) {
 			return v * feetToMeters, true
 		}
 	case string:
-		if strings.EqualFold(strings.TrimSpace(v), "ground") {
-			return 0.0, true
-		}
+		// "ground" indicates the aircraft is on the surface, not at 0 m MSL.
+		// Omit unknown altitude per honest-presence semantics.
+		return 0, false
 	}
 	return 0, false
 }

@@ -1,0 +1,37 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "tfr-harbor-north",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-122.45, 37.79],
+            [-122.41, 37.79],
+            [-122.41, 37.82],
+            [-122.45, 37.82],
+            [-122.45, 37.79]
+          ]
+        ]
+      },
+      "properties": {
+        "title": "Harbor North TFR",
+        "category": "geofence"
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "pier-substation-1",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [-122.395, 37.795, 4.5]
+      },
+      "properties": {
+        "title": "Pier Relay Tower",
+        "category": "infrastructure"
+      }
+    }
+  ]
+}
