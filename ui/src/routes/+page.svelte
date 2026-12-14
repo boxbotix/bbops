@@ -9,6 +9,7 @@
   import WorkspaceShell from "$lib/components/WorkspaceShell.svelte";
   import { createGraphSearchClient } from "$lib/cortex/search-client";
   import { createAnalysisSessionStore } from "$lib/cortex/session.svelte";
+  import { connectDirectorEvents } from "$lib/director/sse-director";
   import { createGraphQLClient } from "$lib/graphql";
   import { selectFilmstripItems } from "$lib/hud/view-model";
   import { createSkgStore } from "$lib/stores/skg.svelte";
@@ -67,6 +68,9 @@
     viewportStore.applyUrlHash(window.location.hash);
     telemetryStore.connect();
     skgStore.connect();
+    const directorConn = connectDirectorEvents(viewportStore, {
+      onSyncHash: syncWindowHash,
+    });
 
     const onKeyDown = (ev: KeyboardEvent): void => {
       handleViewportHotkey(
@@ -98,6 +102,7 @@
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("hashchange", onHashChange);
+      directorConn.close();
       analysisSession.dispose();
       diagnosticsDraftStore.clearAll();
       telemetryStore.disconnect();

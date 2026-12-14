@@ -123,12 +123,64 @@
       "description": "Contact horizontal groundspeed in meters per second (lower-kebab COP track form)",
       "data_type": "float",
       "units": "m/s"
+    },
+    {
+      "name": "cop.annotation.kind",
+      "description": "Tactical geo-whiteboard annotation geometry kind (polygon, polyline, pin, measure)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.annotation.role",
+      "description": "Optional tactical annotation role (for example geofence, roz, route, pin, range-bearing)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.annotation.geometry",
+      "description": "Bounded GeoJSON CRS84 Point, LineString, or Polygon geometry for a tactical annotation",
+      "data_type": "json"
+    },
+    {
+      "name": "cop.annotation.author",
+      "description": "Originating actor class for a tactical annotation (operator, mcp, copilot)",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.annotation.notes",
+      "description": "Optional bounded plain-text operator or analyst notes attached to an annotation",
+      "data_type": "string"
+    },
+    {
+      "name": "cop.annotation.createdat",
+      "description": "Annotation creation timestamp (RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.annotation.updatedat",
+      "description": "Annotation last modification timestamp (RFC3339 UTC)",
+      "data_type": "datetime"
+    },
+    {
+      "name": "cop.annotation.rangem",
+      "description": "Computed geodesic distance in meters for polyline or measure annotations",
+      "data_type": "float",
+      "units": "m"
+    },
+    {
+      "name": "cop.annotation.bearingdeg",
+      "description": "Computed initial true bearing in degrees [0, 360) for range/bearing measure annotations",
+      "data_type": "float",
+      "units": "deg",
+      "range": "0-360"
     }
   ],
   "entity_types": [
     {
       "domain_type": "cop.contact",
       "description": "External multi-source situational awareness COP contact ingested by bbops"
+    },
+    {
+      "domain_type": "cop.annotation",
+      "description": "Tactical geo-whiteboard COP annotation persisted in ENTITY_STATES"
     }
   ]
 }

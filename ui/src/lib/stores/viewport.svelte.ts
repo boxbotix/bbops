@@ -55,6 +55,7 @@ export const COP_LAYERS = [
   "trails",
   "grid",
   "alerts",
+  "annotations",
 ] as const;
 export type CopLayer = (typeof COP_LAYERS)[number];
 

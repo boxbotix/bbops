@@ -43,6 +43,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		tilesDir        = fs.String("tiles-dir", "", "optional directory of local .pmtiles archives and OGC sources.json")
 		copFeeds        = fs.String("cop-feeds", "", "optional JSON config file for external OGC CS API and multi-source COP feeds")
 		takConfig       = fs.String("tak-config", "", "optional JSON config file for receive-only outbound mTLS TAK client (disabled by default)")
+		copilotConfig   = fs.String("copilot-config", "", "optional JSON config file for loopback-brokered Copilot session adapter (disabled by default)")
 		httpPort        = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
 		telemetryWSPort = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
 		graphWSPort     = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
@@ -90,22 +91,27 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
+		if _, err := host.ValidateCopilotConfig(*copilotConfig, nil); err != nil {
+			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "bbops configuration valid")
 		return 0
 	}
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt, err := host.Start(ctx, host.Options{
-		ConfigPath:    *configPath,
-		DataDir:       *dataDir,
-		NATSURL:       *natsURL,
-		UIDir:         *uiDir,
-		TilesDir:      *tilesDir,
-		COPFeedsPath:  *copFeeds,
-		TAKConfigPath: *takConfig,
-		Version:       ver,
-		Overrides:     overrides,
-		Logger:        logger,
+		ConfigPath:        *configPath,
+		DataDir:           *dataDir,
+		NATSURL:           *natsURL,
+		UIDir:             *uiDir,
+		TilesDir:          *tilesDir,
+		COPFeedsPath:      *copFeeds,
+		TAKConfigPath:     *takConfig,
+		CopilotConfigPath: *copilotConfig,
+		Version:           ver,
+		Overrides:         overrides,
+		Logger:            logger,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "startup failed: %v\n", err)
