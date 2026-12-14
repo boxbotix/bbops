@@ -9,12 +9,26 @@
 -->
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
+  import CopilotPanel from "$lib/components/CopilotPanel.svelte";
+  import WhiteboardTools, {
+    type DrawToolMode,
+  } from "$lib/components/WhiteboardTools.svelte";
+  import {
+    ANNOTATION_PALETTE,
+    type AnnotationClient,
+    type GeoCoord,
+    MAX_ANNOTATION_VERTICES,
+    formatBearingDeg,
+    formatRangeMeters,
+  } from "$lib/director/annotations";
+  import type { CopilotClient } from "$lib/director/copilot-client";
   import {
     type ResolvedVehiclePose,
     evaluateVehicleFreshness,
     resolveLiveVehiclePose,
   } from "$lib/hud/view-model";
   import {
+    type AnnotationEntityState,
     type CopViewshedGeometry,
     type SkgStore,
     type VehicleEntityState,
@@ -77,6 +91,8 @@
     viewportStore: ViewportStore;
     adapter?: ViewportAdapter;
     surfaceSlot?: Snippet;
+    annotationClient?: AnnotationClient;
+    copilotClient?: CopilotClient;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
     onPickEntity?: (entityId: string | null) => void;
@@ -88,6 +104,8 @@
     viewportStore,
     adapter = new MapLibreAdapter(),
     surfaceSlot,
+    annotationClient,
+    copilotClient,
     now = () => Date.now(),
     onSyncHash,
     onPickEntity,
@@ -103,10 +121,16 @@
   let overlayCanvasEl: HTMLCanvasElement | undefined = $state();
   let toolbarEl: HTMLDivElement | undefined = $state();
   let opticsToggleEl: HTMLButtonElement | undefined = $state();
+  let whiteboardToggleEl: HTMLButtonElement | undefined = $state();
+  let copilotToggleEl: HTMLButtonElement | undefined = $state();
   let originAnchored = $state(false);
   let staleVehicleIdsCsv = $state("");
   let webglMapActive = $state(false);
   let opticsDrawerOpen = $state(false);
+  let whiteboardDrawerOpen = $state(false);
+  let copilotDrawerOpen = $state(false);
+  let drawMode = $state<DrawToolMode>("select");
+  let draftPoints = $state.raw<readonly GeoCoord[]>([]);
   let opticsOverlayActive = $state(false);
   let opticsSourceIsSurfaceCanvas = $state(false);
   let opticsRendererStatus = $state<OpticsRendererStatus>("idle");
@@ -1051,6 +1075,171 @@
       }
     }
 
+    function projectGeoLonLat(
+      lon: number,
+      lat: number,
+    ): { x: number; y: number; visible: boolean } | null {
+      const origin = cam.originLla ?? [0, 0, 0];
+      const ned = llaToLocalNed([lat, lon, origin[2]], origin);
+      if (!ned) {
+        return null;
+      }
+      const p = adapter.project({ ned, clampToGround: true });
+      return { x: p.x, y: p.y, visible: p.visible };
+    }
+
+    function drawAnnotationsOverlay(ctx2d: CanvasRenderingContext2D): void {
+      if (viewportStore.isLayerVisible("annotations")) {
+        for (const ann of skgStore.annotations) {
+          if (!ann.geometry) {
+            continue;
+          }
+          const palette = ANNOTATION_PALETTE[ann.annotationKind];
+          ctx2d.save();
+          ctx2d.strokeStyle = palette.strokeHex;
+          ctx2d.fillStyle = palette.fillRgba;
+          ctx2d.lineWidth = 2;
+
+          let labelAnchor: { x: number; y: number } | null = null;
+          if (ann.geometry.type === "Point") {
+            const p = projectGeoLonLat(
+              ann.geometry.coordinates[0],
+              ann.geometry.coordinates[1],
+            );
+            if (p && p.visible) {
+              ctx2d.beginPath();
+              ctx2d.moveTo(p.x, p.y - 8);
+              ctx2d.lineTo(p.x + 7, p.y);
+              ctx2d.lineTo(p.x, p.y + 8);
+              ctx2d.lineTo(p.x - 7, p.y);
+              ctx2d.closePath();
+              ctx2d.fill();
+              ctx2d.stroke();
+              labelAnchor = { x: p.x + 10, y: p.y - 6 };
+            }
+          } else if (ann.geometry.type === "LineString") {
+            const pts = ann.geometry.coordinates
+              .map((c) => projectGeoLonLat(c[0], c[1]))
+              .filter(
+                (p): p is { x: number; y: number; visible: boolean } =>
+                  p !== null && p.visible,
+              );
+            if (pts.length >= 2) {
+              ctx2d.setLineDash(
+                ann.annotationKind === "measure" ? [5, 3] : [8, 4],
+              );
+              ctx2d.beginPath();
+              ctx2d.moveTo(pts[0]!.x, pts[0]!.y);
+              for (let i = 1; i < pts.length; i += 1) {
+                ctx2d.lineTo(pts[i]!.x, pts[i]!.y);
+              }
+              ctx2d.stroke();
+              ctx2d.setLineDash([]);
+              if (ann.annotationKind === "measure") {
+                const a = pts[0]!;
+                const b = pts[pts.length - 1]!;
+                const angle = Math.atan2(b.y - a.y, b.x - a.x);
+                ctx2d.beginPath();
+                ctx2d.moveTo(b.x, b.y);
+                ctx2d.lineTo(
+                  b.x - 10 * Math.cos(angle - 0.4),
+                  b.y - 10 * Math.sin(angle - 0.4),
+                );
+                ctx2d.moveTo(b.x, b.y);
+                ctx2d.lineTo(
+                  b.x - 10 * Math.cos(angle + 0.4),
+                  b.y - 10 * Math.sin(angle + 0.4),
+                );
+                ctx2d.stroke();
+                labelAnchor = {
+                  x: (a.x + b.x) * 0.5 + 8,
+                  y: (a.y + b.y) * 0.5 - 8,
+                };
+              } else {
+                labelAnchor = { x: pts[0]!.x + 8, y: pts[0]!.y - 8 };
+              }
+            }
+          } else if (ann.geometry.type === "Polygon") {
+            const ring = ann.geometry.coordinates[0] ?? [];
+            const pts = ring
+              .map((c) => projectGeoLonLat(c[0], c[1]))
+              .filter(
+                (p): p is { x: number; y: number; visible: boolean } =>
+                  p !== null && p.visible,
+              );
+            if (pts.length >= 3) {
+              ctx2d.setLineDash([6, 4]);
+              ctx2d.beginPath();
+              ctx2d.moveTo(pts[0]!.x, pts[0]!.y);
+              for (let i = 1; i < pts.length; i += 1) {
+                ctx2d.lineTo(pts[i]!.x, pts[i]!.y);
+              }
+              ctx2d.closePath();
+              ctx2d.fill();
+              ctx2d.stroke();
+              ctx2d.setLineDash([]);
+              const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+              const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+              labelAnchor = { x: cx, y: cy };
+            }
+          }
+
+          if (labelAnchor) {
+            const parts: string[] = [ann.title ?? ann.annotationKind];
+            if (ann.rangeMeters !== null) {
+              parts.push(formatRangeMeters(ann.rangeMeters));
+            }
+            if (ann.bearingDeg !== null) {
+              parts.push(formatBearingDeg(ann.bearingDeg));
+            }
+            ctx2d.font = "600 11px ui-monospace, SFMono-Regular, monospace";
+            ctx2d.fillStyle = palette.labelHex;
+            ctx2d.fillText(parts.join(" · "), labelAnchor.x, labelAnchor.y);
+          }
+          ctx2d.restore();
+        }
+      }
+
+      if (draftPoints.length > 0 && drawMode !== "select") {
+        const palette = ANNOTATION_PALETTE[drawMode];
+        const pts = draftPoints
+          .map((pt) => projectGeoLonLat(pt.lon, pt.lat))
+          .filter(
+            (p): p is { x: number; y: number; visible: boolean } =>
+              p !== null && p.visible,
+          );
+        if (pts.length > 0) {
+          ctx2d.save();
+          ctx2d.strokeStyle = palette.strokeHex;
+          ctx2d.fillStyle = palette.fillRgba;
+          ctx2d.lineWidth = 2;
+          ctx2d.setLineDash([4, 3]);
+          if (pts.length >= 2) {
+            ctx2d.beginPath();
+            ctx2d.moveTo(pts[0]!.x, pts[0]!.y);
+            for (let i = 1; i < pts.length; i += 1) {
+              ctx2d.lineTo(pts[i]!.x, pts[i]!.y);
+            }
+            if (drawMode === "polygon" && pts.length >= 3) {
+              ctx2d.closePath();
+              ctx2d.fill();
+            }
+            ctx2d.stroke();
+          }
+          ctx2d.setLineDash([]);
+          for (const p of pts) {
+            ctx2d.beginPath();
+            ctx2d.arc(p.x, p.y, 4, 0, Math.PI * 2);
+            ctx2d.fillStyle = palette.strokeHex;
+            ctx2d.fill();
+          }
+          ctx2d.restore();
+        }
+      }
+    }
+
+    drawAnnotationsOverlay(ctx);
+
     const overlayPlan = planScreenSpaceOverlays(overlayCandidates, {
       declutterDensity,
       zoomPxPerM: cam.zoomPxPerM,
@@ -1523,9 +1712,14 @@
           }
         }
 
+        const hasAnnotationDraw =
+          (viewportStore.isLayerVisible("annotations") &&
+            skgStore.annotations.length > 0) ||
+          (drawMode !== "select" && draftPoints.length > 0);
         const hasOverlayDraw =
           viewportStore.isLayerVisible("contacts") ||
-          viewportStore.isLayerVisible("vehicles");
+          viewportStore.isLayerVisible("vehicles") ||
+          hasAnnotationDraw;
         if (hasOverlayDraw) {
           const overlayCtx = get2dContext(overlayCanvasEl);
           if (overlayCtx) {
@@ -1638,7 +1832,26 @@
       return;
     }
     const rect = overlayCanvasEl.getBoundingClientRect();
-    const hitId = findHitEntity(ev.clientX - rect.left, ev.clientY - rect.top);
+    const localX = ev.clientX - rect.left;
+    const localY = ev.clientY - rect.top;
+    if (drawMode !== "select") {
+      const world = adapter.unproject(localX, localY);
+      const cam = adapter.getCamera();
+      const origin = cam.originLla ?? [0, 0, 0];
+      const lla = localNedToLla([world.ned[0], world.ned[1], 0], origin);
+      if (lla) {
+        const pt: GeoCoord = { lat: lla[0], lon: lla[1] };
+        if (drawMode === "pin") {
+          draftPoints = [pt];
+        } else if (drawMode === "measure") {
+          draftPoints = draftPoints.length >= 2 ? [pt] : [...draftPoints, pt];
+        } else if (draftPoints.length < MAX_ANNOTATION_VERTICES - 1) {
+          draftPoints = [...draftPoints, pt];
+        }
+      }
+      return;
+    }
+    const hitId = findHitEntity(localX, localY);
     viewportStore.selectEntity(hitId);
     onPickEntity?.(hitId);
     onSyncHash?.(viewportStore.toUrlHash());
@@ -1686,6 +1899,32 @@
     opticsToggleEl?.focus({ preventScroll: true });
   }
 
+  function closeWhiteboardDrawer(): void {
+    whiteboardDrawerOpen = false;
+    drawMode = "select";
+    draftPoints = [];
+    whiteboardToggleEl?.focus({ preventScroll: true });
+  }
+
+  function closeCopilotDrawer(): void {
+    copilotDrawerOpen = false;
+    copilotToggleEl?.focus({ preventScroll: true });
+  }
+
+  function focusAnnotation(ann: AnnotationEntityState): void {
+    if (!ann.location) {
+      return;
+    }
+    viewportStore.tetherEntity(null);
+    viewportStore.setCameraPose({
+      latDeg: ann.location.latitude,
+      lonDeg: ann.location.longitude,
+      zoomPxPerM: viewportStore.cameraPose?.zoomPxPerM ?? DEFAULT_ZOOM_PX_PER_M,
+      bearingDeg: viewportStore.cameraPose?.bearingDeg ?? 0,
+    });
+    onSyncHash?.(viewportStore.toUrlHash());
+  }
+
   function handleOpticsEscapeKeydown(ev: KeyboardEvent): void {
     if (
       opticsDrawerOpen &&
@@ -1700,6 +1939,40 @@
       ev.preventDefault();
       ev.stopPropagation();
       closeOpticsDrawer();
+    }
+  }
+
+  function handleWhiteboardEscapeKeydown(ev: KeyboardEvent): void {
+    if (
+      whiteboardDrawerOpen &&
+      ev.key === "Escape" &&
+      !ev.defaultPrevented &&
+      !ev.repeat &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeWhiteboardDrawer();
+    }
+  }
+
+  function handleCopilotEscapeKeydown(ev: KeyboardEvent): void {
+    if (
+      copilotDrawerOpen &&
+      ev.key === "Escape" &&
+      !ev.defaultPrevented &&
+      !ev.repeat &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeCopilotDrawer();
     }
   }
 </script>
@@ -1757,7 +2030,12 @@
     class="safety-hud-canvas"
     data-layer="safety-hud-overlay"
     data-hud-empty={!viewportStore.isLayerVisible("contacts") &&
-    !viewportStore.isLayerVisible("vehicles")
+    !viewportStore.isLayerVisible("vehicles") &&
+    !(
+      viewportStore.isLayerVisible("annotations") &&
+      skgStore.annotations.length > 0
+    ) &&
+    !(drawMode !== "select" && draftPoints.length > 0)
       ? "true"
       : "false"}
     tabindex="-1"
@@ -1974,13 +2252,63 @@
             ? "O"
             : undefined}
           onclick={() => {
-            opticsDrawerOpen = !opticsDrawerOpen;
+            const next = !opticsDrawerOpen;
+            opticsDrawerOpen = next;
+            if (next) {
+              whiteboardDrawerOpen = false;
+              copilotDrawerOpen = false;
+            }
           }}
           onkeydown={handleOpticsEscapeKeydown}
         >
           Optics: {OPTICS_PRESET_LABELS[
             viewportStore.opticsPreset
           ]}{viewportStore.characterShortcutsEnabled ? " [O]" : ""}
+        </button>
+        <button
+          bind:this={whiteboardToggleEl}
+          type="button"
+          class="chip"
+          data-testid="whiteboard-drawer-toggle"
+          aria-expanded={whiteboardDrawerOpen}
+          aria-controls="{instanceId}-whiteboard-drawer"
+          aria-pressed={whiteboardDrawerOpen || drawMode !== "select"}
+          onclick={() => {
+            const next = !whiteboardDrawerOpen;
+            whiteboardDrawerOpen = next;
+            if (next) {
+              opticsDrawerOpen = false;
+              copilotDrawerOpen = false;
+            } else {
+              drawMode = "select";
+              draftPoints = [];
+            }
+          }}
+          onkeydown={handleWhiteboardEscapeKeydown}
+        >
+          Draw{skgStore.annotations.length > 0
+            ? ` (${skgStore.annotations.length})`
+            : ""}
+        </button>
+        <button
+          bind:this={copilotToggleEl}
+          type="button"
+          class="chip"
+          data-testid="copilot-drawer-toggle"
+          aria-expanded={copilotDrawerOpen}
+          aria-controls="{instanceId}-copilot-drawer"
+          aria-pressed={copilotDrawerOpen}
+          onclick={() => {
+            const next = !copilotDrawerOpen;
+            copilotDrawerOpen = next;
+            if (next) {
+              opticsDrawerOpen = false;
+              whiteboardDrawerOpen = false;
+            }
+          }}
+          onkeydown={handleCopilotEscapeKeydown}
+        >
+          Copilot
         </button>
       </div>
     </div>
@@ -2115,6 +2443,32 @@
         </label>
       </div>
     {/if}
+
+    <WhiteboardTools
+      open={whiteboardDrawerOpen}
+      {drawMode}
+      {draftPoints}
+      annotations={skgStore.annotations}
+      {originAnchored}
+      {annotationClient}
+      drawerId="{instanceId}-whiteboard-drawer"
+      onSelectMode={(nextMode) => {
+        drawMode = nextMode;
+        draftPoints = [];
+      }}
+      onClearDraft={() => {
+        draftPoints = [];
+      }}
+      onFocusAnnotation={focusAnnotation}
+      onClose={closeWhiteboardDrawer}
+    />
+
+    <CopilotPanel
+      open={copilotDrawerOpen}
+      drawerId="{instanceId}-copilot-drawer"
+      {copilotClient}
+      onClose={closeCopilotDrawer}
+    />
   </div>
 </div>
 

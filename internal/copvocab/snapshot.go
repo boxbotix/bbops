@@ -545,19 +545,30 @@ func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-// RegisterPayloads registers the `cop.contact.v1` ContactSnapshot payload with
-// `IndexingProfileSignal` ("signal") so `processor/graph-ingest` stamps
-// `entity.indexing.profile = "signal"` at entity birth.
+// RegisterPayloads registers the `cop.contact.v1` ContactSnapshot and
+// `cop.annotation.v1` AnnotationSnapshot payloads with `IndexingProfileSignal`
+// ("signal") so `processor/graph-ingest` stamps `entity.indexing.profile = "signal"`
+// at entity birth.
 func RegisterPayloads(reg *payloadregistry.Registry) error {
 	if reg == nil {
 		return errors.New("copvocab: nil payload registry")
 	}
-	return reg.Register(&payloadregistry.Registration{
+	if err := reg.Register(&payloadregistry.Registration{
 		Factory:         func() any { return &ContactSnapshot{} },
 		Domain:          PayloadDomain,
 		Category:        PayloadCategory,
 		Version:         PayloadVersion,
 		Description:     "Honest-presence external COP contact live SKG snapshot",
+		IndexingProfile: vocabulary.IndexingProfileSignal,
+	}); err != nil {
+		return err
+	}
+	return reg.Register(&payloadregistry.Registration{
+		Factory:         func() any { return &AnnotationSnapshot{} },
+		Domain:          PayloadDomain,
+		Category:        AnnotationPayloadCategory,
+		Version:         PayloadVersion,
+		Description:     "Tactical geo-whiteboard COP annotation SKG snapshot",
 		IndexingProfile: vocabulary.IndexingProfileSignal,
 	})
 }

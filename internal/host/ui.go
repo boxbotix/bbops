@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/boxbotix/bbops/internal/control"
+	"github.com/boxbotix/bbops/internal/copmcp"
 	"github.com/c360studio/semengine/service"
 )
 
@@ -30,6 +31,7 @@ type WebSocketProxyRoutes struct {
 	GraphWS          string
 	GraphSearch      GraphRequester
 	Control          *control.Service
+	COPMCP           *copmcp.Server
 	TilesDir         string
 	OGCSources       []OGCSourceConfig
 	AllowLoopbackOGC bool
@@ -126,6 +128,20 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 					return
 				}
 				wsRoutes.Control.ServeTeleop(w, r, wsRoutes.ShutdownCtx)
+				return
+			}
+
+			if normalizedPath == "/cop" || strings.HasPrefix(normalizedPath, "/cop/") {
+				if wsRoutes.COPMCP == nil {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if isReady != nil && !isReady() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("NOT READY"))
+					return
+				}
+				serveCOPDirectorRoute(w, r, normalizedPath, wsRoutes.COPMCP, wsRoutes.ShutdownCtx)
 				return
 			}
 
@@ -342,7 +358,7 @@ func isReservedBackendPath(urlPath string) bool {
 	cleaned := strings.ToLower(path.Clean("/" + urlPath))
 	switch cleaned {
 	case "/health", "/healthz", "/readyz", "/services", "/openapi.json", "/docs",
-		"/components", "/control", "/graph", "/graph-gateway", "/message-logger", "/storage-observability", "/tiles":
+		"/components", "/control", "/cop", "/graph", "/graph-gateway", "/message-logger", "/storage-observability", "/tiles":
 		return true
 	}
 	for _, prefix := range []string{
@@ -350,6 +366,7 @@ func isReservedBackendPath(urlPath string) bool {
 		"/docs/",
 		"/components/",
 		"/control/",
+		"/cop/",
 		"/graph/",
 		"/graph-gateway/",
 		"/message-logger/",
@@ -361,4 +378,97 @@ func isReservedBackendPath(urlPath string) bool {
 		}
 	}
 	return false
+}
+
+func serveCOPDirectorRoute(
+	w http.ResponseWriter,
+	r *http.Request,
+	normalizedPath string,
+	srv *copmcp.Server,
+	shutdownCtx context.Context,
+) {
+	switch {
+	case normalizedPath == copmcp.MCPFrontDoorPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.ServeMCP(w, r, shutdownCtx)
+
+	case normalizedPath == copmcp.DirectorEventsPath:
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.Director().ServeEvents(w, r, shutdownCtx)
+
+	case normalizedPath == copmcp.AnnotationsFrontDoorPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.ServeCreateAnnotation(w, r, shutdownCtx)
+
+	case strings.HasPrefix(normalizedPath, copmcp.AnnotationsPrefixPath):
+		if r.Method != http.MethodDelete {
+			w.Header().Set("Allow", http.MethodDelete)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.ServeDeleteAnnotation(w, r, shutdownCtx)
+
+	case normalizedPath == copmcp.CopilotStatusPath:
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		srv.ServeCopilotStatus(w, r)
+
+	case normalizedPath == copmcp.CopilotSessionPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.ServeCopilotSession(w, r)
+
+	case normalizedPath == copmcp.CopilotTurnPath:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isSameOriginWebSocketRequest(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		srv.ServeCopilotTurn(w, r, shutdownCtx)
+
+	default:
+		http.NotFound(w, r)
+	}
 }

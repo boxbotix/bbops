@@ -19,7 +19,11 @@ import {
 } from "../uxs";
 
 export type SkgNodeKind =
-  "uxs-vehicle" | "external-contact" | "generic" | "path-neighbor";
+  | "uxs-vehicle"
+  | "external-contact"
+  | "annotation"
+  | "generic"
+  | "path-neighbor";
 
 /**
  * Non-safety SKG topology palette (#7 guardrail: red, amber, and green are
@@ -28,6 +32,7 @@ export type SkgNodeKind =
 export const SKG_NODE_PALETTE: Readonly<Record<SkgNodeKind, string>> = {
   "uxs-vehicle": "#60a5fa",
   "external-contact": "#22d3ee",
+  annotation: "#38bdf8",
   generic: "#a78bfa",
   "path-neighbor": "#818cf8",
 };

@@ -874,7 +874,7 @@ export function createDiagnosticsDraftStore(
 export interface WithheldTuningExplanationInput {
   readonly selectedEntityId: string | null;
   readonly selectedEntityKind:
-    "uxs-vehicle" | "external-contact" | "generic" | null;
+    "uxs-vehicle" | "external-contact" | "annotation" | "generic" | null;
   readonly selectedEntityLabel: string | null;
   readonly selectedEntityPoisoned: boolean;
   readonly selectedVehicleSysId: number | null;
@@ -887,6 +887,9 @@ export function describeWithheldTuningState(
 ): string {
   if (input.selectedEntityKind === "external-contact") {
     return "External COP contacts expose no parameter tuning rack.";
+  }
+  if (input.selectedEntityKind === "annotation") {
+    return "Tactical COP annotations expose no parameter tuning rack.";
   }
   const poisonedSysId =
     input.selectedVehicleSysId ??

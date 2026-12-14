@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	contactSystemSegment = "situational"
-	contactDomainSegment = "cop"
-	contactTypeSegment   = "contact"
+	contactSystemSegment  = "situational"
+	contactDomainSegment  = "cop"
+	contactTypeSegment    = "contact"
+	annotationTypeSegment = "annotation"
 
 	maxProviderSlugBytes = 32
 	hashHexBytes         = 16 // 8 bytes (64 bits) of SHA-256 hex
@@ -92,4 +93,76 @@ func ContactEntityID(org, platform, provider, externalID string) (string, error)
 		return "", fmt.Errorf("copvocab: invalid entity ID %q: %w", entityID, err)
 	}
 	return entityID, nil
+}
+
+// AnnotationEntityID constructs and validates a deterministic local-authority
+// 6-part SemEngine ADR-102/104 entity ID `<org>.<platform>.situational.cop.annotation.<slug>`
+// (<= 256 bytes) from local org/platform and a non-empty annotationID.
+//
+// When annotationID is already a canonical local annotation entity ID for
+// (org, platform), it is returned verbatim. Otherwise it is normalized with a
+// deterministic 64-bit SHA-256 suffix so arbitrary operator or agent IDs never
+// collide, exceed 256 bytes, or trigger `authority_foreign` rejections.
+func AnnotationEntityID(org, platform, annotationID string) (string, error) {
+	if org == "" || strings.Contains(org, ".") {
+		return "", fmt.Errorf("copvocab: invalid org segment %q", org)
+	}
+	if platform == "" || strings.Contains(platform, ".") {
+		return "", fmt.Errorf("copvocab: invalid platform segment %q", platform)
+	}
+	trimmed := strings.TrimSpace(annotationID)
+	if trimmed == "" {
+		return "", fmt.Errorf("copvocab: empty annotation ID")
+	}
+	if IsLocalAnnotationEntityID(org, platform, trimmed) {
+		return trimmed, nil
+	}
+
+	h := sha256.New()
+	_, _ = h.Write([]byte("annotation"))
+	_, _ = h.Write([]byte{0x00})
+	_, _ = h.Write([]byte(trimmed))
+	sum := h.Sum(nil)
+	suffix := hex.EncodeToString(sum[:hashHexBytes/2])
+
+	prefix, err := NormalizeProviderSlug(trimmed)
+	var instance string
+	if err == nil && prefix != "" {
+		if len(prefix) > 24 {
+			prefix = strings.TrimRight(prefix[:24], "-")
+		}
+		if prefix != "" {
+			instance = prefix + "-" + suffix
+		}
+	}
+	if instance == "" {
+		instance = "ann-" + suffix
+	}
+
+	entityID := org + "." + platform + "." + contactSystemSegment + "." + contactDomainSegment + "." + annotationTypeSegment + "." + instance
+	if len(entityID) > semtypes.MaxEntityIDBytes {
+		return "", fmt.Errorf("copvocab: annotation entity ID length %d exceeds %d bytes", len(entityID), semtypes.MaxEntityIDBytes)
+	}
+	if _, err := semtypes.ParseEntityID(entityID); err != nil {
+		return "", fmt.Errorf("copvocab: invalid annotation entity ID %q: %w", entityID, err)
+	}
+	return entityID, nil
+}
+
+// IsLocalAnnotationEntityID reports whether entityID is a valid local-authority
+// 6-part `<org>.<platform>.situational.cop.annotation.<instance>` identifier.
+func IsLocalAnnotationEntityID(org, platform, entityID string) bool {
+	if org == "" || platform == "" || entityID == "" || len(entityID) > semtypes.MaxEntityIDBytes {
+		return false
+	}
+	parsed, err := semtypes.ParseEntityID(entityID)
+	if err != nil {
+		return false
+	}
+	return parsed.Org == org &&
+		parsed.Platform == platform &&
+		parsed.System == contactSystemSegment &&
+		parsed.Domain == contactDomainSegment &&
+		parsed.Type == annotationTypeSegment &&
+		parsed.Instance != ""
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/copfeeds"
+	"github.com/boxbotix/bbops/internal/copmcp"
 	"github.com/boxbotix/bbops/internal/copvocab"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
@@ -55,6 +56,8 @@ type Options struct {
 	COPFeeds               []copfeeds.FeedConfig
 	TAKConfigPath          string
 	TAKConfig              *tak.Config
+	CopilotConfigPath      string
+	CopilotConfig          *copmcp.CopilotConfig
 	AllowLoopbackUpstream  bool
 	Version                string
 	Overrides              PortOverrides
@@ -82,6 +85,7 @@ type Runtime struct {
 	controlService  *control.Service
 	copFeedsService *copfeeds.Service
 	takService      *tak.Service
+	copMCPServer    *copmcp.Server
 	serviceNames    []string
 	mutations       *projection.MutationClient
 
@@ -125,6 +129,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	resolvedCopilotCfg, err := ValidateCopilotConfig(opts.CopilotConfigPath, opts.CopilotConfig)
+	if err != nil {
+		return nil, err
+	}
 	baseCfg := prepared.Base
 
 	wsProxyCtx, wsProxyCancel := context.WithCancel(context.Background())
@@ -152,6 +160,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	redactedNATSURL := RedactNATSURL(rawNATSURL)
 	secrets := extractNATSURLSecrets(rawNATSURL)
 	secrets = append(secrets, resolvedTAKCfg.SecretStrings()...)
+	secrets = append(secrets, resolvedCopilotCfg.SecretStrings()...)
 	logger := newRedactingLogger(baseLogger, secrets)
 
 	rt.natsURL = redactedNATSURL
@@ -266,6 +275,17 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	contracts := append([]projection.Contract(nil), opts.Contracts...)
+	annContract := copvocab.AnnotationProjectionContract(rt.platform.Org, rt.platform.Platform)
+	hasAnnContract := false
+	for _, existing := range contracts {
+		if existing.Name == annContract.Name {
+			hasAnnContract = true
+			break
+		}
+	}
+	if !hasAnnContract {
+		contracts = append(contracts, annContract)
+	}
 	if resolvedTAKCfg.Enabled {
 		copContract := copvocab.ContactProjectionContract(rt.platform.Org, rt.platform.Platform)
 		hasCOPContract := false
@@ -350,11 +370,55 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		uiDir = defaultUIDir
 	}
 
+	copFeedsSvc, err := copfeeds.NewService(copfeeds.ServiceOptions{
+		Org:          rt.platform.Org,
+		Platform:     rt.platform.Platform,
+		Feeds:        resolvedCOPFeeds,
+		PublishBatch: client.PublishBatchToStream,
+		Logger:       logger,
+	})
+	if err != nil {
+		return cleanup(fmt.Errorf("create copfeeds service: %w", err))
+	}
+	rt.copFeedsService = copFeedsSvc
+
+	takSvc, err := tak.NewService(tak.ServiceOptions{
+		Org:          rt.platform.Org,
+		Platform:     rt.platform.Platform,
+		Config:       resolvedTAKCfg,
+		PublishBatch: client.PublishBatchToStream,
+		Mutations:    rt.mutations,
+		Logger:       logger,
+		Now:          opts.Now,
+	})
+	if err != nil {
+		return cleanup(fmt.Errorf("create tak service: %w", err))
+	}
+	rt.takService = takSvc
+
+	copMCPSrv, err := copmcp.NewServer(copmcp.Options{
+		Org:           rt.platform.Org,
+		Platform:      rt.platform.Platform,
+		Version:       opts.Version,
+		GraphQL:       copmcp.NewHTTPGraphQLClient(endpoints.HTTPBaseURL+"/graph-gateway/graphql", nil),
+		FeedStatuses:  buildHostFeedStatusProvider(copFeedsSvc, takSvc),
+		PublishBatch:  client.PublishBatchToStream,
+		Mutations:     rt.mutations,
+		CopilotConfig: resolvedCopilotCfg,
+		Logger:        logger,
+		Now:           opts.Now,
+	})
+	if err != nil {
+		return cleanup(fmt.Errorf("create copmcp server: %w", err))
+	}
+	rt.copMCPServer = copMCPSrv
+
 	uiMiddleware, err := NewUIMiddleware(uiDir, rt.isUIAdmitted, WebSocketProxyRoutes{
 		TelemetryWS:      endpoints.TelemetryWS,
 		GraphWS:          endpoints.GraphWS,
 		GraphSearch:      client.RequestClassified,
 		Control:          ctrlSvc,
+		COPMCP:           copMCPSrv,
 		TilesDir:         opts.TilesDir,
 		OGCSources:       opts.OGCSources,
 		AllowLoopbackOGC: opts.AllowLoopbackUpstream,
@@ -387,33 +451,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err := ctrlSvc.Start(ctx); err != nil {
 		return cleanup(fmt.Errorf("start control service: %w", err))
 	}
-	copFeedsSvc, err := copfeeds.NewService(copfeeds.ServiceOptions{
-		Org:          rt.platform.Org,
-		Platform:     rt.platform.Platform,
-		Feeds:        resolvedCOPFeeds,
-		PublishBatch: client.PublishBatchToStream,
-		Logger:       logger,
-	})
-	if err != nil {
-		return cleanup(fmt.Errorf("create copfeeds service: %w", err))
-	}
-	rt.copFeedsService = copFeedsSvc
 	if err := copFeedsSvc.Start(ctx); err != nil {
 		return cleanup(fmt.Errorf("start copfeeds service: %w", err))
 	}
-	takSvc, err := tak.NewService(tak.ServiceOptions{
-		Org:          rt.platform.Org,
-		Platform:     rt.platform.Platform,
-		Config:       resolvedTAKCfg,
-		PublishBatch: client.PublishBatchToStream,
-		Mutations:    rt.mutations,
-		Logger:       logger,
-		Now:          opts.Now,
-	})
-	if err != nil {
-		return cleanup(fmt.Errorf("create tak service: %w", err))
-	}
-	rt.takService = takSvc
 	if err := takSvc.Start(ctx); err != nil {
 		return cleanup(fmt.Errorf("start tak service: %w", err))
 	}
@@ -578,6 +618,71 @@ func (rt *Runtime) COPFeedsService() *copfeeds.Service { return rt.copFeedsServi
 
 // TAKService returns the receive-only outbound mTLS TAK client service (disabled by default).
 func (rt *Runtime) TAKService() *tak.Service { return rt.takService }
+
+// COPMCPServer returns the firewalled MCP COP analyst, viewport director,
+// annotation CRUD, and optional Copilot session broker server.
+func (rt *Runtime) COPMCPServer() *copmcp.Server { return rt.copMCPServer }
+
+// ValidateCopilotConfig loads an optional Copilot JSON config file and
+// validates it offline without dialing any network endpoints.
+func ValidateCopilotConfig(copilotConfigPath string, override *copmcp.CopilotConfig) (copmcp.CopilotConfig, error) {
+	trimmed := strings.TrimSpace(copilotConfigPath)
+	if trimmed != "" && override != nil {
+		return copmcp.CopilotConfig{}, errors.New("host: specify either CopilotConfigPath or CopilotConfig, not both")
+	}
+	var cfg copmcp.CopilotConfig
+	if trimmed != "" {
+		loaded, err := copmcp.LoadCopilotConfigFile(trimmed)
+		if err != nil {
+			return copmcp.CopilotConfig{}, err
+		}
+		cfg = loaded
+	} else if override != nil {
+		cfg = *override
+	}
+	if _, err := cfg.Validate(); err != nil {
+		return copmcp.CopilotConfig{}, err
+	}
+	return cfg, nil
+}
+
+func buildHostFeedStatusProvider(copFeedsSvc *copfeeds.Service, takSvc *tak.Service) copmcp.FeedStatusProvider {
+	return func(now time.Time) []copmcp.FeedStatus {
+		var out []copmcp.FeedStatus
+		if copFeedsSvc != nil {
+			for _, f := range copFeedsSvc.FeedStatuses(now) {
+				out = append(out, copmcp.FeedStatus{
+					ID:           f.ID,
+					Type:         f.Type,
+					Provider:     f.Provider,
+					Status:       f.Status,
+					LastPollAt:   f.LastPollAt,
+					LastError:    f.LastError,
+					ContactCount: f.ContactCount,
+					TTLSec:       f.TTLSec,
+				})
+			}
+		}
+		if len(out) == 0 {
+			out = append(out, copmcp.FeedStatus{
+				ID:     "cop-feeds",
+				Type:   "multi-source",
+				Status: "unconfigured",
+			})
+		}
+		if takSvc != nil {
+			snap := takSvc.StatusSnapshot()
+			out = append(out, copmcp.FeedStatus{
+				ID:           "tak",
+				Type:         "tak",
+				Provider:     snap.Network,
+				Status:       snap.Status,
+				ContactCount: snap.ContactsActive,
+			})
+		}
+		return out
+	}
+}
 
 // ValidateTAKConfig loads an optional TAK JSON config file and validates the
 // resulting TAK client configuration offline (without dialing TCP) before any

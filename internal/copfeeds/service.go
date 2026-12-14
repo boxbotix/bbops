@@ -41,9 +41,31 @@ type Stats struct {
 	PublishErrors     uint64
 }
 
+// FeedStatusSnapshot reports the read-only freshness and health of one
+// configured external COP feed for analyst staleness/fallback attribution.
+type FeedStatusSnapshot struct {
+	ID           string     `json:"id"`
+	Type         string     `json:"type"`
+	Provider     string     `json:"provider"`
+	Status       string     `json:"status"`
+	LastPollAt   *time.Time `json:"last_poll_at,omitempty"`
+	LastError    string     `json:"last_error,omitempty"`
+	ContactCount int        `json:"contact_count"`
+	TTLSec       *int       `json:"ttl_sec,omitempty"`
+}
+
+type feedHealthState struct {
+	mu           sync.Mutex
+	lastPollAt   time.Time
+	lastSuccess  time.Time
+	lastError    string
+	contactCount int
+}
+
 type activeFeed struct {
 	cfg    resolvedFeed
 	client *http.Client
+	health *feedHealthState
 }
 
 // Service manages rate-governed external COP edge adapters, publishing
@@ -93,7 +115,10 @@ func NewService(opts ServiceOptions) (*Service, error) {
 
 	active := make([]activeFeed, 0, len(resolved))
 	for _, rf := range resolved {
-		af := activeFeed{cfg: rf}
+		af := activeFeed{
+			cfg:    rf,
+			health: &feedHealthState{},
+		}
 		if rf.raw.Type != FeedTypeStaticGeoJSON {
 			af.client = NewGuardedHTTPClient(rf.allowedHosts, timeout)
 		}
@@ -123,6 +148,72 @@ func (s *Service) Stats() Stats {
 		PollErrors:        s.pollErrors.Load(),
 		PublishErrors:     s.publishErrors.Load(),
 	}
+}
+
+// FeedStatuses returns a read-only point-in-time freshness snapshot for every
+// configured feed, reporting "live", "stale", or "offline" status alongside
+// last poll time, last error, and contact count.
+func (s *Service) FeedStatuses(now time.Time) []FeedStatusSnapshot {
+	if s == nil || len(s.feeds) == 0 {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	out := make([]FeedStatusSnapshot, 0, len(s.feeds))
+	for _, feed := range s.feeds {
+		var (
+			lastPoll    time.Time
+			lastSuccess time.Time
+			lastErr     string
+			contacts    int
+		)
+		if feed.health != nil {
+			feed.health.mu.Lock()
+			lastPoll = feed.health.lastPollAt
+			lastSuccess = feed.health.lastSuccess
+			lastErr = feed.health.lastError
+			contacts = feed.health.contactCount
+			feed.health.mu.Unlock()
+		}
+		status := "offline"
+		if !lastSuccess.IsZero() {
+			age := now.Sub(lastSuccess)
+			staleLimit := 3 * feed.cfg.pollInterval
+			if feed.cfg.defaultTTL != nil && *feed.cfg.defaultTTL > 0 {
+				ttlDur := time.Duration(*feed.cfg.defaultTTL) * time.Second
+				if ttlDur > 0 {
+					staleLimit = ttlDur
+				}
+			}
+			switch {
+			case lastErr != "" && age > staleLimit:
+				status = "offline"
+			case lastErr != "" || (staleLimit > 0 && age > staleLimit):
+				status = "stale"
+			default:
+				status = "live"
+			}
+		}
+		snap := FeedStatusSnapshot{
+			ID:           feed.cfg.raw.ID,
+			Type:         feed.cfg.raw.Type,
+			Provider:     feed.cfg.providerSlug,
+			Status:       status,
+			LastError:    lastErr,
+			ContactCount: contacts,
+		}
+		if !lastPoll.IsZero() {
+			ts := lastPoll.UTC()
+			snap.LastPollAt = &ts
+		}
+		if feed.cfg.defaultTTL != nil {
+			ttl := *feed.cfg.defaultTTL
+			snap.TTLSec = &ttl
+		}
+		out = append(out, snap)
+	}
+	return out
 }
 
 // Start launches one rate-governed polling loop per configured feed.
@@ -214,9 +305,16 @@ func (s *Service) pollAndPublishFeed(ctx context.Context, feed activeFeed) error
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	pollTime := time.Now().UTC()
 	snaps, err := s.pollFeed(ctx, feed)
 	if err != nil {
 		s.pollErrors.Add(1)
+		if feed.health != nil {
+			feed.health.mu.Lock()
+			feed.health.lastPollAt = pollTime
+			feed.health.lastError = err.Error()
+			feed.health.mu.Unlock()
+		}
 		s.logger.Warn("copfeeds poll failed",
 			"provider", feed.cfg.providerSlug,
 			"type", feed.cfg.raw.Type,
@@ -227,6 +325,14 @@ func (s *Service) pollAndPublishFeed(ctx context.Context, feed activeFeed) error
 	}
 	s.pollsCompleted.Add(1)
 	if len(snaps) == 0 {
+		if feed.health != nil {
+			feed.health.mu.Lock()
+			feed.health.lastPollAt = pollTime
+			feed.health.lastSuccess = pollTime
+			feed.health.lastError = ""
+			feed.health.contactCount = 0
+			feed.health.mu.Unlock()
+		}
 		return nil
 	}
 
@@ -245,11 +351,25 @@ func (s *Service) pollAndPublishFeed(ctx context.Context, feed activeFeed) error
 		msgs = append(msgs, raw)
 	}
 	if len(msgs) == 0 {
+		if feed.health != nil {
+			feed.health.mu.Lock()
+			feed.health.lastPollAt = pollTime
+			feed.health.lastSuccess = pollTime
+			feed.health.lastError = ""
+			feed.health.contactCount = 0
+			feed.health.mu.Unlock()
+		}
 		return nil
 	}
 	if err := s.publishBatch(ctx, EntityUpsertSubject, msgs); err != nil {
 		if ctx.Err() == nil {
 			s.publishErrors.Add(1)
+			if feed.health != nil {
+				feed.health.mu.Lock()
+				feed.health.lastPollAt = pollTime
+				feed.health.lastError = err.Error()
+				feed.health.mu.Unlock()
+			}
 			s.logger.Warn("copfeeds publish failed",
 				"provider", feed.cfg.providerSlug,
 				"count", len(msgs),
@@ -257,6 +377,14 @@ func (s *Service) pollAndPublishFeed(ctx context.Context, feed activeFeed) error
 			)
 		}
 		return err
+	}
+	if feed.health != nil {
+		feed.health.mu.Lock()
+		feed.health.lastPollAt = pollTime
+		feed.health.lastSuccess = pollTime
+		feed.health.lastError = ""
+		feed.health.contactCount = len(msgs)
+		feed.health.mu.Unlock()
 	}
 	s.contactsPublished.Add(uint64(len(msgs)))
 	return nil

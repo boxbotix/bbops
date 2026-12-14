@@ -895,6 +895,40 @@ func TestRunCLITAKValidateOffline(t *testing.T) {
 	}
 }
 
+// spec: host-runtime / Optional Copilot configuration validation, annotation projection wiring, and COP director HTTP routes
+func TestCopilotConfigOfflineValidate(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "copilot-valid.json")
+	if err := os.WriteFile(validPath, []byte(`{
+		"enabled": true,
+		"mode": "openai-compatible-http",
+		"endpoint_url": "http://127.0.0.1:11434/v1/chat/completions",
+		"model": "local-analyst",
+		"session_ttl_sec": 300
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-validate", "-copilot-config", validPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 0 {
+		t.Fatalf("valid -copilot-config -validate code=%d stderr=%q", code, stderr.String())
+	}
+
+	badPath := filepath.Join(dir, "copilot-bad.json")
+	if err := os.WriteFile(badPath, []byte(`{
+		"enabled": true,
+		"mode": "openai-compatible-http",
+		"endpoint_url": "https://unlisted.example.com/v1/chat/completions",
+		"model": "remote-analyst"
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-copilot-config", badPath}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); code != 1 {
+		t.Fatalf("invalid -copilot-config -validate code=%d, want 1 (stderr=%q)", code, stderr.String())
+	}
+}
+
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var doc map[string]any
