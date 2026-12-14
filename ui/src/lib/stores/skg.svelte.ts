@@ -414,6 +414,13 @@ function parseCopViewshedGeometry(value: unknown): CopViewshedGeometry | null {
   };
 }
 
+function isNonExtrapolatingContactType(
+  value: string | null | undefined,
+): boolean {
+  const norm = value?.trim().toLowerCase() ?? "";
+  return norm === "responder" || norm === "marker";
+}
+
 /**
  * Explicit moving-contact dead-reckoning allowlist and per-category bounded
  * prediction horizon caps (seconds). Categories absent from this map (static
@@ -556,9 +563,9 @@ export function deadReckonExternalContact(
     contact.category !== undefined && contact.category !== null
       ? MAX_DEAD_RECKONING_HORIZON_SEC[contact.category]
       : undefined;
-  const normalizedContactType = contact.contactType?.trim().toLowerCase() ?? "";
-  const isResponderOrMarker =
-    normalizedContactType === "responder" || normalizedContactType === "marker";
+  const isResponderOrMarker = isNonExtrapolatingContactType(
+    contact.contactType,
+  );
   const isTakProvenance =
     (contact.provenanceNetwork !== undefined &&
       contact.provenanceNetwork !== null &&
@@ -1204,11 +1211,20 @@ export function parseCopEntityState(
     const provenanceNetwork = normalizeNonEmptyString(
       byPredicate["cop.provenance.network"]?.object,
     );
-    const contactType =
-      category ??
-      normalizeNonEmptyString(byPredicate["cop.contact.type"]?.object) ??
-      normalizeNonEmptyString(byPredicate["cop.marker.type"]?.object) ??
-      (hasCopDomain && sixParts ? sixParts[4] : null);
+    const rawContactType = normalizeNonEmptyString(
+      byPredicate["cop.contact.type"]?.object,
+    );
+    const rawMarkerType = normalizeNonEmptyString(
+      byPredicate["cop.marker.type"]?.object,
+    );
+    const contactType = isNonExtrapolatingContactType(rawContactType)
+      ? rawContactType
+      : isNonExtrapolatingContactType(rawMarkerType)
+        ? rawMarkerType
+        : (rawContactType ??
+          rawMarkerType ??
+          category ??
+          (hasCopDomain && sixParts ? sixParts[4] : null));
     return {
       ...base,
       kind: "external-contact",
