@@ -144,7 +144,7 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
 
     const hash = source.toUrlHash();
     expect(hash).toBe(
-      "#sel=boxbotix.local.robotics.uxs.vehicle.7&tether=boxbotix.local.robotics.uxs.vehicle.7&chase=1&domains=rover%2Csurface-boat&layers=vehicles%2Ccontacts%2Calerts&declutter=minimal",
+      "#sel=boxbotix.local.robotics.uxs.vehicle.7&tether=boxbotix.local.robotics.uxs.vehicle.7&chase=1&domains=rover%2Csurface-boat&layers=vehicles%2Ccontacts%2Calerts%2Cannotations&declutter=minimal",
     );
 
     const hydrated = createViewportStore({ initialHash: hash });
@@ -155,6 +155,7 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     source.toggleLayer("vehicles", false);
     source.toggleLayer("contacts", false);
     source.toggleLayer("alerts", false);
+    source.toggleLayer("annotations", false);
     const emptySetHash = source.toUrlHash();
     hydrated.applyUrlHash(emptySetHash);
     expect(hydrated.domainFilter).toEqual([]);

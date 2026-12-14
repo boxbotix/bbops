@@ -7,6 +7,12 @@
 // @ 37dbdb088438a2601c8556d012ab2c33bec85da2 (MIT).
 
 import { SvelteMap } from "svelte/reactivity";
+import {
+  type AnnotationGeometry,
+  type AnnotationKind,
+  isAnnotationKind,
+  parseAnnotationGeometry,
+} from "../director/annotations";
 import { localNedToLla } from "../viewport/ned-grid";
 import {
   type CompanionMode,
@@ -119,7 +125,7 @@ export interface VehicleSysStatus {
 
 export interface CopEntityBase {
   id: string;
-  kind: "uxs-vehicle" | "external-contact" | "generic";
+  kind: "uxs-vehicle" | "external-contact" | "annotation" | "generic";
   title: string | null;
   location: GeoLocation | null;
   kvRevision: number;
@@ -196,12 +202,27 @@ export interface ExternalContactEntityState extends CopEntityBase {
   provenanceNetwork?: string | null;
 }
 
+export interface AnnotationEntityState extends CopEntityBase {
+  kind: "annotation";
+  annotationKind: AnnotationKind;
+  role: string | null;
+  author: string | null;
+  notes: string | null;
+  createdAt: string | null;
+  geometry: AnnotationGeometry | null;
+  rangeMeters: number | null;
+  bearingDeg: number | null;
+}
+
 export interface GenericEntityState extends CopEntityBase {
   kind: "generic";
 }
 
 export type CopEntityState =
-  VehicleEntityState | ExternalContactEntityState | GenericEntityState;
+  | VehicleEntityState
+  | ExternalContactEntityState
+  | AnnotationEntityState
+  | GenericEntityState;
 
 export interface StoredEntityStateWire {
   id: string;
@@ -227,6 +248,7 @@ export interface SkgStore {
   readonly vehicles: readonly VehicleEntityState[];
   readonly commandableVehicles: readonly VehicleEntityState[];
   readonly externalContacts: readonly ExternalContactEntityState[];
+  readonly annotations: readonly AnnotationEntityState[];
   readonly malformedFrameCount: number;
   connect(overrideUrl?: string): void;
   disconnect(): void;
@@ -260,6 +282,14 @@ export function isExternalContactEntity(
     entity !== null &&
     entity !== undefined &&
     entity.kind === "external-contact"
+  );
+}
+
+export function isAnnotationEntity(
+  entity: CopEntityState | null | undefined,
+): entity is AnnotationEntityState {
+  return (
+    entity !== null && entity !== undefined && entity.kind === "annotation"
   );
 }
 
@@ -1076,6 +1106,45 @@ export function parseCopEntityState(
   }
 
   const sixParts = parseSixPartEntityId(stored.id);
+  const rawAnnKind = byPredicate["cop.annotation.kind"]?.object;
+  const isAnnotationId =
+    sixParts !== null && sixParts[3] === "cop" && sixParts[4] === "annotation";
+  if (isAnnotationId || rawAnnKind !== undefined) {
+    const annotationKind: AnnotationKind = isAnnotationKind(rawAnnKind)
+      ? rawAnnKind
+      : "pin";
+    const geometry = parseAnnotationGeometry(
+      byPredicate["cop.annotation.geometry"]?.object,
+    );
+    const rawRange = byPredicate["cop.annotation.rangem"]?.object;
+    const rangeMeters =
+      isFiniteNumber(rawRange) && rawRange >= 0 ? rawRange : null;
+    const rawBearing = byPredicate["cop.annotation.bearingdeg"]?.object;
+    const bearingDeg = isValidHeadingDeg(rawBearing) ? rawBearing : null;
+    return {
+      ...base,
+      kind: "annotation",
+      annotationKind,
+      role: normalizeNonEmptyString(byPredicate["cop.annotation.role"]?.object),
+      author: normalizeNonEmptyString(
+        byPredicate["cop.annotation.author"]?.object,
+      ),
+      notes: normalizeNonEmptyString(
+        byPredicate["cop.annotation.notes"]?.object,
+      ),
+      createdAt: normalizeKnownTimestamp(
+        byPredicate["cop.annotation.createdat"]?.object,
+      ),
+      updatedAt:
+        normalizeKnownTimestamp(
+          byPredicate["cop.annotation.updatedat"]?.object,
+        ) ?? base.updatedAt,
+      geometry,
+      rangeMeters,
+      bearingDeg,
+    };
+  }
+
   const hasCopDomain =
     sixParts !== null && (sixParts[3] === "cop" || sixParts[2] === "cop");
   const hasCopPredicate = triples.some((t) => t.predicate.startsWith("cop."));
@@ -1176,6 +1245,40 @@ function buildPoisonedEntity(
     };
   }
   const sixParts = parseSixPartEntityId(key);
+  if (
+    sixParts !== null &&
+    sixParts[3] === "cop" &&
+    sixParts[4] === "annotation"
+  ) {
+    return {
+      id: key,
+      kind: "annotation",
+      annotationKind: "pin",
+      role: null,
+      author: null,
+      notes: null,
+      createdAt: null,
+      geometry: null,
+      rangeMeters: null,
+      bearingDeg: null,
+      title: null,
+      location: null,
+      kvRevision: revision,
+      updatedAt: null,
+      poisoned: true,
+      poisonError: errorMessage,
+      poisonedAtMs,
+      indexingProfile: null,
+      source: null,
+      observedAt: null,
+      receivedAt: null,
+      expiresAt: null,
+      uncertaintyMeters: null,
+      feedStatus: "unknown",
+      ...(ingestedAtMs !== undefined ? { ingestedAtMs } : {}),
+      triples: [],
+    };
+  }
   if (sixParts !== null && (sixParts[3] === "cop" || sixParts[2] === "cop")) {
     return {
       id: key,
@@ -1572,6 +1675,17 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
     return list;
   });
 
+  const annotations = $derived.by(() => {
+    const list: AnnotationEntityState[] = [];
+    for (const entity of entities.values()) {
+      if (entity.kind === "annotation") {
+        list.push(entity);
+      }
+    }
+    list.sort((a, b) => a.id.localeCompare(b.id));
+    return list;
+  });
+
   function clearFeedState(): void {
     entities.clear();
     stagedSnapshot.clear();
@@ -1856,6 +1970,9 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
     },
     get externalContacts() {
       return externalContacts;
+    },
+    get annotations() {
+      return annotations;
     },
     get malformedFrameCount() {
       return malformedFrames;

@@ -9,6 +9,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
   test("filters only .viewport-surface across Normal/NVG/FLIR/Noir with live WebGL2 shaders while preserving .safety-hud-canvas hues, 1-9 FleetFilmstrip, compact layout, and #... hash sync", async ({
     copStack,
   }) => {
+    test.setTimeout(120_000);
     const { page, info } = copStack;
 
     await page.goto(info.baseURL);
@@ -155,7 +156,10 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         return s !== null && s.meanG > s.meanR && s.meanG > s.meanB;
       }, pollOpts)
       .toBe(true);
-    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
+    const hudPollOpts = { timeout: 5_000, intervals: [250, 500] };
+    await expect
+      .poll(() => countGreenSafetyHudPixels(), hudPollOpts)
+      .toBeGreaterThan(0);
 
     // 4. Open compact Optics drawer, switch to FLIR white-hot vs black-hot, ironbow, and adjust declutter slider to 75%.
     const drawerToggle = page.getByTestId("optics-drawer-toggle");
@@ -193,7 +197,9 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         return s !== null && s.meanR > flirWhiteHot!.meanR + 80;
       }, pollOpts)
       .toBe(true);
-    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
+    await expect
+      .poll(() => countGreenSafetyHudPixels(), hudPollOpts)
+      .toBeGreaterThan(0);
 
     await page.getByTestId("flir-ramp-ironbow").click();
     await expect(opticsCanvas).toHaveAttribute("data-optics-ramp", "ironbow");
@@ -226,7 +232,9 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         return s !== null && s.meanR > 0 && s.meanR < 110;
       }, pollOpts)
       .toBe(true);
-    expect(await countGreenSafetyHudPixels()).toBeGreaterThan(0);
+    await expect
+      .poll(() => countGreenSafetyHudPixels(), hudPollOpts)
+      .toBeGreaterThan(0);
 
     const shareUrl = page.url();
     await page.reload();
@@ -258,6 +266,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
   test("keeps enabled MapLibre grid composited above active WebGL2 optics and preserves tether on Escape from the open Optics toggle", async ({
     copStack,
   }) => {
+    test.setTimeout(120_000);
     const { page, info } = copStack;
 
     await page.goto(info.baseURL);

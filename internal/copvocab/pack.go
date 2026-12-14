@@ -26,6 +26,8 @@ const (
 
 	// EntityTypeContact is the canonical <domain>.<type> key for external COP contacts.
 	EntityTypeContact = "cop.contact"
+	// EntityTypeAnnotation is the canonical <domain>.<type> key for tactical geo-whiteboard annotations.
+	EntityTypeAnnotation = "cop.annotation"
 
 	// PredicateContactCategory records the external contact category string.
 	PredicateContactCategory = "cop.contact.category"
@@ -77,6 +79,43 @@ const (
 	PredicateFeedStatus = "cop.feed.status"
 	// PredicateKinematicsSpeedMPS records contact groundspeed in meters per second (lower-kebab COP track form).
 	PredicateKinematicsSpeedMPS = "cop.kinematics.speed-mps"
+
+	// PredicateAnnotationKind records the tactical whiteboard annotation geometry kind.
+	PredicateAnnotationKind = "cop.annotation.kind"
+	// PredicateAnnotationRole records an optional tactical role (geofence, roz, route, pin, range-bearing).
+	PredicateAnnotationRole = "cop.annotation.role"
+	// PredicateAnnotationGeometry records the bounded GeoJSON CRS84 geometry object.
+	PredicateAnnotationGeometry = "cop.annotation.geometry"
+	// PredicateAnnotationAuthor records the originating actor class (operator, mcp, copilot).
+	PredicateAnnotationAuthor = "cop.annotation.author"
+	// PredicateAnnotationNotes records optional bounded plain-text notes.
+	PredicateAnnotationNotes = "cop.annotation.notes"
+	// PredicateAnnotationCreatedAt records the RFC3339 UTC creation timestamp.
+	PredicateAnnotationCreatedAt = "cop.annotation.createdat"
+	// PredicateAnnotationUpdatedAt records the RFC3339 UTC last-update timestamp.
+	PredicateAnnotationUpdatedAt = "cop.annotation.updatedat"
+	// PredicateAnnotationRangeM records the computed geodesic length/range in meters.
+	PredicateAnnotationRangeM = "cop.annotation.rangem"
+	// PredicateAnnotationBearingDeg records the computed initial true bearing in degrees [0, 360).
+	PredicateAnnotationBearingDeg = "cop.annotation.bearingdeg"
+)
+
+const (
+	// AnnotationKindPolygon identifies a closed boundary polygon (geofence/ROZ).
+	AnnotationKindPolygon = "polygon"
+	// AnnotationKindPolyline identifies a multi-vertex route polyline.
+	AnnotationKindPolyline = "polyline"
+	// AnnotationKindPin identifies a single point-of-interest pin.
+	AnnotationKindPin = "pin"
+	// AnnotationKindMeasure identifies a two-point range/bearing measurement arrow.
+	AnnotationKindMeasure = "measure"
+
+	// AnnotationAuthorOperator identifies an annotation authored directly by the GCS operator.
+	AnnotationAuthorOperator = "operator"
+	// AnnotationAuthorMCP identifies an annotation created via the MCP draw_annotation tool.
+	AnnotationAuthorMCP = "mcp"
+	// AnnotationAuthorCopilot identifies an annotation created via the Copilot broker.
+	AnnotationAuthorCopilot = "copilot"
 )
 
 const (
@@ -122,10 +161,34 @@ var ContactDomainDelegation = semtypes.EntityDomainDelegation{
 	Type:     "contact",
 }
 
-// COPPredicates returns a fresh copy of all 23 canonical cop.* predicates in
+// AnnotationDomainDelegation declares bbops's local-authority entity-ID minting
+// delegation for tactical geo-whiteboard annotations in ENTITY_STATES.
+var AnnotationDomainDelegation = semtypes.EntityDomainDelegation{
+	Producer: "bbops",
+	Domain:   "cop",
+	Type:     "annotation",
+}
+
+// AnnotationPredicates returns a fresh copy of the 9 canonical cop.annotation.*
+// predicates in deterministic order.
+func AnnotationPredicates() []string {
+	return []string{
+		PredicateAnnotationKind,
+		PredicateAnnotationRole,
+		PredicateAnnotationGeometry,
+		PredicateAnnotationAuthor,
+		PredicateAnnotationNotes,
+		PredicateAnnotationCreatedAt,
+		PredicateAnnotationUpdatedAt,
+		PredicateAnnotationRangeM,
+		PredicateAnnotationBearingDeg,
+	}
+}
+
+// COPPredicates returns a fresh copy of all 32 canonical cop.* predicates in
 // deterministic order.
 func COPPredicates() []string {
-	return []string{
+	preds := []string{
 		PredicateContactCategory,
 		PredicateSourceObservedAt,
 		PredicateSourceResultTime,
@@ -149,6 +212,20 @@ func COPPredicates() []string {
 		PredicateLocationVerticalUncertaintyM,
 		PredicateFeedStatus,
 		PredicateKinematicsSpeedMPS,
+	}
+	return append(preds, AnnotationPredicates()...)
+}
+
+// AnnotationProjectionContract returns the SemEngine projection.Contract
+// covering local-authority tactical geo-whiteboard annotations so host runtimes
+// can execute revision-fenced ReadAuthoritative and Delete mutations.
+func AnnotationProjectionContract(org, platform string) projection.Contract {
+	return projection.Contract{
+		Name:            "bbops-cop-annotation",
+		MessageType:     AnnotationPayloadType,
+		EntityPattern:   org + "." + platform + "." + contactSystemSegment + "." + contactDomainSegment + "." + annotationTypeSegment + ".*",
+		BirthPredicates: []string{PredicateAnnotationKind},
+		IndexingProfile: vocabulary.IndexingProfileSignal,
 	}
 }
 
@@ -232,6 +309,32 @@ func IsValidFeedStatus(v string) bool {
 		FeedStatusDegraded,
 		FeedStatusDisconnected,
 		FeedStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidAnnotationKind reports whether v is one of the 4 canonical tactical
+// geo-whiteboard annotation kinds (polygon, polyline, pin, measure).
+func IsValidAnnotationKind(v string) bool {
+	switch v {
+	case AnnotationKindPolygon,
+		AnnotationKindPolyline,
+		AnnotationKindPin,
+		AnnotationKindMeasure:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidAnnotationAuthor reports whether v is a canonical annotation author class.
+func IsValidAnnotationAuthor(v string) bool {
+	switch v {
+	case AnnotationAuthorOperator,
+		AnnotationAuthorMCP,
+		AnnotationAuthorCopilot:
 		return true
 	default:
 		return false

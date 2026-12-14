@@ -677,7 +677,7 @@ func referenceReservedBackendRoute(reqPath string) bool {
 	switch stack[0] {
 	case "health", "healthz", "readyz", "openapi.json":
 		return len(stack) == 1
-	case "services", "docs", "components", "graph", "graph-gateway", "message-logger", "storage-observability":
+	case "services", "docs", "components", "control", "cop", "graph", "graph-gateway", "message-logger", "storage-observability":
 		return true
 	default:
 		return false

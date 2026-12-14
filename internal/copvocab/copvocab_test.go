@@ -27,6 +27,7 @@ func ptrTime(v time.Time) *time.Time {
 }
 
 // spec: cop-ingest / COP consumer vocabulary pack, local-authority ID minting, and ContactSnapshot payload
+// spec: cop-director / Tactical geo-whiteboard annotation vocabulary, persistence, and deletion
 // spec: tak-interop / Source-scoped COP entity identity, provenance network tagging, and clock-skew-bounded freshness
 func TestVocabularyPackAndPredicates(t *testing.T) {
 	wantPredicates := []struct {
@@ -56,6 +57,15 @@ func TestVocabularyPackAndPredicates(t *testing.T) {
 		{name: "cop.location.vertical-uncertainty-m", dataType: "float"},
 		{name: "cop.feed.status", dataType: "string"},
 		{name: "cop.kinematics.speed-mps", dataType: "float"},
+		{name: "cop.annotation.kind", dataType: "string"},
+		{name: "cop.annotation.role", dataType: "string"},
+		{name: "cop.annotation.geometry", dataType: "json"},
+		{name: "cop.annotation.author", dataType: "string"},
+		{name: "cop.annotation.notes", dataType: "string"},
+		{name: "cop.annotation.createdat", dataType: "datetime"},
+		{name: "cop.annotation.updatedat", dataType: "datetime"},
+		{name: "cop.annotation.rangem", dataType: "float"},
+		{name: "cop.annotation.bearingdeg", dataType: "float"},
 	}
 
 	allowedDataTypes := map[string]bool{
@@ -106,11 +116,14 @@ func TestVocabularyPackAndPredicates(t *testing.T) {
 		}
 	}
 
-	if len(pack.EntityTypes) != 1 || pack.EntityTypes[0].DomainType != EntityTypeContact {
-		t.Fatalf("pack.EntityTypes = %+v, want [%s]", pack.EntityTypes, EntityTypeContact)
+	if len(pack.EntityTypes) != 2 || pack.EntityTypes[0].DomainType != EntityTypeContact || pack.EntityTypes[1].DomainType != EntityTypeAnnotation {
+		t.Fatalf("pack.EntityTypes = %+v, want [%s, %s]", pack.EntityTypes, EntityTypeContact, EntityTypeAnnotation)
 	}
 	if ContactDomainDelegation.Producer != "bbops" || ContactDomainDelegation.Domain != "cop" || ContactDomainDelegation.Type != "contact" {
 		t.Fatalf("ContactDomainDelegation = %+v, want {bbops cop contact}", ContactDomainDelegation)
+	}
+	if AnnotationDomainDelegation.Producer != "bbops" || AnnotationDomainDelegation.Domain != "cop" || AnnotationDomainDelegation.Type != "annotation" {
+		t.Fatalf("AnnotationDomainDelegation = %+v, want {bbops cop annotation}", AnnotationDomainDelegation)
 	}
 
 	if err := Register(); err != nil {
@@ -132,6 +145,10 @@ func TestVocabularyPackAndPredicates(t *testing.T) {
 	entityMeta := vocabulary.GetEntityTypeMetadata(EntityTypeContact)
 	if entityMeta == nil || entityMeta.Domain != "cop" || entityMeta.Type != "contact" {
 		t.Fatalf("GetEntityTypeMetadata(%q) = %+v, want cop.contact", EntityTypeContact, entityMeta)
+	}
+	annMeta := vocabulary.GetEntityTypeMetadata(EntityTypeAnnotation)
+	if annMeta == nil || annMeta.Domain != "cop" || annMeta.Type != "annotation" {
+		t.Fatalf("GetEntityTypeMetadata(%q) = %+v, want cop.annotation", EntityTypeAnnotation, annMeta)
 	}
 
 	for _, cat := range []string{

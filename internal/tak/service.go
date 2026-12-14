@@ -295,6 +295,17 @@ func (s *Service) Enabled() bool {
 	return s != nil && s.cfg.Enabled
 }
 
+// StatusSnapshot reports a read-only point-in-time TAK feed health view for
+// analyst staleness and fallback attribution.
+type StatusSnapshot struct {
+	Enabled        bool   `json:"enabled"`
+	ServerSlug     string `json:"server_slug,omitempty"`
+	Network        string `json:"network,omitempty"`
+	Status         string `json:"status"`
+	Connected      bool   `json:"connected"`
+	ContactsActive int    `json:"contacts_active"`
+}
+
 // Stats returns a point-in-time snapshot of TAK service counters.
 func (s *Service) Stats() Stats {
 	if s == nil {
@@ -325,6 +336,30 @@ func (s *Service) Stats() Stats {
 		ShareWriteErrors:     s.shareWriteErrors.Load(),
 		ShareStaleSkipped:    s.shareStaleSkipped.Load(),
 		ShareImportedBlocked: s.shareImportedBlocked.Load(),
+	}
+}
+
+// StatusSnapshot returns a read-only point-in-time health snapshot ("unconfigured",
+// "live", or "offline") for analyst feed-fallback attribution.
+func (s *Service) StatusSnapshot() StatusSnapshot {
+	if s == nil || !s.cfg.Enabled {
+		return StatusSnapshot{
+			Enabled: false,
+			Status:  "unconfigured",
+		}
+	}
+	connected := s.connected.Load()
+	status := "offline"
+	if connected {
+		status = "live"
+	}
+	return StatusSnapshot{
+		Enabled:        true,
+		ServerSlug:     s.cfg.ServerSlug,
+		Network:        "tak:" + s.cfg.ServerSlug,
+		Status:         status,
+		Connected:      connected,
+		ContactsActive: int(s.contactsActive.Load()),
 	}
 }
 
