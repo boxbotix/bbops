@@ -14,6 +14,7 @@ Track: design (adds `openspec/specs/cop-director/spec.md`, extends `openspec/spe
 Issue: #19
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: claude (claude-opus-5-5, medium) sha256:bc2a0963e3b1
 
 ## Why
 

@@ -1,7 +1,6 @@
 # Tasks: M4.4 MCP & Copilot COP Director, SKG Analyst Queries & Tactical Geo-Whiteboard
 
 - [ ] 1.1 Obtain owner approval on `proposal.md`, `design.md`, and `specs/{cop-director,host-runtime,cop-ui}/spec.md` (premise: `openspec/changes/m4-4-cop-director/proposal.md:1-35`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
-  Hold: OPEN-Q proposal awaits owner approval
 
 - [ ] 2. Extend `internal/copvocab` with `cop.annotation.*` vocabulary, `AnnotationEntityID`, `AnnotationSnapshot` (`cop.annotation.v1`), and `AnnotationProjectionContract` (premise: `internal/copvocab/pack.go:25-166`, `internal/copvocab/entity_id.go:57-95`, `internal/copvocab/snapshot.go:436-563`, `internal/copvocab/cop_pack.json:1-134`, `internal/copvocab/copvocab_test.go:29-80`; check: `go test -race ./internal/copvocab/...` and `ateam mutate ./internal/copvocab/...` pass with `// spec:` citations).
 
