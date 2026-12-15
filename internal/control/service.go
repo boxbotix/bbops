@@ -1808,7 +1808,7 @@ func (s *Service) HasActiveLease(sysid uint8) bool {
 	return ok && s.nowFn().Before(lease.expiresAt)
 }
 
-func validateTeleopTarget(sysid uint8, target mavlink.ActuationTarget, ok bool) error {
+func validateTeleopTarget(sysid uint8, coordFrame uint8, target mavlink.ActuationTarget, ok bool) error {
 	if !ok || !target.PeerAddr.IsValid() {
 		return &ControlError{
 			Status:  http.StatusNotFound,
@@ -1866,6 +1866,13 @@ func validateTeleopTarget(sysid uint8, target mavlink.ActuationTarget, ok bool) 
 			Status:  status,
 			Code:    code,
 			Message: fmt.Sprintf("vehicle sysid %d velocity teleop suspended pending corroborated vehicle heartbeat (%s)", sysid, code),
+		}
+	}
+	if coordFrame == mavcodec.MAVFrameBodyNED && !target.HasAttitude {
+		return &ControlError{
+			Status:  http.StatusConflict,
+			Code:    "attitude_unmeasured",
+			Message: fmt.Sprintf("vehicle sysid %d lacks measured attitude (#31 ATTITUDE_QUATERNION required for body-ned teleop)", sysid),
 		}
 	}
 	return nil
@@ -2269,7 +2276,11 @@ func (s *Service) revokeUncertainLease(sysid uint8, session string, engage bool,
 	var shouldZero bool
 	s.mu.Lock()
 	liveTarget, liveOK := s.targets.ActuationTarget(sysid)
-	liveErr := validateTeleopTarget(sysid, liveTarget, liveOK)
+	checkFrame := mavcodec.MAVFrameLocalNED
+	if prev, had := s.leases[sysid]; had {
+		checkFrame = prev.coordFrame
+	}
+	liveErr := validateTeleopTarget(sysid, checkFrame, liveTarget, liveOK)
 	if prev, had := s.leases[sysid]; had {
 		sameSession := (session != "" && prev.session == session) || (session == "" && prev.session == "")
 		newerObs := (fallbackTarget.ObservationRev > 0 && prev.engagedObsRev > fallbackTarget.ObservationRev) ||
@@ -2366,7 +2377,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	}
 
 	initialTarget, ok := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTarget(req.SysID, initialTarget, ok); err != nil {
+	if err := validateTeleopTarget(req.SysID, coordFrame, initialTarget, ok); err != nil {
 		if ok && initialTarget.TeleopUncertain {
 			s.revokeUncertainLease(req.SysID, session, req.Engage, initialTarget)
 		}
@@ -2441,7 +2452,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	_ = inlineExpired
 	expiresAt := now.Add(s.teleopTTL)
 	curTarget, curOK := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTarget(req.SysID, curTarget, curOK); err != nil {
+	if err := validateTeleopTarget(req.SysID, coordFrame, curTarget, curOK); err != nil {
 		var zeroPeer netip.AddrPort
 		var zeroFrame uint8
 		var shouldZero bool

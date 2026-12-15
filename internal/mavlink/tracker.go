@@ -129,6 +129,7 @@ type ActuationTarget struct {
 	PeerAddr                  netip.AddrPort
 	Domain                    string
 	Armed                     bool
+	HasAttitude               bool
 	Authority                 string
 	AuthorityIncarnation      string
 	AuthorityEpoch            uint64
@@ -2411,6 +2412,7 @@ func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 		Domain:                    sess.snap.Domain,
 		PeerAddr:                  sess.peerAddr,
 		Armed:                     sess.snap.Armed,
+		HasAttitude:               sess.hasAttitude,
 		Authority:                 sess.snap.Authority,
 		AuthorityIncarnation:      t.incarnation,
 		AuthorityEpoch:            sess.authorityEpoch,

@@ -56,6 +56,8 @@ export interface CopStackFixture {
   setLinkTier(sysid: number, tier: string): Promise<void>;
   setDropCommandAck(sysid: number, count: number): Promise<void>;
   emitStatusText(sysid: number, severity: number, text: string): Promise<void>;
+  triggerTrunkPull(sysid: number): Promise<void>;
+  restoreTrunkHealth(sysid: number): Promise<void>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
 }
 
@@ -275,6 +277,10 @@ async function runWithStackFixture(
           severity,
           text,
         }),
+      triggerTrunkPull: (sysid) =>
+        harness.sendCommand({ action: "triggerTrunkPull", sysid }),
+      restoreTrunkHealth: (sysid) =>
+        harness.sendCommand({ action: "restoreTrunkHealth", sysid }),
       upsertExternalContact: (contact) =>
         harness.sendCommand({ action: "upsertExternalContact", contact }),
     });
@@ -286,12 +292,16 @@ async function runWithStackFixture(
 export const test = base.extend<{
   copStack: CopStackFixture;
   copStackCustomTiles: CopStackFixture;
+  benchGate4Stack: CopStackFixture;
 }>({
   copStack: async ({ page }, use) => {
     await runWithStackFixture(page, [], use);
   },
   copStackCustomTiles: async ({ page }, use) => {
     await runWithStackFixture(page, ["-seed-demo-tiles"], use);
+  },
+  benchGate4Stack: async ({ page }, use) => {
+    await runWithStackFixture(page, ["-bench-gate4"], use);
   },
 });
 

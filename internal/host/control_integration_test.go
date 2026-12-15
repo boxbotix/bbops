@@ -135,7 +135,49 @@ func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 	}
 	time.Sleep(30 * time.Millisecond)
 
-	// 3. Same-origin POST /control/teleop delivers GCS #0 HEARTBEAT + #84 velocity frame to peerConn (never spoofConn).
+	// 3. Before #31 ATTITUDE_QUATERNION, body-ned teleop is refused with 409 attitude_unmeasured and zero UDP frames.
+	preAttReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath,
+		bytes.NewBufferString(`{"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`))
+	if err != nil {
+		t.Fatalf("NewRequest pre-attitude body-ned teleop: %v", err)
+	}
+	preAttReq.Header.Set("Origin", baseURL)
+	preAttReq.Header.Set("Content-Type", "application/json")
+	preAttResp, err := http.DefaultClient.Do(preAttReq)
+	if err != nil {
+		t.Fatalf("POST pre-attitude /control/teleop: %v", err)
+	}
+	preAttBody, _ := io.ReadAll(preAttResp.Body)
+	_ = preAttResp.Body.Close()
+	if preAttResp.StatusCode != http.StatusConflict || !strings.Contains(string(preAttBody), "attitude_unmeasured") {
+		t.Fatalf("pre-attitude body-ned status=%d body=%s, want 409 attitude_unmeasured", preAttResp.StatusCode, string(preAttBody))
+	}
+
+	// Send valid #31 ATTITUDE_QUATERNION so HasAttitude becomes true before body-ned teleop.
+	attBytes, err := mavcodec.EncodeFrame(mavcodec.Frame{
+		Sequence:    2,
+		SystemID:    1,
+		ComponentID: mavcodec.CompIDAutopilot1,
+		Message:     mavcodec.AttitudeQuaternion{Q1: 1, Q2: 0, Q3: 0, Q4: 0},
+	})
+	if err != nil {
+		t.Fatalf("EncodeFrame attitude: %v", err)
+	}
+	if _, err := peerConn.WriteToUDP(attBytes, udpDst); err != nil {
+		t.Fatalf("peerConn WriteToUDP attitude: %v", err)
+	}
+	attDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(attDeadline) {
+		if target, ok := rt.MAVLinkIngest().ActuationTarget(1); ok && target.HasAttitude {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if target, ok := rt.MAVLinkIngest().ActuationTarget(1); !ok || !target.HasAttitude {
+		t.Fatalf("vehicle sysid=1 HasAttitude did not flip true after #31: (%+v, %v)", target, ok)
+	}
+
+	// 3b. Same-origin POST /control/teleop delivers GCS #0 HEARTBEAT + #84 velocity frame to peerConn (never spoofConn).
 	teleopReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath,
 		bytes.NewBufferString(`{"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`))
 	if err != nil {
@@ -1051,5 +1093,240 @@ func TestRuntimeBackwardClockTeleopEngageAndCollidedTimestampFence(t *testing.T)
 		"authority_epoch":       recTgt.AuthorityEpoch,
 	}); code != http.StatusOK {
 		t.Fatalf("explicit observation_rev HTTP Engage status=%d body=%v, want 200", code, body)
+	}
+}
+
+// spec: uxs-control / Attitude-gated Body NED velocity setpoint refusal and focused Bench Gate 4 wire checks
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestRuntimeBenchGate4FocusedPeerAttitudeAndWireDenied(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. Unlisted peer is rejected by explicit MAVLinkAllowedPeers while both UI WebSockets bind loopback.
+	rtBlocked, err := StartEphemeral(ctx, Options{
+		DataDir: t.TempDir(),
+		Logger:  slog.New(slog.DiscardHandler),
+		UIDir:   t.TempDir(),
+		Version: "test-gate4-peer",
+		Overrides: PortOverrides{
+			MetricsPort:         -1,
+			MAVLinkBindHost:     "127.0.0.1",
+			MAVLinkAllowedPeers: []string{"192.0.2.99"},
+		},
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral peer-pinned: %v", err)
+	}
+	if err := rtBlocked.WaitReady(ctx); err != nil {
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("WaitReady peer-pinned: %v", err)
+	}
+	blockedEp := rtBlocked.Endpoints()
+	if !strings.HasPrefix(blockedEp.TelemetryWS, "ws://127.0.0.1:") || !strings.HasPrefix(blockedEp.GraphWS, "ws://127.0.0.1:") {
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("expected loopback WebSocket endpoints under MAVLinkBindHost, got %+v", blockedEp)
+	}
+	blockedDst, err := net.ResolveUDPAddr("udp", blockedEp.MAVLinkUDPAddr)
+	if err != nil {
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("ResolveUDPAddr blocked: %v", err)
+	}
+	unlistedConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("ListenUDP unlisted: %v", err)
+	}
+	hbDisarmedBench, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        false,
+		SystemStatus: mavcodec.MAVStateActive,
+		Custom: mavcodec.CustomMode{
+			LinkTier:         mavcodec.LinkTierDirectBench,
+			HealthFlags:      mavcodec.HealthFlags{ClockSyncLocked: true, CRSFLinkHealthy: true, CompanionTrunkHealthy: true},
+			Domain:           mavcodec.DomainQuadcopter,
+			CompanionMode:    mavcodec.ModeDisarmed,
+			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+		},
+	})
+	if err != nil {
+		_ = unlistedConn.Close()
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("EncodeVehicleHeartbeat: %v", err)
+	}
+	hbFrameBytes, err := mavcodec.EncodeFrame(mavcodec.Frame{
+		Sequence:    1,
+		SystemID:    1,
+		ComponentID: mavcodec.CompIDAutopilot1,
+		Message:     hbDisarmedBench,
+	})
+	if err != nil {
+		_ = unlistedConn.Close()
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("EncodeFrame: %v", err)
+	}
+	_, _ = unlistedConn.WriteToUDP(hbFrameBytes, blockedDst)
+	time.Sleep(120 * time.Millisecond)
+	if _, ok := rtBlocked.MAVLinkIngest().ActuationTarget(1); ok {
+		_ = unlistedConn.Close()
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatal("unlisted loopback peer unexpectedly admitted when MAVLinkAllowedPeers=[192.0.2.99]")
+	}
+	_ = unlistedConn.Close()
+	stopCtx1, stopCancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = rtBlocked.Stop(stopCtx1)
+	stopCancel1()
+
+	// 2. Allowed pose-less direct-bench peer: unsigned #76 -> wire #77 COMMAND_ACK (MAV_RESULT_DENIED)
+	// settles CommandEntity to rejected without mutating vehicle state.
+	rt, err := StartEphemeral(ctx, Options{
+		DataDir: t.TempDir(),
+		Logger:  slog.New(slog.DiscardHandler),
+		UIDir:   t.TempDir(),
+		Version: "test-gate4-denied",
+		Overrides: PortOverrides{
+			MetricsPort:         -1,
+			MAVLinkBindHost:     "127.0.0.1",
+			MAVLinkAllowedPeers: []string{"127.0.0.1"},
+		},
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral bench-gate4: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	}()
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady bench-gate4: %v", err)
+	}
+
+	ep := rt.Endpoints()
+	udpDst, err := net.ResolveUDPAddr("udp", ep.MAVLinkUDPAddr)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	peerConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP peer: %v", err)
+	}
+	defer func() { _ = peerConn.Close() }()
+
+	if _, err := peerConn.WriteToUDP(hbFrameBytes, udpDst); err != nil {
+		t.Fatalf("WriteToUDP hb: %v", err)
+	}
+	admitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(admitDeadline) {
+		if target, ok := rt.MAVLinkIngest().ActuationTarget(1); ok && target.LinkTier == "direct-bench" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	beforeTgt, ok := rt.MAVLinkIngest().ActuationTarget(1)
+	if !ok || beforeTgt.HasAttitude || beforeTgt.Armed || beforeTgt.Authority != "companion-teleop" {
+		t.Fatalf("initial pose-less direct-bench target = (%+v, %v), want disarmed companion-teleop HasAttitude=false", beforeTgt, ok)
+	}
+
+	cmdReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.HTTPBaseURL+control.CommandFrontDoorPath,
+		bytes.NewBufferString(`{"sysid":1,"action":"hold-position"}`))
+	if err != nil {
+		t.Fatalf("NewRequest command: %v", err)
+	}
+	cmdReq.Header.Set("Origin", ep.HTTPBaseURL)
+	cmdReq.Header.Set("Content-Type", "application/json")
+	cmdResp, err := http.DefaultClient.Do(cmdReq)
+	if err != nil {
+		t.Fatalf("POST /control/command: %v", err)
+	}
+	cmdRaw, _ := io.ReadAll(cmdResp.Body)
+	_ = cmdResp.Body.Close()
+	if cmdResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /control/command status=%d body=%s", cmdResp.StatusCode, string(cmdRaw))
+	}
+	var cmdEnv struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			CommandID string `json:"command_id"`
+			CmdID     uint16 `json:"cmd_id"`
+			Phase     string `json:"phase"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(cmdRaw, &cmdEnv); err != nil || !cmdEnv.OK || cmdEnv.Result.CommandID == "" {
+		t.Fatalf("decode command envelope: err=%v raw=%s", err, string(cmdRaw))
+	}
+
+	// Read outbound #76 COMMAND_LONG from pinned peer and answer with wire #77 COMMAND_ACK (MAV_RESULT_DENIED).
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	var sawCmdLong bool
+	for !sawCmdLong {
+		n, _, readErr := peerConn.ReadFromUDP(buf)
+		if readErr != nil {
+			t.Fatalf("timed out waiting for outbound #76 COMMAND_LONG: %v", readErr)
+		}
+		f, decErr := mavcodec.DecodeFrame(buf[:n])
+		if decErr != nil {
+			t.Fatalf("DecodeFrame outbound: %v", decErr)
+		}
+		if cl, isCL := f.Message.(mavcodec.CommandLong); isCL && cl.Command == mavcodec.MAVCmdNavLoiterUnlim && cl.TargetSystem == 1 {
+			sawCmdLong = true
+			ackBytes, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+				Sequence:    2,
+				SystemID:    1,
+				ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{
+					Command:         cl.Command,
+					Result:          mavcodec.MAVResultDenied,
+					TargetSystem:    f.SystemID,
+					TargetComponent: f.ComponentID,
+				},
+			})
+			if encErr != nil {
+				t.Fatalf("EncodeFrame COMMAND_ACK DENIED: %v", encErr)
+			}
+			if _, wErr := peerConn.WriteToUDP(ackBytes, udpDst); wErr != nil {
+				t.Fatalf("WriteToUDP COMMAND_ACK DENIED: %v", wErr)
+			}
+		}
+	}
+
+	kv, err := rt.NATSClient().GetKeyValueBucket(ctx, graph.BucketEntityStates)
+	if err != nil {
+		t.Fatalf("GetKeyValueBucket ENTITY_STATES: %v", err)
+	}
+	settleDeadline := time.Now().Add(4 * time.Second)
+	var settledRejected bool
+	for time.Now().Before(settleDeadline) {
+		entry, getErr := kv.Get(ctx, cmdEnv.Result.CommandID)
+		if getErr == nil && entry != nil {
+			var state graph.EntityState
+			if uErr := json.Unmarshal(entry.Value(), &state); uErr == nil {
+				var phase string
+				ackResult := -1
+				for _, tr := range state.Triples {
+					switch tr.Predicate {
+					case "uxs.command.phase":
+						phase, _ = tr.Object.(string)
+					case "uxs.command.ackresult":
+						if f, ok := tr.Object.(float64); ok {
+							ackResult = int(f)
+						}
+					}
+				}
+				if phase == control.PhaseRejected && ackResult == int(mavcodec.MAVResultDenied) {
+					settledRejected = true
+					break
+				}
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !settledRejected {
+		t.Fatalf("command %q did not settle to rejected (MAV_RESULT_DENIED=4) in ENTITY_STATES", cmdEnv.Result.CommandID)
+	}
+
+	afterTgt, ok := rt.MAVLinkIngest().ActuationTarget(1)
+	if !ok || afterTgt.Armed != beforeTgt.Armed || afterTgt.Authority != beforeTgt.Authority ||
+		afterTgt.CompanionMode != beforeTgt.CompanionMode || afterTgt.LinkTier != beforeTgt.LinkTier || afterTgt.HasAttitude {
+		t.Fatalf("vehicle state mutated after wire DENIED: before=%+v after=%+v", beforeTgt, afterTgt)
 	}
 }

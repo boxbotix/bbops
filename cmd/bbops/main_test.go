@@ -1010,6 +1010,45 @@ func TestCopilotConfigOfflineValidate(t *testing.T) {
 	}
 }
 
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestRunCLIMAVLinkLANBindAndRepeatablePeerAllowlistValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// Valid pinned LAN bind with repeatable single-value -mavlink-allow-peer exits 0.
+	code := run([]string{
+		"-validate",
+		"-mavlink-bind-host", "192.168.50.10",
+		"-mavlink-allow-peer", "192.168.50.2",
+		"-mavlink-allow-peer", "10.42.0.0/24",
+	}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	if code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("pinned LAN -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Unpinned non-loopback bind, catch-all /0, IPv4-mapped /96, and comma-joined syntax fail validation (exit 1).
+	for _, args := range [][]string{
+		{"-validate", "-mavlink-bind-host", "192.168.50.10"},
+		{"-validate", "-mavlink-bind-host", "0.0.0.0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "0.0.0.0/0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "::/0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "::ffff:0.0.0.0/96"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "192.168.50.2,10.42.0.0/24"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if got := run(args, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 1 {
+			t.Fatalf("args %v: code=%d, want 1 (stdout=%q stderr=%q)", args, got, stdout.String(), stderr.String())
+		}
+	}
+
+	// Empty -mavlink-allow-peer value fails flag parsing with exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	if got := run([]string{"-validate", "-mavlink-allow-peer", "   "}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 2 {
+		t.Fatalf("empty -mavlink-allow-peer: code=%d, want 2 (stderr=%q)", got, stderr.String())
+	}
+}
+
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var doc map[string]any

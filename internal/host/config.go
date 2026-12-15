@@ -77,6 +77,11 @@ type PortOverrides struct {
 	MAVLinkUDPPort int
 	// BindHost overrides output/websocket and UDP bind hosts when non-empty (e.g. "127.0.0.1").
 	BindHost string
+	// MAVLinkBindHost overrides only the mavlink-ingest UDP bind host when non-empty,
+	// taking precedence over BindHost for mavlink-ingest while leaving WebSockets untouched.
+	MAVLinkBindHost string
+	// MAVLinkAllowedPeers overrides mavlink-ingest's allowed_peers list when non-empty.
+	MAVLinkAllowedPeers []string
 }
 
 // ResolvedEndpoints holds the effective local URLs and UDP bind address for a configured bbops runtime.
@@ -281,6 +286,10 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 	}
 
+	mavBindHost := overrides.MAVLinkBindHost
+	if mavBindHost == "" {
+		mavBindHost = overrides.BindHost
+	}
 	if overrides.MAVLinkUDPPort < 0 {
 		comp, ok := cfg.Components[MAVLinkIngestComponent]
 		if !ok {
@@ -288,13 +297,13 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 		comp.Enabled = false
 		cfg.Components[MAVLinkIngestComponent] = comp
-	} else if overrides.MAVLinkUDPPort > 0 || overrides.BindHost != "" {
+	} else if overrides.MAVLinkUDPPort > 0 || mavBindHost != "" || len(overrides.MAVLinkAllowedPeers) > 0 {
 		if overrides.MAVLinkUDPPort > 0 {
 			if err := validateUserPort("mavlink-udp-port", overrides.MAVLinkUDPPort); err != nil {
 				return err
 			}
 		}
-		if err := patchMAVLinkUDPEndpoint(cfg, overrides.BindHost, overrides.MAVLinkUDPPort); err != nil {
+		if err := patchMAVLinkUDPEndpoint(cfg, mavBindHost, overrides.MAVLinkUDPPort, overrides.MAVLinkAllowedPeers); err != nil {
 			return err
 		}
 	}
@@ -603,7 +612,7 @@ func patchWebSocketEndpoint(cfg *config.Config, componentName, host string, port
 	return nil
 }
 
-func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int) error {
+func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int, allowedPeers []string) error {
 	comp, ok := cfg.Components[MAVLinkIngestComponent]
 	if !ok {
 		return fmt.Errorf("missing required component %q", MAVLinkIngestComponent)
@@ -636,6 +645,9 @@ func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int) error {
 	}
 	if port > 0 {
 		inCfg["port"] = port
+	}
+	if len(allowedPeers) > 0 {
+		doc["allowed_peers"] = slices.Clone(allowedPeers)
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {

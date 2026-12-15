@@ -64,10 +64,11 @@ func seedDemoTilesDir() (string, error) {
 
 func main() {
 	var uiDir, tilesDir string
-	var seedDemoTiles bool
+	var seedDemoTiles, benchGate4 bool
 	flag.StringVar(&uiDir, "ui-dir", "", "Path to compiled SvelteKit ui/build directory")
 	flag.StringVar(&tilesDir, "tiles-dir", "", "Optional directory of offline .pmtiles archives")
 	flag.BoolVar(&seedDemoTiles, "seed-demo-tiles", false, "Seed temporary Terrarium DEM and custom roads vector .pmtiles directory")
+	flag.BoolVar(&benchGate4, "bench-gate4", false, "Run a single pose-less direct-bench vehicle returning MAV_RESULT_DENIED on #76 commands")
 	flag.Parse()
 
 	if seedDemoTiles && tilesDir == "" {
@@ -84,8 +85,9 @@ func main() {
 	defer stopSignals()
 
 	stack, err := e2eharness.StartStack(ctx, e2eharness.Options{
-		UIDir:    uiDir,
-		TilesDir: tilesDir,
+		UIDir:      uiDir,
+		TilesDir:   tilesDir,
+		BenchGate4: benchGate4,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2eharness start failed: %v\n", err)
@@ -142,6 +144,16 @@ func main() {
 				}
 			case "emitStatusText":
 				if actErr := stack.EmitStatusText(req.SysID, req.Severity, req.Text); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "triggerTrunkPull":
+				if actErr := stack.TriggerTrunkPull(req.SysID); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "restoreTrunkHealth":
+				if actErr := stack.RestoreTrunkHealth(req.SysID); actErr != nil {
 					reply.OK = false
 					reply.Error = actErr.Error()
 				}

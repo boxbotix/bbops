@@ -515,8 +515,10 @@ func TestServiceTeleopSafetyGatesAndDeadmanExpiry(t *testing.T) {
 		t.Fatalf("safety-gated teleop refusals transmitted %d UDP frames, want 0", got)
 	}
 
-	// Valid body-ned setpoint transmits #84 with MAV_FRAME_BODY_NED and velocity-only TypeMask.
-	targets.set(baseTarget)
+	// Valid body-ned setpoint transmits #84 with MAV_FRAME_BODY_NED and velocity-only TypeMask when HasAttitude is true.
+	baseWithAttitude := baseTarget
+	baseWithAttitude.HasAttitude = true
+	targets.set(baseWithAttitude)
 	res, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
 		SysID:   2,
 		Frame:   FrameBodyNED,
@@ -14848,4 +14850,113 @@ func TestDoSetModeEncodes0xB1CustomModeWordAndRefusesUnknownOrLossy(t *testing.T
 			}
 		}
 	})
+}
+
+// spec: uxs-control / Attitude-gated Body NED velocity setpoint refusal and focused Bench Gate 4 wire checks
+func TestSubmitTeleopBodyNEDAttitudeGateAndStopRelease(t *testing.T) {
+	now := time.Date(2026, 12, 15, 11, 10, 0, 0, time.UTC)
+	targets := newFakeTargetSource()
+	sender := &fakeFrameSender{}
+	store := newFakeCommandStore()
+	svc, err := NewService(Options{
+		Org:            "boxbotix",
+		Platform:       "bbops",
+		Targets:        targets,
+		Sender:         sender,
+		Store:          store,
+		Now:            func() time.Time { return now },
+		TeleopLeaseTTL: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	preEKF := mavlink.ActuationTarget{
+		SysID:         3,
+		EntityID:      "boxbotix.bbops.robotics.uxs.vehicle.3",
+		PeerAddr:      netip.MustParseAddrPort("127.0.0.1:41003"),
+		Domain:        uxsvocab.DomainQuadcopter,
+		Armed:         true,
+		HasAttitude:   false,
+		Authority:     uxsvocab.AuthorityCompanionTeleop,
+		CompanionMode: uxsvocab.ModeTeleopVelocity,
+		LinkTier:      uxsvocab.LinkTierDirectBench,
+	}
+	targets.set(preEKF)
+
+	// 1. Pre-EKF (!HasAttitude) refuses body-ned with 409 attitude_unmeasured and zero outbound UDP frames.
+	if _, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
+		SysID:  3,
+		Frame:  FrameBodyNED,
+		Vx:     1.0,
+		Engage: true,
+	}); err == nil {
+		t.Fatal("body-ned with HasAttitude=false succeeded, want 409 attitude_unmeasured")
+	} else {
+		var ce *ControlError
+		if !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "attitude_unmeasured" {
+			t.Fatalf("body-ned error = %v, want 409 attitude_unmeasured", err)
+		}
+	}
+	if got := len(sender.snapshot()); got != 0 {
+		t.Fatalf("refused body-ned transmitted %d UDP frames, want 0", got)
+	}
+
+	// 2. Pre-EKF (!HasAttitude) allows local-ned teleop and preserves explicit Stop release.
+	resLocal, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
+		SysID:   3,
+		Session: "s3-local",
+		Seq:     1,
+		Frame:   FrameLocalNED,
+		Vx:      1.25,
+		Engage:  true,
+	})
+	if err != nil || !resLocal.LeaseActive {
+		t.Fatalf("local-ned with HasAttitude=false: res=%+v err=%v", resLocal, err)
+	}
+	var sawLocal bool
+	for _, rec := range sender.snapshot() {
+		if sp, ok := rec.frame.Message.(mavcodec.SetPositionTargetLocalNED); ok && sp.CoordinateFrame == mavcodec.MAVFrameLocalNED {
+			sawLocal = true
+		}
+	}
+	if !sawLocal {
+		t.Fatal("expected outbound #84 with MAV_FRAME_LOCAL_NED")
+	}
+
+	stopRes, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
+		SysID:   3,
+		Session: "s3-local",
+		Seq:     2,
+		Frame:   FrameBodyNED,
+		Stop:    true,
+	})
+	if err != nil || stopRes.LeaseActive {
+		t.Fatalf("Stop release with HasAttitude=false: res=%+v err=%v", stopRes, err)
+	}
+
+	// 3. Once HasAttitude becomes true (#31 measured), body-ned succeeds with MAV_FRAME_BODY_NED.
+	withAtt := preEKF
+	withAtt.HasAttitude = true
+	targets.set(withAtt)
+	resBody, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
+		SysID:   3,
+		Session: "s3-body",
+		Seq:     1,
+		Frame:   FrameBodyNED,
+		Vx:      1.5,
+		Engage:  true,
+	})
+	if err != nil || !resBody.LeaseActive {
+		t.Fatalf("body-ned with HasAttitude=true: res=%+v err=%v", resBody, err)
+	}
+	var sawBody bool
+	for _, rec := range sender.snapshot() {
+		if sp, ok := rec.frame.Message.(mavcodec.SetPositionTargetLocalNED); ok && sp.CoordinateFrame == mavcodec.MAVFrameBodyNED {
+			sawBody = true
+		}
+	}
+	if !sawBody {
+		t.Fatal("expected outbound #84 with MAV_FRAME_BODY_NED after HasAttitude=true")
+	}
 }

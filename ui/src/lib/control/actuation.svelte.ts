@@ -4,7 +4,10 @@
 import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { FleetFreshnessContext } from "../hud/view-model";
-import { evaluateVehicleFreshness } from "../hud/view-model";
+import {
+  evaluateVehicleFreshness,
+  resolveLiveVehiclePose,
+} from "../hud/view-model";
 import type {
   CopEntityState,
   SkgStore,
@@ -156,6 +159,7 @@ export interface VehicleCommandRecord {
 export interface LiveActuationSafety {
   readonly sysid: number;
   readonly armed: boolean;
+  readonly hasAttitude: boolean;
   readonly authority: ControlAuthority;
   readonly companionMode: CompanionMode;
   readonly linkTier: LinkTier;
@@ -222,6 +226,7 @@ export interface ActuationController {
   readonly engagedSysId: number | null;
   readonly engagedSession: string | null;
   readonly leaseRenewalPending: boolean;
+  readonly hasAttitude: boolean;
   readonly frame: TeleopFrame;
   readonly axes: TeleopAxes;
   readonly padNormX: number;
@@ -660,6 +665,14 @@ export function resolveLiveActuationSafety(
     skgSynced: freshnessContext?.skgSynced ?? skgStore.synced,
     nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
   });
+  const pose = resolveLiveVehiclePose(vehicle, {
+    fast: telemetryStore.getKinematics(vehicle.sysid),
+    telemetryLink: linkState,
+    telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
+    skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
+    nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
+  });
+  const hasAttitude = pose.hasAttitude;
 
   const latestEv = findLatestControlTransitionEvent(
     telemetryStore.events,
@@ -740,6 +753,7 @@ export function resolveLiveActuationSafety(
   return {
     sysid: vehicle.sysid,
     armed,
+    hasAttitude,
     authority,
     companionMode,
     linkTier,
@@ -833,6 +847,7 @@ export function createActuationController(
   let leaseAccepted = $state(false);
   let leaseConfirmed = $state(false);
   let renewalGraceActive = $state(false);
+  let activeHasAttitude = $state(false);
   let frame = $state<TeleopFrame>("local-ned");
   let axes = $state<TeleopAxes>(ZERO_TELEOP_AXES);
   let padNormX = $state(0);
@@ -1235,6 +1250,8 @@ export function createActuationController(
     const seq = teleopSeq;
     teleopPacketsSent += 1;
     const currentAxes = axes;
+    const effectiveFrame: TeleopFrame =
+      frame === "body-ned" && !activeHasAttitude ? "local-ned" : frame;
     if (!engageFlag) {
       inFlightRenewals = [...inFlightRenewals, { seq, sentPerf }];
       scheduleLeaseExpiryTimer(sysid, session);
@@ -1244,7 +1261,7 @@ export function createActuationController(
         sysid,
         session,
         seq,
-        frame,
+        frame: effectiveFrame,
         vx: currentAxes.vx,
         vy: currentAxes.vy,
         vz: currentAxes.vz,
@@ -1498,6 +1515,19 @@ export function createActuationController(
       }
     }) ?? null;
 
+  const unsubscribeKinematics =
+    telemetryStore.onKinematicsAccepted((kin) => {
+      if (kin.sysid !== activeSysId) {
+        return;
+      }
+      if (activeHasAttitude !== kin.has_attitude) {
+        activeHasAttitude = kin.has_attitude;
+      }
+      if (!kin.has_attitude && frame === "body-ned") {
+        frame = "local-ned";
+      }
+    }) ?? null;
+
   async function sendStopRelease(
     sysid: number,
     session?: string,
@@ -1563,6 +1593,10 @@ export function createActuationController(
         if (activeSysId !== null) {
           activeSysId = null;
         }
+        activeHasAttitude = false;
+        if (frame === "body-ned") {
+          frame = "local-ned";
+        }
         if (prevEngaged !== null) {
           void disengageTeleop({ sendZero: true });
         } else {
@@ -1588,6 +1622,10 @@ export function createActuationController(
         if (prevEngaged !== null && prevEngaged !== vehicle.sysid) {
           void disengageTeleop({ sendZero: true });
         }
+      }
+      activeHasAttitude = safety.hasAttitude;
+      if (!safety.hasAttitude && frame === "body-ned") {
+        frame = "local-ned";
       }
 
       if (safety.authority === "direct-crsf-override") {
@@ -2020,6 +2058,9 @@ export function createActuationController(
         (renewalGraceActive || hasPendingRenewalWindow())
       );
     },
+    get hasAttitude() {
+      return activeHasAttitude;
+    },
     get frame() {
       return frame;
     },
@@ -2061,9 +2102,14 @@ export function createActuationController(
       return preemptionLatch;
     },
     setFrame(nextFrame: TeleopFrame) {
-      if ((TELEOP_FRAMES as readonly string[]).includes(nextFrame)) {
-        frame = nextFrame;
+      if (!(TELEOP_FRAMES as readonly string[]).includes(nextFrame)) {
+        return;
       }
+      if (nextFrame === "body-ned" && !activeHasAttitude) {
+        frame = "local-ned";
+        return;
+      }
+      frame = nextFrame;
     },
     reconcileVehicle,
     engageTeleop,
@@ -2084,6 +2130,7 @@ export function createActuationController(
       const stopSeq = prevSession !== undefined ? teleopSeq + 1 : undefined;
       clearEngagedSessionLocal();
       unsubscribeTransitions?.();
+      unsubscribeKinematics?.();
       if (prevSysId !== null) {
         void sendStopRelease(prevSysId, prevSession, stopSeq);
       }

@@ -1607,3 +1607,94 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
 	}
 }
+
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestDecoupledMAVLinkLANBindAndAllowedPeersOverrides(t *testing.T) {
+	extractWSHost := func(cfg *config.Config, name string) string {
+		t.Helper()
+		var parsed struct {
+			Ports struct {
+				Outputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"outputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[name].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return parsed.Ports.Outputs[0].Config.Host
+	}
+	extractMAV := func(cfg *config.Config) (string, []string) {
+		t.Helper()
+		var parsed struct {
+			AllowedPeers []string `json:"allowed_peers"`
+			Ports        struct {
+				Inputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"inputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[MAVLinkIngestComponent].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal mavlink: %v", err)
+		}
+		return parsed.Ports.Inputs[0].Config.Host, parsed.AllowedPeers
+	}
+
+	// Pinned LAN MAVLink bind leaves both WebSockets on 127.0.0.1 and passes PrepareConfig offline.
+	prep, err := PrepareConfig("", PortOverrides{
+		MAVLinkBindHost:     "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2", "10.42.0.0/24"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig pinned LAN MAVLink: %v", err)
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractWSHost(prep.Effective, wsComp); got != "127.0.0.1" {
+			t.Fatalf("%s host = %q, want 127.0.0.1", wsComp, got)
+		}
+	}
+	mavHost, mavPeers := extractMAV(prep.Effective)
+	if mavHost != "192.168.50.10" || !slices.Equal(mavPeers, []string{"192.168.50.2", "10.42.0.0/24"}) {
+		t.Fatalf("mavlink-ingest = (host=%q, allowed_peers=%v), want (192.168.50.10, [192.168.50.2 10.42.0.0/24])", mavHost, mavPeers)
+	}
+	ep, err := ResolveEndpoints(prep.Effective)
+	if err != nil {
+		t.Fatalf("ResolveEndpoints: %v", err)
+	}
+	if ep.MAVLinkUDPAddr != "192.168.50.10:14550" {
+		t.Fatalf("MAVLinkUDPAddr = %q, want 192.168.50.10:14550", ep.MAVLinkUDPAddr)
+	}
+
+	// MAVLinkBindHost takes precedence over BindHost for mavlink-ingest while BindHost keeps WebSockets scope.
+	precedence, err := PrepareConfig("", PortOverrides{
+		BindHost:            "127.0.0.1",
+		MAVLinkBindHost:     "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig precedence: %v", err)
+	}
+	gotHost, _ := extractMAV(precedence.Effective)
+	if gotHost != "192.168.50.10" {
+		t.Fatalf("MAVLinkBindHost precedence host = %q, want 192.168.50.10", gotHost)
+	}
+
+	// Unpinned non-loopback and post-normalization catch-all /0 fail closed offline.
+	badOverrides := []PortOverrides{
+		{MAVLinkBindHost: "192.168.50.10"},
+		{MAVLinkBindHost: "0.0.0.0"},
+		{BindHost: "0.0.0.0"},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"0.0.0.0/0"}},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"::/0"}},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"::ffff:0.0.0.0/96"}},
+	}
+	for i, ov := range badOverrides {
+		if _, badErr := PrepareConfig("", ov, "v0.1.0-test"); badErr == nil {
+			t.Fatalf("case %d (%+v): PrepareConfig succeeded, want fail-closed error", i, ov)
+		}
+	}
+}

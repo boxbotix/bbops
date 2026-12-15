@@ -63,6 +63,12 @@
     ),
   );
 
+  const canUseBodyNed = $derived(
+    controller.activeSysId === vehicle.sysid
+      ? controller.hasAttitude
+      : safety.hasAttitude,
+  );
+
   let trackedVehicleSysId: number | null = null;
   $effect(() => {
     const nextSysId = vehicle.sysid;
@@ -587,11 +593,14 @@
           <select
             class="frame-select"
             data-testid="teleop-frame-select"
+            data-has-attitude={canUseBodyNed ? "true" : "false"}
             value={controller.frame}
             onchange={handleFrameChange}
           >
             <option value="local-ned">Local NED</option>
-            <option value="body-ned">Body NED</option>
+            <option value="body-ned" disabled={!canUseBodyNed}>
+              {canUseBodyNed ? "Body NED" : "Body NED (requires attitude)"}
+            </option>
           </select>
         </label>
 

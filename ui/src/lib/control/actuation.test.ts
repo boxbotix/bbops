@@ -5485,4 +5485,227 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Attitude-gated ControlPanel frame selection, single host+browser Bench Gate 4 qualification, and operator runbook
+  it("disables Body NED and reverts to Local NED while attitude is unmeasured, then enables Body NED once WS #1 measures attitude", async () => {
+    const baseMs = Date.parse("2026-12-15T11:20:00.000Z");
+    let nowMs = baseMs;
+    const telemetryRig = new MockWebSocketRig();
+    const skgRig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      now: () => nowMs,
+      createSocket: (url) => telemetryRig.createSocket(url),
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      now: () => nowMs,
+      createSocket: (url) => skgRig.createSocket(url),
+    });
+    const sentTeleop: ControlTeleopRequest[] = [];
+    const client: ControlClient = {
+      async submitCommand(req) {
+        return {
+          ok: true,
+          result: {
+            command_id: "cmd-noop",
+            sysid: req.sysid,
+            cmd_id: 17,
+            action: req.action,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Dispatched",
+            issued_ms: nowMs,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        sentTeleop.push(req);
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: !req.stop,
+            expires_ms: nowMs + 240,
+          },
+        };
+      },
+    };
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+    });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+
+    const tsIso = new Date(baseMs).toISOString();
+    telemetryStore.connect();
+    skgStore.connect();
+    telemetryRig.latest.serverOpen();
+    skgRig.latest.serverOpen();
+
+    // Pre-EKF pose-less vehicle #1: zero-norm quaternion & unmeasured attitude assertion.
+    const preEkfPayload = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "direct-bench",
+        "uxs.health.armed": true,
+      },
+      {
+        org: "boxbotix",
+        platform: "bbops",
+        observedAt: tsIso,
+        updatedAt: tsIso,
+      },
+    );
+    const preEkfId = preEkfPayload.id;
+    preEkfPayload.triples = preEkfPayload.triples.map((tr) =>
+      tr.predicate === "uxs.attitude.quaternion"
+        ? makeTriple(preEkfId, tr.predicate, [0, 0, 0, 0], {
+            timestamp: tsIso,
+            confidence: 0,
+            context: "unmeasured",
+          })
+        : tr,
+    );
+
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: preEkfId,
+        revision: 1,
+        payload: preEkfPayload,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    flushSync();
+
+    const vehicle = skgStore.getVehicle(preEkfId);
+    expect(vehicle).not.toBeNull();
+    expect(vehicle?.hasAttitude).toBe(false);
+
+    const safetyPre = resolveLiveActuationSafety(
+      vehicle!,
+      telemetryStore,
+      skgStore,
+      undefined,
+      nowMs,
+    );
+    expect(safetyPre.hasAttitude).toBe(false);
+
+    const panel = mount(ControlPanel, {
+      target: host,
+      props: {
+        vehicle: vehicle!,
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => nowMs,
+      },
+    });
+    flushSync();
+
+    try {
+      const selectEl = host.querySelector(
+        '[data-testid="teleop-frame-select"]',
+      ) as HTMLSelectElement | null;
+      const bodyOption = selectEl?.querySelector(
+        'option[value="body-ned"]',
+      ) as HTMLOptionElement | null;
+      expect(selectEl).not.toBeNull();
+      expect(bodyOption).not.toBeNull();
+      expect(selectEl?.value).toBe("local-ned");
+      expect(bodyOption?.disabled).toBe(true);
+      expect(controller.hasAttitude).toBe(false);
+
+      // Programmatic setFrame("body-ned") is refused while attitude is unmeasured.
+      controller.setFrame("body-ned");
+      flushSync();
+      expect(controller.frame).toBe("local-ned");
+
+      // Engaging teleop sends local-ned (never body-ned).
+      const engaged = await controller.engageTeleop(vehicle!);
+      expect(engaged).toBe(true);
+      expect(sentTeleop.at(-1)?.frame).toBe("local-ned");
+      await controller.disengageTeleop({ sendZero: true });
+
+      // Live WS #1 #31 ATTITUDE_QUATERNION flips hasAttitude to true and enables Body NED.
+      nowMs += 50;
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: false,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      flushSync();
+
+      expect(controller.hasAttitude).toBe(true);
+      expect(bodyOption?.disabled).toBe(false);
+      controller.setFrame("body-ned");
+      flushSync();
+      expect(controller.frame).toBe("body-ned");
+
+      // If WS #1 subsequently reports unmeasured attitude, frame auto-reverts to local-ned.
+      nowMs += 50;
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 3,
+            msg_id: 32,
+            quat_wxyz: [0, 0, 0, 0],
+            has_attitude: false,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: false,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: 0,
+            has_heading: false,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      flushSync();
+
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+      expect(bodyOption?.disabled).toBe(true);
+    } finally {
+      unmount(panel);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });
