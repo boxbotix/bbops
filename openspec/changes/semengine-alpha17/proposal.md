@@ -12,6 +12,7 @@ Track: design (touches the host boot path, persisted JetStream KV upgrade path, 
 Issue: #117
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:aed8e7623157
 
 ## Why
 

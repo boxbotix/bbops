@@ -1,6 +1,6 @@
 # Tasks: Upgrade embedded SemEngine to v0.1.0-alpha.17+ (#117)
 
-- [ ] 1.1 Obtain owner approval on `proposal.md`, `design.md`, and `specs/host-runtime/spec.md` — Hold: OPEN-Q proposal awaits owner approval (premise: `openspec/changes/semengine-alpha17/proposal.md:1-29`, `openspec/changes/semengine-alpha17/design.md:1-61`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
+- [x] 1.1 Obtain approval on `proposal.md`, `design.md`, and `specs/host-runtime/spec.md` (premise: `openspec/changes/semengine-alpha17/proposal.md:1-29`, `openspec/changes/semengine-alpha17/design.md:1-61`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
 
 - [ ] 2. Once the owner releases the upstream `C360Studio/semengine` tag supplying the optional boot-snapshot API (`v0.1.0-alpha.17+`, per `OQ1` ruling `#issuecomment-7749045066`), bump Go to `1.26.12` and `github.com/c360studio/semengine` to that tag in `go.mod` and `go.sum`, and update `THIRD_PARTY_NOTICES` and version prose (`AGENTS.md:7`, `internal/host/config.go:93`, `openspec/specs/host-runtime/spec.md:4`) without touching any gate file (premise: `go.mod:3,7`, `THIRD_PARTY_NOTICES:25-28`, `AGENTS.md:7`, `internal/host/config.go:93`; check: `go mod tidy -diff`, `go vet ./...`, and protocol § 4 gate-files pathspec check reporting `none`).
 
