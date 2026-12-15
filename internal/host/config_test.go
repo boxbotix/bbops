@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,7 @@ import (
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
+	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/composition"
 	"github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/natsclient"
@@ -1624,4 +1626,176 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
 		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
 	}
+}
+
+type stubOfflineLifecycleComponent struct {
+	initErr     error
+	initCalls   atomic.Int32
+	startCalls  atomic.Int32
+	inputPorts  []component.Port
+	outputPorts []component.Port
+}
+
+func (s *stubOfflineLifecycleComponent) InputPorts() []component.Port  { return s.inputPorts }
+func (s *stubOfflineLifecycleComponent) OutputPorts() []component.Port { return s.outputPorts }
+func (s *stubOfflineLifecycleComponent) Health() component.HealthStatus {
+	return component.HealthStatus{Healthy: true}
+}
+func (s *stubOfflineLifecycleComponent) DataFlow() component.FlowMetrics {
+	return component.FlowMetrics{}
+}
+func (s *stubOfflineLifecycleComponent) Initialize() error {
+	s.initCalls.Add(1)
+	return s.initErr
+}
+func (s *stubOfflineLifecycleComponent) Start(context.Context) error {
+	s.startCalls.Add(1)
+	return nil
+}
+func (s *stubOfflineLifecycleComponent) Stop(context.Context) error { return nil }
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
+func TestStartEmbeddedNATSMaxPending512MiB(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srv, err := startEmbeddedNATS(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("startEmbeddedNATS: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+
+	varz, err := srv.Varz(nil)
+	if err != nil {
+		t.Fatalf("srv.Varz: %v", err)
+	}
+	const wantMaxPending int64 = 536870912 // 512 MiB per SemEngine docs/boot.md
+	if varz.MaxPending != wantMaxPending {
+		t.Fatalf("embedded NATS MaxPending = %d, want %d (512 MiB)", varz.MaxPending, wantMaxPending)
+	}
+}
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
+func TestValidateServiceCompositionOfflineLifecycleAdmission(t *testing.T) {
+	t.Run("rejects unknown component-manager keys and trailing JSON offline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  json.RawMessage
+		}{
+			{name: "retired watch_config key", raw: json.RawMessage(`{"watch_config":true}`)},
+			{name: "unknown key", raw: json.RawMessage(`{"unknown_field":1}`)},
+			{name: "trailing JSON value", raw: json.RawMessage(`{}{}`)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := LoadConfig("", PortOverrides{})
+				if err != nil {
+					t.Fatalf("LoadConfig: %v", err)
+				}
+				cm := cfg.Services["component-manager"]
+				cm.Config = tc.raw
+				cfg.Services["component-manager"] = cm
+				if _, err := ValidateOffline(cfg); err == nil {
+					t.Fatalf("ValidateOffline accepted invalid component-manager config %s", string(tc.raw))
+				}
+			})
+		}
+	})
+
+	t.Run("rejects unknown enabled service offline", func(t *testing.T) {
+		cfg, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfg.Services["nonexistent-framework-service"] = types.ServiceConfig{
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		if _, err := ValidateOffline(cfg); err == nil || !strings.Contains(err.Error(), "nonexistent-framework-service") {
+			t.Fatalf("expected unknown service error, got %v", err)
+		}
+	})
+
+	t.Run("catches graph-ingest enable_hierarchy missing inference payload offline", func(t *testing.T) {
+		cfg, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		gi := cfg.Components["graph-ingest"]
+		var raw map[string]any
+		if err := json.Unmarshal(gi.Config, &raw); err != nil {
+			t.Fatalf("unmarshal graph-ingest config: %v", err)
+		}
+		raw["enable_hierarchy"] = true
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("marshal graph-ingest config: %v", err)
+		}
+		gi.Config = encoded
+		cfg.Components["graph-ingest"] = gi
+		if _, err := ValidateOffline(cfg); err == nil || !strings.Contains(err.Error(), "enable_hierarchy") {
+			t.Fatalf("expected offline enable_hierarchy payload refusal, got %v", err)
+		}
+	})
+
+	t.Run("runs component Lifecycle Initialize admission callback offline without starting", func(t *testing.T) {
+		makeStubRegistry := func(stub *stubOfflineLifecycleComponent) *component.Registry {
+			reg := component.NewRegistry()
+			if err := RegisterComponents(reg); err != nil {
+				t.Fatalf("RegisterComponents: %v", err)
+			}
+			if err := reg.Register(component.Registration{
+				Name: "offline-init-probe",
+				Type: types.ComponentTypeProcessor,
+				Factory: func(json.RawMessage, component.Dependencies) (component.Discoverable, error) {
+					return stub, nil
+				},
+				Ports: func(json.RawMessage, string) (component.PortConfig, error) {
+					return component.PortConfigFrom(nil, nil), nil
+				},
+			}); err != nil {
+				t.Fatalf("register offline-init-probe: %v", err)
+			}
+			return reg
+		}
+
+		failStub := &stubOfflineLifecycleComponent{initErr: errors.New("synthetic init invariant failed")}
+		cfgFail, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfgFail.Components["init-probe"] = types.ComponentConfig{
+			Type:    types.ComponentTypeProcessor,
+			Name:    "offline-init-probe",
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		err = validateServiceCompositionOfflineWithRegistry(cfgFail, makeStubRegistry(failStub))
+		if err == nil || !strings.Contains(err.Error(), "synthetic init invariant failed") {
+			t.Fatalf("expected Initialize() error offline, got %v", err)
+		}
+		if failStub.initCalls.Load() != 1 || failStub.startCalls.Load() != 0 {
+			t.Fatalf("failStub calls = (init=%d, start=%d), want (1, 0)", failStub.initCalls.Load(), failStub.startCalls.Load())
+		}
+
+		okStub := &stubOfflineLifecycleComponent{}
+		cfgOK, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfgOK.Components["init-probe"] = types.ComponentConfig{
+			Type:    types.ComponentTypeProcessor,
+			Name:    "offline-init-probe",
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		if err := validateServiceCompositionOfflineWithRegistry(cfgOK, makeStubRegistry(okStub)); err != nil {
+			t.Fatalf("validateServiceCompositionOfflineWithRegistry(okStub): %v", err)
+		}
+		if okStub.initCalls.Load() != 1 || okStub.startCalls.Load() != 0 {
+			t.Fatalf("okStub calls = (init=%d, start=%d), want (1, 0)", okStub.initCalls.Load(), okStub.startCalls.Load())
+		}
+	})
 }

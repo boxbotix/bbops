@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/url"
@@ -25,14 +27,17 @@ import (
 	"github.com/c360studio/semengine/config"
 	graphgateway "github.com/c360studio/semengine/gateway/graph-gateway"
 	"github.com/c360studio/semengine/metric"
+	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/output/websocket"
 	"github.com/c360studio/semengine/payloadregistry"
+	"github.com/c360studio/semengine/pkg/lifecycle"
 	graphindex "github.com/c360studio/semengine/processor/graph-index"
 	graphingest "github.com/c360studio/semengine/processor/graph-ingest"
 	graphlexical "github.com/c360studio/semengine/processor/graph-lexical"
 	graphquery "github.com/c360studio/semengine/processor/graph-query"
 	"github.com/c360studio/semengine/service"
+	"github.com/c360studio/semengine/storage/storeregistry"
 	"github.com/c360studio/semengine/types"
 )
 
@@ -392,7 +397,35 @@ func ValidateOffline(cfg *config.Config) (*composition.Result, error) {
 	return result, nil
 }
 
+func newHostPayloadRegistry() (*payloadregistry.Registry, error) {
+	payloadReg := payloadregistry.New()
+	if err := uxsvocab.RegisterPayloads(payloadReg); err != nil {
+		return nil, fmt.Errorf("register uxs payloads: %w", err)
+	}
+	if err := copvocab.RegisterPayloads(payloadReg); err != nil {
+		return nil, fmt.Errorf("register cop payloads: %w", err)
+	}
+	if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
+		return nil, fmt.Errorf("register lifecycle payloads: %w", err)
+	}
+	return payloadReg, nil
+}
+
 func validateServiceCompositionOffline(cfg *config.Config) error {
+	compReg := component.NewRegistry()
+	if err := RegisterComponents(compReg); err != nil {
+		return err
+	}
+	return validateServiceCompositionOfflineWithRegistry(cfg, compReg)
+}
+
+func validateServiceCompositionOfflineWithRegistry(cfg *config.Config, compReg *component.Registry) error {
+	if cfg == nil {
+		return errors.New("host: nil configuration")
+	}
+	if compReg == nil {
+		return errors.New("host: nil component registry")
+	}
 	discardLogger := slog.New(slog.DiscardHandler)
 	offlineClient, err := natsclient.NewClient("nats://127.0.0.1:4222", natsclient.WithLogger(discardLogger))
 	if err != nil {
@@ -402,26 +435,120 @@ func validateServiceCompositionOffline(cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("validate platform config: %w", err)
 	}
-	compReg := component.NewRegistry()
-	if err := RegisterComponents(compReg); err != nil {
-		return err
+	resolved, err := service.ResolveServiceConfigs(cfg.Services)
+	if err != nil {
+		return fmt.Errorf("resolve service configs: %w", err)
+	}
+	baseReg := service.NewServiceRegistry()
+	if err := service.RegisterAll(baseReg); err != nil {
+		return fmt.Errorf("register framework services: %w", err)
 	}
 	svcReg := service.NewServiceRegistry()
-	if err := service.RegisterAll(svcReg); err != nil {
-		return fmt.Errorf("register framework services: %w", err)
+	for name := range resolved {
+		if name == "service-manager" || name == "component-manager" {
+			continue
+		}
+		if ctor, ok := baseReg.Constructor(name); ok {
+			if err := svcReg.Register(name, ctor); err != nil {
+				return fmt.Errorf("register offline service %s: %w", name, err)
+			}
+		}
+	}
+	payloadReg, err := newHostPayloadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := svcReg.Register("component-manager", func(raw json.RawMessage, deps *service.Dependencies) (service.Service, error) {
+		if err := decodeStrictComponentManagerConfig(raw); err != nil {
+			return nil, fmt.Errorf("parse component-manager config: %w", err)
+		}
+		var bootModelRegistry model.RegistryReader
+		if cfg.ModelRegistry != nil {
+			bootModelRegistry = cfg.ModelRegistry
+		}
+		compDeps := component.Dependencies{
+			NATSClient:      deps.NATSClient,
+			MetricsRegistry: deps.MetricsRegistry,
+			Logger:          deps.Logger,
+			Platform:        types.PlatformMeta{Org: cfg.Platform.Org, Platform: cfg.Platform.ID},
+			Security:        cfg.Security,
+			ModelRegistry:   bootModelRegistry,
+			PayloadRegistry: deps.PayloadRegistry,
+			StoreRegistry:   storeregistry.New(),
+		}
+		if err := admitComponentsOffline(compReg, cfg, compDeps); err != nil {
+			return nil, fmt.Errorf("initialize component manager: %w", err)
+		}
+		return service.NewBaseServiceWithOptions("component-manager", service.WithLogger(deps.Logger)), nil
+	}); err != nil {
+		return fmt.Errorf("register offline component-manager validator: %w", err)
 	}
 	svcMgr := service.NewServiceManager(svcReg)
 	svcDeps := &service.Dependencies{
 		NATSClient:        offlineClient,
 		MetricsRegistry:   metric.NewMetricsRegistry(),
 		Logger:            discardLogger,
-		Platform:          types.PlatformMeta{Org: cfg.Platform.Org, Platform: cfg.Platform.ID},
 		Manager:           cfgMgr,
 		ComponentRegistry: compReg,
-		PayloadRegistry:   payloadregistry.New(),
+		PayloadRegistry:   payloadReg,
 	}
 	if err := svcMgr.ConfigureFromServices(cfg.Services, svcDeps); err != nil {
 		return fmt.Errorf("configure services: %w", err)
+	}
+	return nil
+}
+
+func decodeStrictComponentManagerConfig(raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var cfg service.ComponentManagerConfig
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("decode JSON: multiple values")
+		}
+		return err
+	}
+	return nil
+}
+
+func admitComponentsOffline(compReg *component.Registry, cfg *config.Config, deps component.Dependencies) error {
+	var failures []error
+	for _, instanceName := range slices.Sorted(maps.Keys(cfg.Components)) {
+		compCfg := cfg.Components[instanceName]
+		if !compCfg.Enabled {
+			continue
+		}
+		if _, err := compReg.CreateComponent(
+			instanceName, compCfg, deps,
+			func(comp component.Discoverable) error {
+				if lc, ok := component.AsLifecycleComponent(comp); ok {
+					if err := lc.Initialize(); err != nil {
+						return fmt.Errorf("initialize component %q: %w", instanceName, err)
+					}
+				}
+				return nil
+			},
+		); err != nil {
+			failures = append(failures, fmt.Errorf("component %q: %w", instanceName, err))
+		}
+	}
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
+	res := composition.Analyze(compReg.Snapshots(), cfg.Streams)
+	if res.Status == composition.StatusErrors || len(res.Errors) > 0 {
+		msgs := make([]string, 0, len(res.Errors))
+		for _, f := range res.Errors {
+			msgs = append(msgs, fmt.Sprintf("%s (%s): %s", f.Component, f.Type, f.Message))
+		}
+		return fmt.Errorf("composition validation refused boot: %s", strings.Join(msgs, "; "))
 	}
 	return nil
 }

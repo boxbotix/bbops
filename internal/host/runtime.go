@@ -22,7 +22,6 @@ import (
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/boxbotix/bbops/internal/tak"
-	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/graph/kvcatalog"
@@ -42,6 +41,10 @@ const (
 	defaultUIDir           = "ui/build"
 	embeddedNATSReadyBound = 10 * time.Second
 	natsConnectBound       = 10 * time.Second
+	// embeddedNATSMaxPending configures nats-server's per-connection pending byte
+	// limit to 512 MiB per SemEngine docs/boot.md so concurrent whole-bucket
+	// replays during warm restarts do not trigger slow-consumer disconnects.
+	embeddedNATSMaxPending = 512 * 1024 * 1024
 )
 
 // Options configures a bbops embedded SemEngine + NATS/JetStream runtime instance.
@@ -178,10 +181,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	rt.natsClient = client
 
-	if err := config.NewStreamsManager(client, logger).EnsureStreams(ctx, baseCfg); err != nil {
-		return cleanup(fmt.Errorf("ensure JetStream streams: %w", err))
-	}
-
 	cfgMgr, err := config.NewConfigManager(baseCfg.Clone(), client, logger)
 	if err != nil {
 		return cleanup(fmt.Errorf("create config manager: %w", err))
@@ -252,6 +251,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	if _, err := ValidateOffline(effectiveCfg); err != nil {
 		return cleanup(fmt.Errorf("validate effective configuration: %w", err))
+	}
+	if err := config.NewStreamsManager(client, logger).EnsureStreams(ctx, effectiveCfg); err != nil {
+		return cleanup(fmt.Errorf("ensure JetStream streams: %w", err))
 	}
 	endpoints, err := ResolveEndpoints(effectiveCfg)
 	if err != nil {
@@ -345,15 +347,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return cleanup(err)
 	}
 
-	payloadReg := payloadregistry.New()
-	if err := uxsvocab.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register uxs payloads: %w", err))
-	}
-	if err := copvocab.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register cop payloads: %w", err))
-	}
-	if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register lifecycle payloads: %w", err))
+	payloadReg, err := newHostPayloadRegistry()
+	if err != nil {
+		return cleanup(err)
 	}
 	if opts.RegisterPayloads != nil {
 		if err := opts.RegisterPayloads(payloadReg); err != nil {
@@ -968,12 +964,13 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 
 func startEmbeddedNATS(ctx context.Context, storeDir string) (*natsserver.Server, error) {
 	srv, err := natsserver.NewServer(&natsserver.Options{
-		Host:      "127.0.0.1",
-		Port:      -1,
-		NoLog:     true,
-		NoSigs:    true,
-		JetStream: true,
-		StoreDir:  storeDir,
+		Host:       "127.0.0.1",
+		Port:       -1,
+		NoLog:      true,
+		NoSigs:     true,
+		JetStream:  true,
+		StoreDir:   storeDir,
+		MaxPending: embeddedNATSMaxPending,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure embedded NATS server: %w", err)
