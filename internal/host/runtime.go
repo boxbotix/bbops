@@ -58,6 +58,7 @@ type Options struct {
 	TAKConfig              *tak.Config
 	CopilotConfigPath      string
 	CopilotConfig          *copmcp.CopilotConfig
+	AllowedHosts           []string
 	AllowLoopbackUpstream  bool
 	Version                string
 	Overrides              PortOverrides
@@ -131,6 +132,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	resolvedCopilotCfg, err := ValidateCopilotConfig(opts.CopilotConfigPath, opts.CopilotConfig)
 	if err != nil {
+		return nil, err
+	}
+	if err := ValidateAllowedHosts(opts.AllowedHosts); err != nil {
 		return nil, err
 	}
 	baseCfg := prepared.Base
@@ -418,6 +422,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	uiMiddleware, err := NewUIMiddleware(uiDir, rt.isUIAdmitted, WebSocketProxyRoutes{
 		TelemetryWS:      endpoints.TelemetryWS,
 		GraphWS:          endpoints.GraphWS,
+		AllowedHosts:     opts.AllowedHosts,
 		GraphSearch:      client.RequestClassified,
 		Control:          ctrlSvc,
 		COPMCP:           copMCPSrv,

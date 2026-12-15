@@ -680,7 +680,11 @@ func extractWebSocketURL(cfg *config.Config, componentName string) (string, int,
 	if dialHost == "" || dialHost == "0.0.0.0" || dialHost == "::" {
 		dialHost = "127.0.0.1"
 	}
-	return "ws://" + net.JoinHostPort(dialHost, strconv.Itoa(port)) + wsPath, port, nil
+	canonicalHost, err := normalizeAllowedHost(dialHost)
+	if err != nil {
+		return "", 0, fmt.Errorf("%s host: %w", componentName, err)
+	}
+	return "ws://" + net.JoinHostPort(canonicalHost, strconv.Itoa(port)) + wsPath, port, nil
 }
 
 func extractMAVLinkUDPEndpoint(cfg *config.Config) (string, int, error) {

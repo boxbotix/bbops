@@ -49,10 +49,16 @@ func TestCOPDirectorAnnotationsMCPSSEAndOfflineBootIntegration(t *testing.T) {
 		{http.MethodGet, copmcp.CopilotStatusPath},
 	} {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:8080"+tc.path, nil)
 		preHandler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "<html") {
 			t.Fatalf("pre-ready %s %s = %d %q, want 503 NOT READY without SPA fallback", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		evilRec := httptest.NewRecorder()
+		evilReq := httptest.NewRequest(tc.method, "http://evil.example:8080"+tc.path, nil)
+		preHandler.ServeHTTP(evilRec, evilReq)
+		if evilRec.Code != http.StatusForbidden {
+			t.Fatalf("pre-ready DNS-rebinding %s %s = %d %q, want 403", tc.method, tc.path, evilRec.Code, evilRec.Body.String())
 		}
 	}
 
