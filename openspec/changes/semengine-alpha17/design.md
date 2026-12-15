@@ -1,0 +1,59 @@
+## Context
+
+- **Toolchain & provenance (`go.mod:3,7`, `THIRD_PARTY_NOTICES:25-28`, `AGENTS.md:7`, `internal/host/config.go:93`, `openspec/specs/host-runtime/spec.md:4`):** `bbops` declares `go 1.26.11` and pins `github.com/c360studio/semengine v0.1.0-alpha.7` (`3d89a31775219e7f7aaa44ab10892bbc804ae08e`). `v0.1.0-alpha.17` (`ab14cda4fedca50758d6353bac5638661f53ab4f`) requires `go 1.26.12`; CI workflows read `go-version-file: go.mod`, so zero gate files change.
+- **Runtime boot & CLI override freeze (`internal/host/runtime.go:181-265,272-280,364-371,441-452,1232-1264`, `internal/host/config_test.go:1180-1285`):** `Start` runs `EnsureStreams(ctx, baseCfg)` at `runtime.go:181`, starts `cfgMgr` at `runtime.go:189`, mutates CLI `PortOverrides` and `opts.Version` in memory at `runtime.go:232-245`, then constructs an unstarted `bootCfgMgr` from `effectiveCfg.Clone()` at `runtime.go:364` and injects it via `newBootServiceRegistry` (`runtime.go:1232-1264`) so delayed KV watcher events (`config_test.go:1247-1255`) cannot revert CLI overrides before `ConfigureFromServices`. In `semengine v0.1.0-alpha.10+`, `service.NewComponentManager` refuses non-empty `deps.Platform` when `!deps.Manager.Started()`, while `config.Manager.Started()` stays `true` after `Stop` (`semengine` `config/manager.go:258-262`).
+- **Offline validation (`internal/host/config.go:308-427`, `internal/host/config_test.go:190-240`):** `validateServiceCompositionOffline` (`config.go:395-427`) calls `svcMgr.ConfigureFromServices` with an unstarted `cfgMgr` and non-empty `deps.Platform`. In `v0.1.0-alpha.10+`, setting `deps.Platform` fails `NewComponentManager`'s `!deps.Manager.Started()` check while leaving `deps.Platform` empty fails `CreateGraphIngest`'s required-platform check (`semengine` `processor/graph-ingest/component.go:278-283`).
+- **Graph component outputs & legacy upgrade (`configs/bbops.json:2,95-188`, `internal/host/runtime.go:1161-1230`, `internal/host/config.go:157-194`, `internal/host/config_test.go:876-1178`):** `configs/bbops.json:126-134,156-185` declares `ports.outputs` on `graph-ingest` and `graph-index`, which `v0.1.0-alpha.13+` rejects because both components declare their owned buckets in code. `migratePersistedFlow` (`runtime.go:1161-1230`) currently only creates a missing `mavlink-ingest` key, and `upgradeLegacyFlowInMemory` (`config.go:168-194`) only adds missing `mavlink-ingest` to explicit legacy files.
+- **Built-in services & embedded NATS (`internal/host/runtime.go:969-998,1232-1264`):** `newBootServiceRegistry` (`runtime.go:1238-1246`) copies 7 explicit service names and omits `"max-delivery-observer"` (`v0.1.0-alpha.17` default-on service consuming `MAX_DELIVERY_EVENTS`, created automatically as a fixed framework stream by `EnsureStreams`). `startEmbeddedNATS` (`runtime.go:970-977`) omits `MaxPending`, leaving `nats-server`'s `64 MiB` default instead of the `512 MiB` (`536870912`) required by `semengine` `docs/boot.md` for warm-restart replays.
+
+## Goals / Non-Goals
+
+- **Goals:** Upgrade `bbops` cleanly from `semengine v0.1.0-alpha.7` to `v0.1.0-alpha.17` and `go 1.26.12`; satisfy `ConfigManager.Started()` at runtime while keeping CLI overrides race-free and keeping `-validate` offline; remove `ports.outputs` from `graph-ingest`/`graph-index` with non-destructive CAS KV and in-memory legacy file upgrades; enable `max-delivery-observer` and `512 MiB` embedded NATS `MaxPending`; pass `ateam mutate` and full `task verify`.
+- **Non-Goals:** Adding `http_host` socket binding or bumping to `v0.1.0-alpha.17.1` (scoped to `#112`); adopting optional `semengine/composition/cli` subcommands or spatial/temporal/rule processors; modifying gate files or UI code.
+
+## Decisions
+
+### Decision 1: `ConfigManager` Lifecycle at Runtime Boot and Offline Validation (`internal/host/runtime.go`, `internal/host/config.go`)
+
+- **Option A (Started-then-stopped `bootCfgMgr` at runtime + offline `component-manager` validator constructor — Recommended):** At runtime (`internal/host/runtime.go:364-371`), after `cfgMgr.Start` / migration and `effectiveCfg` capture, seed `bootCfgMgr` from `baseCfg.Clone()` with `Version = effectiveCfg.Version` (matching KV so `arbitrate` takes the read-only `syncFromKV` path on the same declared-stem bucket without writing KV or minting a new suffix), run `bootCfgMgr.Start(ctx)` then `bootCfgMgr.Stop(stopBootCtx)` (leaving `bootCfgMgr.Started() == true` with zero live watchers), and call `bootCfgMgr.GetConfig().Update(effectiveCfg.Clone())` to lock in the minted platform ID, CLI overrides, and version. Keep live `cfgMgr` in `svcDeps.Manager` for `/health` watch monitoring and `/services` desired state, and run `EnsureStreams(ctx, effectiveCfg)` after `effectiveCfg` validation (`docs/boot.md` step 5). Offline (`internal/host/config.go:395-427`), keep `cfg.Validate()`, `config.NewConfigManager`, and `svcMgr.ConfigureFromServices(cfg.Services, svcDeps)` (with empty `svcDeps.Platform`), replacing `component-manager` in the local offline `svcReg` with an offline validator service that strictly decodes `service.ComponentManagerConfig` (`{}` only) and constructs each enabled component via `compReg.CreateComponent` with `types.PlatformMeta{Org: cfg.Platform.Org, Platform: cfg.Platform.ID}` and the `uxsvocab`/`copvocab`/`lifecycle` payload registry before `composition.Validate`.
+  - *Cost & Blast Radius:* ~55 LOC in `internal/host/{runtime,config}.go`; preserves override immutability (`config_test.go:1247-1285`), full offline factory validation with zero sockets, and `/health` config-watch supervision.
+  - *Forecloses:* Passing an unstarted `config.Manager` to `ComponentManager` or deferring factory errors past `-validate`.
+- **Option B (Pass live `cfgMgr` directly without `bootCfgMgr` + skip offline `CreateComponent` calls):**
+  - *Cost & Blast Radius:* Smaller diff, but opens a race window where concurrent KV watcher updates between `Mutate` and `ConfigureFromServices` overwrite CLI listener overrides (`config_test.go:1253`), and hides factory-only errors from `-validate` until live `Start`.
+  - *Forecloses:* Deterministic override immutability and factory-level offline validation.
+- **Adopter Seam:** `host.Start`, `host.StartEphemeral`, `host.PrepareConfig`, and `host.ValidateOffline` keep identical signatures and exit behavior. Callers need no changes; if they do nothing, CLI overrides stay frozen and `-validate` remains socket-free.
+
+### Decision 2: `graph-ingest` / `graph-index` `ports.outputs` Removal & Non-Destructive Upgrade (`configs/bbops.json`, `internal/host/{runtime,config}.go`)
+
+- **Option A (Remove `ports.outputs` from `configs/bbops.json`, keep `"version": "1.0.0"`, and strip legacy `ports.outputs` via CAS in `migratePersistedFlow` + in-memory in `upgradeLegacyFlowInMemory` — Recommended):** Delete `ports.outputs` from `graph-ingest` and `graph-index` in `configs/bbops.json`. Extend `migratePersistedFlow` (`runtime.go:1161-1230`) to inspect persisted `graph-ingest` and `graph-index` entries (alongside missing `mavlink-ingest`), strip only `ports.outputs` while preserving all other component/service keys, validate the complete migrated candidate via `ValidateOffline(candidate)` before any KV write, update each modified component via optimistic CAS (`kv.Update` with `entry.Revision()`, failing closed on concurrent modification), and restart `cfgMgr` if any key changed. Extend `upgradeLegacyFlowInMemory` (`config.go:168-194`) to strip legacy `ports.outputs` from `graph-ingest`/`graph-index` when loading explicit `-config` files without modifying disk.
+  - *Cost & Blast Radius:* ~70 LOC across `configs/bbops.json` and `internal/host/{runtime,config}.go`; keeps `"version": "1.0.0"` so unrelated operator KV customizations survive upgrades untouched.
+  - *Forecloses:* Clobbering operator KV state via a version bump or failing warm restarts over `v0.1.0-alpha.7` data directories.
+- **Option B (Bump `configs/bbops.json` `"version"` to `"1.0.1"` so `pushToKV` overwrites KV, and reject legacy `-config` files):**
+  - *Cost & Blast Radius:* Less migration code, but overwrites every operator-customized port, component toggle, and service config in KV on restart and breaks saved operator flow files.
+  - *Forecloses:* Non-destructive warm upgrades over persisted `v0.1.0-alpha.7` deployments.
+- **Adopter Seam:** Fresh boots use `configs/bbops.json` directly. Existing `v0.1.0-alpha.7` stores and saved `-config` files upgrade automatically without losing custom settings; corrupt stores or concurrent CAS conflicts fail closed without partial writes.
+
+### Decision 3: `max-delivery-observer` Registration, Embedded NATS `MaxPending`, and Toolchain Sync (`internal/host/runtime.go`, `go.mod`, `THIRD_PARTY_NOTICES`)
+
+- **Option A (Register `"max-delivery-observer"` in `newBootServiceRegistry` enabled by default + `MaxPending: 512 MiB` + `go 1.26.12` — Recommended):** Add `"max-delivery-observer"` to `newBootServiceRegistry` (`runtime.go:1238-1246`) with a unit test verifying every default-enabled service from `service.ResolveServiceConfigs(nil)` is registered, keeping it on by default (`EnsureStreams` automatically creates `MAX_DELIVERY_EVENTS`) while honoring explicit `"max-delivery-observer": {"enabled": false}` opt-out in `-config`. Set `MaxPending: 512 * 1024 * 1024` (`536870912`) in `startEmbeddedNATS` (`runtime.go:970-977`). Bump `go 1.26.12` and `semengine v0.1.0-alpha.17` in `go.mod`/`go.sum`/`THIRD_PARTY_NOTICES` and version prose.
+  - *Cost & Blast Radius:* ~10 LOC in `internal/host/runtime.go` plus dependency/notice updates; zero gate files modified; parked JetStream messages become visible in Prometheus metrics and error logs.
+  - *Forecloses:* Silent JetStream message parking and `64 MiB` slow-consumer drops during warm-restart replays.
+- **Option B (Register `"max-delivery-observer"` in `newBootServiceRegistry` but disable it in `configs/bbops.json`):**
+  - *Cost & Blast Radius:* Avoids creating the `semengine-max-delivery-observer` durable consumer by default, but blinds operators to parked JetStream messages unless they edit config and diverges from `semengine v0.1.0-alpha.17` defaults.
+  - *Forecloses:* Default parked-message observability.
+- **Adopter Seam:** Embedded-NATS deployments get `512 MiB` replay headroom and parked-message observability with zero config changes. External `-nats-url` operators with restricted ACLs can either grant `MAX_DELIVERY_EVENTS` consumer subjects or set `"max-delivery-observer": {"enabled": false}` in `-config`.
+
+## Risks / Trade-offs
+
+- **Additional `v0.1.0-alpha.8..v0.1.0-alpha.17` runtime checks:** `graph-ingest`/`graph-index` strict key-casing (`component.DecodeConfig`), `graph-gateway` sanitized internal error text (`alpha.16`), and `component.HealthState` (`alpha.15`) are checked by running the full Go + Vitest + Playwright E2E suite after upgrading `go.mod`.
+- **Two `config.Manager` starts during boot (Option 1A):** `bootCfgMgr` opens and immediately closes watches during `Start` -> `Stop` against the same bucket before `StartAll`; `bootCfgMgr.Stop` waits for watch consumer deletion under a bounded context so no orphan consumers remain.
+
+## Migration Plan
+
+1. Obtain proposal/design approval at the recorded digest (`proposal.md`, `design.md`, `specs/host-runtime/spec.md`).
+2. Bump `go.mod` / `go.sum` (`go 1.26.12`, `semengine v0.1.0-alpha.17`), `THIRD_PARTY_NOTICES`, and `configs/bbops.json`; implement Decisions 1–3 in `internal/host/{runtime,config}.go`.
+3. Add independent-oracle unit and persisted-KV CAS upgrade tests, run `ateam mutate` (`detection`) and full `task verify`, then archive after approving review.
+
+## Open Questions
+
+None beyond proposal approval (`Author: gemini (gemini-4-neon, high)`; approving accepts Options 1A, 2A, and 3A unless another option is named).
