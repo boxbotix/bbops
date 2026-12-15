@@ -11,6 +11,7 @@ Track: design (adds a host-runtime DNS-rebinding security requirement and update
 Issue: #106
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:c4a834b1aca9
 
 ## Why
 
