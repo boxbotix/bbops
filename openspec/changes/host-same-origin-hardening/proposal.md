@@ -4,10 +4,10 @@
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- When a browser or local client accesses vehicle control, tactical whiteboard and analyst, or live telemetry and graph streaming endpoints, always check the requested host against the allowed host list even when no browser origin header is present, and require any supplied origin to match that host exactly, rather than allowing requests without an origin header or leaving streaming and status routes unguarded.
-- By default allow only local loopback hosts plus any single non-wildcard listener address configured for the web and streaming server, while letting operators explicitly allow additional hostnames or addresses for reverse-proxy or local-network setups through an opt-in setting that rejects wildcards and malformed entries at startup, rather than either relying on matching headers alone or omitting an operator allowlist for reverse-proxy deployments.
+- When a browser or local client reaches vehicle control, tactical whiteboard and analyst, or front-door live telemetry and graph streaming endpoints, always verify the requested host against the allowed host list before dispatching even when no browser origin header is present, and continue requiring any supplied origin to match that host in scheme, name, and effective port, while documenting that optional direct-streaming proxy routes bypass the front-door middleware rather than leaving originless requests or streaming and status routes unguarded.
+- Derive allowed listener hosts automatically from the already-resolved telemetry and graph streaming endpoints passed into the front-door middleware alongside built-in local loopback defaults, and accept extra reverse-proxy or local-network hostnames through a repeatable one-host-per-flag option that rejects ports, wildcards, and malformed entries offline and at startup, rather than reading separate bind overrides across components, supporting a second comma-separated flag format, or omitting an operator allowlist.
 
-Track: design (adds a host-runtime DNS-rebinding security requirement and updates host boot and CLI wiring in `internal/host/ui.go`, `internal/host/runtime.go`, `internal/host/config.go`, and `cmd/bbops/main.go`).
+Track: design (adds a host-runtime DNS-rebinding security requirement and updates host boot and CLI wiring in `internal/host/ui.go`, `internal/host/runtime.go`, and `cmd/bbops/main.go`).
 Issue: #106
 Author: gemini (gemini-4-neon, high)
 Approved-by:
@@ -18,8 +18,8 @@ Approved-by:
 
 ## What changes
 
-- Replace `isSameOriginWebSocketRequest` in `internal/host/ui.go` with a compiled host allowlist (`hostAllowlist`) that unconditionally validates `r.Host` across `/control/*`, all `/cop/*` routes (including `/cop/director/events` and `/cop/copilot/status`), and `/ws/*`, and requires any supplied `Origin` header to match `r.Host` in scheme, canonical host, and effective port.
-- Always admit loopback hosts (`localhost`, canonical `127.0.0.0/8`, `::1`, rejecting wildcards, IPv4-mapped IPv6, and zone IDs), automatically include configured non-wildcard HTTP/WebSocket bind hosts (excluding `0.0.0.0`, `::`, and `mavlink-ingest` UDP hosts), and add opt-in `AllowedHosts` / `-allowed-host` with fail-closed validation under `-validate` and startup.
+- Replace `isSameOriginWebSocketRequest` in `internal/host/ui.go` with one compiled host-admission check (`hostAllowlist`) before dispatch to `/control/*`, all `/cop/*` routes (including `/cop/director/events` and `/cop/copilot/status`), and front-door `/ws/*` routes, reusing the existing single-`Origin`, scheme, hostname, and effective-port checks after `Host` admission (noting that optional direct-output `ui/Caddyfile` routes bypass this middleware).
+- Always admit loopback hosts (`localhost`, canonical `127.0.0.0/8`, `::1`, rejecting wildcards, IPv4-mapped IPv6, and zone IDs), automatically derive hosts from the resolved `TelemetryWS` and `GraphWS` URLs passed into `NewUIMiddleware` under the same host-validity rules, and add repeatable one-host-per-occurrence `-allowed-host HOST` + `Options.AllowedHosts` with shared offline/startup validation.
 - Add independent-oracle unit tests, `testing.F` fuzzing, host integration tests across `/control/*`, `/cop/*`, and `/ws/*`, and Go mutation checks (`ateam mutate`).
 
 ## Capabilities and impact
