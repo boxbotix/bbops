@@ -6,14 +6,21 @@ package host
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/copmcp"
 )
@@ -33,6 +40,10 @@ func TestValidateAllowedHosts(t *testing.T) {
 		"GCS.BOXBOTIX.LOCAL",
 		"bench-01.lan",
 		"workstation1",
+		"0x1.boxbotix.local",
+		"0xdeadbeef.lan",
+		"0x0.gcs.local",
+		"0xgrid",
 	}
 	for _, h := range valid {
 		if err := ValidateAllowedHosts([]string{h}); err != nil {
@@ -77,6 +88,14 @@ func TestValidateAllowedHosts(t *testing.T) {
 		{"short ipv4", "127.1"},
 		{"decimal ipv4", "2130706433"},
 		{"all-numeric tld", "gcs.123"},
+		{"hex wildcard 0x0", "0x0"},
+		{"hex bare 0x", "0x"},
+		{"hex uppercase 0X0", "0X0"},
+		{"hex loopback 0x7f000001", "0x7f000001"},
+		{"hex dotted 127.0.0.0x1", "127.0.0.0x1"},
+		{"hex all-parts 0x7f.0x0.0x0.0x1", "0x7f.0x0.0x0.0x1"},
+		{"hex final component foo.0x1", "foo.0x1"},
+		{"hex final component foo.0xdeadbeef", "foo.0xdeadbeef"},
 		{"crlf injection", "gcs.local\r\nX-Test: 1"},
 		{"label over 63 chars", strings.Repeat("a", 64) + ".local"},
 		{"host over 253 chars", strings.Repeat("a.", 127) + "local"},
@@ -84,6 +103,280 @@ func TestValidateAllowedHosts(t *testing.T) {
 	for _, tc := range invalid {
 		if err := ValidateAllowedHosts([]string{tc.host}); err == nil {
 			t.Errorf("ValidateAllowedHosts(%s=%q) = nil, want error", tc.name, tc.host)
+		}
+	}
+}
+
+// spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
+func TestCoveredNamespacesGuardBeforeFallbackWithCountingNext(t *testing.T) {
+	wsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("UPSTREAM-OK"))
+	}))
+	t.Cleanup(wsUpstream.Close)
+	wsURL := strings.Replace(wsUpstream.URL, "http://", "ws://", 1) + "/ws"
+
+	copSrv, err := copmcp.NewServer(copmcp.Options{Org: "boxbotix", Platform: "bbops"})
+	if err != nil {
+		t.Fatalf("copmcp.NewServer: %v", err)
+	}
+
+	emptyMW, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{})
+	if err != nil {
+		t.Fatalf("NewUIMiddleware(empty): %v", err)
+	}
+	configuredMW, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{
+		TelemetryWS: wsURL,
+		GraphWS:     wsURL,
+		COPMCP:      copSrv,
+	})
+	if err != nil {
+		t.Fatalf("NewUIMiddleware(configured): %v", err)
+	}
+
+	configsToCheck := []struct {
+		name           string
+		mw             func(http.Handler) http.Handler
+		hasCOP         bool
+		hasWS          bool
+		expectNextAuth map[string]bool
+	}{
+		{
+			name:   "NewStaticUIMiddleware (nil Control, nil COPMCP, no WS proxy)",
+			mw:     NewStaticUIMiddleware("", func() bool { return true }),
+			hasCOP: false,
+			hasWS:  false,
+		},
+		{
+			name:   "NewUIMiddleware with empty routes (nil Control, nil COPMCP, no WS proxy)",
+			mw:     emptyMW,
+			hasCOP: false,
+			hasWS:  false,
+		},
+		{
+			name:   "NewUIMiddleware with COPMCP and WS proxies (Control nil)",
+			mw:     configuredMW,
+			hasCOP: true,
+			hasWS:  true,
+		},
+	}
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/control"},
+		{http.MethodPost, control.CommandFrontDoorPath},
+		{http.MethodPost, control.TeleopFrontDoorPath},
+		{http.MethodGet, "/control/extra"},
+		{http.MethodGet, "/cop"},
+		{http.MethodPost, copmcp.MCPFrontDoorPath},
+		{http.MethodGet, copmcp.DirectorEventsPath},
+		{http.MethodPost, copmcp.AnnotationsFrontDoorPath},
+		{http.MethodDelete, copmcp.AnnotationsPrefixPath + "ann-1"},
+		{http.MethodGet, copmcp.CopilotStatusPath},
+		{http.MethodPost, copmcp.CopilotSessionPath},
+		{http.MethodPost, copmcp.CopilotTurnPath},
+		{http.MethodGet, "/cop/extra"},
+		{http.MethodGet, "/ws"},
+		{http.MethodGet, telemetryWSFrontDoorPath},
+		{http.MethodGet, graphWSFrontDoorPath},
+		{http.MethodGet, "/ws/extra"},
+	}
+
+	rejectedHeaders := []struct {
+		name   string
+		host   string
+		origin string
+	}{
+		{"dns rebinding matching origin", "evil.example:8080", "http://evil.example:8080"},
+		{"dns rebinding originless", "evil.example:8080", ""},
+		{"cross-origin on loopback", "127.0.0.1:8080", "http://evil.example"},
+	}
+
+	for _, cfg := range configsToCheck {
+		var nextHits atomic.Int32
+		next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			nextHits.Add(1)
+			w.WriteHeader(http.StatusTeapot)
+		})
+		handler := cfg.mw(next)
+
+		for _, r := range routes {
+			for _, hdr := range rejectedHeaders {
+				before := nextHits.Load()
+				rec := httptest.NewRecorder()
+				reqCtx, reqCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				req := httptest.NewRequest(r.method, "http://127.0.0.1:8080"+r.path, nil).WithContext(reqCtx)
+				req.Host = hdr.host
+				if hdr.origin != "" {
+					req.Header.Set("Origin", hdr.origin)
+				}
+				handler.ServeHTTP(rec, req)
+				reqCancel()
+				if rec.Code != http.StatusForbidden {
+					t.Errorf("[%s] rejected %s %s (%s) = %d, want 403", cfg.name, r.method, r.path, hdr.name, rec.Code)
+				}
+				if gotHits := nextHits.Load() - before; gotHits != 0 {
+					t.Errorf("[%s] rejected %s %s (%s) invoked next %d times, want 0", cfg.name, r.method, r.path, hdr.name, gotHits)
+				}
+			}
+		}
+
+		// Authorized loopback callers preserve existing fallback/dispatch semantics.
+		for _, authProbe := range []struct {
+			method     string
+			path       string
+			wantStatus int
+			wantNext   int32
+		}{
+			{http.MethodGet, "/control/extra", http.StatusTeapot, 1},
+			{http.MethodPost, control.CommandFrontDoorPath, http.StatusTeapot, 1},
+			{http.MethodGet, "/cop/extra", func() int {
+				if cfg.hasCOP {
+					return http.StatusNotFound
+				}
+				return http.StatusTeapot
+			}(), func() int32 {
+				if cfg.hasCOP {
+					return 0
+				}
+				return 1
+			}()},
+			{http.MethodGet, copmcp.CopilotStatusPath, func() int {
+				if cfg.hasCOP {
+					return http.StatusOK
+				}
+				return http.StatusTeapot
+			}(), func() int32 {
+				if cfg.hasCOP {
+					return 0
+				}
+				return 1
+			}()},
+			{http.MethodGet, telemetryWSFrontDoorPath, func() int {
+				if cfg.hasWS {
+					return http.StatusOK
+				}
+				return http.StatusTeapot
+			}(), func() int32 {
+				if cfg.hasWS {
+					return 0
+				}
+				return 1
+			}()},
+			{http.MethodGet, "/ws/extra", http.StatusTeapot, 1},
+		} {
+			before := nextHits.Load()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(authProbe.method, "http://127.0.0.1:8080"+authProbe.path, nil)
+			req.Header.Set("Origin", "http://127.0.0.1:8080")
+			handler.ServeHTTP(rec, req)
+			if rec.Code != authProbe.wantStatus || nextHits.Load()-before != authProbe.wantNext {
+				t.Errorf("[%s] authorized %s %s = (status %d, nextHits %d), want (%d, %d)",
+					cfg.name, authProbe.method, authProbe.path, rec.Code, nextHits.Load()-before, authProbe.wantStatus, authProbe.wantNext)
+			}
+		}
+	}
+}
+
+// spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
+func TestOfflineAndMiddlewareWebSocketHostValidation(t *testing.T) {
+	// 1. Middleware constructor rejects configured endpoints with empty hostname or invalid hostnames
+	// while allowing omitted optional proxies.
+	if _, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{}); err != nil {
+		t.Fatalf("NewUIMiddleware(omitted proxies) unexpected error: %v", err)
+	}
+	for _, bad := range []struct {
+		name   string
+		routes WebSocketProxyRoutes
+	}{
+		{"empty hostname telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://:8081/ws"}},
+		{"empty hostname graph ws", WebSocketProxyRoutes{GraphWS: "ws://:8082/ws"}},
+		{"userinfo telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://user@127.0.0.1:8081/ws"}},
+		{"hex wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0x0:8081/ws"}},
+		{"hex loopback graph ws", WebSocketProxyRoutes{GraphWS: "ws://0x7f000001:8082/ws"}},
+		{"trailing dot telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://localhost.:8081/ws"}},
+		{"trailing dot graph ws", WebSocketProxyRoutes{GraphWS: "ws://localhost.:8082/ws"}},
+		{"wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0.0.0.0:8081/ws"}},
+		{"wildcard graph ws", WebSocketProxyRoutes{GraphWS: "ws://[::]:8082/ws"}},
+		{"ipv4-mapped telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://[::ffff:127.0.0.1]:8081/ws"}},
+	} {
+		if _, err := NewUIMiddleware("", func() bool { return true }, bad.routes); err == nil {
+			t.Errorf("NewUIMiddleware(%s) = nil, want fail-closed error", bad.name)
+		}
+	}
+	if _, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{
+		TelemetryWS: "ws://0x1.boxbotix.local:8081/ws",
+		GraphWS:     "ws://0xdeadbeef.lan:8082/ws",
+	}); err != nil {
+		t.Fatalf("NewUIMiddleware(valid hex-labeled DNS WS hosts) unexpected error: %v", err)
+	}
+
+	// 2. Offline PrepareConfig/ResolveEndpoints validates resolved WS hostnames for bind overrides
+	// and file configs (both telemetry-websocket and graph-websocket), while preserving wildcard mapping.
+	for _, badHost := range []string{"localhost.", "0x0", "0x7f000001", "gcs.local:80", "::ffff:127.0.0.1", "fe80::1%en0"} {
+		if _, err := PrepareConfig("", PortOverrides{BindHost: badHost, MAVLinkUDPPort: -1}, "dev"); err == nil {
+			t.Errorf("PrepareConfig(BindHost=%q) = nil, want offline validation error", badHost)
+		}
+	}
+
+	writeFlowWithWSHost := func(componentName, hostVal string) string {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal(configs.DefaultFlowJSON, &doc); err != nil {
+			t.Fatalf("unmarshal default flow: %v", err)
+		}
+		comps := doc["components"].(map[string]any)
+		comp := comps[componentName].(map[string]any)
+		cfg := comp["config"].(map[string]any)
+		ports := cfg["ports"].(map[string]any)
+		outputs := ports["outputs"].([]any)
+		out := outputs[0].(map[string]any)
+		outCfg := out["config"].(map[string]any)
+		outCfg["host"] = hostVal
+		encoded, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal mutated flow: %v", err)
+		}
+		p := filepath.Join(t.TempDir(), componentName+".json")
+		if err := os.WriteFile(p, encoded, 0o600); err != nil {
+			t.Fatalf("write flow: %v", err)
+		}
+		return p
+	}
+
+	for _, compName := range []string{TelemetryWSComponent, GraphWSComponent} {
+		for _, badHost := range []string{"localhost.", "0x0", "127.0.0.0x1", "gcs.local:80"} {
+			cfgPath := writeFlowWithWSHost(compName, badHost)
+			if _, err := PrepareConfig(cfgPath, PortOverrides{MAVLinkUDPPort: -1}, "dev"); err == nil {
+				t.Errorf("PrepareConfig(file %s host=%q) = nil, want offline validation error", compName, badHost)
+			}
+		}
+		// Wildcard binds map to loopback 127.0.0.1 and valid hex-labeled DNS hostnames succeed.
+		for _, wildcard := range []string{"", "0.0.0.0", "::"} {
+			cfgPath := writeFlowWithWSHost(compName, wildcard)
+			prep, err := PrepareConfig(cfgPath, PortOverrides{MAVLinkUDPPort: -1}, "dev")
+			if err != nil {
+				t.Errorf("PrepareConfig(file %s wildcard=%q) unexpected error: %v", compName, wildcard, err)
+				continue
+			}
+			ep, epErr := ResolveEndpoints(prep.Effective)
+			if epErr != nil {
+				t.Errorf("ResolveEndpoints(file %s wildcard=%q): %v", compName, wildcard, epErr)
+				continue
+			}
+			gotURL := ep.TelemetryWS
+			if compName == GraphWSComponent {
+				gotURL = ep.GraphWS
+			}
+			if !strings.HasPrefix(gotURL, "ws://127.0.0.1:") {
+				t.Errorf("ResolveEndpoints(%s wildcard=%q) = %q, want ws://127.0.0.1:...", compName, wildcard, gotURL)
+			}
+		}
+		hexDNSPath := writeFlowWithWSHost(compName, "0x1.boxbotix.local")
+		if _, err := PrepareConfig(hexDNSPath, PortOverrides{MAVLinkUDPPort: -1}, "dev"); err != nil {
+			t.Errorf("PrepareConfig(file %s valid hex-label host) unexpected error: %v", compName, err)
 		}
 	}
 }
@@ -100,23 +393,6 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 	copSrv, err := copmcp.NewServer(copmcp.Options{Org: "boxbotix", Platform: "bbops"})
 	if err != nil {
 		t.Fatalf("copmcp.NewServer: %v", err)
-	}
-
-	// Invalid explicit or derived WS hosts fail NewUIMiddleware construction closed.
-	for _, bad := range []struct {
-		name   string
-		routes WebSocketProxyRoutes
-	}{
-		{"port-bearing allowed host", WebSocketProxyRoutes{AllowedHosts: []string{"gcs.boxbotix.local:80"}}},
-		{"wildcard allowed host", WebSocketProxyRoutes{AllowedHosts: []string{"0.0.0.0"}}},
-		{"derived wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0.0.0.0:8081/ws"}},
-		{"derived wildcard graph ws", WebSocketProxyRoutes{GraphWS: "ws://[::]:8082/ws"}},
-		{"derived ipv4-mapped telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://[::ffff:127.0.0.1]:8081/ws"}},
-		{"derived trailing-dot graph ws", WebSocketProxyRoutes{GraphWS: "ws://gcs.local.:8082/ws"}},
-	} {
-		if _, mwErr := NewUIMiddleware("", func() bool { return true }, bad.routes); mwErr == nil {
-			t.Errorf("NewUIMiddleware(%s) = nil error, want fail-closed error", bad.name)
-		}
 	}
 
 	// Default loopback-only middleware covering /control/*, all /cop/*, and front-door /ws/*.
@@ -139,6 +415,7 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 	}{
 		{http.MethodPost, control.CommandFrontDoorPath},
 		{http.MethodPost, control.TeleopFrontDoorPath},
+		{http.MethodGet, "/control/extra"},
 		{http.MethodPost, copmcp.MCPFrontDoorPath},
 		{http.MethodGet, copmcp.DirectorEventsPath},
 		{http.MethodPost, copmcp.AnnotationsFrontDoorPath},
@@ -151,7 +428,7 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 		{http.MethodGet, "/ws/reserved"},
 	}
 
-	// Every DNS-rebinding, wildcard, mapped, trailing-dot, malformed, or cross-origin request returns 403 on every covered route.
+	// Every DNS-rebinding, wildcard, mapped, trailing-dot, hex-IPv4, malformed, or cross-origin request returns 403 on every covered route.
 	deniedCases := []struct {
 		name    string
 		host    string
@@ -171,6 +448,9 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 		{"octal ipv4 host", "0177.0.0.1:8080", nil, false},
 		{"short ipv4 host", "127.1:8080", nil, false},
 		{"decimal ipv4 host", "2130706433:8080", nil, false},
+		{"hex wildcard 0x0 host", "0x0:8080", []string{"http://0x0:8080"}, false},
+		{"hex loopback 0x7f000001 host", "0x7f000001:8080", []string{"http://0x7f000001:8080"}, false},
+		{"hex dotted 127.0.0.0x1 host", "127.0.0.0x1:8080", []string{"http://127.0.0.0x1:8080"}, false},
 		{"bracketed ipv4 host", "[127.0.0.1]:8080", nil, false},
 		{"unbracketed ipv6 host", "::1", nil, false},
 		{"empty host", "", nil, false},
@@ -258,7 +538,7 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 	extendedMW, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{
 		TelemetryWS:  "ws://192.168.10.5:8081/ws",
 		GraphWS:      "ws://gcs-graph.lan:8082/ws",
-		AllowedHosts: []string{"gcs.boxbotix.local", "fd00::1"},
+		AllowedHosts: []string{"gcs.boxbotix.local", "0x1.boxbotix.local", "fd00::1"},
 		COPMCP:       copSrv,
 	})
 	if err != nil {
@@ -276,6 +556,7 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 		{"derived TelemetryWS LAN IP", "192.168.10.5:8080", "http://192.168.10.5:8080", false, http.StatusOK},
 		{"derived GraphWS LAN hostname", "GCS-GRAPH.LAN:8080", "http://gcs-graph.lan:8080", false, http.StatusOK},
 		{"explicit AllowedHosts hostname with HTTP :80 normalization", "gcs.boxbotix.local", "http://GCS.BOXBOTIX.LOCAL:80", false, http.StatusOK},
+		{"explicit AllowedHosts hex-labeled DNS host", "0x1.boxbotix.local", "http://0X1.BOXBOTIX.LOCAL:80", false, http.StatusOK},
 		{"explicit AllowedHosts hostname with HTTPS :443 normalization", "gcs.boxbotix.local", "https://GCS.BOXBOTIX.LOCAL:443", true, http.StatusOK},
 		{"explicit AllowedHosts IPv6 uppercase", "[FD00::1]:8080", "http://[fd00::1]:8080", false, http.StatusOK},
 		{"unlisted attacker domain still rejected", "evil.example:8080", "http://evil.example:8080", false, http.StatusForbidden},
@@ -294,27 +575,117 @@ func TestSameOriginHostAllowlistDecisionMatrix(t *testing.T) {
 	}
 }
 
+// independentExtractHostPort is a test-local reference parser independent of
+// production parseRequestHostHeader/normalizeAllowedHost, used by the fuzz
+// oracle to cross-check admitted requests.
+func independentExtractHostPort(raw, defaultPort string) (host, port string, ok bool) {
+	if raw == "" || strings.ContainsAny(raw, " \t\r\n/?#@*,%") {
+		return "", "", false
+	}
+	u, err := url.Parse("http://" + raw)
+	if err != nil || u.Host != raw || u.User != nil || u.Path != "" {
+		return "", "", false
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "" {
+		return "", "", false
+	}
+	if addr, addrErr := netip.ParseAddr(h); addrErr == nil {
+		h = addr.String()
+	}
+	p := u.Port()
+	if p == "" {
+		p = defaultPort
+	}
+	return h, p, true
+}
+
 // spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
 func FuzzSameOriginHostAllowlist(f *testing.F) {
-	f.Add("127.0.0.1:8080", "http://127.0.0.1:8080", "", false)
-	f.Add("evil.example:8080", "http://evil.example:8080", "", false)
-	f.Add("evil.example:8080", "", "", false)
-	f.Add("gcs.boxbotix.local", "http://GCS.BOXBOTIX.LOCAL:80", "gcs.boxbotix.local", false)
-	f.Add("gcs.boxbotix.local", "http://GCS.BOXBOTIX.LOCAL:80", "gcs.boxbotix.local:80", false)
-	f.Add("[::1]:8080", "http://[::1]:8080", "", false)
-	f.Add("[::ffff:127.0.0.1]:8080", "http://[::ffff:127.0.0.1]:8080", "", false)
-	f.Add("0.0.0.0:8080", "http://0.0.0.0:8080", "0.0.0.0", false)
-	f.Add("localhost.", "http://localhost.", "", false)
-	f.Add("[fd00::1]:443", "https://[FD00::1]", "fd00::1", true)
+	f.Add("127.0.0.1:8080", "http://127.0.0.1:8080", "", uint16(8080), uint8(1), false)
+	f.Add("evil.example:8080", "http://evil.example:8080", "", uint16(80), uint8(2), false)
+	f.Add("evil.example:8080", "", "", uint16(443), uint8(3), true)
+	f.Add("gcs.boxbotix.local", "http://GCS.BOXBOTIX.LOCAL:80", "gcs.boxbotix.local", uint16(80), uint8(4), false)
+	f.Add("gcs.boxbotix.local", "http://GCS.BOXBOTIX.LOCAL:80", "gcs.boxbotix.local:80", uint16(8080), uint8(5), false)
+	f.Add("[::1]:8080", "http://[::1]:8080", "", uint16(3000), uint8(6), false)
+	f.Add("[::ffff:127.0.0.1]:8080", "http://[::ffff:127.0.0.1]:8080", "", uint16(8080), uint8(7), false)
+	f.Add("0.0.0.0:8080", "http://0.0.0.0:8080", "0.0.0.0", uint16(8080), uint8(8), false)
+	f.Add("0x0:8080", "http://0x0:8080", "0x0", uint16(8080), uint8(9), false)
+	f.Add("localhost.", "http://localhost.", "", uint16(8080), uint8(10), false)
+	f.Add("[fd00::1]:443", "https://[FD00::1]", "fd00::1", uint16(443), uint8(11), true)
 
-	f.Fuzz(func(t *testing.T, rawHost, rawOrigin, rawAllowed string, useTLS bool) {
+	f.Fuzz(func(t *testing.T, rawHost, rawOrigin, rawAllowed string, portSeed uint16, labelSeed uint8, useTLS bool) {
+		scheme := "http"
+		defaultPort := "80"
+		otherScheme := "https"
+		if useTLS {
+			scheme = "https"
+			defaultPort = "443"
+			otherScheme = "http"
+		}
+		port := 1 + int(portSeed)%65535
+		portStr := strconv.Itoa(port)
+		otherPortStr := strconv.Itoa(1 + (port % 65535))
+
+		// Part A: Independent two-sided property over generated known-allowed vs known-unlisted hosts.
+		// Proves both allow (catches deny-all regressions) and deny (catches allow-all/DNS-rebinding regressions).
+		allowedName := fmt.Sprintf("gcs-%02x.boxbotix.local", labelSeed)
+		unlistedName := fmt.Sprintf("evil-%02x.example", labelSeed)
+		propAllowlist, propErr := newHostAllowlist([]string{allowedName})
+		if propErr != nil {
+			t.Fatalf("newHostAllowlist(%q) unexpected error: %v", allowedName, propErr)
+		}
+
+		makeReq := func(hostHdr, originHdr string) *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/control/command", nil)
+			req.Host = hostHdr
+			if originHdr != "" {
+				req.Header.Set("Origin", originHdr)
+			}
+			if useTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+			return req
+		}
+
+		// Known-allowed positive assertions (explicit allowlisted host + loopback, with and without Origin).
+		if !propAllowlist.allowsSameOriginRequest(makeReq(allowedName+":"+portStr, scheme+"://"+strings.ToUpper(allowedName)+":"+portStr)) {
+			t.Fatalf("denied allowlisted host %s:%s with matching origin", allowedName, portStr)
+		}
+		if !propAllowlist.allowsSameOriginRequest(makeReq(allowedName, scheme+"://"+strings.ToUpper(allowedName)+":"+defaultPort)) {
+			t.Fatalf("denied allowlisted host %s with explicit default port :%s origin", allowedName, defaultPort)
+		}
+		if !propAllowlist.allowsSameOriginRequest(makeReq(allowedName+":"+portStr, "")) {
+			t.Fatalf("denied originless request for allowlisted host %s:%s", allowedName, portStr)
+		}
+		if !propAllowlist.allowsSameOriginRequest(makeReq("127.0.0.1:"+portStr, scheme+"://127.0.0.1:"+portStr)) {
+			t.Fatalf("denied loopback 127.0.0.1:%s with matching origin", portStr)
+		}
+		if !propAllowlist.allowsSameOriginRequest(makeReq("[::1]:"+portStr, scheme+"://[::1]:"+portStr)) {
+			t.Fatalf("denied loopback [::1]:%s with matching origin", portStr)
+		}
+
+		// Known-unlisted & mismatch negative assertions.
+		if propAllowlist.allowsSameOriginRequest(makeReq(unlistedName+":"+portStr, scheme+"://"+unlistedName+":"+portStr)) {
+			t.Fatalf("admitted unlisted DNS-rebinding host %s:%s with matching origin", unlistedName, portStr)
+		}
+		if propAllowlist.allowsSameOriginRequest(makeReq(unlistedName+":"+portStr, "")) {
+			t.Fatalf("admitted originless unlisted DNS-rebinding host %s:%s", unlistedName, portStr)
+		}
+		if propAllowlist.allowsSameOriginRequest(makeReq(allowedName+":"+portStr, scheme+"://"+allowedName+":"+otherPortStr)) {
+			t.Fatalf("admitted cross-port origin on %s (%s vs %s)", allowedName, portStr, otherPortStr)
+		}
+		if propAllowlist.allowsSameOriginRequest(makeReq(allowedName+":"+portStr, otherScheme+"://"+allowedName+":"+portStr)) {
+			t.Fatalf("admitted scheme-mismatched origin on %s", allowedName)
+		}
+
+		// Part B: Arbitrary fuzzed inputs checked against independent post-condition invariants.
 		var explicit []string
 		if rawAllowed != "" {
 			explicit = []string{rawAllowed}
 		}
 		allowlist, err := newHostAllowlist(explicit)
 		if err != nil {
-			// Invalid explicit host must also fail ValidateAllowedHosts.
 			if valErr := ValidateAllowedHosts(explicit); valErr == nil {
 				t.Fatalf("newHostAllowlist(%q) failed (%v) but ValidateAllowedHosts succeeded", rawAllowed, err)
 			}
@@ -324,44 +695,62 @@ func FuzzSameOriginHostAllowlist(f *testing.F) {
 			t.Fatalf("newHostAllowlist(%q) succeeded but ValidateAllowedHosts failed: %v", rawAllowed, valErr)
 		}
 
-		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/control/command", nil)
-		req.Host = rawHost
-		if rawOrigin != "" {
-			req.Header.Set("Origin", rawOrigin)
-		}
-		if useTLS {
-			req.TLS = &tls.ConnectionState{}
-		}
-
+		req := makeReq(rawHost, rawOrigin)
 		if !allowlist.allowsSameOriginRequest(req) {
 			return
 		}
 
-		// Independent post-condition invariants for every admitted request.
-		wantScheme := "http"
-		defaultPort := "80"
-		if useTLS {
-			wantScheme = "https"
-			defaultPort = "443"
-		}
-		reqHost, reqPort, ok := parseRequestHostHeader(rawHost, defaultPort)
+		// Independent oracle: verify host syntax, membership in loopback ∪ {rawAllowed}, and Origin match.
+		reqHost, reqPort, ok := independentExtractHostPort(rawHost, defaultPort)
 		if !ok {
 			t.Fatalf("admitted unparseable Host %q", rawHost)
 		}
 		if strings.HasSuffix(reqHost, ".") || strings.Contains(reqHost, "%") || reqHost == "0.0.0.0" || reqHost == "::" {
-			t.Fatalf("admitted forbidden canonical host %q from Host %q", reqHost, rawHost)
+			t.Fatalf("admitted forbidden host %q from Host %q", reqHost, rawHost)
 		}
+		parts := strings.Split(reqHost, ".")
+		last := parts[len(parts)-1]
 		if addr, addrErr := netip.ParseAddr(reqHost); addrErr == nil {
 			if addr.Is4In6() || addr.IsUnspecified() || addr.Zone() != "" {
 				t.Fatalf("admitted forbidden IP %q from Host %q", reqHost, rawHost)
 			}
+		} else if strings.HasPrefix(last, "0x") {
+			allHex := true
+			for i := 2; i < len(last); i++ {
+				c := last[i]
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+					allHex = false
+					break
+				}
+			}
+			if allHex {
+				t.Fatalf("admitted hex numeric IPv4 host %q from Host %q", reqHost, rawHost)
+			}
 		}
+
+		isAllowedByOracle := reqHost == "localhost"
+		if addr, addrErr := netip.ParseAddr(reqHost); addrErr == nil && !addr.Is4In6() && addr.Zone() == "" && addr.IsLoopback() {
+			isAllowedByOracle = true
+		}
+		if rawAllowed != "" {
+			allowedLower := strings.ToLower(rawAllowed)
+			if addr, addrErr := netip.ParseAddr(rawAllowed); addrErr == nil {
+				allowedLower = addr.String()
+			}
+			if reqHost == allowedLower {
+				isAllowedByOracle = true
+			}
+		}
+		if !isAllowedByOracle {
+			t.Fatalf("admitted host %q not in loopback or explicit allowlist %q", reqHost, rawAllowed)
+		}
+
 		if rawOrigin != "" {
 			u, uErr := url.Parse(strings.TrimSpace(rawOrigin))
-			if uErr != nil || !strings.EqualFold(u.Scheme, wantScheme) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			if uErr != nil || !strings.EqualFold(u.Scheme, scheme) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 				t.Fatalf("admitted invalid Origin %q for Host %q (useTLS=%v)", rawOrigin, rawHost, useTLS)
 			}
-			origHost, origPort, origOK := parseRequestHostHeader(u.Host, defaultPort)
+			origHost, origPort, origOK := independentExtractHostPort(u.Host, defaultPort)
 			if !origOK || origHost != reqHost || origPort != reqPort {
 				t.Fatalf("admitted mismatched Origin %q (%q:%q) vs Host %q (%q:%q)", rawOrigin, origHost, origPort, rawHost, reqHost, reqPort)
 			}
@@ -424,8 +813,11 @@ func TestHostLiveDNSRebindingIntegration(t *testing.T) {
 		method string
 		path   string
 	}{
+		{http.MethodGet, "/control"},
 		{http.MethodPost, control.CommandFrontDoorPath},
 		{http.MethodPost, control.TeleopFrontDoorPath},
+		{http.MethodGet, "/control/extra"},
+		{http.MethodGet, "/cop"},
 		{http.MethodPost, copmcp.MCPFrontDoorPath},
 		{http.MethodGet, copmcp.DirectorEventsPath},
 		{http.MethodPost, copmcp.AnnotationsFrontDoorPath},
@@ -433,8 +825,11 @@ func TestHostLiveDNSRebindingIntegration(t *testing.T) {
 		{http.MethodGet, copmcp.CopilotStatusPath},
 		{http.MethodPost, copmcp.CopilotSessionPath},
 		{http.MethodPost, copmcp.CopilotTurnPath},
+		{http.MethodGet, "/cop/extra"},
+		{http.MethodGet, "/ws"},
 		{http.MethodGet, telemetryWSFrontDoorPath},
 		{http.MethodGet, graphWSFrontDoorPath},
+		{http.MethodGet, "/ws/extra"},
 	}
 
 	for _, r := range liveRoutes {
@@ -477,12 +872,24 @@ func TestHostLiveDNSRebindingIntegration(t *testing.T) {
 		t.Fatalf("allowed host GET /cop/copilot/status (evil.example) = %d, want 403", got)
 	}
 
-	// 3. Invalid AllowedHosts fails host.Start before starting NATS or binding listeners.
-	if _, badErr := Start(ctx, Options{
-		DataDir:      t.TempDir(),
-		UIDir:        t.TempDir(),
-		AllowedHosts: []string{"gcs.boxbotix.local:80"},
-	}); badErr == nil {
-		t.Fatal("Start with port-bearing AllowedHosts succeeded, want fail-closed error")
+	// 3. Invalid AllowedHosts or invalid BindHost fails host.Start before creating JetStream state or binding listeners.
+	for _, badOpts := range []struct {
+		name string
+		opts Options
+	}{
+		{"port-bearing AllowedHosts", Options{AllowedHosts: []string{"gcs.boxbotix.local:80"}}},
+		{"hex wildcard AllowedHosts", Options{AllowedHosts: []string{"0x0"}}},
+		{"trailing-dot BindHost", Options{Overrides: PortOverrides{BindHost: "localhost.", MAVLinkUDPPort: -1}}},
+		{"hex wildcard BindHost", Options{Overrides: PortOverrides{BindHost: "0x0", MAVLinkUDPPort: -1}}},
+	} {
+		dataDir := filepath.Join(t.TempDir(), "jetstream-untouched")
+		badOpts.opts.DataDir = dataDir
+		badOpts.opts.UIDir = t.TempDir()
+		if _, badErr := Start(ctx, badOpts.opts); badErr == nil {
+			t.Errorf("Start(%s) succeeded, want fail-closed error", badOpts.name)
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Errorf("Start(%s) created data dir %q before failing validation", badOpts.name, dataDir)
+		}
 	}
 }

@@ -1012,18 +1012,62 @@ func TestCopilotConfigOfflineValidate(t *testing.T) {
 
 // spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
 func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
-	// 1. Repeatable -allowed-host HOST passes offline -validate.
+	// 1. Repeatable -allowed-host HOST (including valid hex-looking DNS label under ordinary suffix) passes offline -validate.
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"-validate", "-allowed-host", "gcs.boxbotix.local", "-allowed-host", "192.168.1.50"}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	code := run([]string{"-validate", "-allowed-host", "gcs.boxbotix.local", "-allowed-host", "192.168.1.50", "-allowed-host", "0x1.boxbotix.local"}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
 	if code != 0 || stdout.String() != "bbops configuration valid\n" {
 		t.Fatalf("valid repeatable -allowed-host -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// 2. Port-bearing, wildcard, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind.
+	// Wildcard -bind-host continues mapping to loopback and passes offline -validate.
+	stdout.Reset()
+	stderr.Reset()
+	if c := run([]string{"-validate", "-bind-host", "0.0.0.0", "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("wildcard -bind-host 0.0.0.0 -validate: code=%d stdout=%q stderr=%q", c, stdout.String(), stderr.String())
+	}
+
+	// Invalid -bind-host and invalid WS hosts in file config fail offline -validate and startup before initializing JetStream.
+	for _, badBind := range []string{"localhost.", "0x0", "0x7f000001", "gcs.boxbotix.local:80"} {
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-validate", "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
+			t.Fatalf("-validate -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
+		}
+		dataDir := filepath.Join(t.TempDir(), "untouched-data")
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-data-dir", dataDir, "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
+			t.Fatalf("startup -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("startup -bind-host %q created data dir %q before failing validation", badBind, dataDir)
+		}
+	}
+	for _, wsComp := range []string{host.TelemetryWSComponent, host.GraphWSComponent} {
+		badCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
+			comps := doc["components"].(map[string]any)
+			comp := comps[wsComp].(map[string]any)
+			cfg := comp["config"].(map[string]any)
+			ports := cfg["ports"].(map[string]any)
+			outputs := ports["outputs"].([]any)
+			out := outputs[0].(map[string]any)
+			out["config"].(map[string]any)["host"] = "0x0"
+		})
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-validate", "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
+			t.Fatalf("-validate -config (%s host=0x0): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+		}
+	}
+
+	// 2. Port-bearing, wildcard, hex-IPv4, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind.
 	for _, bad := range []string{
 		"gcs.boxbotix.local:80",
 		"0.0.0.0",
 		"::",
+		"0x0",
+		"0x7f000001",
+		"127.0.0.0x1",
 		"*.boxbotix.local",
 		"a.local,b.local",
 		"http://gcs.boxbotix.local",
