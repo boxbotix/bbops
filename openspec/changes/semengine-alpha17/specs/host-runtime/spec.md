@@ -1,12 +1,12 @@
 ## ADDED Requirements
 
 ### Requirement: SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
-`internal/host` and `configs/bbops.json` SHALL run `semengine` `v0.1.0-alpha.17` with `MaxPending >= 512 MiB` on embedded NATS, start `ConfigManager` before `ComponentManager` while preserving immutable CLI overrides and socket-free offline validation, compose `max-delivery-observer` (enabled by default, disableable via config) over `MAX_DELIVERY_EVENTS`, omit `ports.outputs` on `graph-ingest`/`graph-index`, and upgrade legacy persisted KV entries via CAS without clobbering custom settings.
+`internal/host` and `configs/bbops.json` SHALL run `semengine` `v0.1.0-alpha.17` with `MaxPending >= 512 MiB` on embedded NATS, compose from a frozen snapshot without overwriting KV edits while keeping the live manager active, run offline service and factory/`Initialize` checks without sockets, run `max-delivery-observer` (opt-out) over `MAX_DELIVERY_EVENTS`, omit `ports.outputs` on `graph-ingest`/`graph-index`, and migrate legacy KV per-entry via CAS.
 
-#### Scenario: Cold boot satisfies v0.1.0-alpha.17 ConfigManager, observer, and embedded NATS requirements
-- **WHEN** `bbops` runs offline `-validate` and boots in-process with embedded NATS and explicit CLI listener overrides
-- **THEN** offline validation succeeds without sockets, embedded NATS sets `MaxPending` to `512 MiB`, `ConfigManager` starts before `ComponentManager` while CLI overrides stay immune to delayed KV replays, and `max-delivery-observer` runs on `MAX_DELIVERY_EVENTS` unless explicitly disabled
+#### Scenario: Cold boot preserves concurrent KV edits, enforces offline lifecycle admission, and runs observer with 512 MiB NATS
+- **WHEN** `bbops` runs offline `-validate` (including a component whose `Initialize` fails) and boots with embedded NATS, CLI listener overrides, and a concurrent KV version downgrade or listener edit between snapshot capture and construction
+- **THEN** offline validation catches `Initialize` failures without sockets, embedded NATS sets `MaxPending` to `512 MiB`, the concurrent KV version/listener edit survives in KV while boot listeners keep captured overrides, and `max-delivery-observer` runs on `MAX_DELIVERY_EVENTS` unless disabled
 
-#### Scenario: Warm restart upgrades legacy graph-ingest and graph-index ports.outputs without clobbering custom settings
-- **WHEN** `bbops` restarts over a persisted JetStream KV store or loads an explicit `-config` file containing legacy `graph-ingest`/`graph-index` `ports.outputs` entries alongside unrelated custom settings
-- **THEN** `bbops` strips only `ports.outputs` (via pre-validated CAS for KV and in-memory without touching disk for `-config`), preserves unrelated settings, fails closed on corrupt stores or CAS conflicts, and boots to ready (`200`)
+#### Scenario: Warm restart migrates legacy graph-ingest and graph-index ports.outputs via per-entry idempotent CAS
+- **WHEN** `bbops` restarts over a persisted KV store or loads an explicit `-config` file carrying legacy `graph-ingest`/`graph-index` `ports.outputs` alongside unrelated settings, including a concurrent edit conflict on the second KV write followed by a fresh restart
+- **THEN** explicit `-config` files stay intact on disk, pre-validated per-entry CAS stops boot on the second-write conflict preserving the winning operator edit, and a fresh restart skips completed keys, finishes migrating the remainder, and boots to ready (`200`)
