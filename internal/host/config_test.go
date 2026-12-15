@@ -382,7 +382,7 @@ func TestStaticUIMiddleware(t *testing.T) {
 	// 1. Before readiness, GET /, /ws/telemetry, and /ws/graph answer 503 NOT READY while reserved diagnostic routes pass through.
 	for _, preReadyPath := range []string{"/", "/ws/telemetry", "/ws/graph"} {
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, preReadyPath, nil))
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+preReadyPath, nil))
 		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != "NOT READY" {
 			t.Fatalf("pre-ready GET %s = %d %q, want 503 NOT READY", preReadyPath, rec.Code, rec.Body.String())
 		}
@@ -413,17 +413,17 @@ func TestStaticUIMiddleware(t *testing.T) {
 
 	// 3b. Same-origin /ws/telemetry and /ws/graph rewrite to /ws on their upstream listeners and reject non-GET methods.
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ws/telemetry", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/ws/telemetry", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "UPSTREAM-TELEMETRY:/ws" || telemetryRewrittenPath.Load() != "/ws" {
 		t.Fatalf("GET /ws/telemetry = %d %q, want 200 UPSTREAM-TELEMETRY:/ws", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ws/graph", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/ws/graph", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "UPSTREAM-GRAPH:/ws" || graphRewrittenPath.Load() != "/ws" {
 		t.Fatalf("GET /ws/graph = %d %q, want 200 UPSTREAM-GRAPH:/ws", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ws/telemetry", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/ws/telemetry", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /ws/telemetry = %d, want 405", rec.Code)
 	}
@@ -582,6 +582,7 @@ func FuzzStaticUIMiddlewareRouting(f *testing.F) {
 		rec := httptest.NewRecorder()
 		req := &http.Request{
 			Method:     method,
+			Host:       "127.0.0.1:8080",
 			URL:        &url.URL{Path: reqPath},
 			Proto:      "HTTP/1.1",
 			ProtoMajor: 1,
@@ -1454,7 +1455,7 @@ func TestUIMiddlewareWebSocketProxyRouting(t *testing.T) {
 		}
 	}
 
-	// Default port :80 normalization and case-insensitive hostname matching.
+	// Unlisted custom hostname fails closed (DNS-rebinding defense); explicit AllowedHosts admits it with :80 normalization and case-insensitive matching.
 	defaultPortHandler := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTeapot)
 	}))
@@ -1463,8 +1464,25 @@ func TestUIMiddlewareWebSocketProxyRouting(t *testing.T) {
 	req.Host = "gcs.boxbotix.local"
 	req.Header.Set("Origin", "http://GCS.BOXBOTIX.LOCAL:80")
 	defaultPortHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted gcs.boxbotix.local same-origin check = (%d, %q), want 403", rec.Code, rec.Body.String())
+	}
+
+	allowedMW, allowErr := NewUIMiddleware("", ready.Load, WebSocketProxyRoutes{
+		TelemetryWS:  strings.Replace(telemetryUpstream.URL, "http://", "ws://", 1) + "/ws",
+		GraphWS:      strings.Replace(graphUpstream.URL, "http://", "ws://", 1) + "/ws",
+		AllowedHosts: []string{"gcs.boxbotix.local"},
+	})
+	if allowErr != nil {
+		t.Fatalf("NewUIMiddleware(AllowedHosts): %v", allowErr)
+	}
+	allowedHandler := allowedMW(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	rec = httptest.NewRecorder()
+	allowedHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || rec.Body.String() != "UPSTREAM-TELEMETRY:/ws" {
-		t.Fatalf("default :80 same-origin check = (%d, %q), want (200, UPSTREAM-TELEMETRY:/ws)", rec.Code, rec.Body.String())
+		t.Fatalf("allowlisted default :80 same-origin check = (%d, %q), want (200, UPSTREAM-TELEMETRY:/ws)", rec.Code, rec.Body.String())
 	}
 }
 

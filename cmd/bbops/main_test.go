@@ -1010,6 +1010,126 @@ func TestCopilotConfigOfflineValidate(t *testing.T) {
 	}
 }
 
+// spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
+func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
+	// 1. Repeatable -allowed-host HOST passes offline -validate.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-validate", "-allowed-host", "gcs.boxbotix.local", "-allowed-host", "192.168.1.50"}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	if code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("valid repeatable -allowed-host -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 2. Port-bearing, wildcard, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind.
+	for _, bad := range []string{
+		"gcs.boxbotix.local:80",
+		"0.0.0.0",
+		"::",
+		"*.boxbotix.local",
+		"a.local,b.local",
+		"http://gcs.boxbotix.local",
+		"",
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-validate", "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
+			t.Fatalf("-validate -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-data-dir", filepath.Join(t.TempDir(), "data"), "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
+			t.Fatalf("startup -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
+		}
+	}
+
+	// 3. Live daemon with -allowed-host gcs.boxbotix.local admits Host gcs.boxbotix.local + Origin http://GCS.BOXBOTIX.LOCAL:80
+	// while rejecting DNS-rebinding evil.example with 403.
+	ports, err := host.AllocateLoopbackPorts(3)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts: %v", err)
+	}
+	udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var runStdout, runStderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runContext(ctx, []string{
+			"-data-dir", filepath.Join(t.TempDir(), "data"),
+			"-ui-dir", t.TempDir(),
+			"-bind-host", "127.0.0.1",
+			"-http-port", strconv.Itoa(ports[0]),
+			"-telemetry-ws-port", strconv.Itoa(ports[1]),
+			"-graph-ws-port", strconv.Itoa(ports[2]),
+			"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
+			"-allowed-host", "gcs.boxbotix.local",
+		}, &runStdout, &runStderr, "v0.1.0-dev", "abc1234")
+	}()
+
+	deadline := time.Now().Add(15 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if strings.Contains(runStderr.String(), "bbops host ready") {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		<-done
+		t.Fatalf("daemon with -allowed-host did not reach ready; stderr=%s", runStderr.String())
+	}
+
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(ports[0])
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	okReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/cop/copilot/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okReq.Host = "gcs.boxbotix.local"
+	okReq.Header.Set("Origin", "http://GCS.BOXBOTIX.LOCAL:80")
+	okResp, err := client.Do(okReq)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("allowlisted GET /cop/copilot/status: %v", err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		cancel()
+		<-done
+		t.Fatalf("allowlisted GET /cop/copilot/status = %d, want 200", okResp.StatusCode)
+	}
+
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/cop/copilot/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badReq.Host = "evil.example"
+	badReq.Header.Set("Origin", "http://evil.example")
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("DNS-rebinding GET /cop/copilot/status: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		cancel()
+		<-done
+		t.Fatalf("DNS-rebinding GET /cop/copilot/status = %d, want 403", badResp.StatusCode)
+	}
+
+	cancel()
+	if exitCode := <-done; exitCode != 0 {
+		t.Fatalf("daemon shutdown exit code = %d, want 0 (stderr=%s)", exitCode, runStderr.String())
+	}
+}
+
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {
 	t.Helper()
 	var doc map[string]any
