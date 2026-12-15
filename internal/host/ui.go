@@ -255,10 +255,11 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 // allowlist entries offline and before listener bind. Each entry must be a
 // single hostname or bare non-wildcard IP literal with no port, scheme, path,
 // wildcard, trailing dot, IPv4-mapped IPv6 form, or IPv6 zone ID.
+// Diagnostics omit raw rejected values so malformed URLs cannot disclose credentials.
 func ValidateAllowedHosts(hosts []string) error {
-	for _, raw := range hosts {
+	for i, raw := range hosts {
 		if _, err := normalizeAllowedHost(raw); err != nil {
-			return fmt.Errorf("allowed-host %q: %w", raw, err)
+			return fmt.Errorf("allowed-host[%d]: %w", i, err)
 		}
 	}
 	return nil
@@ -273,10 +274,10 @@ func newHostAllowlist(explicitHosts []string, derivedHosts ...string) (*hostAllo
 		return nil, err
 	}
 	allowed := make(map[string]struct{}, len(explicitHosts)+len(derivedHosts))
-	for _, raw := range explicitHosts {
+	for i, raw := range explicitHosts {
 		canonical, err := normalizeAllowedHost(raw)
 		if err != nil {
-			return nil, fmt.Errorf("allowed-host %q: %w", raw, err)
+			return nil, fmt.Errorf("allowed-host[%d]: %w", i, err)
 		}
 		allowed[canonical] = struct{}{}
 	}
@@ -286,7 +287,7 @@ func newHostAllowlist(explicitHosts []string, derivedHosts ...string) (*hostAllo
 		}
 		canonical, err := normalizeAllowedHost(raw)
 		if err != nil {
-			return nil, fmt.Errorf("derived listener host %q: %w", raw, err)
+			return nil, fmt.Errorf("derived listener host: %w", err)
 		}
 		allowed[canonical] = struct{}{}
 	}
@@ -362,7 +363,7 @@ func normalizeAllowedHost(raw string) (string, error) {
 		}
 		switch c {
 		case '/', '\\', '?', '#', '@', '*', ',', '[', ']', '%':
-			return "", fmt.Errorf("contains disallowed character %q", c)
+			return "", fmt.Errorf("contains disallowed character")
 		}
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil {
@@ -373,7 +374,7 @@ func normalizeAllowedHost(raw string) (string, error) {
 			return "", fmt.Errorf("IPv4-mapped IPv6 addresses are not allowed")
 		}
 		if addr.IsUnspecified() {
-			return "", fmt.Errorf("wildcard address %q is not allowed", addr.String())
+			return "", fmt.Errorf("wildcard address is not allowed")
 		}
 		return addr.String(), nil
 	}
@@ -390,18 +391,18 @@ func normalizeAllowedHost(raw string) (string, error) {
 			return "", fmt.Errorf("invalid hostname label")
 		}
 		if !isASCIIAlnum(label[0]) || !isASCIIAlnum(label[len(label)-1]) {
-			return "", fmt.Errorf("hostname label %q must start and end with alphanumeric character", label)
+			return "", fmt.Errorf("hostname label must start and end with alphanumeric character")
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
 			if !isASCIIAlnum(c) && c != '-' {
-				return "", fmt.Errorf("hostname label %q contains invalid character %q", label, c)
+				return "", fmt.Errorf("hostname label contains invalid character")
 			}
 		}
 	}
 	lastLabel := labels[len(labels)-1]
 	if isWHATWGIPv4NumberLabel(lastLabel) {
-		return "", fmt.Errorf("hostname top-level label %q must not be a numeric IPv4 component", lastLabel)
+		return "", fmt.Errorf("hostname top-level label must not be a numeric IPv4 component")
 	}
 	hasAlpha := false
 	for i := 0; i < len(lastLabel); i++ {
@@ -411,7 +412,7 @@ func normalizeAllowedHost(raw string) (string, error) {
 		}
 	}
 	if !hasAlpha {
-		return "", fmt.Errorf("hostname top-level label %q must contain an ASCII letter", lastLabel)
+		return "", fmt.Errorf("hostname top-level label must contain an ASCII letter")
 	}
 	return lower, nil
 }
@@ -517,16 +518,22 @@ func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, string, er
 		return nil, "", nil
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" || parsed.User != nil {
-		return nil, "", fmt.Errorf("invalid %s URL %q", label, rawTarget)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid %s URL: malformed URL", label)
+	}
+	if parsed.User != nil {
+		return nil, "", fmt.Errorf("invalid %s URL: userinfo is not allowed", label)
+	}
+	if parsed.Host == "" {
+		return nil, "", fmt.Errorf("invalid %s URL: missing host", label)
 	}
 	rawHost := parsed.Hostname()
 	if rawHost == "" {
-		return nil, "", fmt.Errorf("invalid %s URL %q: empty hostname", label, rawTarget)
+		return nil, "", fmt.Errorf("invalid %s URL: empty hostname", label)
 	}
 	canonicalHost, err := normalizeAllowedHost(rawHost)
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid %s host %q: %w", label, rawHost, err)
+		return nil, "", fmt.Errorf("invalid %s host: %w", label, err)
 	}
 	var scheme string
 	switch strings.ToLower(parsed.Scheme) {
@@ -535,7 +542,7 @@ func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, string, er
 	case "wss", "https":
 		scheme = "https"
 	default:
-		return nil, "", fmt.Errorf("unsupported %s scheme %q", label, parsed.Scheme)
+		return nil, "", fmt.Errorf("unsupported %s URL scheme (expected ws, wss, http, or https)", label)
 	}
 	targetPath := parsed.Path
 	if targetPath == "" {

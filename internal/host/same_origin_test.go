@@ -100,9 +100,29 @@ func TestValidateAllowedHosts(t *testing.T) {
 		{"label over 63 chars", strings.Repeat("a", 64) + ".local"},
 		{"host over 253 chars", strings.Repeat("a.", 127) + "local"},
 	}
+	const syntheticSecret = "s3cr3t_fixture_pw_106"
 	for _, tc := range invalid {
 		if err := ValidateAllowedHosts([]string{tc.host}); err == nil {
 			t.Errorf("ValidateAllowedHosts(%s=%q) = nil, want error", tc.name, tc.host)
+		}
+	}
+	// Diagnostics must identify the flag and rule without echoing raw rejected values or embedded credentials.
+	for _, leaky := range []string{
+		"http://op:" + syntheticSecret + "@127.0.0.1:8080",
+		"-" + syntheticSecret + ".local",
+		syntheticSecret + "_bad.local",
+		syntheticSecret + ".0x1",
+		syntheticSecret + ".123-456",
+	} {
+		err := ValidateAllowedHosts([]string{leaky})
+		if err == nil {
+			t.Fatalf("ValidateAllowedHosts(%q) = nil, want error", leaky)
+		}
+		if !strings.Contains(err.Error(), "allowed-host") {
+			t.Errorf("ValidateAllowedHosts error %q missing allowed-host identifier", err.Error())
+		}
+		if strings.Contains(err.Error(), syntheticSecret) {
+			t.Errorf("ValidateAllowedHosts error disclosed synthetic credential: %q", err.Error())
 		}
 	}
 }
@@ -287,23 +307,40 @@ func TestOfflineAndMiddlewareWebSocketHostValidation(t *testing.T) {
 	if _, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{}); err != nil {
 		t.Fatalf("NewUIMiddleware(omitted proxies) unexpected error: %v", err)
 	}
+	const syntheticSecret = "s3cr3t_fixture_ws_106"
 	for _, bad := range []struct {
-		name   string
-		routes WebSocketProxyRoutes
+		name      string
+		routes    WebSocketProxyRoutes
+		wantIdent string
 	}{
-		{"empty hostname telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://:8081/ws"}},
-		{"empty hostname graph ws", WebSocketProxyRoutes{GraphWS: "ws://:8082/ws"}},
-		{"userinfo telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://user@127.0.0.1:8081/ws"}},
-		{"hex wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0x0:8081/ws"}},
-		{"hex loopback graph ws", WebSocketProxyRoutes{GraphWS: "ws://0x7f000001:8082/ws"}},
-		{"trailing dot telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://localhost.:8081/ws"}},
-		{"trailing dot graph ws", WebSocketProxyRoutes{GraphWS: "ws://localhost.:8082/ws"}},
-		{"wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0.0.0.0:8081/ws"}},
-		{"wildcard graph ws", WebSocketProxyRoutes{GraphWS: "ws://[::]:8082/ws"}},
-		{"ipv4-mapped telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://[::ffff:127.0.0.1]:8081/ws"}},
+		{"empty hostname telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://:8081/ws?tok=" + syntheticSecret}, "telemetry_ws"},
+		{"empty hostname graph ws", WebSocketProxyRoutes{GraphWS: "ws://:8082/ws?tok=" + syntheticSecret}, "graph_ws"},
+		{"userinfo telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"}, "telemetry_ws"},
+		{"userinfo graph ws", WebSocketProxyRoutes{GraphWS: "ws://op:" + syntheticSecret + "@127.0.0.1:8082/ws"}, "graph_ws"},
+		{"malformed url telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://op:" + syntheticSecret + "@[::1:8081/ws"}, "telemetry_ws"},
+		{"malformed url graph ws", WebSocketProxyRoutes{GraphWS: "ws://op:" + syntheticSecret + "@[::1:8082/ws"}, "graph_ws"},
+		{"unsupported scheme with secret telemetry ws", WebSocketProxyRoutes{TelemetryWS: syntheticSecret + "://127.0.0.1:8081/ws"}, "telemetry_ws"},
+		{"unsupported scheme with secret graph ws", WebSocketProxyRoutes{GraphWS: syntheticSecret + "://127.0.0.1:8082/ws"}, "graph_ws"},
+		{"invalid label with secret telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://" + syntheticSecret + "_bad.local:8081/ws"}, "telemetry_ws"},
+		{"invalid label with secret graph ws", WebSocketProxyRoutes{GraphWS: "ws://-" + syntheticSecret + ".local:8082/ws"}, "graph_ws"},
+		{"hex wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0x0:8081/ws"}, "telemetry_ws"},
+		{"hex loopback graph ws", WebSocketProxyRoutes{GraphWS: "ws://0x7f000001:8082/ws"}, "graph_ws"},
+		{"trailing dot telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://localhost.:8081/ws"}, "telemetry_ws"},
+		{"trailing dot graph ws", WebSocketProxyRoutes{GraphWS: "ws://localhost.:8082/ws"}, "graph_ws"},
+		{"wildcard telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://0.0.0.0:8081/ws"}, "telemetry_ws"},
+		{"wildcard graph ws", WebSocketProxyRoutes{GraphWS: "ws://[::]:8082/ws"}, "graph_ws"},
+		{"ipv4-mapped telemetry ws", WebSocketProxyRoutes{TelemetryWS: "ws://[::ffff:127.0.0.1]:8081/ws"}, "telemetry_ws"},
 	} {
-		if _, err := NewUIMiddleware("", func() bool { return true }, bad.routes); err == nil {
+		_, err := NewUIMiddleware("", func() bool { return true }, bad.routes)
+		if err == nil {
 			t.Errorf("NewUIMiddleware(%s) = nil, want fail-closed error", bad.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), bad.wantIdent) {
+			t.Errorf("NewUIMiddleware(%s) error %q missing identifier %q", bad.name, err.Error(), bad.wantIdent)
+		}
+		if strings.Contains(err.Error(), syntheticSecret) {
+			t.Errorf("NewUIMiddleware(%s) error disclosed synthetic credential: %q", bad.name, err.Error())
 		}
 	}
 	if _, err := NewUIMiddleware("", func() bool { return true }, WebSocketProxyRoutes{
@@ -314,10 +351,25 @@ func TestOfflineAndMiddlewareWebSocketHostValidation(t *testing.T) {
 	}
 
 	// 2. Offline PrepareConfig/ResolveEndpoints validates resolved WS hostnames for bind overrides
-	// and file configs (both telemetry-websocket and graph-websocket), while preserving wildcard mapping.
-	for _, badHost := range []string{"localhost.", "0x0", "0x7f000001", "gcs.local:80", "::ffff:127.0.0.1", "fe80::1%en0"} {
-		if _, err := PrepareConfig("", PortOverrides{BindHost: badHost, MAVLinkUDPPort: -1}, "dev"); err == nil {
+	// and file configs (both telemetry-websocket and graph-websocket), while preserving wildcard mapping
+	// and never disclosing raw rejected host values or embedded credentials.
+	for _, badHost := range []string{
+		"localhost.",
+		"0x0",
+		"0x7f000001",
+		"gcs.local:80",
+		"::ffff:127.0.0.1",
+		"fe80::1%en0",
+		"ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws",
+		syntheticSecret + "_bad.local",
+	} {
+		_, err := PrepareConfig("", PortOverrides{BindHost: badHost, MAVLinkUDPPort: -1}, "dev")
+		if err == nil {
 			t.Errorf("PrepareConfig(BindHost=%q) = nil, want offline validation error", badHost)
+			continue
+		}
+		if strings.Contains(err.Error(), syntheticSecret) {
+			t.Errorf("PrepareConfig(BindHost) disclosed synthetic credential: %q", err.Error())
 		}
 	}
 
@@ -347,10 +399,18 @@ func TestOfflineAndMiddlewareWebSocketHostValidation(t *testing.T) {
 	}
 
 	for _, compName := range []string{TelemetryWSComponent, GraphWSComponent} {
-		for _, badHost := range []string{"localhost.", "0x0", "127.0.0.0x1", "gcs.local:80"} {
+		for _, badHost := range []string{"localhost.", "0x0", "127.0.0.0x1", "gcs.local:80", "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"} {
 			cfgPath := writeFlowWithWSHost(compName, badHost)
-			if _, err := PrepareConfig(cfgPath, PortOverrides{MAVLinkUDPPort: -1}, "dev"); err == nil {
+			_, err := PrepareConfig(cfgPath, PortOverrides{MAVLinkUDPPort: -1}, "dev")
+			if err == nil {
 				t.Errorf("PrepareConfig(file %s host=%q) = nil, want offline validation error", compName, badHost)
+				continue
+			}
+			if !strings.Contains(err.Error(), compName) {
+				t.Errorf("PrepareConfig(file %s) error %q missing component name", compName, err.Error())
+			}
+			if strings.Contains(err.Error(), syntheticSecret) {
+				t.Errorf("PrepareConfig(file %s) error disclosed synthetic credential: %q", compName, err.Error())
 			}
 		}
 		// Wildcard binds map to loopback 127.0.0.1 and valid hex-labeled DNS hostnames succeed.

@@ -682,7 +682,7 @@ func extractWebSocketURL(cfg *config.Config, componentName string) (string, int,
 	}
 	canonicalHost, err := normalizeAllowedHost(dialHost)
 	if err != nil {
-		return "", 0, fmt.Errorf("%s host %q: %w", componentName, dialHost, err)
+		return "", 0, fmt.Errorf("%s host: %w", componentName, err)
 	}
 	return "ws://" + net.JoinHostPort(canonicalHost, strconv.Itoa(port)) + wsPath, port, nil
 }

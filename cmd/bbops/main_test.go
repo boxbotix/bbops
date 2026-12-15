@@ -1026,12 +1026,17 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 		t.Fatalf("wildcard -bind-host 0.0.0.0 -validate: code=%d stdout=%q stderr=%q", c, stdout.String(), stderr.String())
 	}
 
-	// Invalid -bind-host and invalid WS hosts in file config fail offline -validate and startup before initializing JetStream.
-	for _, badBind := range []string{"localhost.", "0x0", "0x7f000001", "gcs.boxbotix.local:80"} {
+	// Invalid -bind-host and invalid WS hosts in file config fail offline -validate and startup before initializing JetStream
+	// and never disclose raw rejected host strings or synthetic credentials in stdout/stderr.
+	const syntheticSecret = "s3cr3t_cli_pw_106"
+	for _, badBind := range []string{"localhost.", "0x0", "0x7f000001", "gcs.boxbotix.local:80", "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"} {
 		stdout.Reset()
 		stderr.Reset()
 		if c := run([]string{"-validate", "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
 			t.Fatalf("-validate -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("-validate -bind-host disclosed synthetic credential in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
 		dataDir := filepath.Join(t.TempDir(), "untouched-data")
 		stdout.Reset()
@@ -1039,28 +1044,48 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 		if c := run([]string{"-data-dir", dataDir, "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
 			t.Fatalf("startup -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
 		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("startup -bind-host disclosed synthetic credential in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
 		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
 			t.Fatalf("startup -bind-host %q created data dir %q before failing validation", badBind, dataDir)
 		}
 	}
 	for _, wsComp := range []string{host.TelemetryWSComponent, host.GraphWSComponent} {
-		badCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
-			comps := doc["components"].(map[string]any)
-			comp := comps[wsComp].(map[string]any)
-			cfg := comp["config"].(map[string]any)
-			ports := cfg["ports"].(map[string]any)
-			outputs := ports["outputs"].([]any)
-			out := outputs[0].(map[string]any)
-			out["config"].(map[string]any)["host"] = "0x0"
-		})
-		stdout.Reset()
-		stderr.Reset()
-		if c := run([]string{"-validate", "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
-			t.Fatalf("-validate -config (%s host=0x0): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+		for _, badVal := range []string{"0x0", "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"} {
+			badCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
+				comps := doc["components"].(map[string]any)
+				comp := comps[wsComp].(map[string]any)
+				cfg := comp["config"].(map[string]any)
+				ports := cfg["ports"].(map[string]any)
+				outputs := ports["outputs"].([]any)
+				out := outputs[0].(map[string]any)
+				out["config"].(map[string]any)["host"] = badVal
+			})
+			stdout.Reset()
+			stderr.Reset()
+			if c := run([]string{"-validate", "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
+				t.Fatalf("-validate -config (%s): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+			}
+			if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+				t.Fatalf("-validate -config (%s) disclosed synthetic credential: stderr=%q", wsComp, stderr.String())
+			}
+			dataDir := filepath.Join(t.TempDir(), "untouched-cfg-data")
+			stdout.Reset()
+			stderr.Reset()
+			if c := run([]string{"-data-dir", dataDir, "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
+				t.Fatalf("startup -config (%s): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+			}
+			if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+				t.Fatalf("startup -config (%s) disclosed synthetic credential: stderr=%q", wsComp, stderr.String())
+			}
+			if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+				t.Fatalf("startup -config (%s) created data dir %q before failing validation", wsComp, dataDir)
+			}
 		}
 	}
 
-	// 2. Port-bearing, wildcard, hex-IPv4, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind.
+	// 2. Port-bearing, wildcard, hex-IPv4, credential-bearing, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind without echoing credentials.
 	for _, bad := range []string{
 		"gcs.boxbotix.local:80",
 		"0.0.0.0",
@@ -1071,6 +1096,7 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 		"*.boxbotix.local",
 		"a.local,b.local",
 		"http://gcs.boxbotix.local",
+		"http://op:" + syntheticSecret + "@127.0.0.1:8080",
 		"",
 	} {
 		stdout.Reset()
@@ -1078,10 +1104,16 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 		if c := run([]string{"-validate", "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
 			t.Fatalf("-validate -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
 		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("-validate -allowed-host disclosed synthetic credential: stderr=%q", stderr.String())
+		}
 		stdout.Reset()
 		stderr.Reset()
 		if c := run([]string{"-data-dir", filepath.Join(t.TempDir(), "data"), "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
 			t.Fatalf("startup -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("startup -allowed-host disclosed synthetic credential: stderr=%q", stderr.String())
 		}
 	}
 
