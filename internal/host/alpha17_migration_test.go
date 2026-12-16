@@ -19,6 +19,7 @@ import (
 
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/types"
@@ -1500,5 +1501,787 @@ func TestRound1MigrationInvariantsNoSecondArbitrationStrictOutputsOrderedConflic
 				t.Fatalf("%s %s = %v, want %s", tc.name, tc.nestedKey, cfgMap[tc.nestedKey], tc.nestedValue)
 			}
 		}
+	})
+}
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
+func TestRound2MigrationSubPathsRevisionReconcileCreateOnlyReconciledWinnerAndCaseFoldEnvelope(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	uiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>round3</html>"), 0o600); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	bucketName, err := config.BucketName("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("BucketName: %v", err)
+	}
+
+	waitForCondition := func(waitCtx context.Context, desc string, cond func() bool) error {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return nil
+			}
+			select {
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			case <-time.After(15 * time.Millisecond):
+			}
+		}
+		return fmt.Errorf("timed out waiting for %s", desc)
+	}
+
+	t.Run("Finding 1: authoritative KV revision reconciliation honors deletes and newer puts before snapshot capture while keeping post-capture edits frozen", func(t *testing.T) {
+		deleteModes := []struct {
+			name       string
+			deleteComp string
+			seed       func(cfg *config.Config)
+		}{
+			{
+				name:       "pre-capture delete create-only mavlink-ingest",
+				deleteComp: MAVLinkIngestComponent,
+				seed: func(cfg *config.Config) {
+					delete(cfg.Components, MAVLinkIngestComponent)
+				},
+			},
+			{
+				name:       "pre-capture delete update-only graph-index",
+				deleteComp: "graph-index",
+				seed: func(cfg *config.Config) {
+					gx := cfg.Components["graph-index"]
+					injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), nil)
+					cfg.Components["graph-index"] = gx
+				},
+			},
+			{
+				name:       "pre-capture delete combined graph-ingest",
+				deleteComp: "graph-ingest",
+				seed: func(cfg *config.Config) {
+					delete(cfg.Components, MAVLinkIngestComponent)
+					gi := cfg.Components["graph-ingest"]
+					injectOutputsOnComponent(t, &gi, legacyAlpha7GraphIngestOutputs(), nil)
+					cfg.Components["graph-ingest"] = gi
+				},
+			},
+		}
+
+		for _, tc := range deleteModes {
+			t.Run(tc.name, func(t *testing.T) {
+				dataDir := t.TempDir()
+				seedLegacyAlpha7KV(t, ctx, dataDir, tc.seed)
+
+				var hookRan atomic.Bool
+				rt, startErr := StartEphemeral(ctx, Options{
+					DataDir: dataDir,
+					UIDir:   uiDir,
+					Version: "v0.17.1-pre-delete",
+					beforeOverrideSnapshot: func(hookCtx context.Context, _ *natsclient.Client, cfgMgr *config.Manager) error {
+						hookRan.Store(true)
+						// Wait for live manager to observe the migrated/created component,
+						// then delete it and confirm the manager reports it absent before snapshot capture.
+						if err := waitForCondition(hookCtx, tc.deleteComp+" observed migrated", func() bool {
+							comp, ok := cfgMgr.GetConfig().Get().Components[tc.deleteComp]
+							if !ok {
+								return false
+							}
+							_, stillLegacy, sErr := stripLegacyGraphOutputs(comp)
+							return sErr == nil && !stillLegacy
+						}); err != nil {
+							return err
+						}
+						if err := cfgMgr.DeleteComponentFromKV(hookCtx, tc.deleteComp); err != nil {
+							return fmt.Errorf("DeleteComponentFromKV(%s): %w", tc.deleteComp, err)
+						}
+						return waitForCondition(hookCtx, tc.deleteComp+" observed deleted", func() bool {
+							_, ok := cfgMgr.GetConfig().Get().Components[tc.deleteComp]
+							return !ok
+						})
+					},
+				}, 1)
+				if rt != nil {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_ = rt.Stop(stopCtx)
+					stopCancel()
+				}
+				if !hookRan.Load() {
+					t.Fatal("beforeOverrideSnapshot hook did not execute")
+				}
+				if startErr == nil {
+					t.Fatalf("StartEphemeral(%s) unexpectedly succeeded after pre-capture delete of %s", tc.name, tc.deleteComp)
+				}
+			})
+		}
+
+		t.Run("pre-capture newer disabled graph-index with valid legacy outputs refuses boot", func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+				gx := cfg.Components["graph-index"]
+				injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), nil)
+				cfg.Components["graph-index"] = gx
+			})
+
+			var hookRan atomic.Bool
+			rt, startErr := StartEphemeral(ctx, Options{
+				DataDir: dataDir,
+				UIDir:   uiDir,
+				Version: "v0.17.1-pre-disabled-legacy",
+				beforeOverrideSnapshot: func(hookCtx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error {
+					hookRan.Store(true)
+					if err := waitForCondition(hookCtx, "graph-index observed clean", func() bool {
+						comp, ok := cfgMgr.GetConfig().Get().Components["graph-index"]
+						if !ok {
+							return false
+						}
+						_, stillLegacy, sErr := stripLegacyGraphOutputs(comp)
+						return sErr == nil && !stillLegacy
+					}); err != nil {
+						return err
+					}
+					js, jsErr := client.JetStream()
+					if jsErr != nil {
+						return jsErr
+					}
+					kv, kvErr := js.KeyValue(hookCtx, bucketName)
+					if kvErr != nil {
+						return kvErr
+					}
+					comp := cfgMgr.GetConfig().Get().Components["graph-index"]
+					comp.Enabled = false
+					injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIndexOutputs(), nil)
+					raw, mErr := json.Marshal(comp)
+					if mErr != nil {
+						return mErr
+					}
+					if _, pErr := kv.Put(hookCtx, "components.graph-index", raw); pErr != nil {
+						return pErr
+					}
+					return waitForCondition(hookCtx, "graph-index observed disabled", func() bool {
+						live := cfgMgr.GetConfig().Get().Components["graph-index"]
+						return !live.Enabled
+					})
+				},
+			}, 1)
+			if rt != nil {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = rt.Stop(stopCtx)
+				stopCancel()
+			}
+			if !hookRan.Load() {
+				t.Fatal("beforeOverrideSnapshot hook did not execute")
+			}
+			if startErr == nil {
+				t.Fatal("StartEphemeral unexpectedly succeeded after pre-capture put of disabled graph-index with legacy outputs")
+			}
+		})
+
+		t.Run("pre-capture newer valid put of migrated graph-index is honored in boot snapshot", func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+				gx := cfg.Components["graph-index"]
+				injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 500})
+				cfg.Components["graph-index"] = gx
+			})
+
+			var newerRev atomic.Uint64
+			rt, startErr := StartEphemeral(ctx, Options{
+				DataDir: dataDir,
+				UIDir:   uiDir,
+				Version: "v0.17.1-pre-valid-put",
+				beforeOverrideSnapshot: func(hookCtx context.Context, client *natsclient.Client, _ *config.Manager) error {
+					js, jsErr := client.JetStream()
+					if jsErr != nil {
+						return jsErr
+					}
+					kv, kvErr := js.KeyValue(hookCtx, bucketName)
+					if kvErr != nil {
+						return kvErr
+					}
+					entry, gErr := kv.Get(hookCtx, "components.graph-index")
+					if gErr != nil {
+						return gErr
+					}
+					var env map[string]any
+					if uErr := json.Unmarshal(entry.Value(), &env); uErr != nil {
+						return uErr
+					}
+					cfgMap := env["config"].(map[string]any)
+					cfgMap["coalesce_ms"] = 12
+					raw, mErr := json.Marshal(env)
+					if mErr != nil {
+						return mErr
+					}
+					rev, pErr := kv.Put(hookCtx, "components.graph-index", raw)
+					if pErr != nil {
+						return pErr
+					}
+					newerRev.Store(rev)
+					return nil
+				},
+			}, 3)
+			if startErr != nil {
+				t.Fatalf("StartEphemeral(pre-capture newer valid put): %v", startErr)
+			}
+			t.Cleanup(func() {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stopCancel()
+				_ = rt.Stop(stopCtx)
+			})
+			readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer readyCancel()
+			if err := rt.WaitReady(readyCtx); err != nil {
+				t.Fatalf("WaitReady(pre-capture newer valid put): %v", err)
+			}
+			js, err := rt.NATSClient().JetStream()
+			if err != nil {
+				t.Fatalf("JetStream: %v", err)
+			}
+			kv, err := js.KeyValue(ctx, bucketName)
+			if err != nil {
+				t.Fatalf("KeyValue: %v", err)
+			}
+			afterEntry, err := kv.Get(ctx, "components.graph-index")
+			if err != nil {
+				t.Fatalf("kv.Get(graph-index): %v", err)
+			}
+			if afterEntry.Revision() != newerRev.Load() {
+				t.Fatalf("graph-index revision = %d, want newerRev %d", afterEntry.Revision(), newerRev.Load())
+			}
+		})
+
+		t.Run("post-capture delete of migrated graph-index keeps frozen boot snapshot booting cleanly", func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+				gx := cfg.Components["graph-index"]
+				injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), nil)
+				cfg.Components["graph-index"] = gx
+			})
+
+			var hookRan atomic.Bool
+			rt, startErr := StartEphemeral(ctx, Options{
+				DataDir: dataDir,
+				UIDir:   uiDir,
+				Version: "v0.17.1-post-delete",
+				afterOverrideSnapshot: func(hookCtx context.Context, _ *natsclient.Client, cfgMgr *config.Manager) error {
+					hookRan.Store(true)
+					return cfgMgr.DeleteComponentFromKV(hookCtx, "graph-index")
+				},
+			}, 3)
+			if startErr != nil {
+				t.Fatalf("StartEphemeral(post-capture delete) failed: %v", startErr)
+			}
+			t.Cleanup(func() {
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer stopCancel()
+				_ = rt.Stop(stopCtx)
+			})
+			if !hookRan.Load() {
+				t.Fatal("afterOverrideSnapshot hook did not execute")
+			}
+			readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer readyCancel()
+			if err := rt.WaitReady(readyCtx); err != nil {
+				t.Fatalf("WaitReady(post-capture delete): %v", err)
+			}
+		})
+	})
+
+	t.Run("Finding 3: create-only mavlink-ingest winner validates against already-reconciled candidate when graph outputs were cleaned concurrently", func(t *testing.T) {
+		for _, targetGraph := range []string{"graph-index", "graph-ingest"} {
+			t.Run(targetGraph+" cleaned between initial scan and per-key read", func(t *testing.T) {
+				dataDir := t.TempDir()
+				seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+					delete(cfg.Components, MAVLinkIngestComponent)
+					comp := cfg.Components[targetGraph]
+					if targetGraph == "graph-index" {
+						injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 250})
+					} else {
+						injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIngestOutputs(), map[string]any{"ingest_lanes": 6})
+					}
+					cfg.Components[targetGraph] = comp
+				})
+
+				var readHookRan atomic.Bool
+				var createHookRan atomic.Bool
+				var cleanGraphRev atomic.Uint64
+				var winnerRev atomic.Uint64
+
+				rt, startErr := StartEphemeral(ctx, Options{
+					DataDir: dataDir,
+					UIDir:   uiDir,
+					Version: "v0.17.1-create-only-reconciled-" + targetGraph,
+					beforeMigrationRead: func(hookCtx context.Context, client *natsclient.Client) error {
+						readHookRan.Store(true)
+						js, jsErr := client.JetStream()
+						if jsErr != nil {
+							return jsErr
+						}
+						kv, kvErr := js.KeyValue(hookCtx, bucketName)
+						if kvErr != nil {
+							return kvErr
+						}
+						entry, gErr := kv.Get(hookCtx, "components."+targetGraph)
+						if gErr != nil {
+							return gErr
+						}
+						patchedRaw, _, changed, pErr := patchLegacyGraphOutputsEnvelope(entry.Value())
+						if pErr != nil {
+							return pErr
+						}
+						if !changed {
+							return fmt.Errorf("expected legacy outputs on %s before concurrent cleanup", targetGraph)
+						}
+						rev, uErr := kv.Update(hookCtx, "components."+targetGraph, patchedRaw, entry.Revision())
+						if uErr != nil {
+							return uErr
+						}
+						cleanGraphRev.Store(rev)
+						return nil
+					},
+					beforeMigrationCreate: func(hookCtx context.Context, client *natsclient.Client) error {
+						createHookRan.Store(true)
+						js, jsErr := client.JetStream()
+						if jsErr != nil {
+							return jsErr
+						}
+						kv, kvErr := js.KeyValue(hookCtx, bucketName)
+						if kvErr != nil {
+							return kvErr
+						}
+						operatorWinner := types.ComponentConfig{
+							Type:    types.ComponentTypeInput,
+							Name:    mavlink.FactoryName,
+							Enabled: false,
+						}
+						rawWinner, mErr := json.Marshal(operatorWinner)
+						if mErr != nil {
+							return mErr
+						}
+						rev, cErr := kv.Create(hookCtx, "components."+MAVLinkIngestComponent, rawWinner)
+						if cErr != nil {
+							return cErr
+						}
+						winnerRev.Store(rev)
+						return nil
+					},
+				}, 1)
+				if startErr != nil {
+					t.Fatalf("StartEphemeral(%s concurrently cleaned + valid disabled mavlink winner) failed: %v", targetGraph, startErr)
+				}
+				t.Cleanup(func() {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer stopCancel()
+					_ = rt.Stop(stopCtx)
+				})
+				if !readHookRan.Load() || !createHookRan.Load() || cleanGraphRev.Load() == 0 || winnerRev.Load() == 0 {
+					t.Fatalf("hooks did not fire cleanly: read=%v create=%v cleanRev=%d winnerRev=%d",
+						readHookRan.Load(), createHookRan.Load(), cleanGraphRev.Load(), winnerRev.Load())
+				}
+
+				readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+				defer readyCancel()
+				if err := rt.WaitReady(readyCtx); err != nil {
+					t.Fatalf("WaitReady(%s): %v", targetGraph, err)
+				}
+
+				if rt.MAVLinkIngest() != nil || rt.Endpoints().MAVLinkUDPPort != 0 {
+					t.Fatalf("expected adopted disabled mavlink-ingest winner, got ingest=%v endpoints=%+v", rt.MAVLinkIngest(), rt.Endpoints())
+				}
+
+				js, err := rt.NATSClient().JetStream()
+				if err != nil {
+					t.Fatalf("JetStream: %v", err)
+				}
+				kv, err := js.KeyValue(ctx, bucketName)
+				if err != nil {
+					t.Fatalf("KeyValue: %v", err)
+				}
+				gxEntry, err := kv.Get(ctx, "components."+targetGraph)
+				if err != nil {
+					t.Fatalf("kv.Get(%s): %v", targetGraph, err)
+				}
+				if gxEntry.Revision() != cleanGraphRev.Load() {
+					t.Fatalf("%s revision = %d, want untouched cleanGraphRev %d", targetGraph, gxEntry.Revision(), cleanGraphRev.Load())
+				}
+				mavEntry, err := kv.Get(ctx, "components."+MAVLinkIngestComponent)
+				if err != nil {
+					t.Fatalf("kv.Get(%s): %v", MAVLinkIngestComponent, err)
+				}
+				if mavEntry.Revision() != winnerRev.Load() {
+					t.Fatalf("%s revision = %d, want untouched winnerRev %d", MAVLinkIngestComponent, mavEntry.Revision(), winnerRev.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 4: case-folded Config/Ports/Outputs patch in place with zero shadowing sibling and ambiguous envelopes fail closed", func(t *testing.T) {
+		t.Run("unit oracle for case-folded and ambiguous envelopes", func(t *testing.T) {
+			rawCapitalized, err := json.Marshal(map[string]any{
+				"type":          "processor",
+				"name":          "graph-ingest",
+				"enabled":       true,
+				"operator_note": "keep-cap",
+				"operator_seq":  json.Number("9007199254740993"),
+				"Config": map[string]any{
+					"ingest_lanes": 8,
+					"Ports": map[string]any{
+						"Inputs":  []any{},
+						"Outputs": legacyAlpha7GraphIngestOutputs(),
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal capitalized envelope: %v", err)
+			}
+			patched, _, changed, err := patchLegacyGraphOutputsEnvelope(rawCapitalized)
+			if err != nil {
+				t.Fatalf("patchLegacyGraphOutputsEnvelope(Config/Ports/Outputs): %v", err)
+			}
+			if !changed {
+				t.Fatal("expected changed=true for Config/Ports/Outputs")
+			}
+			dec := json.NewDecoder(bytes.NewReader(patched))
+			dec.UseNumber()
+			var out map[string]any
+			if err := dec.Decode(&out); err != nil {
+				t.Fatalf("decode patched: %v", err)
+			}
+			var configKeys []string
+			for k := range out {
+				if strings.EqualFold(k, "config") {
+					configKeys = append(configKeys, k)
+				}
+			}
+			if len(configKeys) != 1 || configKeys[0] != "Config" {
+				t.Fatalf("expected exactly one config key [Config], got %v", configKeys)
+			}
+			if out["operator_note"] != "keep-cap" {
+				t.Fatalf("operator_note = %v, want keep-cap", out["operator_note"])
+			}
+			if n, ok := out["operator_seq"].(json.Number); !ok || n.String() != "9007199254740993" {
+				t.Fatalf("operator_seq = %v, want 9007199254740993", out["operator_seq"])
+			}
+			cfgMap := out["Config"].(map[string]any)
+			portsMap := cfgMap["Ports"].(map[string]any)
+			for k := range portsMap {
+				if strings.EqualFold(k, "outputs") {
+					t.Fatalf("patched Config.Ports still contains outputs key %q", k)
+				}
+			}
+
+			ambiguousCases := []struct {
+				name string
+				raw  string
+			}{
+				{
+					name: "duplicate case-folded config keys",
+					raw:  `{"type":"processor","name":"graph-ingest","enabled":true,"config":{"ports":{"outputs":[{"name":"entity_states","config":{"kind":"kv-write","bucket":"ENTITY_STATES"}}]}},"Config":{"ports":{}}}`,
+				},
+				{
+					name: "duplicate case-folded ports keys",
+					raw:  `{"type":"processor","name":"graph-ingest","enabled":true,"config":{"ports":{"outputs":[{"name":"entity_states","config":{"kind":"kv-write","bucket":"ENTITY_STATES"}}]},"Ports":{}}}`,
+				},
+				{
+					name: "duplicate case-folded outputs keys",
+					raw:  `{"type":"processor","name":"graph-ingest","enabled":true,"config":{"ports":{"outputs":[{"name":"entity_states","config":{"kind":"kv-write","bucket":"ENTITY_STATES"}}],"Outputs":[]}}}`,
+				},
+			}
+			for _, tc := range ambiguousCases {
+				if _, _, _, err := patchLegacyGraphOutputsEnvelope([]byte(tc.raw)); err == nil {
+					t.Fatalf("%s: expected fail-closed error, got nil", tc.name)
+				}
+			}
+		})
+
+		t.Run("warm KV upgrade with capitalized Config patches in place and subsequent edit is visible to fresh ConfigManager", func(t *testing.T) {
+			dataDir := t.TempDir()
+			seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+				gx := cfg.Components["graph-index"]
+				injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 500})
+				cfg.Components["graph-index"] = gx
+
+				gi := cfg.Components["graph-ingest"]
+				injectOutputsOnComponent(t, &gi, legacyAlpha7GraphIngestOutputs(), map[string]any{"ingest_lanes": 8})
+				cfg.Components["graph-ingest"] = gi
+			})
+
+			// Rewrite components.graph-index and components.graph-ingest in KV to use capitalized "Config".
+			{
+				srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+				if err != nil {
+					t.Fatalf("startEmbeddedNATS(Config rewrite): %v", err)
+				}
+				client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+				if err != nil {
+					srv.Shutdown()
+					srv.WaitForShutdown()
+					t.Fatalf("openNATSClient(Config rewrite): %v", err)
+				}
+				js, err := client.JetStream()
+				if err != nil {
+					_ = client.Close(context.Background())
+					srv.Shutdown()
+					srv.WaitForShutdown()
+					t.Fatalf("JetStream(Config rewrite): %v", err)
+				}
+				kv, err := js.KeyValue(ctx, bucketName)
+				if err != nil {
+					_ = client.Close(context.Background())
+					srv.Shutdown()
+					srv.WaitForShutdown()
+					t.Fatalf("KeyValue(Config rewrite): %v", err)
+				}
+				for _, compName := range []string{"graph-index", "graph-ingest"} {
+					entry, gErr := kv.Get(ctx, "components."+compName)
+					if gErr != nil {
+						t.Fatalf("kv.Get(%s): %v", compName, gErr)
+					}
+					dec := json.NewDecoder(bytes.NewReader(entry.Value()))
+					dec.UseNumber()
+					var env map[string]any
+					if dErr := dec.Decode(&env); dErr != nil {
+						t.Fatalf("decode %s: %v", compName, dErr)
+					}
+					env["Config"] = env["config"]
+					delete(env, "config")
+					raw, mErr := json.Marshal(env)
+					if mErr != nil {
+						t.Fatalf("marshal %s: %v", compName, mErr)
+					}
+					if _, pErr := kv.Put(ctx, "components."+compName, raw); pErr != nil {
+						t.Fatalf("kv.Put(%s): %v", compName, pErr)
+					}
+				}
+				_ = client.Close(context.Background())
+				srv.Shutdown()
+				srv.WaitForShutdown()
+			}
+
+			rt, err := StartEphemeral(ctx, Options{
+				DataDir: dataDir,
+				UIDir:   uiDir,
+				Version: "v0.17.1-cap-config",
+			}, 3)
+			if err != nil {
+				t.Fatalf("StartEphemeral(Config spelling): %v", err)
+			}
+			readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+			if err := rt.WaitReady(readyCtx); err != nil {
+				readyCancel()
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = rt.Stop(stopCtx)
+				stopCancel()
+				t.Fatalf("WaitReady(Config spelling): %v", err)
+			}
+			readyCancel()
+
+			js, err := rt.NATSClient().JetStream()
+			if err != nil {
+				t.Fatalf("JetStream: %v", err)
+			}
+			kv, err := js.KeyValue(ctx, bucketName)
+			if err != nil {
+				t.Fatalf("KeyValue: %v", err)
+			}
+
+			// Verify exactly one Config member (no lowercase config sibling) and no ports.outputs,
+			// then edit the original Config member (coalesce_ms=12 / ingest_lanes=12) and confirm
+			// a fresh ConfigManager observes 12 (not shadowed by a stale lowercase config member).
+			for _, tc := range []struct {
+				name      string
+				field     string
+				editedVal int
+			}{
+				{name: "graph-index", field: "coalesce_ms", editedVal: 12},
+				{name: "graph-ingest", field: "ingest_lanes", editedVal: 12},
+			} {
+				entry, gErr := kv.Get(ctx, "components."+tc.name)
+				if gErr != nil {
+					t.Fatalf("kv.Get(%s): %v", tc.name, gErr)
+				}
+				dec := json.NewDecoder(bytes.NewReader(entry.Value()))
+				dec.UseNumber()
+				var env map[string]any
+				if dErr := dec.Decode(&env); dErr != nil {
+					t.Fatalf("decode migrated %s: %v", tc.name, dErr)
+				}
+				var configKeys []string
+				for k := range env {
+					if strings.EqualFold(k, "config") {
+						configKeys = append(configKeys, k)
+					}
+				}
+				if len(configKeys) != 1 || configKeys[0] != "Config" {
+					t.Fatalf("%s after migration has config keys %v, want single [Config] with no lowercase sibling", tc.name, configKeys)
+				}
+				cfgMap := env["Config"].(map[string]any)
+				if portsMap, ok := cfgMap["ports"].(map[string]any); ok {
+					for k := range portsMap {
+						if strings.EqualFold(k, "outputs") {
+							t.Fatalf("%s Config.ports still contains %q after migration", tc.name, k)
+						}
+					}
+				}
+				cfgMap[tc.field] = tc.editedVal
+				editedRaw, mErr := json.Marshal(env)
+				if mErr != nil {
+					t.Fatalf("marshal edited %s: %v", tc.name, mErr)
+				}
+				if _, pErr := kv.Put(ctx, "components."+tc.name, editedRaw); pErr != nil {
+					t.Fatalf("kv.Put edited %s: %v", tc.name, pErr)
+				}
+			}
+
+			// Start a fresh ConfigManager against the live NATS client and verify it reads 12 on both factories.
+			baseCfg, err := LoadConfig("", PortOverrides{})
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			freshMgr, err := config.NewConfigManager(baseCfg, rt.NATSClient(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err != nil {
+				t.Fatalf("NewConfigManager: %v", err)
+			}
+			if err := freshMgr.Start(ctx); err != nil {
+				t.Fatalf("freshMgr.Start: %v", err)
+			}
+			freshSnap := freshMgr.GetConfig().Get()
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = freshMgr.Stop(stopCtx)
+			_ = rt.Stop(stopCtx)
+			stopCancel()
+
+			for _, tc := range []struct {
+				name  string
+				field string
+			}{
+				{name: "graph-index", field: "coalesce_ms"},
+				{name: "graph-ingest", field: "ingest_lanes"},
+			} {
+				comp := freshSnap.Components[tc.name]
+				dec := json.NewDecoder(bytes.NewReader(comp.Config))
+				dec.UseNumber()
+				var doc map[string]any
+				if err := dec.Decode(&doc); err != nil {
+					t.Fatalf("decode fresh %s config: %v", tc.name, err)
+				}
+				if got, ok := doc[tc.field].(json.Number); !ok || got.String() != "12" {
+					t.Fatalf("fresh ConfigManager %s.%s = %v, want 12 (Config member must not be shadowed)", tc.name, tc.field, doc[tc.field])
+				}
+			}
+		})
+
+		t.Run("ambiguous config and Config in KV fails closed preserving exact KV revision", func(t *testing.T) {
+			for _, compName := range []string{"graph-index", "graph-ingest"} {
+				t.Run(compName, func(t *testing.T) {
+					dataDir := t.TempDir()
+					seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+						comp := cfg.Components[compName]
+						if compName == "graph-index" {
+							injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIndexOutputs(), nil)
+						} else {
+							injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIngestOutputs(), nil)
+						}
+						cfg.Components[compName] = comp
+					})
+
+					var beforeRev uint64
+					var beforeVal []byte
+					{
+						srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+						if err != nil {
+							t.Fatalf("startEmbeddedNATS(ambiguous seed): %v", err)
+						}
+						client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+						if err != nil {
+							srv.Shutdown()
+							srv.WaitForShutdown()
+							t.Fatalf("openNATSClient(ambiguous seed): %v", err)
+						}
+						js, err := client.JetStream()
+						if err != nil {
+							_ = client.Close(context.Background())
+							srv.Shutdown()
+							srv.WaitForShutdown()
+							t.Fatalf("JetStream(ambiguous seed): %v", err)
+						}
+						kv, err := js.KeyValue(ctx, bucketName)
+						if err != nil {
+							_ = client.Close(context.Background())
+							srv.Shutdown()
+							srv.WaitForShutdown()
+							t.Fatalf("KeyValue(ambiguous seed): %v", err)
+						}
+						entry, err := kv.Get(ctx, "components."+compName)
+						if err != nil {
+							t.Fatalf("kv.Get(%s): %v", compName, err)
+						}
+						dec := json.NewDecoder(bytes.NewReader(entry.Value()))
+						dec.UseNumber()
+						var env map[string]any
+						if err := dec.Decode(&env); err != nil {
+							t.Fatalf("decode %s: %v", compName, err)
+						}
+						env["Config"] = map[string]any{"ports": map[string]any{}}
+						raw, err := json.Marshal(env)
+						if err != nil {
+							t.Fatalf("marshal ambiguous %s: %v", compName, err)
+						}
+						beforeRev, err = kv.Put(ctx, "components."+compName, raw)
+						if err != nil {
+							t.Fatalf("kv.Put ambiguous %s: %v", compName, err)
+						}
+						beforeVal = raw
+						_ = client.Close(context.Background())
+						srv.Shutdown()
+						srv.WaitForShutdown()
+					}
+
+					rt, startErr := StartEphemeral(ctx, Options{
+						DataDir: dataDir,
+						UIDir:   uiDir,
+						Version: "v0.17.1-ambiguous-" + compName,
+					}, 1)
+					if rt != nil {
+						stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+						_ = rt.Stop(stopCtx)
+						stopCancel()
+					}
+					if startErr == nil {
+						t.Fatalf("StartEphemeral(ambiguous %s) unexpectedly succeeded", compName)
+					}
+
+					// Confirm KV retained exact pre-boot revision and bytes.
+					srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+					if err != nil {
+						t.Fatalf("startEmbeddedNATS(ambiguous verify): %v", err)
+					}
+					defer func() {
+						srv.Shutdown()
+						srv.WaitForShutdown()
+					}()
+					client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+					if err != nil {
+						t.Fatalf("openNATSClient(ambiguous verify): %v", err)
+					}
+					defer func() { _ = client.Close(context.Background()) }()
+					js, err := client.JetStream()
+					if err != nil {
+						t.Fatalf("JetStream(ambiguous verify): %v", err)
+					}
+					kv, err := js.KeyValue(ctx, bucketName)
+					if err != nil {
+						t.Fatalf("KeyValue(ambiguous verify): %v", err)
+					}
+					afterEntry, err := kv.Get(ctx, "components."+compName)
+					if err != nil {
+						t.Fatalf("kv.Get after(%s): %v", compName, err)
+					}
+					if afterEntry.Revision() != beforeRev || !bytes.Equal(afterEntry.Value(), beforeVal) {
+						t.Fatalf("ambiguous %s KV mutated: rev=%d (want %d)", compName, afterEntry.Revision(), beforeRev)
+					}
+				})
+			}
+		})
 	})
 }

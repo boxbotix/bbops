@@ -72,6 +72,7 @@ type Options struct {
 	Now                    func() time.Time
 	RegisterPayloads       func(*payloadregistry.Registry) error
 	Contracts              []projection.Contract
+	beforeMigrationRead    func(ctx context.Context, client *natsclient.Client) error
 	beforeMigrationCreate  func(ctx context.Context, client *natsclient.Client) error
 	beforeMigrationUpdate  func(ctx context.Context, client *natsclient.Client, componentName string) error
 	beforeOverrideSnapshot func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
@@ -197,7 +198,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	// Migrate persisted KV flows (missing pre-M1.2 mavlink-ingest and pre-alpha.13
 	// graph-ingest/graph-index ports.outputs) while keeping the single started
 	// cfgMgr running (never restarting cfgMgr or re-running file-to-KV arbitration).
-	migratedComponents, err := migratePersistedFlow(ctx, client, cfgMgr, baseCfg, opts.Overrides, opts.Version, opts.beforeMigrationCreate, opts.beforeMigrationUpdate)
+	migratedBucket, migratedComponents, err := migratePersistedFlow(ctx, client, cfgMgr, baseCfg, opts.Overrides, opts.Version, opts.beforeMigrationRead, opts.beforeMigrationCreate, opts.beforeMigrationUpdate)
 	if err != nil {
 		return cleanup(fmt.Errorf("migrate persisted configuration: %w", err))
 	}
@@ -209,28 +210,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 
 	// Capture the effective configuration once after identity arbitration,
-	// folding any migrated components or validated create-only winner when the
-	// live watcher has not yet delivered them, and apply process-only listener
-	// overrides and server version onto that detached copy (docs/boot.md steps
-	// 4 and 8). Live cfgMgr stays untouched watching KV for /health and
-	// /services while BootConfig feeds constructors.
+	// reconciling any migrated/adopted component keys against authoritative KV
+	// revisions so watcher lag at the migrated revision is covered while any
+	// delete or newer put occurring before snapshot capture is honored. Apply
+	// process-only listener overrides and server version onto that detached copy
+	// (docs/boot.md steps 4 and 8). Live cfgMgr stays untouched watching KV for
+	// /health and /services while BootConfig feeds constructors.
 	effectiveCfg := cfgMgr.GetConfig().Get()
 	if len(migratedComponents) > 0 {
-		if effectiveCfg.Components == nil {
-			effectiveCfg.Components = make(config.ComponentConfigs, len(migratedComponents))
-		}
-		for _, name := range slices.Sorted(maps.Keys(migratedComponents)) {
-			migratedComp := migratedComponents[name]
-			liveComp, exists := effectiveCfg.Components[name]
-			if !exists {
-				effectiveCfg.Components[name] = migratedComp
-				continue
-			}
-			// If the live watcher has not yet delivered our CAS-updated graph
-			// component, liveComp still carries the pre-migration legacy outputs.
-			if _, stillLegacy, stripErr := stripLegacyGraphOutputs(liveComp); stripErr == nil && stillLegacy {
-				effectiveCfg.Components[name] = migratedComp
-			}
+		if err := reconcileMigratedComponentsAtSnapshot(ctx, client, migratedBucket, effectiveCfg, migratedComponents); err != nil {
+			return cleanup(fmt.Errorf("reconcile migrated configuration at snapshot: %w", err))
 		}
 	}
 	if err := ApplyPortOverrides(effectiveCfg, opts.Overrides); err != nil {
@@ -1167,6 +1156,58 @@ type pendingKVMigrationOp struct {
 	comp     types.ComponentConfig
 }
 
+type migratedKVComponent struct {
+	kvKey    string
+	revision uint64
+	comp     types.ComponentConfig
+}
+
+func reconcileMigratedComponentsAtSnapshot(
+	ctx context.Context,
+	client *natsclient.Client,
+	bucketName string,
+	effectiveCfg *config.Config,
+	migrated map[string]migratedKVComponent,
+) error {
+	js, err := client.JetStream()
+	if err != nil {
+		return fmt.Errorf("acquire JetStream for snapshot reconciliation: %w", err)
+	}
+	kv, err := js.KeyValue(ctx, bucketName)
+	if err != nil {
+		return fmt.Errorf("open config bucket %q for snapshot reconciliation: %w", bucketName, err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(migrated)) {
+		rec := migrated[name]
+		entry, getErr := kv.Get(ctx, rec.kvKey)
+		if getErr != nil {
+			if errors.Is(getErr, jetstream.ErrKeyNotFound) {
+				if effectiveCfg.Components != nil {
+					delete(effectiveCfg.Components, name)
+				}
+				continue
+			}
+			return fmt.Errorf("read %s at snapshot capture: %w", name, getErr)
+		}
+		if effectiveCfg.Components == nil {
+			effectiveCfg.Components = make(config.ComponentConfigs, len(migrated))
+		}
+		if entry.Revision() == rec.revision {
+			effectiveCfg.Components[name] = rec.comp
+			continue
+		}
+		// Authoritative KV moved past the migrated revision before snapshot
+		// capture; honor the newer operator Put instead of overwriting it with
+		// the earlier migrated component.
+		var latest types.ComponentConfig
+		if uErr := json.Unmarshal(entry.Value(), &latest); uErr != nil {
+			return fmt.Errorf("decode newer %s component (rev %d) at snapshot capture: %w", name, entry.Revision(), uErr)
+		}
+		effectiveCfg.Components[name] = latest
+	}
+	return nil
+}
+
 func migratePersistedFlow(
 	ctx context.Context,
 	client *natsclient.Client,
@@ -1174,11 +1215,12 @@ func migratePersistedFlow(
 	baseCfg *config.Config,
 	overrides PortOverrides,
 	version string,
+	beforeRead func(ctx context.Context, client *natsclient.Client) error,
 	beforeCreate func(ctx context.Context, client *natsclient.Client) error,
 	beforeUpdate func(ctx context.Context, client *natsclient.Client, componentName string) error,
-) (map[string]types.ComponentConfig, error) {
+) (string, map[string]migratedKVComponent, error) {
 	if client == nil || cfgMgr == nil || baseCfg == nil {
-		return nil, errors.New("host: nil NATS client, config manager, or base configuration")
+		return "", nil, errors.New("host: nil NATS client, config manager, or base configuration")
 	}
 	current := cfgMgr.GetConfig().Get()
 	_, hasMAVLink := current.Components[MAVLinkIngestComponent]
@@ -1187,13 +1229,13 @@ func migratePersistedFlow(
 	var legacyGraphNames []string
 	for _, name := range slices.Sorted(maps.Keys(current.Components)) {
 		if _, changed, err := stripLegacyGraphOutputs(current.Components[name]); err != nil {
-			return nil, fmt.Errorf("inspect %s for legacy outputs: %w", name, err)
+			return "", nil, fmt.Errorf("inspect %s for legacy outputs: %w", name, err)
 		} else if changed {
 			legacyGraphNames = append(legacyGraphNames, name)
 		}
 	}
 	if !needMAVLink && len(legacyGraphNames) == 0 {
-		return nil, nil
+		return "", nil, nil
 	}
 
 	var mavComp types.ComponentConfig
@@ -1201,21 +1243,27 @@ func migratePersistedFlow(
 		var ok bool
 		mavComp, ok = baseCfg.Clone().Components[MAVLinkIngestComponent]
 		if !ok {
-			return nil, fmt.Errorf("base configuration missing %q", MAVLinkIngestComponent)
+			return "", nil, fmt.Errorf("base configuration missing %q", MAVLinkIngestComponent)
 		}
 	}
 
 	js, err := client.JetStream()
 	if err != nil {
-		return nil, fmt.Errorf("acquire JetStream for config migration: %w", err)
+		return "", nil, fmt.Errorf("acquire JetStream for config migration: %w", err)
 	}
 	bucketName, err := config.BucketName(baseCfg.Platform.Org, baseCfg.Platform.ID)
 	if err != nil {
-		return nil, fmt.Errorf("resolve config bucket name: %w", err)
+		return "", nil, fmt.Errorf("resolve config bucket name: %w", err)
 	}
 	kv, err := js.KeyValue(ctx, bucketName)
 	if err != nil {
-		return nil, fmt.Errorf("open config bucket %q: %w", bucketName, err)
+		return "", nil, fmt.Errorf("open config bucket %q: %w", bucketName, err)
+	}
+
+	if beforeRead != nil {
+		if err := beforeRead(ctx, client); err != nil {
+			return "", nil, err
+		}
 	}
 
 	// Derive each legacy graph component patch from the exact KV entry revision
@@ -1229,12 +1277,12 @@ func migratePersistedFlow(
 	}
 
 	ops := make([]pendingKVMigrationOp, 0, len(legacyGraphNames)+1)
-	migrated := make(map[string]types.ComponentConfig, len(legacyGraphNames)+1)
+	migrated := make(map[string]migratedKVComponent, len(legacyGraphNames)+1)
 
 	if needMAVLink {
 		rawComp, mErr := json.Marshal(mavComp)
 		if mErr != nil {
-			return nil, fmt.Errorf("encode %s component config: %w", MAVLinkIngestComponent, mErr)
+			return "", nil, fmt.Errorf("encode %s component config: %w", MAVLinkIngestComponent, mErr)
 		}
 		candidate.Components[MAVLinkIngestComponent] = mavComp
 		ops = append(ops, pendingKVMigrationOp{
@@ -1250,11 +1298,11 @@ func migratePersistedFlow(
 		kvKey := "components." + name
 		entry, getErr := kv.Get(ctx, kvKey)
 		if getErr != nil {
-			return nil, fmt.Errorf("read %s component for migration: %w", name, getErr)
+			return "", nil, fmt.Errorf("read %s component for migration: %w", name, getErr)
 		}
 		patchedRaw, cleaned, changed, patchErr := patchLegacyGraphOutputsEnvelope(entry.Value())
 		if patchErr != nil {
-			return nil, fmt.Errorf("patch legacy outputs for %s: %w", name, patchErr)
+			return "", nil, fmt.Errorf("patch legacy outputs for %s: %w", name, patchErr)
 		}
 		candidate.Components[name] = cleaned
 		if changed {
@@ -1267,12 +1315,16 @@ func migratePersistedFlow(
 				comp:     cleaned,
 			})
 		} else {
-			migrated[name] = cleaned
+			migrated[name] = migratedKVComponent{
+				kvKey:    kvKey,
+				revision: entry.Revision(),
+				comp:     cleaned,
+			}
 		}
 	}
 
 	if err := validateMigrationCandidate(candidate, overrides, version); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
 	// Execute all planned writes (create + updates) in strict sorted key order
@@ -1286,56 +1338,71 @@ func migratePersistedFlow(
 		case kvMigrationCreate:
 			if beforeCreate != nil {
 				if err := beforeCreate(ctx, client); err != nil {
-					return nil, err
+					return "", nil, err
 				}
 			}
-			_, createErr := kv.Create(ctx, op.kvKey, op.raw)
+			rev, createErr := kv.Create(ctx, op.kvKey, op.raw)
 			if createErr == nil {
-				migrated[op.name] = op.comp
+				migrated[op.name] = migratedKVComponent{
+					kvKey:    op.kvKey,
+					revision: rev,
+					comp:     op.comp,
+				}
 				continue
 			}
 			if !errors.Is(createErr, jetstream.ErrKeyExists) {
-				return nil, fmt.Errorf("conditionally create %s component during upgrade: %w", op.name, createErr)
+				return "", nil, fmt.Errorf("conditionally create %s component during upgrade: %w", op.name, createErr)
 			}
 			// Mixed migrations (more than one planned KV write) stop immediately
 			// on create conflict so no subsequent key is mutated against a stale
 			// candidate and the competing winner survives untouched.
 			if len(ops) > 1 {
-				return nil, fmt.Errorf("create %s component conflicted with concurrent write during mixed upgrade: %w", op.name, createErr)
+				return "", nil, fmt.Errorf("create %s component conflicted with concurrent write during mixed upgrade: %w", op.name, createErr)
 			}
 			// Create-only migration preserves valid concurrent-winner adoption:
-			// fetch and validate the winner before incorporating it into boot.
+			// fetch and validate the winner against the already-reconciled
+			// candidate (which includes any graph components cleaned concurrently
+			// between the initial scan and per-key KV read).
 			winnerEntry, getErr := kv.Get(ctx, op.kvKey)
 			if getErr != nil {
-				return nil, fmt.Errorf("read concurrent %s winner during upgrade: %w", op.name, getErr)
+				return "", nil, fmt.Errorf("read concurrent %s winner during upgrade: %w", op.name, getErr)
 			}
 			var winnerComp types.ComponentConfig
 			if uErr := json.Unmarshal(winnerEntry.Value(), &winnerComp); uErr != nil {
-				return nil, fmt.Errorf("decode concurrent %s winner during upgrade: %w", op.name, uErr)
+				return "", nil, fmt.Errorf("decode concurrent %s winner during upgrade: %w", op.name, uErr)
 			}
-			winnerCandidate := current.Clone()
+			winnerCandidate := candidate.Clone()
 			if winnerCandidate.Components == nil {
 				winnerCandidate.Components = make(config.ComponentConfigs)
 			}
 			winnerCandidate.Components[op.name] = winnerComp
 			if err := validateMigrationCandidate(winnerCandidate, overrides, version); err != nil {
-				return nil, fmt.Errorf("validate concurrent %s winner during upgrade: %w", op.name, err)
+				return "", nil, fmt.Errorf("validate concurrent %s winner during upgrade: %w", op.name, err)
 			}
-			migrated[op.name] = winnerComp
+			migrated[op.name] = migratedKVComponent{
+				kvKey:    op.kvKey,
+				revision: winnerEntry.Revision(),
+				comp:     winnerComp,
+			}
 
 		case kvMigrationUpdate:
 			if beforeUpdate != nil {
 				if err := beforeUpdate(ctx, client, op.name); err != nil {
-					return nil, err
+					return "", nil, err
 				}
 			}
-			if _, updateErr := kv.Update(ctx, op.kvKey, op.raw, op.revision); updateErr != nil {
-				return nil, fmt.Errorf("cas update %s component (rev %d) during upgrade: %w", op.name, op.revision, updateErr)
+			rev, updateErr := kv.Update(ctx, op.kvKey, op.raw, op.revision)
+			if updateErr != nil {
+				return "", nil, fmt.Errorf("cas update %s component (rev %d) during upgrade: %w", op.name, op.revision, updateErr)
 			}
-			migrated[op.name] = op.comp
+			migrated[op.name] = migratedKVComponent{
+				kvKey:    op.kvKey,
+				revision: rev,
+				comp:     op.comp,
+			}
 		}
 	}
-	return migrated, nil
+	return bucketName, migrated, nil
 }
 
 func validateMigrationCandidate(candidate *config.Config, overrides PortOverrides, version string) error {

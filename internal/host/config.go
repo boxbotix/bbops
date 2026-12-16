@@ -234,19 +234,25 @@ func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig,
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return comp, false, nil
 	}
-	portsRaw, hasPorts := doc["ports"]
-	if !hasPorts || portsRaw == nil {
+	portsKey, hasPorts, ambiguousPorts := findCaseFoldKey(doc, "ports")
+	if ambiguousPorts {
+		return comp, false, fmt.Errorf("ambiguous %s config: multiple case-folded %q keys", comp.Name, "ports")
+	}
+	if !hasPorts || doc[portsKey] == nil {
 		return comp, false, nil
 	}
-	portsMap, ok := portsRaw.(map[string]any)
+	portsMap, ok := doc[portsKey].(map[string]any)
 	if !ok {
 		return comp, false, nil
 	}
-	outputsVal, hasOutputs := portsMap["outputs"]
-	if !hasOutputs || outputsVal == nil {
+	outputsKey, hasOutputs, ambiguousOutputs := findCaseFoldKey(portsMap, "outputs")
+	if ambiguousOutputs {
+		return comp, false, fmt.Errorf("ambiguous %s ports config: multiple case-folded %q keys", comp.Name, "outputs")
+	}
+	if !hasOutputs || portsMap[outputsKey] == nil {
 		return comp, false, nil
 	}
-	rawOutputs, err := json.Marshal(outputsVal)
+	rawOutputs, err := json.Marshal(portsMap[outputsKey])
 	if err != nil {
 		return comp, false, fmt.Errorf("encode %s ports.outputs for legacy validation: %w", comp.Name, err)
 	}
@@ -257,7 +263,7 @@ func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig,
 	if !validLegacy {
 		return comp, false, nil
 	}
-	delete(portsMap, "outputs")
+	delete(portsMap, outputsKey)
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return comp, false, err
@@ -335,9 +341,27 @@ func validateLegacyGraphOutputs(factory string, rawOutputs json.RawMessage) (boo
 	return true, nil
 }
 
+// findCaseFoldKey returns the unique key in m matching target case-insensitively.
+// If more than one key in m matches target, ambiguous is true so callers fail
+// closed rather than silently creating or shadowing a sibling key.
+func findCaseFoldKey(m map[string]any, target string) (matched string, found bool, ambiguous bool) {
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if strings.EqualFold(k, target) {
+			if found {
+				return "", true, true
+			}
+			matched = k
+			found = true
+		}
+	}
+	return matched, found, false
+}
+
 // patchLegacyGraphOutputsEnvelope patches only the nested config.ports.outputs
-// field inside a raw KV component JSON envelope, preserving every unrelated
-// top-level envelope member and exact integer JSON representation.
+// field inside a raw KV component JSON envelope, updating the actual case-folded
+// config member in place (or failing closed on ambiguous duplicate case-folded
+// members) while preserving every unrelated top-level envelope member and exact
+// integer JSON representation.
 func patchLegacyGraphOutputsEnvelope(rawEnvelope []byte) ([]byte, types.ComponentConfig, bool, error) {
 	var stored types.ComponentConfig
 	if err := json.Unmarshal(rawEnvelope, &stored); err != nil {
@@ -360,6 +384,11 @@ func patchLegacyGraphOutputsEnvelope(rawEnvelope []byte) ([]byte, types.Componen
 		return nil, types.ComponentConfig{}, false, errors.New("decode raw component envelope: null envelope")
 	}
 
+	configKey, hasConfigKey, ambiguousConfig := findCaseFoldKey(envelope, "config")
+	if ambiguousConfig {
+		return nil, stored, false, fmt.Errorf("ambiguous %s component envelope: multiple case-folded %q keys", stored.Name, "config")
+	}
+
 	cleaned, changed, err := stripLegacyGraphOutputs(stored)
 	if err != nil {
 		return nil, stored, false, err
@@ -367,7 +396,10 @@ func patchLegacyGraphOutputsEnvelope(rawEnvelope []byte) ([]byte, types.Componen
 	if !changed {
 		return rawEnvelope, stored, false, nil
 	}
-	envelope["config"] = json.RawMessage(cleaned.Config)
+	if !hasConfigKey {
+		return nil, stored, false, fmt.Errorf("patch %s component envelope: missing %q member", stored.Name, "config")
+	}
+	envelope[configKey] = json.RawMessage(cleaned.Config)
 	patchedRaw, err := json.Marshal(envelope)
 	if err != nil {
 		return nil, types.ComponentConfig{}, false, fmt.Errorf("encode patched component envelope: %w", err)
