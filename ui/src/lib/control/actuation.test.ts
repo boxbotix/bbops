@@ -6201,4 +6201,268 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Attitude-gated ControlPanel frame selection, single host+browser Bench Gate 4 qualification, and operator runbook
+  it("matches resolveLiveActuationSafety on millisecond-tied timestamps across both disagreement directions and freshness contexts", () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-16T10:40:00.000Z");
+    let nowMs = baseMs;
+    vi.setSystemTime(baseMs);
+    const telemetryRig = new MockWebSocketRig();
+    const skgRig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: (url) => telemetryRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: (url) => skgRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const client: ControlClient = {
+      async submitCommand() {
+        return {
+          ok: true,
+          result: {
+            command_id: "boxbotix.bbops.robotics.uxs.command.s1-tie",
+            sysid: 1,
+            action: "hold-position",
+            cmd_id: 17,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Dispatched",
+            issued_ms: nowMs,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: !req.stop,
+            expires_ms: nowMs + 240,
+          },
+        };
+      },
+    };
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+    });
+
+    telemetryStore.connect();
+    skgStore.connect();
+    telemetryRig.latest.serverOpen();
+    skgRig.latest.serverOpen();
+
+    const putVehicle = (
+      rev: number,
+      tsMs: number,
+      measuredAttitude: boolean,
+    ) => {
+      const tsIso = new Date(tsMs).toISOString();
+      const payload = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": true,
+          "uxs.kinematics.headingdeg": measuredAttitude ? 90 : 0,
+        },
+        {
+          org: "boxbotix",
+          platform: "bbops",
+          observedAt: tsIso,
+          updatedAt: tsIso,
+        },
+      );
+      payload.triples = payload.triples.map((tr) =>
+        tr.predicate === "uxs.attitude.quaternion"
+          ? makeTriple(
+              payload.id,
+              tr.predicate,
+              measuredAttitude
+                ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+                : [0, 0, 0, 0],
+              {
+                source: "mavlink_0xb1",
+                timestamp: tsIso,
+                confidence: measuredAttitude ? 1 : 0,
+                context: measuredAttitude ? "measured" : "unmeasured",
+              },
+            )
+          : tr,
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: payload.id,
+          revision: rev,
+          payload,
+        }),
+      );
+      if (rev === 1) {
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      flushSync();
+      return skgStore.getVehicle(payload.id)!;
+    };
+
+    const sendKin = (seq: number, tsMs: number, hasAttitude: boolean) => {
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq,
+            msg_id: hasAttitude ? 31 : 32,
+            quat_wxyz: hasAttitude
+              ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+              : [0, 0, 0, 0],
+            has_attitude: hasAttitude,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: hasAttitude ? 90 : 0,
+            has_heading: hasAttitude,
+            timestamp: tsMs,
+          },
+        }),
+      );
+      flushSync();
+    };
+
+    try {
+      // Direction 1 (tied timestamp T1): SKG unmeasured vs connected fresh WS #1 measured.
+      // Independent oracle: both streams connected & fresh -> WS #1 wins tie (hasAttitude = true).
+      const vTie1Unmeasured = putVehicle(1, baseMs, false);
+      sendKin(1, baseMs, true);
+      const safetyTie1Initial = controller.reconcileVehicle(vTie1Unmeasured);
+      expect(safetyTie1Initial?.hasAttitude).toBe(true);
+      controller.setFrame("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      // Second measured WS #1 frame at the exact same millisecond timestamp triggers onKinematicsAccepted:
+      // MUST keep Body NED selected and match panel live safety.
+      sendKin(2, baseMs, true);
+      const panelSafetyTie1 = resolveLiveActuationSafety(
+        vTie1Unmeasured,
+        telemetryStore,
+        skgStore,
+        undefined,
+        nowMs,
+      );
+      expect(panelSafetyTie1.hasAttitude).toBe(true);
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+      expect(controller.reconcileVehicle(vTie1Unmeasured)?.hasAttitude).toBe(
+        true,
+      );
+      expect(controller.frame).toBe("body-ned");
+
+      // Direction 2 (tied timestamp T2): SKG measured vs connected fresh WS #1 unmeasured.
+      // Independent oracle: both streams connected & fresh -> WS #1 wins tie (hasAttitude = false).
+      nowMs = baseMs + 50;
+      vi.setSystemTime(nowMs);
+      const vTie2Measured = putVehicle(2, nowMs, true);
+      controller.reconcileVehicle(vTie2Measured);
+      controller.setFrame("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      // Unmeasured WS #1 frame at the exact same millisecond timestamp triggers onKinematicsAccepted:
+      // MUST revert Body NED to Local NED immediately, matching panel live safety.
+      sendKin(3, nowMs, false);
+      const panelSafetyTie2 = resolveLiveActuationSafety(
+        vTie2Measured,
+        telemetryStore,
+        skgStore,
+        undefined,
+        nowMs,
+      );
+      expect(panelSafetyTie2.hasAttitude).toBe(false);
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+      expect(controller.reconcileVehicle(vTie2Measured)?.hasAttitude).toBe(
+        false,
+      );
+      expect(controller.frame).toBe("local-ned");
+
+      // Direction 3 (tied timestamp T3 with freshnessContext making WS #1 ineligible):
+      // Independent oracle: !ws1Fresh && skgFresh -> SKG wins tie (hasAttitude = true),
+      // and onKinematicsAccepted + setFrame + reconcileVehicle + panel safety all agree.
+      nowMs = baseMs + 100;
+      vi.setSystemTime(nowMs);
+      const vTie3Measured = putVehicle(3, nowMs, true);
+      const ws1DisconnectedCtx = {
+        telemetryStatus: "disconnected" as const,
+        skgStatus: "connected" as const,
+        nowMs,
+      };
+      const safetyTie3 = controller.reconcileVehicle(
+        vTie3Measured,
+        ws1DisconnectedCtx,
+      );
+      expect(safetyTie3?.hasAttitude).toBe(true);
+      controller.setFrame("body-ned");
+      expect(controller.frame).toBe("body-ned");
+
+      sendKin(4, nowMs, false);
+      const panelSafetyTie3 = resolveLiveActuationSafety(
+        vTie3Measured,
+        telemetryStore,
+        skgStore,
+        ws1DisconnectedCtx,
+        nowMs,
+      );
+      expect(panelSafetyTie3.hasAttitude).toBe(true);
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      // Direction 4 (custom controller clock diverges from system Date.now()):
+      // Proves onKinematicsAccepted supplies now() rather than falling back to Date.now().
+      nowMs = baseMs + 150;
+      vi.setSystemTime(baseMs - 600_000);
+      const vTie4Measured = putVehicle(4, nowMs, true);
+      controller.reconcileVehicle(vTie4Measured);
+      controller.setFrame("body-ned");
+      expect(controller.frame).toBe("body-ned");
+
+      sendKin(5, nowMs, false);
+      const panelSafetyTie4 = resolveLiveActuationSafety(
+        vTie4Measured,
+        telemetryStore,
+        skgStore,
+        undefined,
+        nowMs,
+      );
+      expect(panelSafetyTie4.hasAttitude).toBe(false);
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
 });

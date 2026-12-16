@@ -888,6 +888,7 @@ export function createActuationController(
   let timerRenewalsInFlight = 0;
   let timerGen = 0;
   let engageCounter = 0;
+  let activeEntityId: string | null = null;
   let engagedEntityId: string | null = null;
   let engagedSession = $state<string | null>(null);
   let teleopSeq = 0;
@@ -1158,6 +1159,43 @@ export function createActuationController(
     };
   }
 
+  function resolveLiveVehicleForSysId(
+    sysid: number,
+    vehicle?: VehicleEntityState | null,
+  ): VehicleEntityState | null {
+    return (
+      vehicle ??
+      (activeSysId === sysid && activeEntityId
+        ? skgStore.getCommandableVehicle(activeEntityId)
+        : null) ??
+      (engagedSysId === sysid && engagedEntityId
+        ? skgStore.getCommandableVehicle(engagedEntityId)
+        : null) ??
+      skgStore.commandableVehicles.find((v) => v.sysid === sysid) ??
+      null
+    );
+  }
+
+  function resolveActiveSafety(
+    sysid: number,
+    vehicle?: VehicleEntityState | null,
+  ): LiveActuationSafety | null {
+    const resolvedVehicle = resolveLiveVehicleForSysId(sysid, vehicle);
+    if (!resolvedVehicle) {
+      return null;
+    }
+    const currentNow = now();
+    return resolveLiveActuationSafety(
+      resolvedVehicle,
+      telemetryStore,
+      skgStore,
+      lastFreshnessContext
+        ? { ...lastFreshnessContext, nowMs: currentNow }
+        : undefined,
+      currentNow,
+    );
+  }
+
   function verifyEngagedVehicleLive(sysid: number): boolean {
     if (engagedSysId !== sysid) {
       return false;
@@ -1166,26 +1204,11 @@ export function createActuationController(
       expireConfirmedLeaseLocal(sysid);
       return false;
     }
-    const liveVehicle =
-      (engagedEntityId
-        ? skgStore.getCommandableVehicle(engagedEntityId)
-        : null) ??
-      skgStore.commandableVehicles.find((v) => v.sysid === sysid) ??
-      null;
-    if (!liveVehicle) {
+    const liveSafety = resolveActiveSafety(sysid);
+    if (!liveSafety) {
       void disengageTeleop({ sendZero: true });
       return false;
     }
-    const currentNow = now();
-    const liveSafety = resolveLiveActuationSafety(
-      liveVehicle,
-      telemetryStore,
-      skgStore,
-      lastFreshnessContext
-        ? { ...lastFreshnessContext, nowMs: currentNow }
-        : undefined,
-      currentNow,
-    );
     syncActiveAttitudeState(sysid, liveSafety.hasAttitude, false);
     if (liveSafety.canEngageTeleop) {
       return true;
@@ -1527,24 +1550,6 @@ export function createActuationController(
       }
     }) ?? null;
 
-  function resolveActiveHasAttitude(
-    sysid: number,
-    vehicle?: VehicleEntityState | null,
-  ): boolean {
-    const resolvedVehicle =
-      vehicle ??
-      (engagedSysId === sysid && engagedEntityId
-        ? skgStore.getCommandableVehicle(engagedEntityId)
-        : null) ??
-      skgStore.commandableVehicles.find((v) => v.sysid === sysid) ??
-      null;
-    const fast = telemetryStore.getKinematics(sysid);
-    if (!resolvedVehicle) {
-      return fast?.has_attitude ?? false;
-    }
-    return resolveLiveVehiclePose(resolvedVehicle, { fast }).hasAttitude;
-  }
-
   function syncActiveAttitudeState(
     sysid: number,
     hasAttitude: boolean,
@@ -1575,7 +1580,10 @@ export function createActuationController(
       if (kin.sysid !== activeSysId) {
         return;
       }
-      const hasAttitude = resolveActiveHasAttitude(kin.sysid);
+      const liveSafety = resolveActiveSafety(kin.sysid);
+      const hasAttitude = liveSafety
+        ? liveSafety.hasAttitude
+        : (telemetryStore.getKinematics(kin.sysid)?.has_attitude ?? false);
       syncActiveAttitudeState(kin.sysid, hasAttitude, true);
     }) ?? null;
 
@@ -1644,6 +1652,7 @@ export function createActuationController(
         if (activeSysId !== null) {
           activeSysId = null;
         }
+        activeEntityId = null;
         activeHasAttitude = false;
         if (frame === "body-ned") {
           frame = "local-ned";
@@ -1674,6 +1683,7 @@ export function createActuationController(
           void disengageTeleop({ sendZero: true });
         }
       }
+      activeEntityId = vehicle.id;
       syncActiveAttitudeState(vehicle.sysid, safety.hasAttitude, true);
 
       if (safety.authority === "direct-crsf-override") {
@@ -1744,6 +1754,7 @@ export function createActuationController(
     engageCounter += 1;
     const session = `s${vehicle.sysid}-e${engageCounter}-${now()}`;
     activeSysId = vehicle.sysid;
+    activeEntityId = vehicle.id;
     engagedSysId = vehicle.sysid;
     engagedEntityId = vehicle.id;
     engagedSession = session;
@@ -2160,6 +2171,12 @@ export function createActuationController(
     setFrame(nextFrame: TeleopFrame) {
       if (!(TELEOP_FRAMES as readonly string[]).includes(nextFrame)) {
         return;
+      }
+      if (activeSysId !== null) {
+        const liveSafety = resolveActiveSafety(activeSysId);
+        if (liveSafety) {
+          syncActiveAttitudeState(activeSysId, liveSafety.hasAttitude, true);
+        }
       }
       if (nextFrame === "body-ned" && !activeHasAttitude) {
         frame = "local-ned";
