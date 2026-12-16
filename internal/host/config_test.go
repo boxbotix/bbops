@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1334,6 +1335,268 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
 		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
 	}
+}
+
+type stubTCPListener struct {
+	addr   net.Addr
+	closed bool
+}
+
+func (s *stubTCPListener) Accept() (net.Conn, error) { return nil, errors.New("not implemented") }
+func (s *stubTCPListener) Close() error {
+	s.closed = true
+	return nil
+}
+func (s *stubTCPListener) Addr() net.Addr { return s.addr }
+
+// spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestAllocateLoopbackPortsDualStackAndStartEphemeralRetry(t *testing.T) {
+	t.Run("AllocateLoopbackPorts returns distinct ports bindable on wildcard and loopback", func(t *testing.T) {
+		ports, err := AllocateLoopbackPorts(4)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackPorts(4): %v", err)
+		}
+		if len(ports) != 4 {
+			t.Fatalf("len(ports) = %d, want 4", len(ports))
+		}
+		seen := make(map[int]bool, 4)
+		for _, p := range ports {
+			if seen[p] {
+				t.Fatalf("duplicate port %d in %v", p, ports)
+			}
+			seen[p] = true
+			lnWild, wErr := net.Listen("tcp", ":"+strconv.Itoa(p))
+			if wErr != nil {
+				t.Fatalf("allocated port %d failed dual-stack wildcard bind :%d: %v", p, p, wErr)
+			}
+			_ = lnWild.Close()
+			lnLoop, lErr := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+			if lErr != nil {
+				t.Fatalf("allocated port %d failed 127.0.0.1:%d bind: %v", p, p, lErr)
+			}
+			_ = lnLoop.Close()
+		}
+	})
+
+	t.Run("probeAvailableTCPPortWith skips foreign 127.0.0.1 occupancy and accepts dual-stack self-owned ports", func(t *testing.T) {
+		// Port 41001: foreign occupant on 127.0.0.1 (listenLoopback fails, ownsLoopback=false) -> skipped while held open.
+		// Port 41002: Linux dual-stack self-owned (listenLoopback fails, ownsLoopback=true) -> accepted.
+		// Port 41003: BSD/macOS dual-bind (listenLoopback succeeds) -> accepted with both listeners closed on return.
+		wildListeners := []*stubTCPListener{
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41001}},
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41002}},
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41003}},
+		}
+		loopListener41003 := &stubTCPListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41003}}
+		wildIdx := 0
+		ports, err := selectDistinctPorts(2, nil, func() (func(), int, error) {
+			for prev := range wildIdx {
+				if wildListeners[prev].closed {
+					t.Fatalf("wildcard listener %d (port %d) closed prematurely before selection finished", prev, wildListeners[prev].addr.(*net.TCPAddr).Port)
+				}
+			}
+			return probeAvailableTCPPortWith(
+				func() (net.Listener, error) {
+					ln := wildListeners[wildIdx]
+					wildIdx++
+					return ln, nil
+				},
+				func(port int) (net.Listener, error) {
+					if port == 41003 {
+						return loopListener41003, nil
+					}
+					return nil, errors.New("bind: address already in use")
+				},
+				func(_ net.Listener, port int) bool {
+					return port == 41002
+				},
+			)
+		})
+		if err != nil {
+			t.Fatalf("selectDistinctPorts: %v", err)
+		}
+		want := []int{41002, 41003}
+		if !slices.Equal(ports, want) {
+			t.Fatalf("ports = %v, want %v (must skip foreign-occupied 41001)", ports, want)
+		}
+		for i, ln := range wildListeners {
+			if !ln.closed {
+				t.Fatalf("wildListeners[%d] was not closed on return", i)
+			}
+		}
+		if !loopListener41003.closed {
+			t.Fatal("loopListener41003 was not closed on return")
+		}
+	})
+
+	t.Run("listenerOwnsLoopbackIPv4 distinguishes IPv4 loopback ownership from IPv6-only listener", func(t *testing.T) {
+		ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen tcp4: %v", err)
+		}
+		defer func() { _ = ln4.Close() }()
+		if !listenerOwnsLoopbackIPv4(ln4, ln4.Addr().(*net.TCPAddr).Port) {
+			t.Fatal("expected listenerOwnsLoopbackIPv4 to return true for 127.0.0.1 listener")
+		}
+		if ln6, v6Err := net.Listen("tcp6", "[::1]:0"); v6Err == nil {
+			defer func() { _ = ln6.Close() }()
+			if listenerOwnsLoopbackIPv4(ln6, ln6.Addr().(*net.TCPAddr).Port) {
+				t.Fatal("expected listenerOwnsLoopbackIPv4 to return false for [::1]-only listener")
+			}
+		}
+	})
+
+	t.Run("StartEphemeral retries auto-allocated EADDRINUSE without masking caller-pinned port conflicts", func(t *testing.T) {
+		ctx := context.Background()
+
+		// 1. Auto-allocated port hits EADDRINUSE on attempt 1 -> reallocates fresh ports and succeeds on attempt 2.
+		tcpBatches := [][]int{{42001, 42002, 42003}, {42011, 42012, 42013}}
+		udpBatches := [][]int{{43001}, {43002}}
+		tcpCalls, udpCalls, startCalls := 0, 0, 0
+		var seenOpts []PortOverrides
+		rt, err := startEphemeralWith(
+			ctx,
+			Options{},
+			3,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if count != 3 || len(excluded) != 0 {
+					t.Fatalf("allocTCP(%d, %v), want (3, empty)", count, excluded)
+				}
+				b := tcpBatches[tcpCalls]
+				tcpCalls++
+				return b, nil
+			},
+			func(count int) ([]int, error) {
+				b := udpBatches[udpCalls]
+				udpCalls++
+				return b, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				startCalls++
+				seenOpts = append(seenOpts, tryOpts.Overrides)
+				if startCalls == 1 {
+					return nil, fmt.Errorf("bind HTTP listener: listen tcp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.HTTPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil {
+			t.Fatalf("auto-allocated EADDRINUSE retry failed: rt=%v err=%v", rt, err)
+		}
+		if startCalls != 2 || tcpCalls != 2 || udpCalls != 2 {
+			t.Fatalf("calls = (start=%d tcp=%d udp=%d), want (2, 2, 2)", startCalls, tcpCalls, udpCalls)
+		}
+		if seenOpts[1].HTTPPort != 42011 || seenOpts[1].MAVLinkUDPPort != 43002 {
+			t.Fatalf("attempt 2 overrides = %+v, want reallocated HTTP=42011 UDP=43002", seenOpts[1])
+		}
+
+		// 2. Caller-pinned MetricsPort conflict fails immediately on attempt 1 without retry.
+		pinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MetricsPort: 19090}},
+			4,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if _, ok := excluded[19090]; !ok || count != 3 {
+					t.Fatalf("expected pinned MetricsPort 19090 excluded and count=3, got count=%d excluded=%v", count, excluded)
+				}
+				return []int{42101, 42102, 42103}, nil
+			},
+			func(int) ([]int, error) { return []int{43101}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				pinnedCalls++
+				return nil, errors.New("start metrics diagnostics: Server.Start: failed to start server on port 19090 failed: listen tcp :19090: bind: address already in use")
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "19090") {
+			t.Fatalf("expected pinned MetricsPort EADDRINUSE error, got %v", err)
+		}
+		if pinnedCalls != 1 {
+			t.Fatalf("pinned MetricsPort conflict retried %d times, want 1 (must never mask caller-pinned conflict)", pinnedCalls)
+		}
+
+		// 3. Caller-pinned HTTPPort is preserved, excluded from auto-allocation, and fails immediately on conflict.
+		httpPinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 18080}},
+			4,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if _, ok := excluded[18080]; !ok || count != 2 {
+					t.Fatalf("expected pinned HTTPPort 18080 excluded and count=2, got count=%d excluded=%v", count, excluded)
+				}
+				return []int{42201, 42202}, nil
+			},
+			func(int) ([]int, error) { return []int{43201}, nil },
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				httpPinnedCalls++
+				if tryOpts.Overrides.HTTPPort != 18080 {
+					t.Fatalf("StartEphemeral overwrote caller-pinned HTTPPort=%d", tryOpts.Overrides.HTTPPort)
+				}
+				return nil, errors.New("bind HTTP listener: listen tcp 127.0.0.1:18080: bind: address already in use")
+			},
+		)
+		if err == nil || httpPinnedCalls != 1 {
+			t.Fatalf("pinned HTTPPort conflict: calls=%d err=%v, want calls=1 non-nil err", httpPinnedCalls, err)
+		}
+
+		// 4. All ports caller-pinned makes zero allocator calls and fails immediately without retry.
+		allPinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 18080, TelemetryWSPort: 18081, GraphWSPort: 18082, MAVLinkUDPPort: 14555}},
+			4,
+			func(int, map[int]struct{}) ([]int, error) {
+				t.Fatal("allocTCP must not be called when all TCP ports are caller-pinned")
+				return nil, nil
+			},
+			func(int) ([]int, error) {
+				t.Fatal("allocUDP must not be called when MAVLinkUDPPort is caller-pinned")
+				return nil, nil
+			},
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				allPinnedCalls++
+				return nil, errors.New("listen tcp 127.0.0.1:18081: bind: address already in use")
+			},
+		)
+		if err == nil || allPinnedCalls != 1 {
+			t.Fatalf("all-pinned conflict: calls=%d err=%v, want calls=1 non-nil err", allPinnedCalls, err)
+		}
+
+		// 5. Non-EADDRINUSE error does not retry, and repeated auto-allocated EADDRINUSE stops at maxAttempts.
+		nonAddrCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42301, 42302, 42303}, nil },
+			func(int) ([]int, error) { return []int{43301}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				nonAddrCalls++
+				return nil, errors.New("synthetic config failure")
+			},
+		)
+		if err == nil || nonAddrCalls != 1 {
+			t.Fatalf("non-EADDRINUSE: calls=%d err=%v, want calls=1 non-nil err", nonAddrCalls, err)
+		}
+
+		exhaustCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			3,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42401, 42402, 42403}, nil },
+			func(int) ([]int, error) { return []int{43401}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				exhaustCalls++
+				return nil, errors.New("listen tcp 127.0.0.1:42401: bind: address already in use")
+			},
+		)
+		if err == nil || exhaustCalls != 3 {
+			t.Fatalf("exhausted auto-allocated EADDRINUSE: calls=%d err=%v, want calls=3 non-nil err", exhaustCalls, err)
+		}
+	})
 }
 
 // spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
