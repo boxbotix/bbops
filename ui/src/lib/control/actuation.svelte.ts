@@ -670,7 +670,7 @@ export function resolveLiveActuationSafety(
     telemetryLink: linkState,
     telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
     skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
-    nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
+    nowMs: fallbackNowMs ?? freshnessContext?.nowMs,
   });
   const hasAttitude = pose.hasAttitude;
 

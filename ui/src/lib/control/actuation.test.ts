@@ -6465,4 +6465,263 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       vi.useRealTimers();
     }
   });
+
+  // spec: cop-ui / Attitude-gated ControlPanel frame selection, single host+browser Bench Gate 4 qualification, and operator runbook
+  it("uses the explicit current clock over cached freshnessContext.nowMs on first Engage across the WS #1 freshness boundary in both directions", async () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-16T11:45:00.000Z");
+    let nowMs = baseMs;
+    vi.setSystemTime(baseMs);
+    const telemetryRig = new MockWebSocketRig();
+    const skgRig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: (url) => telemetryRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: (url) => skgRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const sentTeleops: ControlTeleopRequest[] = [];
+    const client: ControlClient = {
+      async submitCommand() {
+        return {
+          ok: true,
+          result: {
+            command_id:
+              "boxbotix.bbops.robotics.uxs.command.s1-engage-boundary",
+            sysid: 1,
+            action: "hold-position",
+            cmd_id: 17,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Dispatched",
+            issued_ms: nowMs,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        sentTeleops.push({ ...req });
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: !req.stop,
+            expires_ms: nowMs + 240,
+          },
+        };
+      },
+    };
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+    });
+
+    telemetryStore.connect();
+    skgStore.connect();
+    telemetryRig.latest.serverOpen();
+    skgRig.latest.serverOpen();
+
+    const putVehicle = (
+      rev: number,
+      tsMs: number,
+      measuredAttitude: boolean,
+    ) => {
+      const tsIso = new Date(tsMs).toISOString();
+      const payload = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": true,
+          "uxs.kinematics.headingdeg": measuredAttitude ? 90 : 0,
+        },
+        {
+          org: "boxbotix",
+          platform: "bbops",
+          observedAt: tsIso,
+          updatedAt: tsIso,
+        },
+      );
+      payload.triples = payload.triples.map((tr) =>
+        tr.predicate === "uxs.attitude.quaternion"
+          ? makeTriple(
+              payload.id,
+              tr.predicate,
+              measuredAttitude
+                ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+                : [0, 0, 0, 0],
+              {
+                source: "mavlink_0xb1",
+                timestamp: tsIso,
+                confidence: measuredAttitude ? 1 : 0,
+                context: measuredAttitude ? "measured" : "unmeasured",
+              },
+            )
+          : tr,
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: payload.id,
+          revision: rev,
+          payload,
+        }),
+      );
+      if (rev === 1) {
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      flushSync();
+      return skgStore.getVehicle(payload.id)!;
+    };
+
+    const sendKin = (seq: number, tsMs: number, hasAttitude: boolean) => {
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq,
+            msg_id: hasAttitude ? 31 : 32,
+            quat_wxyz: hasAttitude
+              ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+              : [0, 0, 0, 0],
+            has_attitude: hasAttitude,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: hasAttitude ? 90 : 0,
+            has_heading: hasAttitude,
+            timestamp: tsMs,
+          },
+        }),
+      );
+      flushSync();
+    };
+
+    try {
+      // Direction 1: Both streams tied at T1; WS #1 is measured and SKG is unmeasured.
+      // Operator selects Body NED while WS #1 is fresh (T1 + 950 ms). By T1 + 1,050 ms,
+      // WS #1 has aged past its 1,000 ms freshness limit while SKG remains fresh and
+      // WorkspaceShell's 1 Hz freshnessContext.nowMs is still T1 + 950 ms.
+      // Independent oracle: first Engage MUST resolve hasAttitude=false and submit local-ned.
+      const t1 = baseMs;
+      const v1Unmeasured = putVehicle(1, t1, false);
+      sendKin(1, t1, true);
+
+      nowMs = t1 + 950;
+      vi.setSystemTime(nowMs);
+      const workspaceCtx1 = {
+        telemetryStatus: "connected" as const,
+        skgStatus: "connected" as const,
+        skgSynced: true,
+        nowMs: t1 + 950,
+      };
+      const safetyBeforeExpiry1 = controller.reconcileVehicle(
+        v1Unmeasured,
+        workspaceCtx1,
+      );
+      expect(safetyBeforeExpiry1?.hasAttitude).toBe(true);
+      controller.setFrame("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      nowMs = t1 + 1050;
+      vi.setSystemTime(nowMs);
+      const engaged1 = await controller.engageTeleop(
+        v1Unmeasured,
+        workspaceCtx1,
+      );
+      expect(engaged1).toBe(true);
+      const firstEngage1 = sentTeleops.find((req) => req.engage === true);
+      expect(firstEngage1).toBeDefined();
+      expect(firstEngage1?.frame).toBe("local-ned");
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+      expect(
+        resolveLiveActuationSafety(
+          v1Unmeasured,
+          telemetryStore,
+          skgStore,
+          workspaceCtx1,
+          nowMs,
+        ).hasAttitude,
+      ).toBe(false);
+      await controller.disengageTeleop({ sendZero: true });
+      sentTeleops.length = 0;
+
+      // Direction 2: Both streams tied at T2; WS #1 is unmeasured and SKG is measured.
+      // At T2 + 950 ms WS #1 is still fresh (hasAttitude=false). At T2 + 1,050 ms WS #1
+      // ages out while SKG stays fresh, operator selects Body NED, and Engage runs while
+      // WorkspaceShell's cached freshnessContext.nowMs is still T2 + 950 ms.
+      // Independent oracle: first Engage MUST preserve hasAttitude=true and submit body-ned.
+      const t2 = baseMs + 5000;
+      nowMs = t2;
+      vi.setSystemTime(nowMs);
+      const v2Measured = putVehicle(2, t2, true);
+      sendKin(2, t2, false);
+
+      nowMs = t2 + 950;
+      vi.setSystemTime(nowMs);
+      const workspaceCtx2 = {
+        telemetryStatus: "connected" as const,
+        skgStatus: "connected" as const,
+        skgSynced: true,
+        nowMs: t2 + 950,
+      };
+      const safetyBeforeExpiry2 = controller.reconcileVehicle(
+        v2Measured,
+        workspaceCtx2,
+      );
+      expect(safetyBeforeExpiry2?.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+
+      nowMs = t2 + 1050;
+      vi.setSystemTime(nowMs);
+      controller.setFrame("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      const engaged2 = await controller.engageTeleop(v2Measured, workspaceCtx2);
+      expect(engaged2).toBe(true);
+      const firstEngage2 = sentTeleops.find((req) => req.engage === true);
+      expect(firstEngage2).toBeDefined();
+      expect(firstEngage2?.frame).toBe("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+      expect(
+        resolveLiveActuationSafety(
+          v2Measured,
+          telemetryStore,
+          skgStore,
+          workspaceCtx2,
+          nowMs,
+        ).hasAttitude,
+      ).toBe(true);
+      await controller.disengageTeleop({ sendZero: true });
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
 });
