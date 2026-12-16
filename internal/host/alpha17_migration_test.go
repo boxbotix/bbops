@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2928,6 +2930,415 @@ func TestRound3JudgeFindingsRecreatedBucketRevisionReuseRawEnvelopeAmbiguityAndG
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"coalesce_ms":750`) {
 				t.Fatalf("GET /components/config/graph-index = %d %s, want 200 with coalesce_ms:750", resp.StatusCode, string(body))
+			}
+		})
+	})
+}
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
+func TestRound4Finding4IdenticalDuplicateJSONKeysTokenGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	uiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>round5</html>"), 0o600); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	bucketName, err := config.BucketName("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("BucketName: %v", err)
+	}
+
+	baseCfg, err := LoadConfig("", PortOverrides{})
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	// Build raw component envelopes containing identically-spelled duplicate
+	// keys at each of the three JSON levels ("config", "ports", "outputs") in
+	// both member orders (legacy/operator-custom first vs last).
+	buildDuplicateEnvelope := func(t *testing.T, compName, level string, firstIsForeignOrLegacy bool) []byte {
+		t.Helper()
+		cleanComp := baseCfg.Components[compName]
+		legacyComp := cleanComp
+		var validOutputs []any
+		if compName == "graph-index" {
+			validOutputs = legacyAlpha7GraphIndexOutputs()
+			injectOutputsOnComponent(t, &legacyComp, validOutputs, map[string]any{"coalesce_ms": 500})
+		} else {
+			validOutputs = legacyAlpha7GraphIngestOutputs()
+			injectOutputsOnComponent(t, &legacyComp, validOutputs, map[string]any{"ingest_lanes": 8})
+		}
+		validOutputsJSON, mErr := json.Marshal(validOutputs)
+		if mErr != nil {
+			t.Fatalf("marshal validOutputs: %v", mErr)
+		}
+		operatorOutputsJSON := []byte(`[{"name":"operator_out","config":{"kind":"kv-write","bucket":"OPERATOR_BUCKET"}}]`)
+
+		var cleanDoc map[string]any
+		if uErr := json.Unmarshal(cleanComp.Config, &cleanDoc); uErr != nil {
+			t.Fatalf("unmarshal clean %s config: %v", compName, uErr)
+		}
+		cleanPortsJSON, mErr := json.Marshal(cleanDoc["ports"])
+		if mErr != nil {
+			t.Fatalf("marshal clean ports: %v", mErr)
+		}
+		cleanPortsMap := cleanDoc["ports"].(map[string]any)
+		inputsJSON, mErr := json.Marshal(cleanPortsMap["inputs"])
+		if mErr != nil {
+			t.Fatalf("marshal inputs: %v", mErr)
+		}
+
+		switch level {
+		case "config":
+			firstRaw, secondRaw := cleanComp.Config, legacyComp.Config
+			if firstIsForeignOrLegacy {
+				firstRaw, secondRaw = legacyComp.Config, cleanComp.Config
+			}
+			return []byte(fmt.Sprintf(`{"type":%q,"name":%q,"enabled":true,"config":%s,"config":%s}`,
+				cleanComp.Type, cleanComp.Name, string(firstRaw), string(secondRaw)))
+
+		case "ports":
+			foreignPorts := fmt.Sprintf(`{"inputs":%s,"outputs":%s}`, string(inputsJSON), string(operatorOutputsJSON))
+			validLegacyPorts := fmt.Sprintf(`{"inputs":%s,"outputs":%s}`, string(inputsJSON), string(validOutputsJSON))
+			firstPorts, secondPorts := string(cleanPortsJSON), validLegacyPorts
+			if firstIsForeignOrLegacy {
+				firstPorts, secondPorts = foreignPorts, validLegacyPorts
+			}
+			return []byte(fmt.Sprintf(`{"type":%q,"name":%q,"enabled":true,"config":{"ports":%s,"ports":%s}}`,
+				cleanComp.Type, cleanComp.Name, firstPorts, secondPorts))
+
+		case "outputs":
+			firstOut, secondOut := string(validOutputsJSON), string(operatorOutputsJSON)
+			if firstIsForeignOrLegacy {
+				firstOut, secondOut = string(operatorOutputsJSON), string(validOutputsJSON)
+			}
+			return []byte(fmt.Sprintf(`{"type":%q,"name":%q,"enabled":true,"config":{"ports":{"inputs":%s,"outputs":%s,"outputs":%s}}}`,
+				cleanComp.Type, cleanComp.Name, string(inputsJSON), firstOut, secondOut))
+
+		default:
+			t.Fatalf("unknown level %q", level)
+			return nil
+		}
+	}
+
+	levels := []string{"config", "ports", "outputs"}
+	orders := []struct {
+		label                  string
+		firstIsForeignOrLegacy bool
+	}{
+		{label: "first_legacy_or_operator_second_valid", firstIsForeignOrLegacy: true},
+		{label: "first_clean_or_valid_second_legacy_or_operator", firstIsForeignOrLegacy: false},
+	}
+
+	t.Run("initial_KV_scan_rejects_identical_duplicate_config_ports_outputs_in_both_orders", func(t *testing.T) {
+		for _, compName := range []string{"graph-index", "graph-ingest"} {
+			for _, level := range levels {
+				for _, ord := range orders {
+					t.Run(compName+"_"+level+"_"+ord.label, func(t *testing.T) {
+						dataDir := t.TempDir()
+						seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+							delete(cfg.Components, MAVLinkIngestComponent)
+						})
+						dupRaw := buildDuplicateEnvelope(t, compName, level, ord.firstIsForeignOrLegacy)
+
+						var beforeRev uint64
+						{
+							srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+							if err != nil {
+								t.Fatalf("startEmbeddedNATS: %v", err)
+							}
+							client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+							if err != nil {
+								srv.Shutdown()
+								srv.WaitForShutdown()
+								t.Fatalf("openNATSClient: %v", err)
+							}
+							js, err := client.JetStream()
+							if err != nil {
+								_ = client.Close(context.Background())
+								srv.Shutdown()
+								srv.WaitForShutdown()
+								t.Fatalf("JetStream: %v", err)
+							}
+							kv, err := js.KeyValue(ctx, bucketName)
+							if err != nil {
+								_ = client.Close(context.Background())
+								srv.Shutdown()
+								srv.WaitForShutdown()
+								t.Fatalf("KeyValue: %v", err)
+							}
+							beforeRev, err = kv.Put(ctx, "components."+compName, dupRaw)
+							if err != nil {
+								t.Fatalf("kv.Put duplicate %s (%s): %v", compName, level, err)
+							}
+							_ = client.Close(context.Background())
+							srv.Shutdown()
+							srv.WaitForShutdown()
+						}
+
+						rt, startErr := StartEphemeral(ctx, Options{
+							DataDir: dataDir,
+							UIDir:   uiDir,
+							Version: "v0.17.1-dup-init",
+						}, 1)
+						if rt != nil {
+							stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+							_ = rt.Stop(stopCtx)
+							stopCancel()
+						}
+						if startErr == nil {
+							t.Fatalf("StartEphemeral(initial scan duplicate %s %s %s) unexpectedly succeeded", compName, level, ord.label)
+						}
+
+						srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+						if err != nil {
+							t.Fatalf("startEmbeddedNATS verify: %v", err)
+						}
+						defer func() {
+							srv.Shutdown()
+							srv.WaitForShutdown()
+						}()
+						client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+						if err != nil {
+							t.Fatalf("openNATSClient verify: %v", err)
+						}
+						defer func() { _ = client.Close(context.Background()) }()
+						js, err := client.JetStream()
+						if err != nil {
+							t.Fatalf("JetStream verify: %v", err)
+						}
+						kv, err := js.KeyValue(ctx, bucketName)
+						if err != nil {
+							t.Fatalf("KeyValue verify: %v", err)
+						}
+						afterEntry, err := kv.Get(ctx, "components."+compName)
+						if err != nil {
+							t.Fatalf("kv.Get after(%s): %v", compName, err)
+						}
+						if afterEntry.Revision() != beforeRev || !bytes.Equal(afterEntry.Value(), dupRaw) {
+							t.Fatalf("duplicate %s (%s) mutated on initial scan refusal: rev=%d (want %d)", compName, level, afterEntry.Revision(), beforeRev)
+						}
+						if _, mavErr := kv.Get(ctx, "components."+MAVLinkIngestComponent); !errors.Is(mavErr, jetstream.ErrKeyNotFound) {
+							t.Fatalf("expected mavlink-ingest absent after duplicate %s (%s) refusal, got err=%v", compName, level, mavErr)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("snapshot_capture_rejects_identical_duplicate_config_ports_outputs_replacements", func(t *testing.T) {
+		for _, compName := range []string{"graph-index", "graph-ingest"} {
+			for _, level := range levels {
+				t.Run(compName+"_"+level, func(t *testing.T) {
+					dataDir := t.TempDir()
+					seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+						comp := cfg.Components[compName]
+						if compName == "graph-index" {
+							injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIndexOutputs(), nil)
+						} else {
+							injectOutputsOnComponent(t, &comp, legacyAlpha7GraphIngestOutputs(), nil)
+						}
+						cfg.Components[compName] = comp
+					})
+					// Place the clean/valid member last so map/struct decoding alone would have accepted it.
+					dupRaw := buildDuplicateEnvelope(t, compName, level, true)
+					var offendingRev atomic.Uint64
+
+					rt, startErr := StartEphemeral(ctx, Options{
+						DataDir: dataDir,
+						UIDir:   uiDir,
+						Version: "v0.17.1-dup-snap",
+						beforeOverrideSnapshot: func(hookCtx context.Context, client *natsclient.Client, _ *config.Manager) error {
+							js, jsErr := client.JetStream()
+							if jsErr != nil {
+								return jsErr
+							}
+							kv, kvErr := js.KeyValue(hookCtx, bucketName)
+							if kvErr != nil {
+								return kvErr
+							}
+							rev, pErr := kv.Put(hookCtx, "components."+compName, dupRaw)
+							if pErr != nil {
+								return pErr
+							}
+							offendingRev.Store(rev)
+							return nil
+						},
+					}, 1)
+					if rt != nil {
+						stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+						_ = rt.Stop(stopCtx)
+						stopCancel()
+					}
+					if offendingRev.Load() == 0 {
+						t.Fatal("beforeOverrideSnapshot did not run")
+					}
+					if startErr == nil {
+						t.Fatalf("StartEphemeral(snapshot replacement duplicate %s %s) unexpectedly succeeded", compName, level)
+					}
+
+					srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+					if err != nil {
+						t.Fatalf("startEmbeddedNATS verify: %v", err)
+					}
+					defer func() {
+						srv.Shutdown()
+						srv.WaitForShutdown()
+					}()
+					client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+					if err != nil {
+						t.Fatalf("openNATSClient verify: %v", err)
+					}
+					defer func() { _ = client.Close(context.Background()) }()
+					js, err := client.JetStream()
+					if err != nil {
+						t.Fatalf("JetStream verify: %v", err)
+					}
+					kv, err := js.KeyValue(ctx, bucketName)
+					if err != nil {
+						t.Fatalf("KeyValue verify: %v", err)
+					}
+					afterEntry, err := kv.Get(ctx, "components."+compName)
+					if err != nil {
+						t.Fatalf("kv.Get after(%s): %v", compName, err)
+					}
+					if afterEntry.Revision() != offendingRev.Load() || !bytes.Equal(afterEntry.Value(), dupRaw) {
+						t.Fatalf("duplicate %s (%s) mutated on snapshot refusal: rev=%d (want %d)", compName, level, afterEntry.Revision(), offendingRev.Load())
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("create_only_winner_adoption_rejects_disabled_mavlink_ingest_with_repeated_config_keys", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+			delete(cfg.Components, MAVLinkIngestComponent)
+		})
+
+		dupWinner := []byte(`{"type":"input","name":"mavlink-udp","enabled":false,"config":{"bind_host":"127.0.0.1"},"config":{}}`)
+		var winnerRev atomic.Uint64
+		rt, startErr := StartEphemeral(ctx, Options{
+			DataDir: dataDir,
+			UIDir:   uiDir,
+			Version: "v0.17.1-dup-winner",
+			beforeMigrationCreate: func(hookCtx context.Context, client *natsclient.Client) error {
+				js, jsErr := client.JetStream()
+				if jsErr != nil {
+					return jsErr
+				}
+				kv, kvErr := js.KeyValue(hookCtx, bucketName)
+				if kvErr != nil {
+					return kvErr
+				}
+				rev, cErr := kv.Create(hookCtx, "components."+MAVLinkIngestComponent, dupWinner)
+				if cErr != nil {
+					return cErr
+				}
+				winnerRev.Store(rev)
+				return nil
+			},
+		}, 1)
+		if rt != nil {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = rt.Stop(stopCtx)
+			stopCancel()
+		}
+		if winnerRev.Load() == 0 {
+			t.Fatal("beforeMigrationCreate did not run")
+		}
+		if startErr == nil {
+			t.Fatal("StartEphemeral unexpectedly adopted disabled mavlink-ingest concurrent winner with repeated config keys")
+		}
+	})
+
+	t.Run("explicit_config_file_and_PrepareConfig_validate_reject_identical_duplicate_keys", func(t *testing.T) {
+		var topDoc map[string]json.RawMessage
+		if err := json.Unmarshal(configs.DefaultFlowJSON, &topDoc); err != nil {
+			t.Fatalf("unmarshal default flow: %v", err)
+		}
+		var compsRaw map[string]json.RawMessage
+		if err := json.Unmarshal(topDoc["components"], &compsRaw); err != nil {
+			t.Fatalf("unmarshal components: %v", err)
+		}
+
+		for _, compName := range []string{"graph-index", "graph-ingest"} {
+			for _, level := range levels {
+				t.Run(compName+"_"+level, func(t *testing.T) {
+					// Place the valid/clean member last so standard map/struct decoding would have accepted it.
+					dupCompRaw := buildDuplicateEnvelope(t, compName, level, true)
+					var compPairs []string
+					for _, k := range slices.Sorted(maps.Keys(compsRaw)) {
+						val := compsRaw[k]
+						if k == compName {
+							val = dupCompRaw
+						}
+						compPairs = append(compPairs, fmt.Sprintf("%q:%s", k, string(val)))
+					}
+					var topPairs []string
+					for _, k := range slices.Sorted(maps.Keys(topDoc)) {
+						v := topDoc[k]
+						if k == "components" {
+							topPairs = append(topPairs, fmt.Sprintf(`"components":{%s}`, strings.Join(compPairs, ",")))
+						} else {
+							topPairs = append(topPairs, fmt.Sprintf("%q:%s", k, string(v)))
+						}
+					}
+					rawFile := []byte("{" + strings.Join(topPairs, ",") + "}")
+					cfgPath := filepath.Join(t.TempDir(), fmt.Sprintf("dup-%s-%s.json", compName, level))
+					if err := os.WriteFile(cfgPath, rawFile, 0o600); err != nil {
+						t.Fatalf("write duplicate config file: %v", err)
+					}
+
+					if _, err := PrepareConfig(cfgPath, PortOverrides{}, "v0.17.1-dup-file"); err == nil {
+						t.Fatalf("PrepareConfig(%s %s duplicate key) unexpectedly succeeded", compName, level)
+					} else if !strings.Contains(err.Error(), "ambiguous") {
+						t.Fatalf("PrepareConfig(%s %s duplicate key) failed with unexpected error %v, want ambiguous duplicate key error", compName, level, err)
+					}
+					afterDisk, err := os.ReadFile(cfgPath)
+					if err != nil {
+						t.Fatalf("read disk file: %v", err)
+					}
+					if !bytes.Equal(afterDisk, rawFile) {
+						t.Fatalf("PrepareConfig modified explicit file %s on disk", cfgPath)
+					}
+				})
+			}
+		}
+
+		t.Run("duplicate component instance key in components object fails closed leaving disk untouched", func(t *testing.T) {
+			var compPairs []string
+			for _, k := range slices.Sorted(maps.Keys(compsRaw)) {
+				compPairs = append(compPairs, fmt.Sprintf("%q:%s", k, string(compsRaw[k])))
+			}
+			compPairs = append(compPairs, fmt.Sprintf(`"graph-index":%s`, string(compsRaw["graph-index"])))
+			var topPairs []string
+			for _, k := range slices.Sorted(maps.Keys(topDoc)) {
+				v := topDoc[k]
+				if k == "components" {
+					topPairs = append(topPairs, fmt.Sprintf(`"components":{%s}`, strings.Join(compPairs, ",")))
+				} else {
+					topPairs = append(topPairs, fmt.Sprintf("%q:%s", k, string(v)))
+				}
+			}
+			rawFile := []byte("{" + strings.Join(topPairs, ",") + "}")
+			cfgPath := filepath.Join(t.TempDir(), "dup-component-instance.json")
+			if err := os.WriteFile(cfgPath, rawFile, 0o600); err != nil {
+				t.Fatalf("write duplicate component file: %v", err)
+			}
+			if _, err := PrepareConfig(cfgPath, PortOverrides{}, "v0.17.1-dup-comp"); err == nil {
+				t.Fatal("PrepareConfig unexpectedly accepted duplicate graph-index component key")
+			} else if !strings.Contains(err.Error(), "ambiguous") {
+				t.Fatalf("PrepareConfig(duplicate component key) failed with unexpected error %v, want ambiguous error", err)
+			}
+			afterDisk, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatalf("read disk file: %v", err)
+			}
+			if !bytes.Equal(afterDisk, rawFile) {
+				t.Fatal("PrepareConfig modified explicit file on disk")
 			}
 		})
 	})
