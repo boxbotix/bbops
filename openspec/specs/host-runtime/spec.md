@@ -1,7 +1,7 @@
 # host-runtime Specification
 
 ## Purpose
-Defines the `bbops` standalone Go host binary CLI contract, embedded NATS/JetStream and `semengine` (`v0.1.0-alpha.7`) SKG runtime lifecycle, ADR-115 GraphQL and dual `output/websocket` streaming planes, and Svelte 5 COP/GCS shell bootstrap invariants.
+Defines the `bbops` standalone Go host binary CLI contract, embedded NATS/JetStream and `semengine` (`v0.1.0-alpha.17.1`) SKG runtime lifecycle, ADR-115 GraphQL and dual `output/websocket` streaming planes, and Svelte 5 COP/GCS shell bootstrap invariants.
 
 ## Requirements
 

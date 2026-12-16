@@ -95,7 +95,7 @@ type ResolvedEndpoints struct {
 	MAVLinkUDPAddr string
 }
 
-// RegisterComponents registers the SemEngine v0.1.0-alpha.7 SKG, GraphQL gateway,
+// RegisterComponents registers the SemEngine v0.1.0-alpha.17.1 SKG, GraphQL gateway,
 // dual-WebSocket, and bbops MAVLink v2 UDP ingest component factories.
 func RegisterComponents(registry *component.Registry) error {
 	return registerComponentsWithHook(registry, nil)
@@ -174,6 +174,16 @@ func upgradeLegacyFlowInMemory(cfg *config.Config) error {
 	if cfg == nil {
 		return nil
 	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Components)) {
+		comp := cfg.Components[name]
+		cleaned, changed, err := stripLegacyGraphOutputs(comp)
+		if err != nil {
+			return fmt.Errorf("upgrade legacy %s outputs: %w", name, err)
+		}
+		if changed {
+			cfg.Components[name] = cleaned
+		}
+	}
 	if _, hasMAV := cfg.Components[MAVLinkIngestComponent]; hasMAV {
 		return nil
 	}
@@ -196,6 +206,46 @@ func upgradeLegacyFlowInMemory(cfg *config.Config) error {
 	}
 	cfg.Components[MAVLinkIngestComponent] = mavComp
 	return nil
+}
+
+// stripLegacyGraphOutputs removes obsolete non-empty ports.outputs arrays from
+// graph-ingest and graph-index component configs (rejected by SemEngine
+// v0.1.0-alpha.13+) while preserving all other fields and leaving malformed
+// configs untouched so validation fails closed.
+func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig, bool, error) {
+	if comp.Name != "graph-ingest" && comp.Name != "graph-index" {
+		return comp, false, nil
+	}
+	if isEmptyOrNullJSON(comp.Config) {
+		return comp, false, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(comp.Config))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		// Leave malformed JSON untouched so ValidateOffline fails closed.
+		return comp, false, nil
+	}
+	portsMap, ok := doc["ports"].(map[string]any)
+	if !ok {
+		return comp, false, nil
+	}
+	outputsRaw, hasOutputs := portsMap["outputs"]
+	if !hasOutputs {
+		return comp, false, nil
+	}
+	outputsList, ok := outputsRaw.([]any)
+	if !ok || len(outputsList) == 0 {
+		// Leave empty slices and non-array corrupt values untouched.
+		return comp, false, nil
+	}
+	delete(portsMap, "outputs")
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return comp, false, err
+	}
+	comp.Config = encoded
+	return comp, true, nil
 }
 
 // PrepareConfig reads path once, validates the un-overridden base flow that

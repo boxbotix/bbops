@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +72,7 @@ type Options struct {
 	RegisterPayloads       func(*payloadregistry.Registry) error
 	Contracts              []projection.Contract
 	beforeMigrationCreate  func(ctx context.Context, client *natsclient.Client) error
+	beforeMigrationUpdate  func(ctx context.Context, client *natsclient.Client, componentName string) error
 	beforeOverrideSnapshot func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
 	afterOverrideSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
 	afterEndpointSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
@@ -190,12 +193,11 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	rt.configManager = cfgMgr
 
-	// Migrate valid pre-M1.2 persisted KV flows by conditionally creating the
-	// missing mavlink-ingest component while preserving existing operator writes.
-	// When migration writes or adopts a KV entry, restart ConfigManager from
-	// baseCfg.Clone() so syncFromKV loads the migrated key before UpdatesOnly()
-	// watches open and no delayed migration watch replay can revert overrides.
-	migrated, err := migratePersistedFlow(ctx, client, cfgMgr, baseCfg, opts.Overrides, opts.Version, opts.beforeMigrationCreate)
+	// Migrate persisted KV flows (missing pre-M1.2 mavlink-ingest and pre-alpha.13
+	// graph-ingest/graph-index ports.outputs) while preserving unrelated operator
+	// writes. When migration writes or adopts a KV entry, restart ConfigManager
+	// from baseCfg.Clone() so syncFromKV loads the migrated keys cleanly.
+	migrated, err := migratePersistedFlow(ctx, client, cfgMgr, baseCfg, opts.Overrides, opts.Version, opts.beforeMigrationCreate, opts.beforeMigrationUpdate)
 	if err != nil {
 		return cleanup(fmt.Errorf("migrate persisted configuration: %w", err))
 	}
@@ -223,24 +225,18 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
-	// Apply explicit process listener overrides and server version AFTER KV
-	// arbitration and capture effectiveCfg inside the same SafeConfig.Mutate
-	// lock so no concurrent KV watcher update can slip in between applying
-	// process overrides and snapshotting the boot configuration.
-	var effectiveCfg *config.Config
-	if err := cfgMgr.GetConfig().Mutate(func(c *config.Config) error {
-		if err := ApplyPortOverrides(c, opts.Overrides); err != nil {
-			return err
-		}
-		if opts.Version != "" {
-			if err := setServerVersion(c, opts.Version); err != nil {
-				return err
-			}
-		}
-		effectiveCfg = c.Clone()
-		return nil
-	}); err != nil {
+	// Capture the effective configuration once after identity arbitration and
+	// apply process-only listener overrides and server version onto that
+	// detached copy (docs/boot.md steps 4 and 8). Live cfgMgr stays untouched
+	// watching KV for /health and /services while BootConfig feeds constructors.
+	effectiveCfg := cfgMgr.GetConfig().Get()
+	if err := ApplyPortOverrides(effectiveCfg, opts.Overrides); err != nil {
 		return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+	}
+	if opts.Version != "" {
+		if err := setServerVersion(effectiveCfg, opts.Version); err != nil {
+			return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+		}
 	}
 
 	if opts.afterOverrideSnapshot != nil {
@@ -357,12 +353,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
-	bootCfgMgr, err := config.NewConfigManager(effectiveCfg.Clone(), client, logger)
-	if err != nil {
-		return cleanup(fmt.Errorf("create immutable boot config manager: %w", err))
-	}
-	svcReg, err := newBootServiceRegistry(bootCfgMgr)
-	if err != nil {
+	svcReg := service.NewServiceRegistry()
+	if err := service.RegisterAll(svcReg); err != nil {
 		return cleanup(fmt.Errorf("register framework services: %w", err))
 	}
 
@@ -440,6 +432,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:            logger,
 		Platform:          rt.platform,
 		Manager:           cfgMgr,
+		BootConfig:        effectiveCfg.Clone(),
 		ComponentRegistry: compReg,
 		PayloadRegistry:   payloadReg,
 	}
@@ -1155,6 +1148,14 @@ func setServerVersion(cfg *config.Config, ver string) error {
 	return nil
 }
 
+type pendingKVComponentUpdate struct {
+	name     string
+	kvKey    string
+	revision uint64
+	raw      []byte
+	comp     types.ComponentConfig
+}
+
 func migratePersistedFlow(
 	ctx context.Context,
 	client *natsclient.Client,
@@ -1163,42 +1164,33 @@ func migratePersistedFlow(
 	overrides PortOverrides,
 	version string,
 	beforeCreate func(ctx context.Context, client *natsclient.Client) error,
+	beforeUpdate func(ctx context.Context, client *natsclient.Client, componentName string) error,
 ) (bool, error) {
 	if client == nil || cfgMgr == nil || baseCfg == nil {
 		return false, errors.New("host: nil NATS client, config manager, or base configuration")
 	}
 	current := cfgMgr.GetConfig().Get()
-	if _, exists := current.Components[MAVLinkIngestComponent]; exists {
+	_, hasMAVLink := current.Components[MAVLinkIngestComponent]
+	needMAVLink := !hasMAVLink
+
+	var legacyGraphNames []string
+	for _, name := range slices.Sorted(maps.Keys(current.Components)) {
+		if _, changed, err := stripLegacyGraphOutputs(current.Components[name]); err != nil {
+			return false, fmt.Errorf("inspect %s for legacy outputs: %w", name, err)
+		} else if changed {
+			legacyGraphNames = append(legacyGraphNames, name)
+		}
+	}
+	if !needMAVLink && len(legacyGraphNames) == 0 {
 		return false, nil
 	}
 
-	mavComp, ok := baseCfg.Clone().Components[MAVLinkIngestComponent]
-	if !ok {
-		return false, fmt.Errorf("base configuration missing %q", MAVLinkIngestComponent)
-	}
-
-	// Validate the migrated candidate (preserving existing KV settings + overrides)
-	// before mutating KV so corrupt or foreign KV stores fail closed untouched.
-	candidate := current.Clone()
-	if candidate.Components == nil {
-		candidate.Components = make(config.ComponentConfigs)
-	}
-	candidate.Components[MAVLinkIngestComponent] = mavComp
-	if err := ApplyPortOverrides(candidate, overrides); err != nil {
-		return false, err
-	}
-	if version != "" {
-		if err := setServerVersion(candidate, version); err != nil {
-			return false, err
-		}
-	}
-	if _, err := ValidateOffline(candidate); err != nil {
-		return false, err
-	}
-
-	if beforeCreate != nil {
-		if err := beforeCreate(ctx, client); err != nil {
-			return false, err
+	var mavComp types.ComponentConfig
+	if needMAVLink {
+		var ok bool
+		mavComp, ok = baseCfg.Clone().Components[MAVLinkIngestComponent]
+		if !ok {
+			return false, fmt.Errorf("base configuration missing %q", MAVLinkIngestComponent)
 		}
 	}
 
@@ -1214,48 +1206,86 @@ func migratePersistedFlow(
 	if err != nil {
 		return false, fmt.Errorf("open config bucket %q: %w", bucketName, err)
 	}
-	rawComp, err := json.Marshal(mavComp)
-	if err != nil {
-		return false, fmt.Errorf("encode %s component config: %w", MAVLinkIngestComponent, err)
+
+	// Derive each legacy graph component update from the exact KV entry revision
+	// we are about to validate and CAS-update, then validate the whole candidate
+	// before writing any key so corrupt or foreign KV stores fail closed untouched.
+	candidate := current.Clone()
+	if candidate.Components == nil {
+		candidate.Components = make(config.ComponentConfigs)
+	}
+	if needMAVLink {
+		candidate.Components[MAVLinkIngestComponent] = mavComp
 	}
 
-	kvKey := "components." + MAVLinkIngestComponent
-	if _, createErr := kv.Create(ctx, kvKey, rawComp); createErr != nil && !errors.Is(createErr, jetstream.ErrKeyExists) {
-		return false, fmt.Errorf("conditionally create %s component during upgrade: %w", MAVLinkIngestComponent, createErr)
+	pendingUpdates := make([]pendingKVComponentUpdate, 0, len(legacyGraphNames))
+	for _, name := range legacyGraphNames {
+		kvKey := "components." + name
+		entry, getErr := kv.Get(ctx, kvKey)
+		if getErr != nil {
+			return false, fmt.Errorf("read %s component for migration: %w", name, getErr)
+		}
+		var stored types.ComponentConfig
+		if err := json.Unmarshal(entry.Value(), &stored); err != nil {
+			return false, fmt.Errorf("decode %s component for migration: %w", name, err)
+		}
+		cleaned, changed, err := stripLegacyGraphOutputs(stored)
+		if err != nil {
+			return false, fmt.Errorf("strip legacy outputs from %s: %w", name, err)
+		}
+		candidate.Components[name] = cleaned
+		if changed {
+			rawUpdated, mErr := json.Marshal(cleaned)
+			if mErr != nil {
+				return false, fmt.Errorf("encode migrated %s component config: %w", name, mErr)
+			}
+			pendingUpdates = append(pendingUpdates, pendingKVComponentUpdate{
+				name:     name,
+				kvKey:    kvKey,
+				revision: entry.Revision(),
+				raw:      rawUpdated,
+				comp:     cleaned,
+			})
+		}
+	}
+
+	if err := ApplyPortOverrides(candidate, overrides); err != nil {
+		return false, err
+	}
+	if version != "" {
+		if err := setServerVersion(candidate, version); err != nil {
+			return false, err
+		}
+	}
+	if _, err := ValidateOffline(candidate); err != nil {
+		return false, err
+	}
+
+	if needMAVLink {
+		if beforeCreate != nil {
+			if err := beforeCreate(ctx, client); err != nil {
+				return false, err
+			}
+		}
+		rawComp, err := json.Marshal(mavComp)
+		if err != nil {
+			return false, fmt.Errorf("encode %s component config: %w", MAVLinkIngestComponent, err)
+		}
+		kvKey := "components." + MAVLinkIngestComponent
+		if _, createErr := kv.Create(ctx, kvKey, rawComp); createErr != nil && !errors.Is(createErr, jetstream.ErrKeyExists) {
+			return false, fmt.Errorf("conditionally create %s component during upgrade: %w", MAVLinkIngestComponent, createErr)
+		}
+	}
+
+	for _, upd := range pendingUpdates {
+		if beforeUpdate != nil {
+			if err := beforeUpdate(ctx, client, upd.name); err != nil {
+				return false, err
+			}
+		}
+		if _, updateErr := kv.Update(ctx, upd.kvKey, upd.raw, upd.revision); updateErr != nil {
+			return false, fmt.Errorf("cas update %s component (rev %d) during upgrade: %w", upd.name, upd.revision, updateErr)
+		}
 	}
 	return true, nil
-}
-
-func newBootServiceRegistry(bootCfgMgr *config.Manager) (*service.Registry, error) {
-	baseReg := service.NewServiceRegistry()
-	if err := service.RegisterAll(baseReg); err != nil {
-		return nil, err
-	}
-	reg := service.NewServiceRegistry()
-	for _, name := range []string{
-		"metrics",
-		"component-manager",
-		"message-logger",
-		service.StorageObservabilityServiceName,
-		"heartbeat",
-		"metrics-forwarder",
-		"log-forwarder",
-	} {
-		ctor, ok := baseReg.Constructor(name)
-		if !ok {
-			continue
-		}
-		orig := ctor
-		if err := reg.Register(name, func(raw json.RawMessage, deps *service.Dependencies) (service.Service, error) {
-			if deps != nil && bootCfgMgr != nil {
-				frozen := *deps
-				frozen.Manager = bootCfgMgr
-				return orig(raw, &frozen)
-			}
-			return orig(raw, deps)
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return reg, nil
 }
