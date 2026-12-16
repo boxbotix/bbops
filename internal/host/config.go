@@ -161,6 +161,9 @@ func LoadConfig(path string, overrides PortOverrides) (*config.Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	if path != "" {
+		if err := validateRawFileGraphEnvelopes(data); err != nil {
+			return nil, err
+		}
 		if err := upgradeLegacyFlowInMemory(cfg); err != nil {
 			return nil, err
 		}
@@ -249,21 +252,31 @@ func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig,
 	if ambiguousOutputs {
 		return comp, false, fmt.Errorf("ambiguous %s ports config: multiple case-folded %q keys", comp.Name, "outputs")
 	}
-	if !hasOutputs || portsMap[outputsKey] == nil {
+	changed := false
+	if hasOutputs && portsMap[outputsKey] != nil {
+		rawOutputs, err := json.Marshal(portsMap[outputsKey])
+		if err != nil {
+			return comp, false, fmt.Errorf("encode %s ports.outputs for legacy validation: %w", comp.Name, err)
+		}
+		validLegacy, err := validateLegacyGraphOutputs(comp.Name, rawOutputs)
+		if err != nil {
+			return comp, false, err
+		}
+		if validLegacy {
+			delete(portsMap, outputsKey)
+			changed = true
+		}
+	}
+	// SemEngine v0.1.0-alpha.17+ strictly requires lowercase "ports" on
+	// graph-index, whereas v0.1.0-alpha.7 accepted capitalized "Ports".
+	if comp.Name == "graph-index" && portsKey != "ports" {
+		doc["ports"] = portsMap
+		delete(doc, portsKey)
+		changed = true
+	}
+	if !changed {
 		return comp, false, nil
 	}
-	rawOutputs, err := json.Marshal(portsMap[outputsKey])
-	if err != nil {
-		return comp, false, fmt.Errorf("encode %s ports.outputs for legacy validation: %w", comp.Name, err)
-	}
-	validLegacy, err := validateLegacyGraphOutputs(comp.Name, rawOutputs)
-	if err != nil {
-		return comp, false, err
-	}
-	if !validLegacy {
-		return comp, false, nil
-	}
-	delete(portsMap, outputsKey)
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		return comp, false, err
@@ -357,38 +370,133 @@ func findCaseFoldKey(m map[string]any, target string) (matched string, found boo
 	return matched, found, false
 }
 
+func decodeRawComponentEnvelope(rawEnvelope []byte) (map[string]any, types.ComponentConfig, string, bool, error) {
+	var stored types.ComponentConfig
+	if err := json.Unmarshal(rawEnvelope, &stored); err != nil {
+		return nil, types.ComponentConfig{}, "", false, fmt.Errorf("decode component envelope: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawEnvelope))
+	dec.UseNumber()
+	var envelope map[string]any
+	if err := dec.Decode(&envelope); err != nil {
+		return nil, types.ComponentConfig{}, "", false, fmt.Errorf("decode raw component envelope: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, types.ComponentConfig{}, "", false, errors.New("decode raw component envelope: multiple JSON values")
+		}
+		return nil, types.ComponentConfig{}, "", false, fmt.Errorf("decode raw component envelope: %w", err)
+	}
+	if envelope == nil {
+		return nil, types.ComponentConfig{}, "", false, errors.New("decode raw component envelope: null envelope")
+	}
+	configKey, hasConfigKey, ambiguousConfig := findCaseFoldKey(envelope, "config")
+	if ambiguousConfig {
+		return nil, stored, "", false, fmt.Errorf("ambiguous %s component envelope: multiple case-folded %q keys", stored.Name, "config")
+	}
+	return envelope, stored, configKey, hasConfigKey, nil
+}
+
+func checkUniqueGraphConfigKeys(comp types.ComponentConfig) error {
+	if comp.Name != "graph-ingest" && comp.Name != "graph-index" {
+		return nil
+	}
+	if isEmptyOrNullJSON(comp.Config) {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(comp.Config))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return nil
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil
+	}
+	portsKey, hasPorts, ambiguousPorts := findCaseFoldKey(doc, "ports")
+	if ambiguousPorts {
+		return fmt.Errorf("ambiguous %s config: multiple case-folded %q keys", comp.Name, "ports")
+	}
+	if !hasPorts || doc[portsKey] == nil {
+		return nil
+	}
+	portsMap, ok := doc[portsKey].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, _, ambiguousOutputs := findCaseFoldKey(portsMap, "outputs"); ambiguousOutputs {
+		return fmt.Errorf("ambiguous %s ports config: multiple case-folded %q keys", comp.Name, "outputs")
+	}
+	return nil
+}
+
+// decodeVerifiedKVComponentEnvelope decodes a raw KV component envelope while
+// requiring unique case-folded config (and graph ports/outputs) members so
+// ambiguous envelopes fail closed when read directly at snapshot capture.
+func decodeVerifiedKVComponentEnvelope(rawEnvelope []byte) (types.ComponentConfig, error) {
+	_, stored, _, _, err := decodeRawComponentEnvelope(rawEnvelope)
+	if err != nil {
+		return types.ComponentConfig{}, err
+	}
+	if err := checkUniqueGraphConfigKeys(stored); err != nil {
+		return types.ComponentConfig{}, err
+	}
+	return stored, nil
+}
+
+// validateRawFileGraphEnvelopes rejects explicit flow files whose raw
+// graph-ingest / graph-index component envelopes declare ambiguous duplicate
+// case-folded config members before typed decoding discards one of them.
+func validateRawFileGraphEnvelopes(data []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil
+	}
+	var compRaw json.RawMessage
+	for _, k := range slices.Sorted(maps.Keys(top)) {
+		if strings.EqualFold(k, "components") {
+			if compRaw != nil {
+				return errors.New("ambiguous flow config: multiple case-folded \"components\" keys")
+			}
+			compRaw = top[k]
+		}
+	}
+	if len(compRaw) == 0 {
+		return nil
+	}
+	var comps map[string]json.RawMessage
+	if err := json.Unmarshal(compRaw, &comps); err != nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(comps)) {
+		var meta struct {
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(comps[name], &meta); err != nil {
+			continue
+		}
+		if meta.Name != "graph-ingest" && meta.Name != "graph-index" {
+			continue
+		}
+		if _, err := decodeVerifiedKVComponentEnvelope(comps[name]); err != nil {
+			return fmt.Errorf("validate %s component envelope: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // patchLegacyGraphOutputsEnvelope patches only the nested config.ports.outputs
 // field inside a raw KV component JSON envelope, updating the actual case-folded
 // config member in place (or failing closed on ambiguous duplicate case-folded
 // members) while preserving every unrelated top-level envelope member and exact
 // integer JSON representation.
 func patchLegacyGraphOutputsEnvelope(rawEnvelope []byte) ([]byte, types.ComponentConfig, bool, error) {
-	var stored types.ComponentConfig
-	if err := json.Unmarshal(rawEnvelope, &stored); err != nil {
-		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode component envelope: %w", err)
+	envelope, stored, configKey, hasConfigKey, err := decodeRawComponentEnvelope(rawEnvelope)
+	if err != nil {
+		return nil, stored, false, err
 	}
-	dec := json.NewDecoder(bytes.NewReader(rawEnvelope))
-	dec.UseNumber()
-	var envelope map[string]any
-	if err := dec.Decode(&envelope); err != nil {
-		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode raw component envelope: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return nil, types.ComponentConfig{}, false, errors.New("decode raw component envelope: multiple JSON values")
-		}
-		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode raw component envelope: %w", err)
-	}
-	if envelope == nil {
-		return nil, types.ComponentConfig{}, false, errors.New("decode raw component envelope: null envelope")
-	}
-
-	configKey, hasConfigKey, ambiguousConfig := findCaseFoldKey(envelope, "config")
-	if ambiguousConfig {
-		return nil, stored, false, fmt.Errorf("ambiguous %s component envelope: multiple case-folded %q keys", stored.Name, "config")
-	}
-
 	cleaned, changed, err := stripLegacyGraphOutputs(stored)
 	if err != nil {
 		return nil, stored, false, err
