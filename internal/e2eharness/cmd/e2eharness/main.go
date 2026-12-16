@@ -30,9 +30,10 @@ type commandRequest struct {
 }
 
 type commandReply struct {
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	ID        string                `json:"id"`
+	OK        bool                  `json:"ok"`
+	Error     string                `json:"error,omitempty"`
+	PeerStats *e2eharness.PeerStats `json:"peer_stats,omitempty"`
 }
 
 func seedDemoTilesDir() (string, error) {
@@ -175,6 +176,14 @@ func main() {
 				if actErr := stack.SetClockSyncLocked(req.SysID, req.Locked); actErr != nil {
 					reply.OK = false
 					reply.Error = actErr.Error()
+				}
+			case "getPeerStats":
+				stats, actErr := stack.PeerStats(req.SysID)
+				if actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				} else {
+					reply.PeerStats = &stats
 				}
 			case "upsertExternalContact":
 				if req.Contact == nil {

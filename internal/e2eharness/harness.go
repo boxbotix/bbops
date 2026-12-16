@@ -304,37 +304,40 @@ func EulerZYXDegToQuaternion(rollDeg, pitchDeg, yawDeg float64) [4]float32 {
 }
 
 type vehicleSimState struct {
-	sysid                  uint8
-	domain                 mavcodec.VehicleDomain
-	armed                  bool
-	authority              mavcodec.ControlAuthority
-	mode                   mavcodec.CompanionMode
-	linkTier               mavcodec.LinkTier
-	flags                  uxsvocab.HealthFlags
-	ned                    [3]float64
-	vel                    [3]float64
-	cmdVel                 [3]float64
-	crossCurrentNED        [2]float64
-	hasInjectedCurrent     bool
-	yawRateDegS            float64
-	teleopControlled       bool
-	teleopActive           bool
-	lastTeleopAt           time.Time
-	blackoutUntil          time.Time
-	suppressHeartbeatUntil time.Time
-	failsafeCount          uint16
-	dropAckCount           int
-	gcsHeartbeatCount      int
-	rollDeg                float64
-	pitchDeg               float64
-	yawDeg                 float64
-	poseLess               bool
-	denyAllCommands        bool
-	periodicPaused         bool
-	seq                    uint8
-	lastOutSigningTs       uint64
-	lastInSigningTs        uint64
-	conn                   *net.UDPConn
+	sysid                      uint8
+	domain                     mavcodec.VehicleDomain
+	armed                      bool
+	authority                  mavcodec.ControlAuthority
+	mode                       mavcodec.CompanionMode
+	linkTier                   mavcodec.LinkTier
+	flags                      uxsvocab.HealthFlags
+	ned                        [3]float64
+	vel                        [3]float64
+	cmdVel                     [3]float64
+	crossCurrentNED            [2]float64
+	hasInjectedCurrent         bool
+	yawRateDegS                float64
+	teleopControlled           bool
+	teleopActive               bool
+	lastTeleopAt               time.Time
+	blackoutUntil              time.Time
+	suppressHeartbeatUntil     time.Time
+	failsafeCount              uint16
+	dropAckCount               int
+	gcsHeartbeatCount          int
+	rollDeg                    float64
+	pitchDeg                   float64
+	yawDeg                     float64
+	poseLess                   bool
+	denyAllCommands            bool
+	periodicPaused             bool
+	seq                        uint8
+	lastOutSigningTs           uint64
+	lastInSigningTs            uint64
+	verifiedDisarmCount        int
+	verifiedNonZeroTeleopCount int
+	lastVerifiedNonZeroVel     [3]float64
+	conn                       *net.UDPConn
 }
 
 // Stack manages a live ephemeral loopback bbops runtime and deterministic 0xB1
@@ -1075,6 +1078,10 @@ func (s *Stack) handleOutboundFrameLocked(vs *vehicleSimState, frame mavcodec.Fr
 		vs.flags.TeleopDeadmanClamped = false
 		vs.lastTeleopAt = now
 		vs.teleopActive = math.Abs(vN) > 1e-4 || math.Abs(vE) > 1e-4 || math.Abs(vz) > 1e-4 || math.Abs(yawRate) > 1e-4
+		if vs.teleopActive {
+			vs.verifiedNonZeroTeleopCount++
+			vs.lastVerifiedNonZeroVel = [3]float64{vN, vE, vz}
+		}
 		recomputeEffectiveVelLocked(vs)
 
 	case mavcodec.CommandLong:
@@ -1130,6 +1137,7 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 			vs.authority = mavcodec.AuthorityCompanionTeleop
 			vs.flags.CompanionTrunkHealthy = true
 		}
+		vs.verifiedDisarmCount++
 		recomputeEffectiveVelLocked(vs)
 		return mavcodec.MAVResultAccepted
 
@@ -1142,6 +1150,7 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 		vs.teleopActive = false
 		vs.cmdVel = [3]float64{}
 		vs.yawRateDegS = 0
+		vs.verifiedDisarmCount++
 		recomputeEffectiveVelLocked(vs)
 		return mavcodec.MAVResultAccepted
 
@@ -1421,6 +1430,29 @@ func (s *Stack) InjectForgedAndReplay(sysid uint8) error {
 	}
 	_, err = vs.conn.WriteToUDP(replayRaw, s.serverUDP)
 	return err
+}
+
+// PeerStats summarizes signature- and watermark-verified inbound actuation frames
+// received by a simulated vehicle peer.
+type PeerStats struct {
+	VerifiedDisarmCount        int        `json:"verified_disarm_count"`
+	VerifiedNonZeroTeleopCount int        `json:"verified_nonzero_teleop_count"`
+	LastVerifiedNonZeroVel     [3]float64 `json:"last_verified_nonzero_vel"`
+}
+
+// PeerStats returns verified inbound actuation counters observed by sysid's UDP peer.
+func (s *Stack) PeerStats(sysid uint8) (PeerStats, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return PeerStats{}, fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	return PeerStats{
+		VerifiedDisarmCount:        vs.verifiedDisarmCount,
+		VerifiedNonZeroTeleopCount: vs.verifiedNonZeroTeleopCount,
+		LastVerifiedNonZeroVel:     vs.lastVerifiedNonZeroVel,
+	}, nil
 }
 
 // SetClockSyncLocked updates sysid's clock_sync_locked health flag and immediately bursts a HEARTBEAT.

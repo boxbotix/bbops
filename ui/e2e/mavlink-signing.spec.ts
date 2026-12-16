@@ -57,10 +57,12 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // During 5-second post-restoration warmup: warmup banner MUST be visible and start/mode/engage disabled,
   // while Hold Position and Disarm MUST be immediately enabled.
   const gateBanner = controlPanel.getByTestId("control-signing-gate-banner");
+  const armBtn = controlPanel.getByTestId("cmd-arm");
   const holdBtn = controlPanel.getByTestId("cmd-hold-position");
   const disarmBtn = controlPanel.getByTestId("cmd-disarm");
   const modeTeleopBtn = controlPanel.getByTestId("cmd-mode-teleop");
   const engageBtn = controlPanel.getByTestId("teleop-engage-btn");
+  const velocityPad = controlPanel.getByTestId("teleop-velocity-pad");
   await expect(gateBanner).toBeVisible({ timeout: 3_000 });
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
@@ -79,8 +81,30 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   });
   await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
 
-  // Wait for 5-second post-connect warmup to clear so motion controls enable.
+  // Issue signed Disarm WHILE STILL IN THE FRESH WARMUP WINDOW and verify signed peer ACK + DISARMED transition!
+  await expect(gateBanner).toBeVisible();
+  await expect(gateBanner).toHaveAttribute(
+    "data-gate-reason",
+    "warmup_holdoff",
+  );
+  await disarmBtn.click();
+  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    timeout: 5_000,
+  });
+  await expect(cmdStatus).toContainText("disarm");
+  await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED", {
+    timeout: 5_000,
+  });
+  const warmupDisarmStats = await signingStack.getPeerStats(1);
+  expect(warmupDisarmStats.verified_disarm_count).toBeGreaterThanOrEqual(1);
+
+  // Wait for 5-second post-restoration warmup to clear so Arm and mode controls enable.
   await expect(gateBanner).toHaveCount(0, { timeout: 8_000 });
+  await expect(armBtn).toBeEnabled({ timeout: 3_000 });
+  await armBtn.click();
+  await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
+    timeout: 5_000,
+  });
   await expect(modeTeleopBtn).toBeEnabled({ timeout: 3_000 });
   await expect(engageBtn).toBeEnabled({ timeout: 3_000 });
 
@@ -96,7 +120,8 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(holdBtn).toBeEnabled();
   await expect(disarmBtn).toBeEnabled();
 
-  // Restore clock_sync_locked -> motion controls re-enable cleanly; verify signed Teleop Mode, Engage Teleop, and Disarm.
+  // Restore clock_sync_locked -> motion controls re-enable cleanly; verify signed Teleop Mode,
+  // Engage Teleop, and actual nonzero browser velocity input verified at the signed fixture peer.
   await signingStack.setClockSyncLocked(1, true);
   await expect(gateBanner).toHaveCount(0, { timeout: 5_000 });
   await expect(modeTeleopBtn).toBeEnabled();
@@ -113,11 +138,23 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     timeout: 5_000,
   });
 
-  await disarmBtn.click();
-  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 5_000,
-  });
-  await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED", {
+  // Focus the velocity pad and hold forward velocity ('w') so the browser transmits nonzero signed #84 frames.
+  await velocityPad.focus();
+  await page.keyboard.down("w");
+  await expect
+    .poll(
+      async () => {
+        const stats = await signingStack.getPeerStats(1);
+        return stats.verified_nonzero_teleop_count;
+      },
+      { timeout: 5_000, intervals: [100, 150, 200] },
+    )
+    .toBeGreaterThanOrEqual(1);
+  await page.keyboard.up("w");
+
+  // Disengage cleanly and confirm zero console/page errors.
+  await engageBtn.click();
+  await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
     timeout: 5_000,
   });
 

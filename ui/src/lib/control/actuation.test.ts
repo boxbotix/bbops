@@ -7201,4 +7201,862 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       vi.useRealTimers();
     }
   });
+
+  // spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+  it("measures holdoff strictly with monotonic perfNow across Date.now jumps and keeps non-heartbeat restored links gated until confirmed heartbeat clock lock", async () => {
+    vi.useFakeTimers();
+    let wallNowMs = Date.parse("2026-12-16T18:20:00.000Z");
+    let perfNowMs = 10_000;
+    vi.setSystemTime(wallNowMs);
+
+    const telemetryStore = createTelemetryStore({ now: () => wallNowMs });
+    const skgStore = createSkgStore({ now: () => wallNowMs });
+    const sentCommands: Array<{ sysid: number; action: string }> = [];
+    let hostClockLocked = true;
+    let hostHoldoffMs = 5000;
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => wallNowMs,
+      perfNow: () => perfNowMs,
+      client: {
+        async submitCommand(req) {
+          sentCommands.push({ sysid: req.sysid, action: req.action });
+          return {
+            ok: true,
+            result: {
+              command_id: `boxbotix.bbops.robotics.uxs.command.s${req.sysid}t1`,
+              sysid: req.sysid,
+              cmd_id: 17,
+              action: req.action,
+              phase: "pending",
+              detail: "Awaiting COMMAND_ACK",
+              issued_ms: wallNowMs,
+            },
+          };
+        },
+        async submitTeleop(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              lease_active: !req.stop,
+              expires_ms: wallNowMs + 200,
+            },
+          };
+        },
+        async getStatus() {
+          return {
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: wallNowMs,
+              vehicles: [
+                {
+                  sysid: 1,
+                  signing_active: true,
+                  clock_sync_locked: hostClockLocked,
+                  link_lost: false,
+                  holdoff_remaining_ms: hostHoldoffMs,
+                },
+              ],
+            },
+          };
+        },
+      },
+    });
+
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const tsIso = new Date(wallNowMs).toISOString();
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: "boxbotix.bbops.robotics.uxs.vehicle.1",
+          revision: 1,
+          payload: buildVehicleStoredPayload(
+            1,
+            {
+              "uxs.domain.kind": "rover",
+              "uxs.authority.state": "companion-teleop",
+              "uxs.mode.companion": "hold-position",
+              "uxs.link.tier": "direct-bench",
+              "uxs.health.armed": true,
+              "uxs.health.flags": {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+            },
+            {
+              org: "boxbotix",
+              platform: "bbops",
+              observedAt: tsIso,
+              updatedAt: tsIso,
+            },
+          ),
+        }),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({ type: "synced", bucket: "ENTITY_STATES" }),
+      );
+      const v1 = skgStore.getCommandableVehicle(
+        "boxbotix.bbops.robotics.uxs.vehicle.1",
+      )!;
+      const makeCtx = (): FleetFreshnessContext => ({
+        telemetryStatus: "connected",
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: wallNowMs,
+      });
+      controller.reconcileVehicle(v1, makeCtx());
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+      expect(controller.signingHoldoffRemainingMs).toBe(5000);
+
+      // Advance monotonic perfNow by 1000ms while jumping Date.now() +60s and -60s:
+      // remaining holdoff MUST stay 4000ms (immune to wall-clock jumps).
+      perfNowMs += 1000;
+      wallNowMs += 60_000;
+      vi.setSystemTime(wallNowMs);
+      vi.advanceTimersByTime(100);
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+      expect(controller.signingHoldoffRemainingMs).toBe(4000);
+
+      wallNowMs -= 120_000;
+      vi.setSystemTime(wallNowMs);
+      vi.advanceTimersByTime(100);
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+      expect(controller.signingHoldoffRemainingMs).toBe(4000);
+
+      // Advance monotonic perfNow past 5000ms -> holdoff clears cleanly even with wall clock rolled back.
+      perfNowMs += 4000;
+      vi.advanceTimersByTime(100);
+      expect(controller.signingHoldoffRemainingMs).toBe(0);
+      expect(controller.signingMotionGateReason).toBeNull();
+
+      // Non-heartbeat #1 SYS_STATUS restores link after link_lost with host clock_sync_locked=false
+      // (even though the pre-loss heartbeat flags still report clock_sync_locked=true):
+      // browser MUST stay gated on clock_sync_unlocked after warmup expires until confirmed locked heartbeat.
+      hostClockLocked = false;
+      hostHoldoffMs = 0;
+      wallNowMs = Date.parse("2026-12-16T18:20:05.000Z");
+      vi.setSystemTime(wallNowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 10,
+            msg_id: 1,
+            kind: "link_restored",
+            reasons: ["link_restored"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: wallNowMs,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBe("clock_sync_unlocked");
+
+      // Eligible Hold Position and Disarm remain immediately available while unconfirmed.
+      const holdRes = await controller.sendDiscreteCommand(
+        v1,
+        "hold-position",
+        undefined,
+        makeCtx(),
+      );
+      expect(holdRes.ok).toBe(true);
+      const disarmRes = await controller.sendDiscreteCommand(
+        v1,
+        "disarm",
+        undefined,
+        makeCtx(),
+      );
+      expect(disarmRes.ok).toBe(true);
+      expect(sentCommands.map((c) => c.action)).toEqual([
+        "hold-position",
+        "disarm",
+      ]);
+
+      // Confirmed unlocked heartbeat keeps gate locked.
+      wallNowMs += 100;
+      vi.setSystemTime(wallNowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 11,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_flags_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: wallNowMs,
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBe("clock_sync_unlocked");
+
+      // Confirmed locked heartbeat + host status clock_sync_locked=true unlocks motion cleanly.
+      hostClockLocked = true;
+      wallNowMs += 100;
+      vi.setSystemTime(wallNowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 12,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_flags_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: wallNowMs,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBeNull();
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+  it("scopes GET /control/status request ordering and retries per vehicle so another vehicle link_restored never cancels or supersedes the selected vehicle", async () => {
+    vi.useFakeTimers();
+    const nowMs = Date.parse("2026-12-16T18:25:00.000Z");
+    const perfMs = 20_000;
+    vi.setSystemTime(nowMs);
+
+    const telemetryStore = createTelemetryStore({ now: () => nowMs });
+    const skgStore = createSkgStore({ now: () => nowMs });
+    const v1FirstBox: {
+      resolve: ((r: ControlResponse<ControlStatusWireResult>) => void) | null;
+    } = { resolve: null };
+    let v1CallCount = 0;
+    let failV1Second = false;
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => nowMs,
+      perfNow: () => perfMs,
+      client: {
+        async submitCommand() {
+          throw new Error("unused");
+        },
+        async submitTeleop() {
+          throw new Error("unused");
+        },
+        getStatus(sysid) {
+          if (sysid === undefined) {
+            return Promise.resolve({
+              ok: true,
+              result: {
+                signing_active: true,
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [],
+              },
+            });
+          }
+          if (sysid === 1) {
+            v1CallCount += 1;
+            if (v1CallCount === 1) {
+              return new Promise((resolve) => {
+                v1FirstBox.resolve = resolve;
+              });
+            }
+            if (failV1Second) {
+              failV1Second = false;
+              return Promise.resolve({
+                ok: false,
+                error: { code: "network_error", message: "boom", status: 0 },
+              });
+            }
+            return Promise.resolve({
+              ok: true,
+              result: {
+                signing_active: true,
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [
+                  {
+                    sysid: 1,
+                    signing_active: true,
+                    clock_sync_locked: true,
+                    link_lost: false,
+                    holdoff_remaining_ms: 3200,
+                  },
+                ],
+              },
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [
+                {
+                  sysid: 2,
+                  signing_active: true,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 5000,
+                },
+              ],
+            },
+          });
+        },
+      },
+    });
+
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const tsIso = new Date(nowMs).toISOString();
+      for (const sysid of [1, 2]) {
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: `boxbotix.bbops.robotics.uxs.vehicle.${sysid}`,
+            revision: sysid,
+            payload: buildVehicleStoredPayload(
+              sysid,
+              {
+                "uxs.domain.kind": "rover",
+                "uxs.authority.state": "companion-teleop",
+                "uxs.mode.companion": "hold-position",
+                "uxs.link.tier": "direct-bench",
+                "uxs.health.armed": true,
+                "uxs.health.flags": {
+                  clock_sync_locked: true,
+                  teleop_deadman_clamped: false,
+                  crsf_link_healthy: true,
+                  companion_trunk_healthy: true,
+                },
+              },
+              {
+                org: "boxbotix",
+                platform: "bbops",
+                observedAt: tsIso,
+                updatedAt: tsIso,
+              },
+            ),
+          }),
+        );
+      }
+      skgStore.ingestRawFrame(
+        JSON.stringify({ type: "synced", bucket: "ENTITY_STATES" }),
+      );
+      const v1 = skgStore.getCommandableVehicle(
+        "boxbotix.bbops.robotics.uxs.vehicle.1",
+      )!;
+      const v2 = skgStore.getCommandableVehicle(
+        "boxbotix.bbops.robotics.uxs.vehicle.2",
+      )!;
+      controller.reconcileVehicle(v1, {
+        telemetryStatus: "connected",
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs,
+      });
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+
+      // While vehicle A's fetch is still in flight, vehicle B restores and resolves immediately.
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.2",
+          payload: {
+            sysid: 2,
+            entity_id: v2.id,
+            domain: "rover",
+            seq: 1,
+            msg_id: 0,
+            kind: "link_restored",
+            reasons: ["link_restored"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Vehicle A's deferred reply arrives: MUST NOT be superseded by B!
+      expect(v1FirstBox.resolve).not.toBeNull();
+      v1FirstBox.resolve!({
+        ok: true,
+        result: {
+          signing_active: true,
+          holdoff_ms: 5000,
+          server_now_ms: nowMs,
+          vehicles: [
+            {
+              sysid: 1,
+              signing_active: true,
+              clock_sync_locked: true,
+              link_lost: false,
+              holdoff_remaining_ms: 4200,
+            },
+          ],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+      expect(controller.signingHoldoffRemainingMs).toBe(4200);
+
+      // Part 2: vehicle A fails and schedules a retry; vehicle B restores during A's backoff ->
+      // A's retry timer MUST survive and resolve A cleanly!
+      failV1Second = true;
+      await controller.refreshSigningStatus(1);
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.2",
+          payload: {
+            sysid: 2,
+            entity_id: v2.id,
+            domain: "rover",
+            seq: 2,
+            msg_id: 0,
+            kind: "link_restored",
+            reasons: ["link_restored"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs + 10,
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+      expect(controller.signingHoldoffRemainingMs).toBe(3200);
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+  it("resets cached unsigned mode across feed reset, retries malformed /control/status bodies, and applies clock_sync_locked transitions in observation order", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-16T18:30:00.000Z");
+    const perfMs = 30_000;
+    vi.setSystemTime(nowMs);
+
+    const telemetryStore = createTelemetryStore({ now: () => nowMs });
+    const skgStore = createSkgStore({ now: () => nowMs });
+    const sentCommands: Array<{ sysid: number; action: string }> = [];
+    const sentTeleops: Array<{ stop?: boolean; vx: number }> = [];
+    let statusMode:
+      | "unsigned"
+      | "deferred_signed"
+      | "malformed_missing_signing"
+      | "malformed_missing_holdoff"
+      | "signed_clear" = "unsigned";
+    const deferredBox: {
+      resolve: ((r: ControlResponse<ControlStatusWireResult>) => void) | null;
+    } = { resolve: null };
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => nowMs,
+      perfNow: () => perfMs,
+      client: {
+        async submitCommand(req) {
+          sentCommands.push({ sysid: req.sysid, action: req.action });
+          return {
+            ok: true,
+            result: {
+              command_id: `boxbotix.bbops.robotics.uxs.command.s${req.sysid}t1`,
+              sysid: req.sysid,
+              cmd_id: 17,
+              action: req.action,
+              phase: "pending",
+              detail: "Awaiting COMMAND_ACK",
+              issued_ms: nowMs,
+            },
+          };
+        },
+        async submitTeleop(req) {
+          sentTeleops.push({ stop: req.stop, vx: req.vx });
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              lease_active: !req.stop,
+              expires_ms: nowMs + 240,
+            },
+          };
+        },
+        getStatus() {
+          if (statusMode === "unsigned") {
+            return Promise.resolve({
+              ok: true,
+              result: {
+                signing_active: false,
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [],
+              },
+            });
+          }
+          if (statusMode === "deferred_signed") {
+            return new Promise((resolve) => {
+              deferredBox.resolve = resolve;
+            });
+          }
+          if (statusMode === "malformed_missing_signing") {
+            return Promise.resolve({
+              ok: true,
+              result: {
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [],
+              } as unknown as ControlStatusWireResult,
+            });
+          }
+          if (statusMode === "malformed_missing_holdoff") {
+            return Promise.resolve({
+              ok: true,
+              result: {
+                signing_active: true,
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [
+                  {
+                    sysid: 1,
+                    signing_active: true,
+                    clock_sync_locked: true,
+                    link_lost: false,
+                  },
+                ],
+              } as unknown as ControlStatusWireResult,
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [
+                {
+                  sysid: 1,
+                  signing_active: true,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 0,
+                },
+              ],
+            },
+          });
+        },
+      },
+    });
+
+    try {
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const tsIso = new Date(nowMs).toISOString();
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: "boxbotix.bbops.robotics.uxs.vehicle.1",
+          revision: 1,
+          payload: buildVehicleStoredPayload(
+            1,
+            {
+              "uxs.domain.kind": "rover",
+              "uxs.authority.state": "companion-teleop",
+              "uxs.mode.companion": "teleop-velocity",
+              "uxs.link.tier": "direct-bench",
+              "uxs.health.armed": true,
+              "uxs.health.flags": {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+            },
+            {
+              org: "boxbotix",
+              platform: "bbops",
+              observedAt: tsIso,
+              updatedAt: tsIso,
+            },
+          ),
+        }),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({ type: "synced", bucket: "ENTITY_STATES" }),
+      );
+      const v1 = skgStore.getCommandableVehicle(
+        "boxbotix.bbops.robotics.uxs.vehicle.1",
+      )!;
+      const makeCtx = (): FleetFreshnessContext => ({
+        telemetryStatus: "connected",
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs,
+      });
+      controller.reconcileVehicle(v1, makeCtx());
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingActive).toBe(false);
+      expect(controller.signingMotionGateReason).toBeNull();
+
+      // Host reconnects / feed resets (unsigned -> signed restart): cached unsigned mode MUST reset
+      // immediately to status_pending while the new status read is deferred, while Hold/Disarm stay usable.
+      statusMode = "deferred_signed";
+      telemetryStore.reset();
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+      const armBlocked = await controller.sendDiscreteCommand(
+        v1,
+        "arm",
+        undefined,
+        makeCtx(),
+      );
+      expect(armBlocked.ok).toBe(false);
+      const holdDuringPending = await controller.sendDiscreteCommand(
+        v1,
+        "hold-position",
+        undefined,
+        makeCtx(),
+      );
+      expect(holdDuringPending.ok).toBe(true);
+      expect(sentCommands.map((c) => c.action)).toEqual(["hold-position"]);
+
+      // Malformed /control/status missing signing_active MUST NOT fall open as unsigned.
+      statusMode = "malformed_missing_signing";
+      await controller.refreshSigningStatus(1);
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+
+      // Malformed /control/status missing holdoff_remaining_ms MUST NOT treat missing as 0ms.
+      statusMode = "malformed_missing_holdoff";
+      await controller.refreshSigningStatus(1);
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+
+      // Valid signed status with 0ms holdoff unlocks cleanly; deferred reply from earlier epoch is ignored.
+      statusMode = "signed_clear";
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(controller.signingActive).toBe(true);
+      expect(controller.signingMotionGateReason).toBeNull();
+      if (deferredBox.resolve) {
+        deferredBox.resolve({
+          ok: true,
+          result: {
+            signing_active: false,
+            holdoff_ms: 5000,
+            server_now_ms: nowMs,
+            vehicles: [],
+          },
+        });
+        await Promise.resolve();
+      }
+      expect(controller.signingActive).toBe(true);
+
+      // Engage active signed teleop at observation timestamp nowMs.
+      const engaged = await controller.engageTeleop(v1, makeCtx());
+      expect(engaged).toBe(true);
+      expect(controller.engaged).toBe(true);
+
+      // Stale delayed UNLOCK event 950ms older than the locked snapshot MUST NOT disengage the lease!
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 5,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_flags_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs - 950,
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(controller.engaged).toBe(true);
+      expect(controller.signingMotionGateReason).toBeNull();
+
+      // Genuinely newer UNLOCK event (nowMs + 100) MUST immediately disengage with a zero-velocity stop!
+      nowMs += 100;
+      vi.setSystemTime(nowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 6,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_flags_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(controller.engaged).toBe(false);
+      expect(controller.signingMotionGateReason).toBe("clock_sync_unlocked");
+      expect(sentTeleops.at(-1)?.stop).toBe(true);
+
+      // Opposite direction: stale delayed LOCK event older than the newer unlock MUST NOT clear the gate!
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: v1.id,
+            domain: "rover",
+            seq: 7,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_flags_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs - 500,
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(controller.signingMotionGateReason).toBe("clock_sync_unlocked");
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -101,16 +101,44 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 	sharedDataDir := t.TempDir()
 	baseTime := time.Date(2026, time.December, 16, 18, 30, 0, 0, time.UTC)
 	var clockMu sync.Mutex
-	curTime := baseTime
-	nowFn := func() time.Time {
+	curWall := baseTime
+	curMono := baseTime
+	wallFn := func() time.Time {
 		clockMu.Lock()
 		defer clockMu.Unlock()
-		return curTime
+		return curWall
 	}
-	setClock := func(next time.Time) {
+	monoFn := func() time.Time {
 		clockMu.Lock()
-		curTime = next
+		defer clockMu.Unlock()
+		return curMono
+	}
+	setWall := func(next time.Time) {
+		clockMu.Lock()
+		curWall = next
 		clockMu.Unlock()
+	}
+	setMono := func(next time.Time) {
+		clockMu.Lock()
+		curMono = next
+		clockMu.Unlock()
+	}
+
+	// Host startup MUST fail closed on explicitly supplied empty or all-whitespace signing key paths.
+	if _, err := Start(context.Background(), Options{
+		DataDir:               t.TempDir(),
+		MAVLinkSigningKeyFile: "   ",
+		Logger:                slog.New(slog.DiscardHandler),
+	}); err == nil {
+		t.Fatal("host.Start unexpectedly accepted whitespace MAVLinkSigningKeyFile")
+	}
+	if _, err := Start(context.Background(), Options{
+		DataDir:                  t.TempDir(),
+		MAVLinkSigningKeyFile:    "",
+		MAVLinkSigningKeyFileSet: true,
+		Logger:                   slog.New(slog.DiscardHandler),
+	}); err == nil {
+		t.Fatal("host.Start unexpectedly accepted explicitly set empty MAVLinkSigningKeyFile")
 	}
 
 	var logBuf bytes.Buffer
@@ -122,7 +150,8 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 	rt1, err := StartEphemeral(ctx, Options{
 		DataDir:               sharedDataDir,
 		MAVLinkSigningKeyFile: validKeyPath,
-		Now:                   nowFn,
+		Now:                   wallFn,
+		MonoNow:               monoFn,
 		Logger:                logger,
 	}, 3)
 	if err != nil {
@@ -233,20 +262,31 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 		return resp.StatusCode, body
 	}
 
-	// During warmup (0 ms): mode-teleop and non-zero #84 MUST return 409 signing_holdoff_active with zero outbound packets.
-	code, body := postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": "mode-teleop"})
-	if code != http.StatusConflict || !strings.Contains(string(body), "signing_holdoff_active") {
-		t.Fatalf("warmup mode-teleop = (%d, %s), want 409 signing_holdoff_active", code, string(body))
+	// Hold monotonic elapsed time at 1s while jumping wall clock +10m and -10m:
+	// holdoff MUST stay fixed at 4000 ms for status, Arm, modes, and nonzero #84!
+	setMono(baseTime.Add(1 * time.Second))
+	for _, jumpedWall := range []time.Time{baseTime.Add(10 * time.Minute), baseTime.Add(-10 * time.Minute)} {
+		setWall(jumpedWall)
+		if st := fetchStatus(rt1, "?sysid=1"); len(st.Vehicles) != 1 || st.Vehicles[0].HoldoffRemainingMs != 4000 {
+			t.Fatalf("wall=%v at 1s mono: status = %+v, want holdoff_remaining_ms=4000", jumpedWall, st.Vehicles)
+		}
+		for _, action := range []string{"arm", "mode-teleop", "mode-autonomous"} {
+			code, body := postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": action})
+			if code != http.StatusConflict || !strings.Contains(string(body), "signing_holdoff_active") {
+				t.Fatalf("wall=%v warmup %s = (%d, %s), want 409 signing_holdoff_active", jumpedWall, action, code, string(body))
+			}
+		}
+		code, body := postControl(rt1, control.TeleopFrontDoorPath, map[string]any{
+			"sysid": 1, "frame": "local-ned", "vx": 1.0, "vy": 0, "vz": 0, "yaw_rate": 0, "engage": true,
+		})
+		if code != http.StatusConflict || !strings.Contains(string(body), "signing_holdoff_active") {
+			t.Fatalf("wall=%v warmup non-zero teleop = (%d, %s), want 409 signing_holdoff_active", jumpedWall, code, string(body))
+		}
 	}
-	code, body = postControl(rt1, control.TeleopFrontDoorPath, map[string]any{
-		"sysid": 1, "frame": "local-ned", "vx": 1.0, "vy": 0, "vz": 0, "yaw_rate": 0, "engage": true,
-	})
-	if code != http.StatusConflict || !strings.Contains(string(body), "signing_holdoff_active") {
-		t.Fatalf("warmup non-zero teleop = (%d, %s), want 409 signing_holdoff_active", code, string(body))
-	}
+	setWall(baseTime.Add(1 * time.Second))
 
-	// During warmup (0 ms): hold-position MUST transmit signed #76 immediately!
-	code, body = postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": "hold-position"})
+	// During warmup (1s mono): hold-position MUST transmit signed #76 immediately!
+	code, body := postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": "hold-position"})
 	if code != http.StatusOK {
 		t.Fatalf("immediate warmup hold-position = (%d, %s), want 200", code, string(body))
 	}
@@ -272,8 +312,8 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 
 	_, sigHold1 := readNextSignedCmd(mavcodec.MsgIDCommandLong)
 
-	// Advance clock to 5000 ms -> holdoff clears, non-zero #84 succeeds and transmits signed!
-	setClock(baseTime.Add(5 * time.Second))
+	// Advance monotonic clock to 5000 ms (leaving wall clock behind at +1s) -> holdoff clears!
+	setMono(baseTime.Add(5 * time.Second))
 	if st := fetchStatus(rt1, "?sysid=1"); len(st.Vehicles) != 1 || st.Vehicles[0].HoldoffRemainingMs != 0 {
 		t.Fatalf("post-5s status = %+v, want holdoff_remaining_ms=0", st)
 	}
@@ -328,11 +368,13 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 	}
 
 	rolledBack := baseTime.Add(-10 * time.Minute)
-	setClock(rolledBack)
+	setWall(rolledBack)
+	setMono(baseTime.Add(10 * time.Second))
 	rt2, err := StartEphemeral(ctx, Options{
 		DataDir:               sharedDataDir,
 		MAVLinkSigningKeyFile: validKeyPath,
-		Now:                   nowFn,
+		Now:                   wallFn,
+		MonoNow:               monoFn,
 	}, 3)
 	if err != nil {
 		t.Fatalf("StartEphemeral(rt2): %v", err)

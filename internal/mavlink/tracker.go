@@ -867,7 +867,7 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 			s.seenLinkHbHistory = [256][]linkHbHistoryEntry{}
 			s.hasAttitude = false
 		}
-		s.linkConnectedAt = wallUTC
+		s.linkConnectedAt = monoSample
 		s.authorityEpoch++
 		s.linkEpoch++
 		s.lastHbMonoAt = time.Time{}
@@ -1162,6 +1162,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	wasLost bool,
 	wallUTC, monoSample time.Time,
 ) ([]TransitionEvent, bool) {
+	wasUnconfirmed := !sess.currentLinkHbConfirmed
 	sess.currentLinkHbConfirmed = true
 	sess.clearTeleopUncertain()
 	sess.clearPendingNonSITLLinkTier()
@@ -1192,7 +1193,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	sess.recordAuthorityObservation(wallUTC)
 
 	var events []TransitionEvent
-	urgent := false
+	urgent := wasUnconfirmed
 	if wasLost {
 		events = append(events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		urgent = true
@@ -1353,6 +1354,7 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 						if diff := diffHeartbeatReasons(sess.snap, appliedNext); len(diff) > 0 {
 							return t.commitConfirmedHeartbeatLocked(sess, sysid, gapSeq, sess.snap, appliedNext, gapOrder, gapHbReceiptSeq, false, gapHbWall, gapHbMono)
 						}
+						wasUnconfirmed := !sess.currentLinkHbConfirmed
 						sess.currentLinkHbConfirmed = true
 						if gapOrder > sess.lastHbOrder {
 							sess.lastHbOrder = gapOrder
@@ -1363,6 +1365,12 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 						sess.recordLinkHbHistory(gapSeq, appliedKey)
 						sess.clearTeleopUncertain()
 						sess.clearPendingNonSITLLinkTier()
+						if wasUnconfirmed {
+							sess.snap.HeartbeatObservedUnixNs = appliedNext.HeartbeatObservedUnixNs
+							sess.snap.ObservedAt = appliedNext.ObservedAt
+							sess.rev++
+							return nil, true
+						}
 					}
 				}
 				return nil, false
@@ -1467,7 +1475,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			snapHbOrder:            1,
 			currentLinkHbConfirmed: true,
 			linkEpoch:              1,
-			linkConnectedAt:        wallUTC,
+			linkConnectedAt:        monoSample,
 		}
 		initKey := hbStateKeyOf(*snap)
 		newSess.recordHbSlot(seq, 1, initKey)
@@ -2473,7 +2481,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		Armed:                     sess.snap.Armed,
 		HasAttitude:               sess.hasAttitude,
 		SigningActive:             t.signingActive.Load(),
-		ClockSyncLocked:           sess.snap.Flags.ClockSyncLocked,
+		ClockSyncLocked:           sess.currentLinkHbConfirmed && !sess.linkLost && sess.snap.Flags.ClockSyncLocked,
 		LinkConnectedAt:           sess.linkConnectedAt,
 		Authority:                 sess.snap.Authority,
 		AuthorityIncarnation:      t.incarnation,

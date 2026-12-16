@@ -50,30 +50,32 @@ const (
 
 // Options configures a bbops embedded SemEngine + NATS/JetStream runtime instance.
 type Options struct {
-	ConfigPath             string
-	DataDir                string
-	NATSURL                string
-	UIDir                  string
-	TilesDir               string
-	OGCSources             []OGCSourceConfig
-	COPFeedsPath           string
-	COPFeeds               []copfeeds.FeedConfig
-	TAKConfigPath          string
-	TAKConfig              *tak.Config
-	CopilotConfigPath      string
-	CopilotConfig          *copmcp.CopilotConfig
-	MAVLinkSigningKeyFile  string
-	AllowedHosts           []string
-	AllowLoopbackUpstream  bool
-	Version                string
-	Overrides              PortOverrides
-	Logger                 *slog.Logger
-	Now                    func() time.Time
-	RegisterPayloads       func(*payloadregistry.Registry) error
-	Contracts              []projection.Contract
-	beforeOverrideSnapshot func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
-	afterOverrideSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
-	afterEndpointSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
+	ConfigPath               string
+	DataDir                  string
+	NATSURL                  string
+	UIDir                    string
+	TilesDir                 string
+	OGCSources               []OGCSourceConfig
+	COPFeedsPath             string
+	COPFeeds                 []copfeeds.FeedConfig
+	TAKConfigPath            string
+	TAKConfig                *tak.Config
+	CopilotConfigPath        string
+	CopilotConfig            *copmcp.CopilotConfig
+	MAVLinkSigningKeyFile    string
+	MAVLinkSigningKeyFileSet bool
+	AllowedHosts             []string
+	AllowLoopbackUpstream    bool
+	Version                  string
+	Overrides                PortOverrides
+	Logger                   *slog.Logger
+	Now                      func() time.Time
+	MonoNow                  func() time.Time
+	RegisterPayloads         func(*payloadregistry.Registry) error
+	Contracts                []projection.Contract
+	beforeOverrideSnapshot   func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
+	afterOverrideSnapshot    func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
+	afterEndpointSnapshot    func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
 }
 
 // Runtime owns a started bbops host instance (embedded NATS/JetStream,
@@ -138,7 +140,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	signingKey, err := ValidateMAVLinkSigningKeyFile(opts.MAVLinkSigningKeyFile)
+	signingKey, err := ValidateMAVLinkSigningKeyFileFlag(opts.MAVLinkSigningKeyFile, opts.MAVLinkSigningKeyFileSet)
 	if err != nil {
 		return nil, err
 	}
@@ -306,6 +308,10 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return cleanup(fmt.Errorf("register uxs-command lifecycle workflow: %w", err))
 	}
 	mavBridge := runtimeMAVLinkBridge{comp: &rt.mavlinkIngest}
+	monoNow := opts.MonoNow
+	if monoNow == nil {
+		monoNow = time.Now
+	}
 	ctrlSvc, err := control.NewService(control.Options{
 		Org:      rt.platform.Org,
 		Platform: rt.platform.Platform,
@@ -314,6 +320,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Store:    lcStore,
 		Logger:   logger,
 		Now:      opts.Now,
+		MonoNow:  monoNow,
 	})
 	if err != nil {
 		return cleanup(fmt.Errorf("create control service: %w", err))
@@ -324,6 +331,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err := registerComponentsWithHook(compReg, func(c *mavlink.Component) {
 		if opts.Now != nil {
 			c.SetWallClock(opts.Now)
+		}
+		if opts.MonoNow != nil {
+			c.SetMonoClock(opts.MonoNow)
 		}
 		if !signingKey.IsZero() {
 			_ = c.ConfigureSigning(mavlink.SigningConfig{
@@ -941,8 +951,17 @@ func ValidateCOPFeeds(copFeedsPath string, extra []copfeeds.FeedConfig) ([]copfe
 
 // ValidateMAVLinkSigningKeyFile validates an optional local 32-byte owner-only (0600)
 // MAVLink v2 signing key file offline without binding sockets or writing KV.
+// An exact empty string denotes omission; any non-empty path (including whitespace)
+// is validated strictly and fails closed if invalid.
 func ValidateMAVLinkSigningKeyFile(path string) (mavcodec.SigningKey, error) {
-	if strings.TrimSpace(path) == "" {
+	return ValidateMAVLinkSigningKeyFileFlag(path, false)
+}
+
+// ValidateMAVLinkSigningKeyFileFlag validates a MAVLink v2 signing key file path while
+// distinguishing CLI flag omission (explicitlySet=false, path=="") from an explicitly
+// supplied empty or whitespace path (which always fails closed).
+func ValidateMAVLinkSigningKeyFileFlag(path string, explicitlySet bool) (mavcodec.SigningKey, error) {
+	if !explicitlySet && path == "" {
 		return mavcodec.SigningKey{}, nil
 	}
 	return mavlink.LoadSigningKeyFile(path)

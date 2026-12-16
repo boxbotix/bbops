@@ -42,6 +42,7 @@ type Component struct {
 
 	actuationHooks atomic.Pointer[actuationCallbacks]
 	wallNowFn      atomic.Pointer[func() time.Time]
+	monoNowFn      atomic.Pointer[func() time.Time]
 	signing        atomic.Pointer[signingState]
 
 	skgIntervalNs  atomic.Int64
@@ -58,6 +59,7 @@ type Component struct {
 	// Test-only synchronization hooks (nil in production).
 	beforeIngestFrame func(frame mavcodec.Frame)
 	afterSilenceEval  func(ev TransitionEvent)
+	beforeSignedWrite func(frame mavcodec.Frame, raw []byte)
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
@@ -269,8 +271,21 @@ func (c *Component) SetWallClock(fn func() time.Time) {
 	c.wallNowFn.Store(&fn)
 }
 
+// SetMonoClock configures an optional monotonic elapsed-time clock source for
+// deterministic tests; production defaults to time.Now().
+func (c *Component) SetMonoClock(fn func() time.Time) {
+	if fn == nil {
+		c.monoNowFn.Store(nil)
+		return
+	}
+	c.monoNowFn.Store(&fn)
+}
+
 func (c *Component) currentClocks() (time.Time, time.Time) {
 	mono := time.Now()
+	if ptr := c.monoNowFn.Load(); ptr != nil && *ptr != nil {
+		mono = (*ptr)()
+	}
 	if ptr := c.wallNowFn.Load(); ptr != nil && *ptr != nil {
 		return (*ptr)(), mono
 	}
@@ -380,14 +395,21 @@ func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
 	if conn == nil {
 		return errors.New("mavlink: UDP socket is not running")
 	}
-	var raw []byte
-	var err error
 	if st := c.signing.Load(); st != nil {
+		st.sendMu.Lock()
+		defer st.sendMu.Unlock()
 		wallNow, _ := c.currentClocks()
-		raw, _, err = st.EncodeOutbound(frame, wallNow)
-	} else {
-		raw, err = mavcodec.EncodeFrame(frame)
+		raw, _, err := st.EncodeOutbound(frame, wallNow)
+		if err != nil {
+			return err
+		}
+		if c.beforeSignedWrite != nil {
+			c.beforeSignedWrite(frame, raw)
+		}
+		_, err = conn.WriteToUDPAddrPort(raw, peer)
+		return err
 	}
+	raw, err := mavcodec.EncodeFrame(frame)
 	if err != nil {
 		return err
 	}

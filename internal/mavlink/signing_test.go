@@ -325,6 +325,7 @@ func TestSignedComponentFullRangeReplayProtectionAndOutboundSigning(t *testing.T
 		t.Fatalf("NewComponent: %v", err)
 	}
 	comp.SetWallClock(func() time.Time { return fixedNow })
+	comp.SetMonoClock(func() time.Time { return fixedNow })
 	if err := comp.ConfigureSigning(SigningConfig{
 		Key:    key,
 		LinkID: DefaultSigningLinkID,
@@ -519,45 +520,255 @@ func TestTrackerLinkRestoredResetsLinkConnectedAt(t *testing.T) {
 	}
 	tr.SetSigningActive(true)
 	peer := netip.MustParseAddrPort("127.0.0.1:14555")
-	t0 := time.Date(2026, time.December, 16, 18, 0, 0, 0, time.UTC)
+	wall0 := time.Date(2026, time.December, 16, 18, 0, 0, 0, time.UTC)
+	mono0 := time.Date(2026, time.December, 16, 18, 0, 0, 0, time.UTC)
 
-	hb, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
-		SystemStatus: mavcodec.MAVStateActive,
-		Custom: mavcodec.CustomMode{
-			LinkTier:         mavcodec.LinkTierDirectBench,
-			HealthFlags:      mavcodec.HealthFlags{ClockSyncLocked: true},
-			Domain:           mavcodec.DomainRover,
-			CompanionMode:    mavcodec.ModeHoldPosition,
-			ControlAuthority: mavcodec.AuthorityCompanionTeleop,
-		},
-	})
-	if err != nil {
-		t.Fatalf("EncodeVehicleHeartbeat: %v", err)
+	makeHB := func(seq uint8, clockLocked bool) mavcodec.Frame {
+		hb, hbErr := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+			SystemStatus: mavcodec.MAVStateActive,
+			Custom: mavcodec.CustomMode{
+				LinkTier:         mavcodec.LinkTierDirectBench,
+				HealthFlags:      mavcodec.HealthFlags{ClockSyncLocked: clockLocked},
+				Domain:           mavcodec.DomainRover,
+				CompanionMode:    mavcodec.ModeHoldPosition,
+				ControlAuthority: mavcodec.AuthorityCompanionTeleop,
+			},
+		})
+		if hbErr != nil {
+			t.Fatalf("EncodeVehicleHeartbeat: %v", hbErr)
+		}
+		return mavcodec.Frame{Sequence: seq, SystemID: 1, ComponentID: 1, Message: hb}
 	}
 
-	out1 := tr.IngestFrameWithClock(mavcodec.Frame{Sequence: 1, SystemID: 1, ComponentID: 1, Message: hb}, peer, t0, t0)
+	// Admit with distinct wall vs monotonic clocks; LinkConnectedAt MUST store mono0 (not wall).
+	out1 := tr.IngestFrameWithClock(makeHB(1, true), peer, wall0.Add(30*time.Minute), mono0)
 	if !out1.Accepted {
 		t.Fatal("initial heartbeat not accepted")
 	}
 	tgt1, ok := tr.ActuationTarget(1)
-	if !ok || !tgt1.SigningActive || !tgt1.LinkConnectedAt.Equal(t0) {
-		t.Fatalf("initial ActuationTarget = (%+v, %v), want LinkConnectedAt=%v", tgt1, ok, t0)
+	if !ok || !tgt1.SigningActive || !tgt1.ClockSyncLocked || !tgt1.LinkConnectedAt.Equal(mono0) {
+		t.Fatalf("initial ActuationTarget = (%+v, %v), want LinkConnectedAt=%v ClockSyncLocked=true", tgt1, ok, mono0)
 	}
 
-	// Silence past 500 ms triggers link_lost.
-	tLost := t0.Add(time.Second)
-	if _, lost := tr.evaluateSilenceSysIDAt(1, tLost, tLost); !lost {
+	// Silence past 500 ms triggers link_lost and drops ClockSyncLocked to false.
+	monoLost := mono0.Add(time.Second)
+	if _, lost := tr.evaluateSilenceSysIDAt(1, wall0.Add(time.Second), monoLost); !lost {
 		t.Fatal("expected link_lost after 1s silence")
 	}
+	tgtLost, ok := tr.ActuationTarget(1)
+	if !ok || !tgtLost.LinkLost || tgtLost.ClockSyncLocked {
+		t.Fatalf("expected LinkLost=true ClockSyncLocked=false after silence, got (%+v, %v)", tgtLost, ok)
+	}
 
-	// Next accepted packet at tRestore resets LinkConnectedAt to tRestore.
-	tRestore := t0.Add(10 * time.Second)
-	out2 := tr.IngestFrameWithClock(mavcodec.Frame{Sequence: 2, SystemID: 1, ComponentID: 1, Message: hb}, peer, tRestore, tRestore)
+	// Restore via non-heartbeat #1 SYS_STATUS (with wall jumped +20m while mono is mono0+10s):
+	// LinkConnectedAt MUST reset to monoRestore, CurrentLinkHbUnconfirmed=true, and ClockSyncLocked MUST stay false.
+	monoRestore := mono0.Add(10 * time.Second)
+	sysStatus := mavcodec.Frame{
+		Sequence:    2,
+		SystemID:    1,
+		ComponentID: 1,
+		Message: mavcodec.SysStatus{
+			VoltageBattery:   12400,
+			CurrentBattery:   150,
+			BatteryRemaining: 88,
+		},
+	}
+	out2 := tr.IngestFrameWithClock(sysStatus, peer, wall0.Add(20*time.Minute), monoRestore)
 	if !out2.Accepted {
-		t.Fatal("restored heartbeat not accepted")
+		t.Fatal("restored SYS_STATUS not accepted")
 	}
 	tgt2, ok := tr.ActuationTarget(1)
-	if !ok || tgt2.LinkLost || !tgt2.LinkConnectedAt.Equal(tRestore) {
-		t.Fatalf("post-restore ActuationTarget = (%+v, %v), want LinkConnectedAt=%v", tgt2, ok, tRestore)
+	if !ok || tgt2.LinkLost || !tgt2.CurrentLinkHbUnconfirmed || tgt2.ClockSyncLocked || !tgt2.LinkConnectedAt.Equal(monoRestore) {
+		t.Fatalf("post-SYS_STATUS restore ActuationTarget = (%+v, %v), want LinkLost=false CurrentLinkHbUnconfirmed=true ClockSyncLocked=false LinkConnectedAt=%v", tgt2, ok, monoRestore)
+	}
+
+	// Confirmed UNLOCKED heartbeat confirms current-link heartbeat with urgent SKG sync while keeping ClockSyncLocked=false.
+	out3 := tr.IngestFrameWithClock(makeHB(3, false), peer, wall0.Add(20*time.Minute+time.Second), monoRestore.Add(time.Second))
+	if !out3.Accepted || !out3.UrgentSKGSync {
+		t.Fatalf("unlocked heartbeat on restored link outcome = %+v, want Accepted=true UrgentSKGSync=true", out3)
+	}
+	tgt3, ok := tr.ActuationTarget(1)
+	if !ok || tgt3.CurrentLinkHbUnconfirmed || tgt3.ClockSyncLocked || !tgt3.LinkConnectedAt.Equal(monoRestore) {
+		t.Fatalf("unlocked heartbeat ActuationTarget = (%+v, %v), want confirmed ClockSyncLocked=false LinkConnectedAt=%v", tgt3, ok, monoRestore)
+	}
+
+	// Confirmed LOCKED heartbeat flips ClockSyncLocked=true while preserving monoRestore LinkConnectedAt.
+	out4 := tr.IngestFrameWithClock(makeHB(4, true), peer, wall0.Add(20*time.Minute+2*time.Second), monoRestore.Add(2*time.Second))
+	if !out4.Accepted {
+		t.Fatal("locked heartbeat on restored link not accepted")
+	}
+	tgt4, ok := tr.ActuationTarget(1)
+	if !ok || tgt4.CurrentLinkHbUnconfirmed || !tgt4.ClockSyncLocked || !tgt4.LinkConnectedAt.Equal(monoRestore) {
+		t.Fatalf("locked heartbeat ActuationTarget = (%+v, %v), want confirmed ClockSyncLocked=true LinkConnectedAt=%v", tgt4, ok, monoRestore)
+	}
+}
+
+// spec: mavlink-ingest / Clean-room MAVLink v2 SHA-256 frame signing, verification, and replay protection
+func TestSignedOutboundConcurrentHeartbeatsAndCommandsStrictlyOrdered(t *testing.T) {
+	key, err := mavcodec.NewSigningKey(makeTestKeyBytes(0x63))
+	if err != nil {
+		t.Fatalf("NewSigningKey: %v", err)
+	}
+	store, err := OpenSigningWatermarkStore(filepath.Join(t.TempDir(), DefaultSigningWatermarkFilename))
+	if err != nil {
+		t.Fatalf("OpenSigningWatermarkStore: %v", err)
+	}
+
+	natsClient := startLocalTestNATS(t)
+	probeConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("probe ephemeral UDP port: %v", err)
+	}
+	udpPort := probeConn.LocalAddr().(*net.UDPAddr).Port
+	_ = probeConn.Close()
+
+	rawCfg := []byte(fmt.Sprintf(`{
+		"skg_hz": 1,
+		"allowed_peers": ["127.0.0.1/32"],
+		"ports": {
+			"inputs": [{
+				"name": "mavlink_udp",
+				"required": true,
+				"external": true,
+				"config": {"kind": "network", "protocol": "udp", "host": "127.0.0.1", "port": %d}
+			}],
+			"outputs": [
+				{"name": "telemetry", "config": {"kind": "nats", "subject": "bbops.telemetry.>"}},
+				{"name": "entity_upsert", "config": {"kind": "nats", "subject": "entity.uxs.upsert"}}
+			]
+		}
+	}`, udpPort))
+	comp, err := NewComponent(rawCfg, component.Dependencies{
+		NATSClient: natsClient,
+		Platform:   types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+	})
+	if err != nil {
+		t.Fatalf("NewComponent: %v", err)
+	}
+	if err := comp.ConfigureSigning(SigningConfig{
+		Key:         key,
+		LinkID:      DefaultSigningLinkID,
+		Store:       store,
+		ReserveStep: DefaultOutboundReserveStep,
+	}); err != nil {
+		t.Fatalf("ConfigureSigning: %v", err)
+	}
+	fixedNow := time.Date(2026, time.December, 16, 18, 5, 0, 0, time.UTC)
+	comp.SetWallClock(func() time.Time { return fixedNow })
+	comp.SetMonoClock(func() time.Time { return fixedNow })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := comp.Initialize(); err != nil {
+		t.Fatalf("comp.Initialize: %v", err)
+	}
+	if err := comp.Start(ctx); err != nil {
+		t.Fatalf("comp.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = comp.Stop(stopCtx)
+	})
+
+	peerConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP(peer): %v", err)
+	}
+	defer func() { _ = peerConn.Close() }()
+	peerAP := netip.MustParseAddrPort(peerConn.LocalAddr().String())
+
+	// Delay the command right before UDP socket write while concurrent GCS heartbeats,
+	// moving setpoints, and zero-velocity stops contend on SendFrame; sendMu must keep
+	// wire write timestamps strictly ascending so the receiver never drops a command as replay.
+	cmdEnteredWrite := make(chan struct{}, 1)
+	comp.beforeSignedWrite = func(frame mavcodec.Frame, _ []byte) {
+		if frame.Message.MessageID() == mavcodec.MsgIDCommandLong {
+			select {
+			case cmdEnteredWrite <- struct{}{}:
+			default:
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	errCh := make(chan error, 4)
+	go func() {
+		errCh <- comp.SendFrame(mavcodec.Frame{
+			Sequence:    1,
+			SystemID:    mavcodec.GCSSystemID,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem:    1,
+				TargetComponent: 1,
+				Command:         mavcodec.MAVCmdNavLoiterUnlim,
+			},
+		}, peerAP)
+	}()
+
+	<-cmdEnteredWrite
+	go func() {
+		errCh <- comp.SendFrame(mavcodec.Frame{
+			Sequence:    2,
+			SystemID:    mavcodec.GCSSystemID,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.Heartbeat{
+				Type:           mavcodec.MAVTypeGCS,
+				Autopilot:      mavcodec.AutopilotGeneric,
+				SystemStatus:   mavcodec.MAVStateActive,
+				MAVLinkVersion: mavcodec.MAVLinkVersionV2,
+			},
+		}, peerAP)
+	}()
+	go func() {
+		errCh <- comp.SendFrame(mavcodec.Frame{
+			Sequence:    3,
+			SystemID:    mavcodec.GCSSystemID,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem:    1,
+				TargetComponent: 1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        mavcodec.PositionTargetTypeMaskVelocityOnly,
+				Vx:              1.0,
+			},
+		}, peerAP)
+	}()
+	go func() {
+		errCh <- comp.SendFrame(mavcodec.Frame{
+			Sequence:    4,
+			SystemID:    mavcodec.GCSSystemID,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem:    1,
+				TargetComponent: 1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        mavcodec.PositionTargetTypeMaskVelocityOnly,
+			},
+		}, peerAP)
+	}()
+
+	for i := 0; i < 4; i++ {
+		if sendErr := <-errCh; sendErr != nil {
+			t.Fatalf("concurrent SendFrame %d failed: %v", i, sendErr)
+		}
+	}
+
+	buf := make([]byte, 512)
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var prevTS uint64
+	for i := 0; i < 4; i++ {
+		n, _, err := peerConn.ReadFromUDP(buf)
+		if err != nil {
+			t.Fatalf("ReadFromUDP(%d): %v", i, err)
+		}
+		_, sig, err := mavcodec.DecodeVerifiedFrame(buf[:n], key)
+		if err != nil {
+			t.Fatalf("DecodeVerifiedFrame(%d): %v", i, err)
+		}
+		if sig.Timestamp <= prevTS {
+			t.Fatalf("out-of-order signed wire timestamp at packet %d: got %d <= prev %d", i, sig.Timestamp, prevTS)
+		}
+		prevTS = sig.Timestamp
 	}
 }

@@ -294,3 +294,109 @@ func TestServeStatusCeilingRoundingAndValidation(t *testing.T) {
 		t.Fatalf("GET /control/status?sysid=255 status = %d, want 400", badRec.Code)
 	}
 }
+
+// spec: uxs-control / Signing 5-second post-connect and link-restoration holdoff and clock_sync_locked actuation gate
+func TestSigningHoldoffMonotonicClockImmunityAndTelemetryRestoreClockLock(t *testing.T) {
+	monoBase := time.Date(2026, time.December, 16, 18, 0, 0, 0, time.UTC)
+	wallNow := monoBase
+	monoNow := monoBase.Add(1 * time.Second) // Fixed at 1s elapsed -> 4000ms remaining!
+
+	targets := newFakeSigningTargetSource(true)
+	targets.set(mavlink.ActuationTarget{
+		SysID:           1,
+		EntityID:        "boxbotix.bbops.robotics.uxs.vehicle.1",
+		Domain:          uxsvocab.DomainRover,
+		PeerAddr:        netip.MustParseAddrPort("127.0.0.1:14550"),
+		Armed:           true,
+		SigningActive:   true,
+		ClockSyncLocked: true,
+		LinkConnectedAt: monoBase,
+		Authority:       uxsvocab.AuthorityCompanionTeleop,
+		CompanionMode:   uxsvocab.ModeHoldPosition,
+		LinkTier:        uxsvocab.LinkTierDirectBench,
+	})
+	sender := &fakeFrameSender{}
+	svc, err := NewService(Options{
+		Org:      "boxbotix",
+		Platform: "bbops",
+		Targets:  targets,
+		Sender:   sender,
+		Store:    newFakeCommandStore(),
+		Now:      func() time.Time { return wallNow },
+		MonoNow:  func() time.Time { return monoNow },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Jump wall clock forward +60s and backward -60s while monotonic elapsed stays fixed at 1s:
+	// GET /control/status and all motion paths MUST remain gated at 4000ms remaining!
+	for _, jumpedWall := range []time.Time{monoBase.Add(60 * time.Second), monoBase.Add(-60 * time.Second)} {
+		wallNow = jumpedWall
+		st := svc.Status(nil)
+		if len(st.Vehicles) != 1 || st.Vehicles[0].HoldoffRemainingMs != 4000 {
+			t.Fatalf("wall=%v: HoldoffRemainingMs = %+v, want 4000", jumpedWall, st.Vehicles)
+		}
+		for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
+			_, cmdErr := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+			var ce *ControlError
+			if !errors.As(cmdErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "signing_holdoff_active" {
+				t.Fatalf("wall=%v action=%s err=%v, want 409 signing_holdoff_active", jumpedWall, action, cmdErr)
+			}
+		}
+		_, teleopErr := svc.SubmitTeleop(context.Background(), TeleopRequest{
+			SysID: 1, Session: "wall-jump", Seq: 1, Frame: FrameLocalNED, Vx: 1.0, Engage: true,
+		})
+		var ce *ControlError
+		if !errors.As(teleopErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "signing_holdoff_active" {
+			t.Fatalf("wall=%v nonzero teleop err=%v, want 409 signing_holdoff_active", jumpedWall, teleopErr)
+		}
+		if len(sender.snapshot()) != 0 {
+			t.Fatalf("wall=%v: gated commands emitted %d UDP frames, want 0", jumpedWall, len(sender.snapshot()))
+		}
+	}
+
+	// Advance monotonic clock past 5s (even with wall clock still -60s behind): holdoff clears!
+	monoNow = monoBase.Add(5 * time.Second)
+	if st := svc.Status(nil); len(st.Vehicles) != 1 || st.Vehicles[0].HoldoffRemainingMs != 0 {
+		t.Fatalf("after 5s monotonic elapsed: status = %+v, want 0 ms remaining", st.Vehicles)
+	}
+	if _, err := svc.SubmitTeleop(context.Background(), TeleopRequest{
+		SysID: 1, Session: "post-mono", Seq: 1, Frame: FrameLocalNED, Vx: 1.0, Engage: true,
+	}); err != nil {
+		t.Fatalf("post-5s monotonic nonzero teleop failed: %v", err)
+	}
+
+	// Telemetry-restored link without confirmed current-link heartbeat reports ClockSyncLocked=false:
+	// even after 5s elapsed, Arm/mode commands MUST be rejected while Disarm and Hold stay immediate.
+	targets.set(mavlink.ActuationTarget{
+		SysID:                    1,
+		EntityID:                 "boxbotix.bbops.robotics.uxs.vehicle.1",
+		Domain:                   uxsvocab.DomainRover,
+		PeerAddr:                 netip.MustParseAddrPort("127.0.0.1:14550"),
+		Armed:                    true,
+		SigningActive:            true,
+		ClockSyncLocked:          false,
+		CurrentLinkHbUnconfirmed: true,
+		LinkConnectedAt:          monoBase,
+		Authority:                uxsvocab.AuthorityCompanionTeleop,
+		CompanionMode:            uxsvocab.ModeHoldPosition,
+		LinkTier:                 uxsvocab.LinkTierDirectBench,
+	})
+	if st := svc.Status(nil); len(st.Vehicles) != 1 || st.Vehicles[0].ClockSyncLocked {
+		t.Fatalf("telemetry-restored status = %+v, want ClockSyncLocked=false", st.Vehicles)
+	}
+	for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
+		_, cmdErr := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+		var ce *ControlError
+		if !errors.As(cmdErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "clock_sync_unlocked" {
+			t.Fatalf("telemetry-restored action=%s err=%v, want 409 clock_sync_unlocked", action, cmdErr)
+		}
+	}
+	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition}); err != nil {
+		t.Fatalf("telemetry-restored hold-position failed: %v", err)
+	}
+	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
+		t.Fatalf("telemetry-restored disarm failed: %v", err)
+	}
+}

@@ -66,63 +66,62 @@ type SigningConfig struct {
 // file, rejecting non-regular files (including symlinks), group/other Unix permissions
 // (mode & 0o077 != 0), and any file length other than 32 bytes.
 func LoadSigningKeyFile(path string) (mavcodec.SigningKey, error) {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
+	if path == "" || strings.TrimSpace(path) == "" {
 		return mavcodec.SigningKey{}, errors.New("mavlink: signing key file path is empty")
 	}
 
-	linfo, err := os.Lstat(trimmed)
+	linfo, err := os.Lstat(path)
 	if err != nil {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: stat signing key file %q: %w", trimmed, err)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: stat signing key file %q: %w", path, err)
 	}
 	if !linfo.Mode().IsRegular() {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: signing key file %q must be a regular file", trimmed)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: signing key file %q must be a regular file", path)
 	}
 	if perm := linfo.Mode().Perm(); perm&0o077 != 0 {
 		return mavcodec.SigningKey{}, fmt.Errorf(
 			"mavlink: signing key file %q permissions %04o grant group or other access (require owner-only, e.g. 0600)",
-			trimmed,
+			path,
 			perm,
 		)
 	}
 	if linfo.Size() != mavcodec.SigningKeySize {
 		return mavcodec.SigningKey{}, fmt.Errorf(
 			"mavlink: signing key file %q size %d != %d bytes",
-			trimmed,
+			path,
 			linfo.Size(),
 			mavcodec.SigningKeySize,
 		)
 	}
 
-	f, err := os.Open(trimmed)
+	f, err := os.Open(path)
 	if err != nil {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: open signing key file %q: %w", trimmed, err)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: open signing key file %q: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	finfo, err := f.Stat()
 	if err != nil {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: fstat signing key file %q: %w", trimmed, err)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: fstat signing key file %q: %w", path, err)
 	}
 	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: signing key file %q changed during open", trimmed)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: signing key file %q changed during open", path)
 	}
 	if perm := finfo.Mode().Perm(); perm&0o077 != 0 {
 		return mavcodec.SigningKey{}, fmt.Errorf(
 			"mavlink: signing key file %q permissions %04o grant group or other access (require owner-only, e.g. 0600)",
-			trimmed,
+			path,
 			perm,
 		)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, mavcodec.SigningKeySize+1))
 	if err != nil {
-		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: read signing key file %q: %w", trimmed, err)
+		return mavcodec.SigningKey{}, fmt.Errorf("mavlink: read signing key file %q: %w", path, err)
 	}
 	if len(raw) != mavcodec.SigningKeySize {
 		return mavcodec.SigningKey{}, fmt.Errorf(
 			"mavlink: signing key file %q length %d != %d bytes",
-			trimmed,
+			path,
 			len(raw),
 			mavcodec.SigningKeySize,
 		)
@@ -334,6 +333,11 @@ type signingState struct {
 	entryKey    string
 	store       *SigningWatermarkStore
 	reserveStep uint64
+
+	// sendMu serializes outbound timestamp reservation, signing, and UDP socket write
+	// for this signing stream so concurrent heartbeats, commands, setpoints, and stops
+	// always hit the wire in strictly ascending timestamp order.
+	sendMu sync.Mutex
 
 	replayMu sync.Mutex
 	replay   map[ReplayStreamKey]uint64

@@ -318,6 +318,7 @@ type Options struct {
 	Store                 RecoverableCommandStore
 	Logger                *slog.Logger
 	Now                   func() time.Time
+	MonoNow               func() time.Time
 	TeleopLeaseTTL        time.Duration
 	TickInterval          time.Duration
 	GCSHeartbeatInterval  time.Duration
@@ -614,6 +615,7 @@ type Service struct {
 	store                 RecoverableCommandStore
 	logger                *slog.Logger
 	nowFn                 func() time.Time
+	monoNowFn             func() time.Time
 	bootTime              time.Time
 	teleopTTL             time.Duration
 	tickInterval          time.Duration
@@ -724,6 +726,10 @@ func NewService(opts Options) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	monoNowFn := opts.MonoNow
+	if monoNowFn == nil {
+		monoNowFn = nowFn
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -761,6 +767,7 @@ func NewService(opts Options) (*Service, error) {
 		store:                   opts.Store,
 		logger:                  logger,
 		nowFn:                   nowFn,
+		monoNowFn:               monoNowFn,
 		bootTime:                nowFn(),
 		teleopTTL:               teleopTTL,
 		tickInterval:            tickInterval,
@@ -1841,10 +1848,11 @@ func (s *Service) HasActiveLease(sysid uint8) bool {
 // Status computes the authoritative signing activation and per-vehicle warmup holdoff
 // remaining duration at the host's current clock.
 func (s *Service) Status(filterSysID *uint8) StatusResult {
-	now := s.nowFn()
+	wallNow := s.nowFn().UTC()
+	monoNow := s.monoNowFn()
 	res := StatusResult{
 		HoldoffMs:   DefaultSigningHoldoff.Milliseconds(),
-		ServerNowMs: now.UTC().UnixMilli(),
+		ServerNowMs: wallNow.UnixMilli(),
 		Vehicles:    []VehicleControlStatus{},
 	}
 
@@ -1855,7 +1863,7 @@ func (s *Service) Status(filterSysID *uint8) StatusResult {
 				if tgt.SigningActive {
 					res.SigningActive = true
 				}
-				res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, now))
+				res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
 			}
 			return res
 		}
@@ -1863,7 +1871,7 @@ func (s *Service) Status(filterSysID *uint8) StatusResult {
 			if tgt.SigningActive {
 				res.SigningActive = true
 			}
-			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, now))
+			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
 		}
 		return res
 	}
@@ -1871,7 +1879,7 @@ func (s *Service) Status(filterSysID *uint8) StatusResult {
 	if filterSysID != nil {
 		if tgt, found := s.targets.ActuationTarget(*filterSysID); found {
 			res.SigningActive = tgt.SigningActive
-			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, now))
+			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
 		}
 	}
 	return res
@@ -2522,16 +2530,16 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	}
 
 	nonZeroVelocity := vx32 != 0 || vy32 != 0 || vz32 != 0 || yaw32 != 0
-	now := s.nowFn()
+	monoNow := s.monoNowFn()
 	initialTarget, ok := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, initialTarget, ok, now); err != nil {
+	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, initialTarget, ok, monoNow); err != nil {
 		if ok && initialTarget.TeleopUncertain {
 			s.revokeUncertainLease(req.SysID, session, req.Engage, initialTarget)
 		}
 		return TeleopResult{}, err
 	}
 
-	now = s.nowFn()
+	now := s.nowFn()
 	s.mu.Lock()
 	if session != "" && s.stoppedSessions[req.SysID].contains(session) {
 		err := s.checkTeleopSessionLocked(req.SysID, session, req.Seq, req.Engage, now)
@@ -2599,7 +2607,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	_ = inlineExpired
 	expiresAt := now.Add(s.teleopTTL)
 	curTarget, curOK := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, curTarget, curOK, now); err != nil {
+	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, curTarget, curOK, s.monoNowFn()); err != nil {
 		var zeroPeer netip.AddrPort
 		var zeroFrame uint8
 		var shouldZero bool
@@ -2784,13 +2792,13 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 
 	s.ensureRecovered(ctx)
 
-	initialNow := s.nowFn()
+	initialMonoNow := s.monoNowFn()
 	initialTarget, ok := s.targets.ActuationTarget(req.SysID)
-	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, initialTarget, ok, initialNow); err != nil {
+	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, initialTarget, ok, initialMonoNow); err != nil {
 		return CommandResult{}, err
 	}
 
-	now := s.nowFn().UTC()
+	now := s.nowFn()
 	s.mu.Lock()
 	lastHB, seenHB := s.lastGCSHB[req.SysID]
 	shouldSendGCSHB := !seenHB || now.Before(lastHB) || !now.Before(lastHB.Add(s.gcsHeartbeatInterval))
@@ -2800,14 +2808,15 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		_ = s.sendGCSHeartbeat(initialTarget.PeerAddr)
 	}
 
-	now = s.nowFn().UTC()
+	now = s.nowFn()
+	nowUTC := now.UTC()
 	ackWait := s.commandAckTimeout
 	if initialTarget.LinkTier == uxsvocab.LinkTierMeshSupervisory {
 		ackWait = s.supervisoryAckTimeout
 	}
 
 	cmdSeq := s.cmdCounter.Add(1)
-	instance := fmt.Sprintf("s%dt%sn%sc%d", req.SysID, strconv.FormatInt(now.UnixNano(), 36), s.bootNonce, cmdSeq)
+	instance := fmt.Sprintf("s%dt%sn%sc%d", req.SysID, strconv.FormatInt(nowUTC.UnixNano(), 36), s.bootNonce, cmdSeq)
 	entityID, err := CommandEntityID(s.org, s.platform, instance)
 	if err != nil {
 		return CommandResult{}, err
@@ -2815,7 +2824,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 
 	s.mu.Lock()
 	curTarget, curOK := s.targets.ActuationTarget(req.SysID)
-	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, curTarget, curOK, now); err != nil {
+	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, curTarget, curOK, s.monoNowFn()); err != nil {
 		s.mu.Unlock()
 		return CommandResult{}, err
 	}
@@ -2910,8 +2919,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		AckResult:  UnacknowledgedResult,
 		Displaced:  DisplacedIntact,
 		Detail:     "Awaiting COMMAND_ACK",
-		IssuedMs:   now.UnixMilli(),
-		UpdatedMs:  now.UnixMilli(),
+		IssuedMs:   nowUTC.UnixMilli(),
+		UpdatedMs:  nowUTC.UnixMilli(),
 	}
 	if err := s.store.Create(ctx, entity); err != nil {
 		s.mu.Lock()
@@ -2935,9 +2944,9 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		curMeta.displaced = DisplacedIntact
 	}
 	s.persistedAckMeta[entityID] = curMeta
-	sendNow := s.nowFn()
+	sendMonoNow := s.monoNowFn()
 	sendTarget, sendOK := s.targets.ActuationTarget(req.SysID)
-	targetErr := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, sendTarget, sendOK, sendNow)
+	targetErr := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, sendTarget, sendOK, sendMonoNow)
 	peerChanged := targetErr == nil && (normalizeControlPeer(sendTarget.PeerAddr) != normPeer ||
 		(entity.Target != "" && sendTarget.EntityID != entity.Target) ||
 		(entity.Domain != "" && sendTarget.Domain != entity.Domain))

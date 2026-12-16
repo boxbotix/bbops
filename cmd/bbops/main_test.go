@@ -1304,18 +1304,37 @@ func TestCLIValidateMAVLinkSigningKeyFile(t *testing.T) {
 	shortKey := writeKey("short.key", rawKey[:31], 0o600)
 
 	var stdout, stderr bytes.Buffer
+	// Normal omission of -mavlink-signing-key-file remains valid (unsigned mode).
+	if code := run([]string{"-validate"}, &stdout, &stderr, "dev", "sha"); code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("-validate omitted signing key exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
 	if code := run([]string{"-validate", "-mavlink-signing-key-file", validKey}, &stdout, &stderr, "dev", "sha"); code != 0 {
 		t.Fatalf("-validate valid key exit=%d stderr=%s", code, stderr.String())
 	}
 	for name, path := range map[string]string{
-		"badperm": badPermKey,
-		"short":   shortKey,
-		"missing": filepath.Join(dir, "missing.key"),
+		"empty":      "",
+		"whitespace": "   ",
+		"badperm":    badPermKey,
+		"short":      shortKey,
+		"missing":    filepath.Join(dir, "missing.key"),
 	} {
 		stdout.Reset()
 		stderr.Reset()
 		if code := run([]string{"-validate", "-mavlink-signing-key-file", path}, &stdout, &stderr, "dev", "sha"); code == 0 {
 			t.Fatalf("-validate %s key unexpectedly exited 0", name)
+		}
+		if name == "empty" || name == "whitespace" {
+			stdout.Reset()
+			stderr.Reset()
+			dataDir := filepath.Join(t.TempDir(), "unused-data")
+			if code := run([]string{"-data-dir", dataDir, "-mavlink-signing-key-file", path}, &stdout, &stderr, "dev", "sha"); code == 0 {
+				t.Fatalf("startup %s key unexpectedly exited 0", name)
+			}
+			if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+				t.Fatalf("startup touched dataDir %q despite invalid %s signing key flag", dataDir, name)
+			}
 		}
 	}
 }

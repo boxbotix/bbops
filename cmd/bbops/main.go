@@ -51,28 +51,34 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	fs.SetOutput(stderr)
 
 	var (
-		showVersion           = fs.Bool("version", false, "print bbops version and commit")
-		validateOnly          = fs.Bool("validate", false, "validate SemEngine configuration and composition offline")
-		configPath            = fs.String("config", "", "path to SemEngine flow configuration JSON (empty uses embedded default)")
-		dataDir               = fs.String("data-dir", ".bbops/data", "JetStream data directory for embedded NATS")
-		natsURL               = fs.String("nats-url", "", "external NATS server URL (empty starts embedded NATS + JetStream)")
-		uiDir                 = fs.String("ui-dir", "ui/build", "compiled SvelteKit static UI directory")
-		tilesDir              = fs.String("tiles-dir", "", "optional directory of local .pmtiles archives and OGC sources.json")
-		copFeeds              = fs.String("cop-feeds", "", "optional JSON config file for external OGC CS API and multi-source COP feeds")
-		takConfig             = fs.String("tak-config", "", "optional JSON config file for outbound mTLS TAK client and opt-in vehicle position sharing (disabled by default)")
-		copilotConfig         = fs.String("copilot-config", "", "optional JSON config file for loopback-brokered Copilot session adapter (disabled by default)")
-		httpPort              = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
-		telemetryWSPort       = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
-		graphWSPort           = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
-		metricsPort           = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
-		mavlinkUDPPort        = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
-		bindHost              = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
-		mavlinkBindHost       = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves HTTP and WebSockets on 127.0.0.1)")
-		mavlinkSigningKeyFile = fs.String("mavlink-signing-key-file", "", "optional path to 32-byte owner-only (0600) MAVLink v2 signing key file")
-		shutdownTimeout       = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
-		mavlinkPeers          repeatableStringFlag
-		allowedHosts          []string
+		showVersion              = fs.Bool("version", false, "print bbops version and commit")
+		validateOnly             = fs.Bool("validate", false, "validate SemEngine configuration and composition offline")
+		configPath               = fs.String("config", "", "path to SemEngine flow configuration JSON (empty uses embedded default)")
+		dataDir                  = fs.String("data-dir", ".bbops/data", "JetStream data directory for embedded NATS")
+		natsURL                  = fs.String("nats-url", "", "external NATS server URL (empty starts embedded NATS + JetStream)")
+		uiDir                    = fs.String("ui-dir", "ui/build", "compiled SvelteKit static UI directory")
+		tilesDir                 = fs.String("tiles-dir", "", "optional directory of local .pmtiles archives and OGC sources.json")
+		copFeeds                 = fs.String("cop-feeds", "", "optional JSON config file for external OGC CS API and multi-source COP feeds")
+		takConfig                = fs.String("tak-config", "", "optional JSON config file for outbound mTLS TAK client and opt-in vehicle position sharing (disabled by default)")
+		copilotConfig            = fs.String("copilot-config", "", "optional JSON config file for loopback-brokered Copilot session adapter (disabled by default)")
+		httpPort                 = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
+		telemetryWSPort          = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
+		graphWSPort              = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
+		metricsPort              = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
+		mavlinkUDPPort           = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
+		bindHost                 = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
+		mavlinkBindHost          = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves HTTP and WebSockets on 127.0.0.1)")
+		mavlinkSigningKeyFile    string
+		mavlinkSigningKeyFileSet bool
+		shutdownTimeout          = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
+		mavlinkPeers             repeatableStringFlag
+		allowedHosts             []string
 	)
+	fs.Func("mavlink-signing-key-file", "optional path to 32-byte owner-only (0600) MAVLink v2 signing key file", func(v string) error {
+		mavlinkSigningKeyFile = v
+		mavlinkSigningKeyFileSet = true
+		return nil
+	})
 	fs.Var(&mavlinkPeers, "mavlink-allow-peer", "allowed MAVLink UDP peer IP or CIDR (repeatable; one entry per occurrence)")
 	fs.Func("allowed-host", "additional allowed HTTP Host/Origin hostname or IP for /control/*, /cop/*, and /ws/* (repeatable, one host per flag)", func(v string) error {
 		allowedHosts = append(allowedHosts, v)
@@ -123,7 +129,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
-		if _, err := host.ValidateMAVLinkSigningKeyFile(*mavlinkSigningKeyFile); err != nil {
+		if _, err := host.ValidateMAVLinkSigningKeyFileFlag(mavlinkSigningKeyFile, mavlinkSigningKeyFileSet); err != nil {
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
@@ -137,19 +143,20 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt, err := host.Start(ctx, host.Options{
-		ConfigPath:            *configPath,
-		DataDir:               *dataDir,
-		NATSURL:               *natsURL,
-		UIDir:                 *uiDir,
-		TilesDir:              *tilesDir,
-		COPFeedsPath:          *copFeeds,
-		TAKConfigPath:         *takConfig,
-		CopilotConfigPath:     *copilotConfig,
-		MAVLinkSigningKeyFile: *mavlinkSigningKeyFile,
-		AllowedHosts:          allowedHosts,
-		Version:               ver,
-		Overrides:             overrides,
-		Logger:                logger,
+		ConfigPath:               *configPath,
+		DataDir:                  *dataDir,
+		NATSURL:                  *natsURL,
+		UIDir:                    *uiDir,
+		TilesDir:                 *tilesDir,
+		COPFeedsPath:             *copFeeds,
+		TAKConfigPath:            *takConfig,
+		CopilotConfigPath:        *copilotConfig,
+		MAVLinkSigningKeyFile:    mavlinkSigningKeyFile,
+		MAVLinkSigningKeyFileSet: mavlinkSigningKeyFileSet,
+		AllowedHosts:             allowedHosts,
+		Version:                  ver,
+		Overrides:                overrides,
+		Logger:                   logger,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "startup failed: %v\n", err)
