@@ -82,6 +82,11 @@ type PortOverrides struct {
 	MAVLinkUDPPort int
 	// BindHost overrides output/websocket and UDP bind hosts when non-empty (e.g. "127.0.0.1").
 	BindHost string
+	// MAVLinkBindHost overrides only the mavlink-ingest UDP bind host when non-empty,
+	// taking precedence over BindHost for mavlink-ingest while leaving WebSockets untouched.
+	MAVLinkBindHost string
+	// MAVLinkAllowedPeers overrides mavlink-ingest's allowed_peers list when non-empty.
+	MAVLinkAllowedPeers []string
 }
 
 // ResolvedEndpoints holds the effective local URLs and UDP bind address for a configured bbops runtime.
@@ -179,6 +184,9 @@ func PrepareConfig(path string, overrides PortOverrides, version string) (*Prepa
 	if err := ApplyPortOverrides(effectiveCfg, overrides); err != nil {
 		return nil, err
 	}
+	if err := applyDefaultHTTPHost(effectiveCfg); err != nil {
+		return nil, err
+	}
 	if version != "" {
 		if err := setServerVersion(effectiveCfg, version); err != nil {
 			return nil, err
@@ -251,6 +259,10 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 	}
 
+	mavBindHost := overrides.MAVLinkBindHost
+	if mavBindHost == "" {
+		mavBindHost = overrides.BindHost
+	}
 	if overrides.MAVLinkUDPPort < 0 {
 		comp, ok := cfg.Components[MAVLinkIngestComponent]
 		if !ok {
@@ -258,13 +270,13 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 		comp.Enabled = false
 		cfg.Components[MAVLinkIngestComponent] = comp
-	} else if overrides.MAVLinkUDPPort > 0 || overrides.BindHost != "" {
+	} else if overrides.MAVLinkUDPPort > 0 || mavBindHost != "" || len(overrides.MAVLinkAllowedPeers) > 0 {
 		if overrides.MAVLinkUDPPort > 0 {
 			if err := validateUserPort("mavlink-udp-port", overrides.MAVLinkUDPPort); err != nil {
 				return err
 			}
 		}
-		if err := patchMAVLinkUDPEndpoint(cfg, overrides.BindHost, overrides.MAVLinkUDPPort); err != nil {
+		if err := patchMAVLinkUDPEndpoint(cfg, mavBindHost, overrides.MAVLinkUDPPort, overrides.MAVLinkAllowedPeers); err != nil {
 			return err
 		}
 	}
@@ -530,19 +542,32 @@ func ResolveEndpoints(cfg *config.Config) (ResolvedEndpoints, error) {
 	}
 
 	httpPort := 8080
+	httpHost := ""
 	if svc, ok := resolvedServices["service-manager"]; ok && !isEmptyOrNullJSON(svc.Config) {
 		var parsed struct {
-			HTTPPort int `json:"http_port"`
+			HTTPHost string `json:"http_host"`
+			HTTPPort int    `json:"http_port"`
 		}
 		if err := json.Unmarshal(svc.Config, &parsed); err != nil {
 			return ResolvedEndpoints{}, fmt.Errorf("decode service-manager config: %w", err)
 		}
+		httpHost = strings.TrimSpace(parsed.HTTPHost)
 		if parsed.HTTPPort != 0 {
 			httpPort = parsed.HTTPPort
 		}
 	}
 	if err := validateUserPort("service-manager.http_port", httpPort); err != nil {
 		return ResolvedEndpoints{}, err
+	}
+	httpDialHost := "127.0.0.1"
+	if httpHost != "" {
+		ip := net.ParseIP(httpHost)
+		if ip == nil {
+			return ResolvedEndpoints{}, fmt.Errorf("service-manager.http_host %q must be an IP address", httpHost)
+		}
+		if !ip.IsUnspecified() {
+			httpDialHost = httpHost
+		}
 	}
 
 	portsUsed := map[int]string{httpPort: "service-manager"}
@@ -599,7 +624,7 @@ func ResolveEndpoints(cfg *config.Config) (ResolvedEndpoints, error) {
 		HTTPPort:       httpPort,
 		MetricsPort:    metricsPort,
 		MAVLinkUDPPort: mavlinkPort,
-		HTTPBaseURL:    fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+		HTTPBaseURL:    "http://" + net.JoinHostPort(httpDialHost, strconv.Itoa(httpPort)),
 		TelemetryWS:    telemetryURL,
 		GraphWS:        graphURL,
 		MAVLinkUDPAddr: mavlinkAddr,
@@ -655,6 +680,44 @@ func patchJSONField(services types.ServiceConfigs, serviceName, key string, valu
 	return nil
 }
 
+// applyDefaultHTTPHost sets service-manager.config.http_host to "127.0.0.1" on
+// an effective runtime config whenever the key is absent (for example on warm
+// pre-http_host KV stores or explicit -config files that omit http_host), while
+// preserving any explicit http_host value (including "", "0.0.0.0", "::", "::1",
+// custom IPs, or null so SemEngine's strict decoder still rejects null).
+func applyDefaultHTTPHost(cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("host: nil configuration")
+	}
+	if cfg.Services == nil {
+		cfg.Services = make(types.ServiceConfigs)
+	}
+	entry, exists := cfg.Services["service-manager"]
+	raw := map[string]any{}
+	if exists && !isEmptyOrNullJSON(entry.Config) {
+		if err := json.Unmarshal(entry.Config, &raw); err != nil {
+			return fmt.Errorf("decode service-manager config: %w", err)
+		}
+		if raw == nil {
+			raw = map[string]any{}
+		}
+	}
+	if _, present := raw["http_host"]; present {
+		return nil
+	}
+	raw["http_host"] = "127.0.0.1"
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("encode service-manager config: %w", err)
+	}
+	if !exists {
+		entry.Enabled = true
+	}
+	entry.Config = encoded
+	cfg.Services["service-manager"] = entry
+	return nil
+}
+
 func patchWebSocketEndpoint(cfg *config.Config, componentName, host string, port int) error {
 	comp, ok := cfg.Components[componentName]
 	if !ok {
@@ -695,7 +758,7 @@ func patchWebSocketEndpoint(cfg *config.Config, componentName, host string, port
 	return nil
 }
 
-func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int) error {
+func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int, allowedPeers []string) error {
 	comp, ok := cfg.Components[MAVLinkIngestComponent]
 	if !ok {
 		return fmt.Errorf("missing required component %q", MAVLinkIngestComponent)
@@ -728,6 +791,9 @@ func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int) error {
 	}
 	if port > 0 {
 		inCfg["port"] = port
+	}
+	if len(allowedPeers) > 0 {
+		doc["allowed_peers"] = slices.Clone(allowedPeers)
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {

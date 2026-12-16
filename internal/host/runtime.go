@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,6 +203,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	effectiveCfg := cfgMgr.GetConfig().Get()
 	if err := ApplyPortOverrides(effectiveCfg, opts.Overrides); err != nil {
 		return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+	}
+	if err := applyDefaultHTTPHost(effectiveCfg); err != nil {
+		return cleanup(fmt.Errorf("apply default service-manager http_host after config arbitration: %w", err))
 	}
 	if opts.Version != "" {
 		if err := setServerVersion(effectiveCfg, opts.Version); err != nil {
@@ -427,42 +432,85 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	return rt, nil
 }
 
-// StartEphemeral allocates free loopback TCP and UDP ports in 1024..65535 and
-// starts Runtime, retrying up to maxAttempts when a concurrent process claims an
-// ephemeral port between probing and bind. When opts.Overrides.MetricsPort is 0,
-// services.metrics preserves the flow config's enabled state; when > 0, that port
-// is excluded from the helper's ephemeral TCP port selection.
+// StartEphemeral allocates free TCP and UDP ports in 1024..65535 for any
+// unspecified (0) listener overrides and starts Runtime, retrying up to
+// maxAttempts when a concurrent process claims an auto-allocated port between
+// probing and bind. Explicit caller-pinned ports (> 0) are preserved, excluded
+// from auto-allocation, and never masked by retry on EADDRINUSE. When
+// opts.Overrides.MetricsPort is 0, services.metrics preserves the flow config's
+// enabled state; when > 0, that port is excluded from ephemeral TCP selection.
 func StartEphemeral(ctx context.Context, opts Options, maxAttempts int) (*Runtime, error) {
+	return startEphemeralWith(ctx, opts, maxAttempts, allocateLoopbackPortsExcluding, AllocateLoopbackUDPPorts, Start)
+}
+
+func startEphemeralWith(
+	ctx context.Context,
+	opts Options,
+	maxAttempts int,
+	allocTCP func(int, map[int]struct{}) ([]int, error),
+	allocUDP func(int) ([]int, error),
+	startFn func(context.Context, Options) (*Runtime, error),
+) (*Runtime, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	excluded := ephemeralExcludedTCPPorts(opts.Overrides)
+	needHTTP := opts.Overrides.HTTPPort == 0
+	needTelWS := opts.Overrides.TelemetryWSPort == 0
+	needGraphWS := opts.Overrides.GraphWSPort == 0
+	needUDP := opts.Overrides.MAVLinkUDPPort == 0
+	tcpCount := 0
+	if needHTTP {
+		tcpCount++
+	}
+	if needTelWS {
+		tcpCount++
+	}
+	if needGraphWS {
+		tcpCount++
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		ports, err := allocateLoopbackPortsExcluding(3, excluded)
-		if err != nil {
-			return nil, err
-		}
 		tryOpts := opts
 		if tryOpts.Overrides.BindHost == "" {
 			tryOpts.Overrides.BindHost = "127.0.0.1"
 		}
-		tryOpts.Overrides.HTTPPort = ports[0]
-		tryOpts.Overrides.TelemetryWSPort = ports[1]
-		tryOpts.Overrides.GraphWSPort = ports[2]
-		if tryOpts.Overrides.MAVLinkUDPPort == 0 {
-			udpPorts, udpErr := AllocateLoopbackUDPPorts(1)
+		var autoTCP []int
+		if tcpCount > 0 {
+			ports, err := allocTCP(tcpCount, excluded)
+			if err != nil {
+				return nil, err
+			}
+			autoTCP = ports
+			idx := 0
+			if needHTTP {
+				tryOpts.Overrides.HTTPPort = ports[idx]
+				idx++
+			}
+			if needTelWS {
+				tryOpts.Overrides.TelemetryWSPort = ports[idx]
+				idx++
+			}
+			if needGraphWS {
+				tryOpts.Overrides.GraphWSPort = ports[idx]
+			}
+		}
+		var autoUDP []int
+		if needUDP {
+			udpPorts, udpErr := allocUDP(1)
 			if udpErr != nil {
 				return nil, udpErr
 			}
+			autoUDP = udpPorts
 			tryOpts.Overrides.MAVLinkUDPPort = udpPorts[0]
 		}
-		rt, err := Start(ctx, tryOpts)
+		rt, err := startFn(ctx, tryOpts)
 		if err == nil {
 			return rt, nil
 		}
 		lastErr = err
-		if !errors.Is(err, syscall.EADDRINUSE) && !strings.Contains(err.Error(), "address already in use") {
+		if !isRetryableAutoAllocatedAddrInUse(err, autoTCP, autoUDP) {
 			return nil, err
 		}
 	}
@@ -470,31 +518,207 @@ func StartEphemeral(ctx context.Context, opts Options, maxAttempts int) (*Runtim
 }
 
 func ephemeralExcludedTCPPorts(ov PortOverrides) map[int]struct{} {
-	if ov.MetricsPort <= 0 {
-		return nil
+	excluded := make(map[int]struct{}, 4)
+	for _, port := range []int{ov.HTTPPort, ov.TelemetryWSPort, ov.GraphWSPort, ov.MetricsPort} {
+		if port > 0 {
+			excluded[port] = struct{}{}
+		}
 	}
-	return map[int]struct{}{ov.MetricsPort: {}}
+	return excluded
 }
 
-// AllocateLoopbackPorts reserves count distinct free loopback TCP ports in
-// 1024..65535 simultaneously before releasing them.
+func isAddrInUseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, syscall.EADDRINUSE) || strings.Contains(strings.ToLower(err.Error()), "address already in use")
+}
+
+// isRetryableAutoAllocatedAddrInUse reports whether err is an EADDRINUSE bind
+// failure whose (transport, port) matches one of the ports auto-allocated for
+// this StartEphemeral attempt. Explicit caller-pinned port conflicts and
+// unrelated bind failures return false.
+func isRetryableAutoAllocatedAddrInUse(err error, autoTCP, autoUDP []int) bool {
+	if !isAddrInUseError(err) || (len(autoTCP) == 0 && len(autoUDP) == 0) {
+		return false
+	}
+	transport, port, ok := extractBindAddrInUseEndpoint(err)
+	if !ok {
+		return false
+	}
+	switch transport {
+	case "tcp":
+		return slices.Contains(autoTCP, port)
+	case "udp":
+		return slices.Contains(autoUDP, port)
+	default:
+		return false
+	}
+}
+
+func normalizeBindTransport(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tcp", "tcp4", "tcp6":
+		return "tcp"
+	case "udp", "udp4", "udp6":
+		return "udp"
+	default:
+		return ""
+	}
+}
+
+func extractBindAddrInUseEndpoint(err error) (string, int, bool) {
+	if err == nil {
+		return "", 0, false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Addr != nil {
+		if transport := normalizeBindTransport(opErr.Net); transport != "" {
+			switch a := opErr.Addr.(type) {
+			case *net.TCPAddr:
+				if a.Port > 0 {
+					return transport, a.Port, true
+				}
+			case *net.UDPAddr:
+				if a.Port > 0 {
+					return transport, a.Port, true
+				}
+			default:
+				if _, portStr, splitErr := net.SplitHostPort(opErr.Addr.String()); splitErr == nil {
+					if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+						return transport, p, true
+					}
+				}
+			}
+		}
+	}
+
+	msg := err.Error()
+	const marker = "listen "
+	offset := 0
+	for {
+		idx := strings.Index(msg[offset:], marker)
+		if idx < 0 {
+			return "", 0, false
+		}
+		rest := msg[offset+idx+len(marker):]
+		sp := strings.IndexByte(rest, ' ')
+		if sp <= 0 {
+			offset += idx + len(marker)
+			continue
+		}
+		transport := normalizeBindTransport(rest[:sp])
+		if transport == "" {
+			offset += idx + len(marker)
+			continue
+		}
+		afterNet := rest[sp+1:]
+		colon := strings.Index(afterNet, ": ")
+		addrToken := afterNet
+		if colon >= 0 {
+			addrToken = afterNet[:colon]
+		}
+		if _, portStr, splitErr := net.SplitHostPort(addrToken); splitErr == nil {
+			if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+				return transport, p, true
+			}
+		}
+		offset += idx + len(marker)
+	}
+}
+
+// AllocateLoopbackPorts reserves count distinct free TCP ports in 1024..65535
+// simultaneously across dual-stack wildcard (":0") and IPv4 loopback
+// ("127.0.0.1") before releasing the probe sockets.
 func AllocateLoopbackPorts(count int) ([]int, error) {
 	return allocateLoopbackPortsExcluding(count, nil)
 }
 
 func allocateLoopbackPortsExcluding(count int, excluded map[int]struct{}) ([]int, error) {
-	return selectDistinctPorts(count, excluded, func() (func(), int, error) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return selectDistinctPorts(count, excluded, probeAvailableTCPPort)
+}
+
+func probeAvailableTCPPort() (func(), int, error) {
+	return probeAvailableTCPPortWith(
+		func() (net.Listener, error) { return net.Listen("tcp", ":0") },
+		func(port int) (net.Listener, error) {
+			return net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+		},
+		listenerOwnsLoopbackIPv4,
+	)
+}
+
+func probeAvailableTCPPortWith(
+	listenWildcard func() (net.Listener, error),
+	listenLoopback func(int) (net.Listener, error),
+	ownsLoopback func(net.Listener, int) bool,
+) (func(), int, error) {
+	lnWild, err := listenWildcard()
+	if err != nil {
+		return nil, 0, fmt.Errorf("allocate loopback port: %w", err)
+	}
+	addr, ok := lnWild.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = lnWild.Close()
+		return nil, 0, fmt.Errorf("allocated port has non-TCP address: %v", lnWild.Addr())
+	}
+	port := addr.Port
+	lnLoop, loopErr := listenLoopback(port)
+	if loopErr == nil {
+		return func() {
+			_ = lnLoop.Close()
+			_ = lnWild.Close()
+		}, port, nil
+	}
+	if ownsLoopback(lnWild, port) {
+		return func() { _ = lnWild.Close() }, port, nil
+	}
+	// Port is occupied on 127.0.0.1 by another listener (for example under BSD
+	// SO_REUSEADDR or IPV6_V6ONLY=1); keep lnWild open until selectDistinctPorts
+	// finishes so the kernel does not re-issue the same port on the next probe.
+	return func() { _ = lnWild.Close() }, 0, errProbePortOccupied
+}
+
+var errProbePortOccupied = errors.New("host: probed port occupied on 127.0.0.1")
+
+func listenerOwnsLoopbackIPv4(ln net.Listener, port int) bool {
+	tcpLn, ok := ln.(*net.TCPListener)
+	if !ok {
+		return false
+	}
+	const probeTimeout = 200 * time.Millisecond
+	if err := tcpLn.SetDeadline(time.Now().Add(probeTimeout)); err != nil {
+		return false
+	}
+	defer func() { _ = tcpLn.SetDeadline(time.Time{}) }()
+
+	type acceptRes struct {
+		remote *net.TCPAddr
+		err    error
+	}
+	accepted := make(chan acceptRes, 1)
+	go func() {
+		conn, err := tcpLn.Accept()
 		if err != nil {
-			return nil, 0, fmt.Errorf("allocate loopback port: %w", err)
+			accepted <- acceptRes{err: err}
+			return
 		}
-		addr, ok := ln.Addr().(*net.TCPAddr)
-		if !ok {
-			_ = ln.Close()
-			return nil, 0, fmt.Errorf("allocated port has non-TCP address: %v", ln.Addr())
-		}
-		return func() { _ = ln.Close() }, addr.Port, nil
-	})
+		remote, _ := conn.RemoteAddr().(*net.TCPAddr)
+		_ = conn.Close()
+		accepted <- acceptRes{remote: remote}
+	}()
+
+	dialConn, dialErr := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), probeTimeout)
+	if dialErr != nil {
+		_ = tcpLn.SetDeadline(time.Now())
+		<-accepted
+		return false
+	}
+	local, _ := dialConn.LocalAddr().(*net.TCPAddr)
+	_ = dialConn.Close()
+	res := <-accepted
+	return res.err == nil && res.remote != nil && local != nil &&
+		res.remote.Port == local.Port && res.remote.IP.Equal(local.IP)
 }
 
 func selectDistinctPorts(count int, excluded map[int]struct{}, probe func() (func(), int, error)) ([]int, error) {
@@ -517,11 +741,14 @@ func selectDistinctPorts(count int, excluded map[int]struct{}, probe func() (fun
 			break
 		}
 		closeFn, port, err := probe()
-		if err != nil {
-			return nil, err
-		}
 		if closeFn != nil {
 			closers = append(closers, closeFn)
+		}
+		if errors.Is(err, errProbePortOccupied) {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if port < minUserPort || port > maxUserPort {
 			return nil, fmt.Errorf("allocated port out of user range: %d", port)

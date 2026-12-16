@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1333,6 +1334,521 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
 		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
+	}
+}
+
+type stubTCPListener struct {
+	addr   net.Addr
+	closed bool
+}
+
+func (s *stubTCPListener) Accept() (net.Conn, error) { return nil, errors.New("not implemented") }
+func (s *stubTCPListener) Close() error {
+	s.closed = true
+	return nil
+}
+func (s *stubTCPListener) Addr() net.Addr { return s.addr }
+
+// spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
+// spec: host-runtime / Default loopback WebSocket binds and opt-in Prometheus metrics listener
+func TestAllocateLoopbackPortsDualStackAndStartEphemeralRetry(t *testing.T) {
+	t.Run("AllocateLoopbackPorts returns distinct ports bindable on wildcard and loopback", func(t *testing.T) {
+		ports, err := AllocateLoopbackPorts(4)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackPorts(4): %v", err)
+		}
+		if len(ports) != 4 {
+			t.Fatalf("len(ports) = %d, want 4", len(ports))
+		}
+		seen := make(map[int]bool, 4)
+		for _, p := range ports {
+			if seen[p] {
+				t.Fatalf("duplicate port %d in %v", p, ports)
+			}
+			seen[p] = true
+			lnWild, wErr := net.Listen("tcp", ":"+strconv.Itoa(p))
+			if wErr != nil {
+				t.Fatalf("allocated port %d failed dual-stack wildcard bind :%d: %v", p, p, wErr)
+			}
+			_ = lnWild.Close()
+			lnLoop, lErr := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(p)))
+			if lErr != nil {
+				t.Fatalf("allocated port %d failed 127.0.0.1:%d bind: %v", p, p, lErr)
+			}
+			_ = lnLoop.Close()
+		}
+	})
+
+	t.Run("probeAvailableTCPPortWith skips foreign 127.0.0.1 occupancy and accepts dual-stack self-owned ports", func(t *testing.T) {
+		// Port 41001: foreign occupant on 127.0.0.1 (listenLoopback fails, ownsLoopback=false) -> skipped while held open.
+		// Port 41002: Linux dual-stack self-owned (listenLoopback fails, ownsLoopback=true) -> accepted.
+		// Port 41003: BSD/macOS dual-bind (listenLoopback succeeds) -> accepted with both listeners closed on return.
+		wildListeners := []*stubTCPListener{
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41001}},
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41002}},
+			{addr: &net.TCPAddr{IP: net.IPv6unspecified, Port: 41003}},
+		}
+		loopListener41003 := &stubTCPListener{addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41003}}
+		wildIdx := 0
+		ports, err := selectDistinctPorts(2, nil, func() (func(), int, error) {
+			for prev := range wildIdx {
+				if wildListeners[prev].closed {
+					t.Fatalf("wildcard listener %d (port %d) closed prematurely before selection finished", prev, wildListeners[prev].addr.(*net.TCPAddr).Port)
+				}
+			}
+			return probeAvailableTCPPortWith(
+				func() (net.Listener, error) {
+					ln := wildListeners[wildIdx]
+					wildIdx++
+					return ln, nil
+				},
+				func(port int) (net.Listener, error) {
+					if port == 41003 {
+						return loopListener41003, nil
+					}
+					return nil, errors.New("bind: address already in use")
+				},
+				func(_ net.Listener, port int) bool {
+					return port == 41002
+				},
+			)
+		})
+		if err != nil {
+			t.Fatalf("selectDistinctPorts: %v", err)
+		}
+		want := []int{41002, 41003}
+		if !slices.Equal(ports, want) {
+			t.Fatalf("ports = %v, want %v (must skip foreign-occupied 41001)", ports, want)
+		}
+		for i, ln := range wildListeners {
+			if !ln.closed {
+				t.Fatalf("wildListeners[%d] was not closed on return", i)
+			}
+		}
+		if !loopListener41003.closed {
+			t.Fatal("loopListener41003 was not closed on return")
+		}
+	})
+
+	t.Run("listenerOwnsLoopbackIPv4 distinguishes IPv4 loopback ownership from IPv6-only listener", func(t *testing.T) {
+		ln4, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen tcp4: %v", err)
+		}
+		defer func() { _ = ln4.Close() }()
+		if !listenerOwnsLoopbackIPv4(ln4, ln4.Addr().(*net.TCPAddr).Port) {
+			t.Fatal("expected listenerOwnsLoopbackIPv4 to return true for 127.0.0.1 listener")
+		}
+		if ln6, v6Err := net.Listen("tcp6", "[::1]:0"); v6Err == nil {
+			defer func() { _ = ln6.Close() }()
+			if listenerOwnsLoopbackIPv4(ln6, ln6.Addr().(*net.TCPAddr).Port) {
+				t.Fatal("expected listenerOwnsLoopbackIPv4 to return false for [::1]-only listener")
+			}
+		}
+	})
+
+	t.Run("StartEphemeral retries auto-allocated EADDRINUSE without masking caller-pinned port conflicts", func(t *testing.T) {
+		ctx := context.Background()
+
+		// 1. Auto-allocated port hits EADDRINUSE on attempt 1 -> reallocates fresh ports and succeeds on attempt 2.
+		tcpBatches := [][]int{{42001, 42002, 42003}, {42011, 42012, 42013}}
+		udpBatches := [][]int{{43001}, {43002}}
+		tcpCalls, udpCalls, startCalls := 0, 0, 0
+		var seenOpts []PortOverrides
+		rt, err := startEphemeralWith(
+			ctx,
+			Options{},
+			3,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if count != 3 || len(excluded) != 0 {
+					t.Fatalf("allocTCP(%d, %v), want (3, empty)", count, excluded)
+				}
+				b := tcpBatches[tcpCalls]
+				tcpCalls++
+				return b, nil
+			},
+			func(count int) ([]int, error) {
+				b := udpBatches[udpCalls]
+				udpCalls++
+				return b, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				startCalls++
+				seenOpts = append(seenOpts, tryOpts.Overrides)
+				if startCalls == 1 {
+					return nil, fmt.Errorf("bind HTTP listener: listen tcp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.HTTPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil {
+			t.Fatalf("auto-allocated EADDRINUSE retry failed: rt=%v err=%v", rt, err)
+		}
+		if startCalls != 2 || tcpCalls != 2 || udpCalls != 2 {
+			t.Fatalf("calls = (start=%d tcp=%d udp=%d), want (2, 2, 2)", startCalls, tcpCalls, udpCalls)
+		}
+		if seenOpts[1].HTTPPort != 42011 || seenOpts[1].MAVLinkUDPPort != 43002 {
+			t.Fatalf("attempt 2 overrides = %+v, want reallocated HTTP=42011 UDP=43002", seenOpts[1])
+		}
+
+		// 2. Caller-pinned MetricsPort conflict fails immediately on attempt 1 without retry.
+		pinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MetricsPort: 19090}},
+			4,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if _, ok := excluded[19090]; !ok || count != 3 {
+					t.Fatalf("expected pinned MetricsPort 19090 excluded and count=3, got count=%d excluded=%v", count, excluded)
+				}
+				return []int{42101, 42102, 42103}, nil
+			},
+			func(int) ([]int, error) { return []int{43101}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				pinnedCalls++
+				return nil, errors.New("start metrics diagnostics: Server.Start: failed to start server on port 19090 failed: listen tcp :19090: bind: address already in use")
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "19090") {
+			t.Fatalf("expected pinned MetricsPort EADDRINUSE error, got %v", err)
+		}
+		if pinnedCalls != 1 {
+			t.Fatalf("pinned MetricsPort conflict retried %d times, want 1 (must never mask caller-pinned conflict)", pinnedCalls)
+		}
+
+		// 3. Caller-pinned HTTPPort is preserved, excluded from auto-allocation, and fails immediately on conflict.
+		httpPinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 18080}},
+			4,
+			func(count int, excluded map[int]struct{}) ([]int, error) {
+				if _, ok := excluded[18080]; !ok || count != 2 {
+					t.Fatalf("expected pinned HTTPPort 18080 excluded and count=2, got count=%d excluded=%v", count, excluded)
+				}
+				return []int{42201, 42202}, nil
+			},
+			func(int) ([]int, error) { return []int{43201}, nil },
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				httpPinnedCalls++
+				if tryOpts.Overrides.HTTPPort != 18080 {
+					t.Fatalf("StartEphemeral overwrote caller-pinned HTTPPort=%d", tryOpts.Overrides.HTTPPort)
+				}
+				return nil, errors.New("bind HTTP listener: listen tcp 127.0.0.1:18080: bind: address already in use")
+			},
+		)
+		if err == nil || httpPinnedCalls != 1 {
+			t.Fatalf("pinned HTTPPort conflict: calls=%d err=%v, want calls=1 non-nil err", httpPinnedCalls, err)
+		}
+
+		// 4. Cross-transport port overlap: auto-allocated TCP port == caller-pinned UDP port (and vice versa)
+		// MUST still retry because collision classification matches (transport, port).
+		tcpOverlapCalls := 0
+		tcpOverlapBatches := [][]int{{42500, 42501, 42502}, {42510, 42511, 42512}}
+		rt, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MAVLinkUDPPort: 42500}},
+			3,
+			func(count int, _ map[int]struct{}) ([]int, error) {
+				b := tcpOverlapBatches[tcpOverlapCalls]
+				return b[:count], nil
+			},
+			func(int) ([]int, error) {
+				t.Fatal("allocUDP must not be called when MAVLinkUDPPort is caller-pinned")
+				return nil, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				tcpOverlapCalls++
+				if tcpOverlapCalls == 1 {
+					return nil, fmt.Errorf("bind HTTP listener: listen tcp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.HTTPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil || tcpOverlapCalls != 2 {
+			t.Fatalf("auto TCP == pinned UDP overlap: rt=%v calls=%d err=%v, want retry success in 2 calls", rt, tcpOverlapCalls, err)
+		}
+
+		udpOverlapCalls := 0
+		udpOverlapBatches := [][]int{{42600}, {42601}}
+		rt, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 42600}},
+			3,
+			func(count int, _ map[int]struct{}) ([]int, error) { return []int{42611, 42612}[:count], nil },
+			func(int) ([]int, error) {
+				b := udpOverlapBatches[udpOverlapCalls]
+				return b, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				udpOverlapCalls++
+				if udpOverlapCalls == 1 {
+					return nil, fmt.Errorf("mavlink udp bind: listen udp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.MAVLinkUDPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil || udpOverlapCalls != 2 {
+			t.Fatalf("auto UDP == pinned TCP overlap: rt=%v calls=%d err=%v, want retry success in 2 calls", rt, udpOverlapCalls, err)
+		}
+
+		// 5. Genuine caller-pinned UDP conflict (even when an auto-allocated TCP port shares the same number)
+		// and unrelated bind errors (not in auto-allocated endpoints) fail immediately.
+		pinnedUDPCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MAVLinkUDPPort: 42700}},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42700, 42701, 42702}, nil },
+			func(int) ([]int, error) { return nil, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				pinnedUDPCalls++
+				return nil, errors.New("mavlink udp bind: listen udp 127.0.0.1:42700: bind: address already in use")
+			},
+		)
+		if err == nil || pinnedUDPCalls != 1 {
+			t.Fatalf("pinned UDP conflict: calls=%d err=%v, want calls=1 non-nil err", pinnedUDPCalls, err)
+		}
+
+		unrelatedBindCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42801, 42802, 42803}, nil },
+			func(int) ([]int, error) { return []int{43801}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				unrelatedBindCalls++
+				return nil, errors.New("start embedded nats: listen tcp 127.0.0.1:4222: bind: address already in use")
+			},
+		)
+		if err == nil || unrelatedBindCalls != 1 {
+			t.Fatalf("unrelated bind EADDRINUSE: calls=%d err=%v, want calls=1 non-nil err", unrelatedBindCalls, err)
+		}
+
+		// 6. All ports caller-pinned makes zero allocator calls and fails immediately without retry.
+		allPinnedCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 18080, TelemetryWSPort: 18081, GraphWSPort: 18082, MAVLinkUDPPort: 14555}},
+			4,
+			func(int, map[int]struct{}) ([]int, error) {
+				t.Fatal("allocTCP must not be called when all TCP ports are caller-pinned")
+				return nil, nil
+			},
+			func(int) ([]int, error) {
+				t.Fatal("allocUDP must not be called when MAVLinkUDPPort is caller-pinned")
+				return nil, nil
+			},
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				allPinnedCalls++
+				return nil, errors.New("listen tcp 127.0.0.1:18081: bind: address already in use")
+			},
+		)
+		if err == nil || allPinnedCalls != 1 {
+			t.Fatalf("all-pinned conflict: calls=%d err=%v, want calls=1 non-nil err", allPinnedCalls, err)
+		}
+
+		// 5. Non-EADDRINUSE error does not retry, and repeated auto-allocated EADDRINUSE stops at maxAttempts.
+		nonAddrCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42301, 42302, 42303}, nil },
+			func(int) ([]int, error) { return []int{43301}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				nonAddrCalls++
+				return nil, errors.New("synthetic config failure")
+			},
+		)
+		if err == nil || nonAddrCalls != 1 {
+			t.Fatalf("non-EADDRINUSE: calls=%d err=%v, want calls=1 non-nil err", nonAddrCalls, err)
+		}
+
+		exhaustCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			3,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42401, 42402, 42403}, nil },
+			func(int) ([]int, error) { return []int{43401}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				exhaustCalls++
+				return nil, errors.New("listen tcp 127.0.0.1:42401: bind: address already in use")
+			},
+		)
+		if err == nil || exhaustCalls != 3 {
+			t.Fatalf("exhausted auto-allocated EADDRINUSE: calls=%d err=%v, want calls=3 non-nil err", exhaustCalls, err)
+		}
+	})
+}
+
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestDecoupledMAVLinkLANBindAndAllowedPeersOverrides(t *testing.T) {
+	extractHTTPHost := func(cfg *config.Config) string {
+		t.Helper()
+		var parsed struct {
+			HTTPHost string `json:"http_host"`
+		}
+		if err := json.Unmarshal(cfg.Services["service-manager"].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal service-manager: %v", err)
+		}
+		return parsed.HTTPHost
+	}
+	extractWSHost := func(cfg *config.Config, name string) string {
+		t.Helper()
+		var parsed struct {
+			Ports struct {
+				Outputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"outputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[name].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return parsed.Ports.Outputs[0].Config.Host
+	}
+	extractMAV := func(cfg *config.Config) (string, []string) {
+		t.Helper()
+		var parsed struct {
+			AllowedPeers []string `json:"allowed_peers"`
+			Ports        struct {
+				Inputs []struct {
+					Config struct {
+						Host string `json:"host"`
+					} `json:"config"`
+				} `json:"inputs"`
+			} `json:"ports"`
+		}
+		if err := json.Unmarshal(cfg.Components[MAVLinkIngestComponent].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal mavlink: %v", err)
+		}
+		return parsed.Ports.Inputs[0].Config.Host, parsed.AllowedPeers
+	}
+
+	// Default config binds service-manager HTTP to 127.0.0.1.
+	defaultPrep, err := PrepareConfig("", PortOverrides{}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig default: %v", err)
+	}
+	if got := extractHTTPHost(defaultPrep.Effective); got != "127.0.0.1" {
+		t.Fatalf("default service-manager http_host = %q, want 127.0.0.1", got)
+	}
+
+	// Pinned LAN MAVLink bind leaves HTTP and both WebSockets on 127.0.0.1 and passes PrepareConfig offline.
+	prep, err := PrepareConfig("", PortOverrides{
+		MAVLinkBindHost:     "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2", "10.42.0.0/24"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig pinned LAN MAVLink: %v", err)
+	}
+	if got := extractHTTPHost(prep.Effective); got != "127.0.0.1" {
+		t.Fatalf("service-manager http_host under MAVLinkBindHost = %q, want 127.0.0.1", got)
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractWSHost(prep.Effective, wsComp); got != "127.0.0.1" {
+			t.Fatalf("%s host = %q, want 127.0.0.1", wsComp, got)
+		}
+	}
+	mavHost, mavPeers := extractMAV(prep.Effective)
+	if mavHost != "192.168.50.10" || !slices.Equal(mavPeers, []string{"192.168.50.2", "10.42.0.0/24"}) {
+		t.Fatalf("mavlink-ingest = (host=%q, allowed_peers=%v), want (192.168.50.10, [192.168.50.2 10.42.0.0/24])", mavHost, mavPeers)
+	}
+	ep, err := ResolveEndpoints(prep.Effective)
+	if err != nil {
+		t.Fatalf("ResolveEndpoints: %v", err)
+	}
+	if ep.HTTPBaseURL != "http://127.0.0.1:8080" {
+		t.Fatalf("HTTPBaseURL = %q, want http://127.0.0.1:8080", ep.HTTPBaseURL)
+	}
+	if ep.MAVLinkUDPAddr != "192.168.50.10:14550" {
+		t.Fatalf("MAVLinkUDPAddr = %q, want 192.168.50.10:14550", ep.MAVLinkUDPAddr)
+	}
+
+	// BindHost keeps its existing WebSocket + MAVLink UDP scope and never alters service-manager http_host.
+	bindHostOnly, err := PrepareConfig("", PortOverrides{
+		BindHost:            "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig BindHost non-loopback with pinned peer: %v", err)
+	}
+	if got := extractHTTPHost(bindHostOnly.Effective); got != "127.0.0.1" {
+		t.Fatalf("service-manager http_host under -bind-host = %q, want 127.0.0.1", got)
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractWSHost(bindHostOnly.Effective, wsComp); got != "192.168.50.10" {
+			t.Fatalf("%s host under -bind-host = %q, want 192.168.50.10", wsComp, got)
+		}
+	}
+
+	// ResolveEndpoints honors explicit service-manager.http_host and rejects non-IP values.
+	for _, tc := range []struct {
+		httpHost string
+		wantURL  string
+		wantErr  bool
+	}{
+		{httpHost: "::1", wantURL: "http://[::1]:8080"},
+		{httpHost: "0.0.0.0", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "::", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "not-an-ip", wantErr: true},
+		{httpHost: "127.0.0.1:8080", wantErr: true},
+	} {
+		customCfg, lErr := LoadConfig("", PortOverrides{})
+		if lErr != nil {
+			t.Fatalf("LoadConfig(%q): %v", tc.httpHost, lErr)
+		}
+		if pErr := patchJSONField(customCfg.Services, "service-manager", "http_host", tc.httpHost, false); pErr != nil {
+			t.Fatalf("patch http_host=%q: %v", tc.httpHost, pErr)
+		}
+		gotEp, rErr := ResolveEndpoints(customCfg)
+		if tc.wantErr {
+			if rErr == nil {
+				t.Fatalf("ResolveEndpoints(http_host=%q) succeeded (%+v), want error", tc.httpHost, gotEp)
+			}
+			continue
+		}
+		if rErr != nil {
+			t.Fatalf("ResolveEndpoints(http_host=%q): %v", tc.httpHost, rErr)
+		}
+		if gotEp.HTTPBaseURL != tc.wantURL {
+			t.Fatalf("ResolveEndpoints(http_host=%q).HTTPBaseURL = %q, want %q", tc.httpHost, gotEp.HTTPBaseURL, tc.wantURL)
+		}
+	}
+
+	// MAVLinkBindHost takes precedence over BindHost for mavlink-ingest while BindHost keeps WebSockets scope.
+	precedence, err := PrepareConfig("", PortOverrides{
+		BindHost:            "127.0.0.1",
+		MAVLinkBindHost:     "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig precedence: %v", err)
+	}
+	gotHost, _ := extractMAV(precedence.Effective)
+	if gotHost != "192.168.50.10" {
+		t.Fatalf("MAVLinkBindHost precedence host = %q, want 192.168.50.10", gotHost)
+	}
+
+	// Unpinned non-loopback and post-normalization catch-all /0 fail closed offline.
+	badOverrides := []PortOverrides{
+		{MAVLinkBindHost: "192.168.50.10"},
+		{MAVLinkBindHost: "0.0.0.0"},
+		{BindHost: "0.0.0.0"},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"0.0.0.0/0"}},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"::/0"}},
+		{MAVLinkBindHost: "192.168.50.10", MAVLinkAllowedPeers: []string{"::ffff:0.0.0.0/96"}},
+	}
+	for i, ov := range badOverrides {
+		if _, badErr := PrepareConfig("", ov, "v0.1.0-test"); badErr == nil {
+			t.Fatalf("case %d (%+v): PrepareConfig succeeded, want fail-closed error", i, ov)
+		}
 	}
 }
 

@@ -236,22 +236,25 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	}, nil
 }
 
+func isLoopbackUDPHost(udpHost string) bool {
+	trimmedHost := strings.TrimSpace(udpHost)
+	if strings.EqualFold(trimmedHost, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(trimmedHost)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
 func resolveAllowedPeers(udpHost string, rawPeers []string) ([]netip.Prefix, error) {
+	loopbackBind := isLoopbackUDPHost(udpHost)
 	if len(rawPeers) == 0 {
-		trimmedHost := strings.TrimSpace(udpHost)
-		if strings.EqualFold(trimmedHost, "localhost") {
+		if loopbackBind {
 			return []netip.Prefix{
 				netip.MustParsePrefix("127.0.0.0/8"),
 				netip.MustParsePrefix("::1/128"),
 			}, nil
 		}
-		if addr, err := netip.ParseAddr(trimmedHost); err == nil && addr.Unmap().IsLoopback() {
-			return []netip.Prefix{
-				netip.MustParsePrefix("127.0.0.0/8"),
-				netip.MustParsePrefix("::1/128"),
-			}, nil
-		}
-		return nil, nil
+		return nil, fmt.Errorf("mavlink: non-loopback UDP bind host %q requires explicit allowed_peers (-mavlink-allow-peer)", udpHost)
 	}
 	prefixes := make([]netip.Prefix, 0, len(rawPeers))
 	for _, entry := range rawPeers {
@@ -266,10 +269,21 @@ func resolveAllowedPeers(udpHost string, rawPeers []string) ([]netip.Prefix, err
 			}
 			unmapped := pfx.Addr().Unmap()
 			bits := pfx.Bits()
-			if pfx.Addr().Is4In6() && bits >= 96 {
-				bits -= 96
+			if pfx.Addr().Is4In6() {
+				if bits <= 96 {
+					if !loopbackBind {
+						return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited for non-loopback UDP bind %q", entry, udpHost)
+					}
+					bits = 0
+				} else {
+					bits -= 96
+				}
 			}
-			prefixes = append(prefixes, netip.PrefixFrom(unmapped, bits).Masked())
+			norm := netip.PrefixFrom(unmapped, bits).Masked()
+			if !loopbackBind && norm.Bits() == 0 {
+				return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited for non-loopback UDP bind %q", entry, udpHost)
+			}
+			prefixes = append(prefixes, norm)
 			continue
 		}
 		addr, err := netip.ParseAddr(trimmed)

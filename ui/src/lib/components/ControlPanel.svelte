@@ -63,6 +63,12 @@
     ),
   );
 
+  const canUseBodyNed = $derived(
+    controller.activeSysId === vehicle.sysid
+      ? controller.hasAttitude
+      : safety.hasAttitude,
+  );
+
   let trackedVehicleSysId: number | null = null;
   $effect(() => {
     const nextSysId = vehicle.sysid;
@@ -354,7 +360,11 @@
   }
 
   function onPadPointerMove(ev: PointerEvent): void {
-    if (!controller.engaged || activePointerId !== ev.pointerId) {
+    if (
+      !controller.engaged ||
+      !controller.pointerDragging ||
+      activePointerId !== ev.pointerId
+    ) {
       return;
     }
     ev.preventDefault();
@@ -587,11 +597,14 @@
           <select
             class="frame-select"
             data-testid="teleop-frame-select"
+            data-has-attitude={canUseBodyNed ? "true" : "false"}
             value={controller.frame}
             onchange={handleFrameChange}
           >
             <option value="local-ned">Local NED</option>
-            <option value="body-ned">Body NED</option>
+            <option value="body-ned" disabled={!canUseBodyNed}>
+              {canUseBodyNed ? "Body NED" : "Body NED (requires attitude)"}
+            </option>
           </select>
         </label>
 

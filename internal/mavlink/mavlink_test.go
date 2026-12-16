@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -132,6 +133,7 @@ func TestConfigAndComponentLifecycle(t *testing.T) {
 
 		emptyHostCfg := json.RawMessage(`{
 			"skg_hz": 4,
+			"allowed_peers": ["192.168.50.2"],
 			"ports": {
 				"inputs": [{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"UDP","host":"","port":14555}}],
 				"outputs": [
@@ -142,7 +144,7 @@ func TestConfigAndComponentLifecycle(t *testing.T) {
 		}`)
 		sEmptyHost, err := resolveConfig(emptyHostCfg)
 		if err != nil {
-			t.Fatalf("resolveConfig empty host: %v", err)
+			t.Fatalf("resolveConfig empty host with allowed_peers: %v", err)
 		}
 		if sEmptyHost.udpHost != "0.0.0.0" || sEmptyHost.udpPort != 14555 || sEmptyHost.telemetryPrefix != "bbops.telemetry" {
 			t.Fatalf("resolved empty-host config = %+v", sEmptyHost)
@@ -2041,6 +2043,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					wasLost := rv.linkLost
 					if wasLost && peer != rv.peerAddr {
 						sawPeerRebindAfterLoss++
+						rv.hasAttitude = false
 					}
 					rv.peerAddr = peer
 					changed := rv.domain != domS || rv.armed != armed || rv.authority != authS ||
@@ -2708,12 +2711,8 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 	if len(defaultCfg.allowedPeers) != 2 {
 		t.Fatalf("default loopback allowedPeers = %v, want [127.0.0.0/8 ::1/128]", defaultCfg.allowedPeers)
 	}
-	wildcardCfg, err := resolveConfig(json.RawMessage(`{"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":"0.0.0.0","port":14550}}]}}`))
-	if err != nil {
-		t.Fatalf("resolveConfig 0.0.0.0: %v", err)
-	}
-	if len(wildcardCfg.allowedPeers) != 0 {
-		t.Fatalf("0.0.0.0 default allowedPeers = %v, want empty unless configured", wildcardCfg.allowedPeers)
+	if _, err := resolveConfig(json.RawMessage(`{"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":"0.0.0.0","port":14550}}]}}`)); err == nil {
+		t.Fatal("resolveConfig 0.0.0.0 without allowed_peers succeeded, want fail-closed error")
 	}
 	customCfg, err := resolveConfig(json.RawMessage(`{"allowed_peers":["127.0.0.1","10.42.0.0/16","::1"]}`))
 	if err != nil {
@@ -2776,14 +2775,21 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		t.Fatalf("pre-admission COMMAND_ACK outcome = %+v, want ignored", preAdmitAck)
 	}
 
-	// Admit sysid=1 from peerPinned (via IPv4-mapped IPv6 to verify canonical normalization).
+	// Admit sysid=1 from peerPinned (via IPv4-mapped IPv6 to verify canonical normalization),
+	// then measure attitude on peerPinned so peer rotation after link loss proves attitude invalidation.
 	admitOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 3, hbTeleop), peerPinnedV6Mapped, t0)
 	if !admitOut.Accepted || admitOut.CountedError {
 		t.Fatalf("admission outcome = %+v, want Accepted", admitOut)
 	}
+	initAttOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 4, mavcodec.AttitudeQuaternion{
+		Q1: 0.7071068, Q2: 0, Q3: 0, Q4: 0.7071068, Rollspeed: 0.1, Pitchspeed: -0.2, Yawspeed: 0.3,
+	}), peerPinnedV6Mapped, t0.Add(100*time.Millisecond))
+	if !initAttOut.Accepted || initAttOut.CountedError || initAttOut.Telemetry == nil || !initAttOut.Telemetry.HasAttitude {
+		t.Fatalf("initial peer #31 ATTITUDE_QUATERNION outcome = %+v, want Accepted + HasAttitude", initAttOut)
+	}
 	target, ok := tracker.ActuationTarget(1)
-	if !ok || target.PeerAddr != peerPinned || !target.Armed || target.Authority != uxsvocab.AuthorityCompanionTeleop || target.LinkLost {
-		t.Fatalf("ActuationTarget(1) = (%+v, %v), want pinned %v armed companion-teleop", target, ok, peerPinned)
+	if !ok || target.PeerAddr != peerPinned || !target.Armed || !target.HasAttitude || target.Authority != uxsvocab.AuthorityCompanionTeleop || target.LinkLost {
+		t.Fatalf("ActuationTarget(1) = (%+v, %v), want pinned %v armed HasAttitude=true companion-teleop", target, ok, peerPinned)
 	}
 
 	snapBeforeSpoof, _ := tracker.Snapshot(1)
@@ -2832,17 +2838,50 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		t.Fatalf("disallowed peer HEARTBEAT after link_lost = %+v, want rejected", rotDisallowedHB)
 	}
 
-	// Valid 0xB1 #0 HEARTBEAT from allowed rotated peer after link_lost cleanly re-binds PeerAddr and emits link_restored.
+	// Valid 0xB1 #0 HEARTBEAT from allowed rotated peer after link_lost cleanly re-binds PeerAddr,
+	// emits link_restored, and invalidates the previous peer's attitude across ActuationTarget, SKG, and telemetry.
 	rebindOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 32, hbTeleop), peerRotated, t0.Add(4*time.Second))
-	if !rebindOut.Accepted || rebindOut.CountedError || len(rebindOut.Events) != 1 || rebindOut.Events[0].Kind != EventKindLinkRestored {
-		t.Fatalf("rebind HEARTBEAT after link_lost = %+v, want Accepted + link_restored", rebindOut)
+	if !rebindOut.Accepted || rebindOut.CountedError || !rebindOut.UrgentSKGSync || len(rebindOut.Events) != 1 || rebindOut.Events[0].Kind != EventKindLinkRestored {
+		t.Fatalf("rebind HEARTBEAT after link_lost = %+v, want Accepted + UrgentSKGSync + link_restored", rebindOut)
 	}
 	if gotPeer, _ := tracker.PeerAddr(1); gotPeer != peerRotated {
 		t.Fatalf("PeerAddr(1) after rebind = %v, want %v", gotPeer, peerRotated)
 	}
+	reboundTarget, ok := tracker.ActuationTarget(1)
+	if !ok || reboundTarget.PeerAddr != peerRotated || reboundTarget.HasAttitude {
+		t.Fatalf("ActuationTarget(1) after peer rebind = (%+v, %v), want PeerAddr=%v HasAttitude=false", reboundTarget, ok, peerRotated)
+	}
+	reboundSnap, ok := tracker.Snapshot(1)
+	if !ok || reboundSnap.HasAttitude || reboundSnap.Quaternion != [4]float64{} || reboundSnap.BodyRates != [3]float64{} {
+		t.Fatalf("Snapshot(1) after peer rebind = (%+v, %v), want cleared attitude (HasAttitude=false, zero quat/rates)", reboundSnap, ok)
+	}
+
+	// Telemetry frames from the replacement peer before its own #31 report HasAttitude=false with zero quat/rates.
+	rotPosOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 33, mavcodec.LocalPositionNED{X: 1.5, Y: -0.5, Z: -2.0}), peerRotated, t0.Add(4100*time.Millisecond))
+	if !rotPosOut.Accepted || rotPosOut.Telemetry == nil || rotPosOut.Telemetry.HasAttitude ||
+		rotPosOut.Telemetry.QuatWXYZ != [4]float64{} || rotPosOut.Telemetry.BodyRates != [3]float64{} {
+		t.Fatalf("replacement peer pre-#31 telemetry = %+v, want HasAttitude=false and zero attitude", rotPosOut.Telemetry)
+	}
+
+	// Replacement peer's first valid #31 ATTITUDE_QUATERNION re-establishes measured attitude under the new peer.
+	rotAttOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 34, mavcodec.AttitudeQuaternion{
+		Q1: 1, Q2: 0, Q3: 0, Q4: 0,
+	}), peerRotated, t0.Add(4150*time.Millisecond))
+	if !rotAttOut.Accepted || rotAttOut.CountedError || rotAttOut.Telemetry == nil || !rotAttOut.Telemetry.HasAttitude ||
+		rotAttOut.Telemetry.QuatWXYZ != [4]float64{1, 0, 0, 0} {
+		t.Fatalf("replacement peer first #31 outcome = %+v, want Accepted + HasAttitude=true + identity quat", rotAttOut)
+	}
+	rotAttTarget, ok := tracker.ActuationTarget(1)
+	if !ok || !rotAttTarget.HasAttitude || rotAttTarget.PeerAddr != peerRotated {
+		t.Fatalf("ActuationTarget(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true on %v", rotAttTarget, ok, peerRotated)
+	}
+	rotAttSnap, ok := tracker.Snapshot(1)
+	if !ok || !rotAttSnap.HasAttitude || rotAttSnap.Quaternion != [4]float64{1, 0, 0, 0} {
+		t.Fatalf("Snapshot(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true + identity quat", rotAttSnap, ok)
+	}
 
 	// #77 COMMAND_ACK from the newly pinned peer is accepted and surfaced on IngestOutcome.CommandAck.
-	ackOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 33, mavcodec.CommandAck{
+	ackOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 35, mavcodec.CommandAck{
 		Command:      mavcodec.MAVCmdComponentArmDisarm,
 		Result:       mavcodec.MAVResultAccepted,
 		TargetSystem: mavcodec.GCSSystemID,
@@ -4938,5 +4977,108 @@ func TestTrackerShareSnapshotActiveLinkTierTimeout(t *testing.T) {
 	snap2, to2, ok2 := tr.ShareSnapshot(2)
 	if !ok2 || to2 != 10*time.Second || snap2.LinkTier != uxsvocab.LinkTierMeshSupervisory {
 		t.Fatalf("ShareSnapshot(2 supervisory) = (ok=%v timeout=%v tier=%q), want (true, 10s, mesh-supervisory)", ok2, to2, snap2.LinkTier)
+	}
+}
+
+// spec: mavlink-ingest / Fail-closed non-loopback MAVLink UDP peer allowlist and measured-attitude actuation state
+func TestNonLoopbackAllowedPeersFailClosedAndActuationTargetHasAttitude(t *testing.T) {
+	if err := uxsvocab.Register(); err != nil {
+		t.Fatalf("uxsvocab.Register: %v", err)
+	}
+
+	// Loopback hosts default to loopback-only peers without requiring allowed_peers.
+	for _, host := range []string{"127.0.0.1", "::1", "localhost"} {
+		raw := fmt.Sprintf(`{"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, host)
+		cfg, err := resolveConfig(json.RawMessage(raw))
+		if err != nil {
+			t.Fatalf("resolveConfig loopback %q: %v", host, err)
+		}
+		if len(cfg.allowedPeers) != 2 {
+			t.Fatalf("loopback %q allowedPeers = %v, want 2 loopback prefixes", host, cfg.allowedPeers)
+		}
+	}
+
+	// Non-loopback hosts without explicit allowed_peers fail closed.
+	for _, host := range []string{"", "0.0.0.0", "::", "192.168.50.10", "bench.local"} {
+		raw := fmt.Sprintf(`{"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, host)
+		if _, err := resolveConfig(json.RawMessage(raw)); err == nil {
+			t.Fatalf("resolveConfig non-loopback %q without allowed_peers succeeded, want error", host)
+		}
+	}
+
+	// Paired loopback vs non-loopback catch-all checks across native IPv4, IPv6, and IPv4-mapped IPv6:
+	// loopback binds preserve previously valid explicit /0 allowlists, while non-loopback binds fail closed.
+	catchAlls := []string{
+		"0.0.0.0/0",
+		"::/0",
+		"::ffff:0.0.0.0/96",
+		"::ffff:192.168.50.2/96",
+		"::ffff:0.0.0.0/80",
+	}
+	for _, loopHost := range []string{"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"} {
+		for _, catchAll := range catchAlls {
+			raw := fmt.Sprintf(`{"allowed_peers":[%q],"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, catchAll, loopHost)
+			cfg, err := resolveConfig(json.RawMessage(raw))
+			if err != nil {
+				t.Fatalf("resolveConfig loopback %q with explicit %q failed: %v", loopHost, catchAll, err)
+			}
+			if len(cfg.allowedPeers) != 1 || cfg.allowedPeers[0].Bits() != 0 {
+				t.Fatalf("resolveConfig loopback %q with %q allowedPeers = %v, want normalized /0 prefix", loopHost, catchAll, cfg.allowedPeers)
+			}
+		}
+	}
+	for _, lanHost := range []string{"192.168.50.10", "0.0.0.0", "::"} {
+		for _, catchAll := range catchAlls {
+			raw := fmt.Sprintf(`{"allowed_peers":[%q],"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, catchAll, lanHost)
+			if _, err := resolveConfig(json.RawMessage(raw)); err == nil {
+				t.Fatalf("resolveConfig non-loopback %q with catch-all %q succeeded, want error", lanHost, catchAll)
+			}
+		}
+	}
+
+	// Explicit pinned IP/CIDR (including normalized IPv4-mapped IPv6 /128) succeeds and restricts admission.
+	pinnedCfg, err := resolveConfig(json.RawMessage(`{
+		"allowed_peers": ["192.168.50.2", "::ffff:10.42.0.5/128"],
+		"ports": {"inputs": [{"name": "mavlink_udp", "external": true, "config": {"kind": "network", "protocol": "udp", "host": "192.168.50.10", "port": 14550}}]}
+	}`))
+	if err != nil {
+		t.Fatalf("resolveConfig pinned LAN peers: %v", err)
+	}
+	if len(pinnedCfg.allowedPeers) != 2 || pinnedCfg.allowedPeers[0].String() != "192.168.50.2/32" || pinnedCfg.allowedPeers[1].String() != "10.42.0.5/32" {
+		t.Fatalf("pinned allowedPeers = %v, want [192.168.50.2/32 10.42.0.5/32]", pinnedCfg.allowedPeers)
+	}
+
+	tr, err := NewTrackerWithOptions("boxbotix", "bbops", 3*time.Second, 10*time.Second, pinnedCfg.allowedPeers)
+	if err != nil {
+		t.Fatalf("NewTrackerWithOptions: %v", err)
+	}
+	t0 := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	hb := makeVehicleHB(mavcodec.DomainQuadcopter, false, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeDisarmed, mavcodec.LinkTierDirectBench, uxsvocab.HealthFlags{ClockSyncLocked: true, CompanionTrunkHealthy: true})
+	cm5Peer := netip.MustParseAddrPort("192.168.50.2:14550")
+	strangerPeer := netip.MustParseAddrPort("192.168.50.99:14550")
+
+	if out := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hb}, strangerPeer, t0); out.Accepted || !out.CountedError {
+		t.Fatalf("unlisted peer outcome = %+v, want rejected CountedError", out)
+	}
+	if _, ok := tr.ActuationTarget(1); ok {
+		t.Fatal("unlisted peer must not admit sysid=1")
+	}
+
+	if out := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hb}, cm5Peer, t0); !out.Accepted {
+		t.Fatalf("pinned CM5 heartbeat rejected: %+v", out)
+	}
+	_ = tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2, Message: mavcodec.SysStatus{Load: 700, ErrorsCount2: 950, ErrorsCount3: 320}}, cm5Peer, t0.Add(100*time.Millisecond))
+	_ = tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 3, Message: mavcodec.StatusText{Severity: 6, Text: "bench ready"}}, cm5Peer, t0.Add(200*time.Millisecond))
+	tgtPre, ok := tr.ActuationTarget(1)
+	if !ok || tgtPre.HasAttitude {
+		t.Fatalf("pre-#31 ActuationTarget(1) = (%+v, %v), want ok=true HasAttitude=false", tgtPre, ok)
+	}
+
+	if out := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 4, Message: mavcodec.AttitudeQuaternion{Q1: 1, Q2: 0, Q3: 0, Q4: 0}}, cm5Peer, t0.Add(300*time.Millisecond)); !out.Accepted {
+		t.Fatalf("valid #31 ATTITUDE_QUATERNION rejected: %+v", out)
+	}
+	tgtPost, ok := tr.ActuationTarget(1)
+	if !ok || !tgtPost.HasAttitude {
+		t.Fatalf("post-#31 ActuationTarget(1) = (%+v, %v), want ok=true HasAttitude=true", tgtPost, ok)
 	}
 }

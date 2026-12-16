@@ -212,72 +212,44 @@ func TestRunCLIEntrypoint(t *testing.T) {
 			t.Fatalf("rogue -validate: code=%d stdout=%q stderr=%q, want exit 1 naming rogue-extra", code, badStdout.String(), badStderr.String())
 		}
 
-		ports, err := host.AllocateLoopbackPorts(4)
-		if err != nil {
-			t.Fatalf("AllocateLoopbackPorts: %v", err)
-		}
-		udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-		if err != nil {
-			t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
-		}
 		uiDir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>custom-cfg</html>"), 0o600); err != nil {
 			t.Fatalf("write index.html: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		var runStdout, runStderr syncBuffer
-		done := make(chan int, 1)
-		go func() {
-			done <- runContext(ctx, []string{
-				"-config", customPath,
-				"-data-dir", filepath.Join(t.TempDir(), "data"),
-				"-ui-dir", uiDir,
-				"-bind-host", "127.0.0.1",
-				"-http-port", strconv.Itoa(ports[0]),
-				"-telemetry-ws-port", strconv.Itoa(ports[1]),
-				"-graph-ws-port", strconv.Itoa(ports[2]),
-				"-metrics-port", strconv.Itoa(ports[3]),
-				"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
-			}, &runStdout, &runStderr, "v0.3.0", "abc1234")
-		}()
-
-		deadline := time.Now().Add(15 * time.Second)
-		ready := false
-		for time.Now().Before(deadline) {
-			if strings.Contains(runStderr.String(), "bbops host ready") {
-				ready = true
-				break
-			}
-			time.Sleep(25 * time.Millisecond)
+		d := startCLIDaemonEphemeral(t, cliDaemonSpec{
+			includeMetrics: true,
+			version:        "v0.3.0",
+			commit:         "abc1234",
+			buildArgs: func(ports []int, udpPort int) []string {
+				return []string{
+					"-config", customPath,
+					"-data-dir", filepath.Join(t.TempDir(), "data"),
+					"-ui-dir", uiDir,
+					"-bind-host", "127.0.0.1",
+					"-http-port", strconv.Itoa(ports[0]),
+					"-telemetry-ws-port", strconv.Itoa(ports[1]),
+					"-graph-ws-port", strconv.Itoa(ports[2]),
+					"-metrics-port", strconv.Itoa(ports[3]),
+					"-mavlink-udp-port", strconv.Itoa(udpPort),
+				}
+			},
+		})
+		if !strings.Contains(d.stderr.String(), "/operator-file-ws") ||
+			!strings.Contains(d.stderr.String(), "mavlink_udp=127.0.0.1:"+strconv.Itoa(d.udpPort)) {
+			d.stop(t)
+			t.Fatalf("custom -config ready log missing preserved /operator-file-ws or mavlink_udp: %s", d.stderr.String())
 		}
-		if !ready {
-			cancel()
-			<-done
-			t.Fatalf("custom -config daemon did not reach ready; stderr=%s", runStderr.String())
-		}
-		if !strings.Contains(runStderr.String(), "/operator-file-ws") ||
-			!strings.Contains(runStderr.String(), "mavlink_udp=127.0.0.1:"+strconv.Itoa(udpPorts[0])) {
-			cancel()
-			<-done
-			t.Fatalf("custom -config ready log missing preserved /operator-file-ws or mavlink_udp: %s", runStderr.String())
-		}
-		resp, getErr := http.Get("http://127.0.0.1:" + strconv.Itoa(ports[0]) + "/readyz") //nolint:noctx
+		resp, getErr := http.Get("http://127.0.0.1:" + strconv.Itoa(d.ports[0]) + "/readyz") //nolint:noctx
 		if getErr != nil {
-			cancel()
-			<-done
+			d.stop(t)
 			t.Fatalf("GET /readyz: %v", getErr)
 		}
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			cancel()
-			<-done
+			d.stop(t)
 			t.Fatalf("/readyz status = %d, want 200", resp.StatusCode)
 		}
-		cancel()
-		if exitCode := <-done; exitCode != 0 {
-			t.Fatalf("custom -config daemon exit = %d, want 0", exitCode)
-		}
+		d.stop(t)
 
 		diskAfter, err := os.ReadFile(customPath)
 		if err != nil {
@@ -411,57 +383,36 @@ func TestRunCLIEntrypoint(t *testing.T) {
 	})
 
 	t.Run("daemon mode gates UI admission and ready log on actual ADR-109 readiness", func(t *testing.T) {
-		ports, err := host.AllocateLoopbackPorts(4)
-		if err != nil {
-			t.Fatalf("allocate loopback ports: %v", err)
-		}
-		udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-		if err != nil {
-			t.Fatalf("allocate loopback UDP port: %v", err)
-		}
 		uiDir := t.TempDir()
 		const wantIndex = "<html>cli-cop</html>"
 		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte(wantIndex), 0o600); err != nil {
 			t.Fatalf("write index.html: %v", err)
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		var stdout, stderr syncBuffer
-		done := make(chan int, 1)
-		go func() {
-			done <- runContext(ctx, []string{
-				"-data-dir", t.TempDir(),
-				"-ui-dir", uiDir,
-				"-bind-host", "127.0.0.1",
-				"-http-port", strconv.Itoa(ports[0]),
-				"-telemetry-ws-port", strconv.Itoa(ports[1]),
-				"-graph-ws-port", strconv.Itoa(ports[2]),
-				"-metrics-port", strconv.Itoa(ports[3]),
-				"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
-			}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
-		}()
-
-		baseURL := "http://127.0.0.1:" + strconv.Itoa(ports[0])
-		// Wait until HTTP listener is bound (/healthz 200 OK).
-		deadline := time.Now().Add(10 * time.Second)
-		live := false
-		for time.Now().Before(deadline) {
-			resp, reqErr := http.Get(baseURL + "/healthz") //nolint:noctx
-			if reqErr == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					live = true
-					break
+		d := startCLIDaemonEphemeral(t, cliDaemonSpec{
+			includeMetrics: true,
+			waitHealthOnly: true,
+			version:        "v0.1.0-dev",
+			commit:         "abc1234",
+			buildArgs: func(ports []int, udpPort int) []string {
+				return []string{
+					"-data-dir", t.TempDir(),
+					"-ui-dir", uiDir,
+					"-bind-host", "127.0.0.1",
+					"-http-port", strconv.Itoa(ports[0]),
+					"-telemetry-ws-port", strconv.Itoa(ports[1]),
+					"-graph-ws-port", strconv.Itoa(ports[2]),
+					"-metrics-port", strconv.Itoa(ports[3]),
+					"-mavlink-udp-port", strconv.Itoa(udpPort),
 				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if !live {
-			cancel()
-			t.Fatalf("CLI daemon never reached /healthz 200 (stderr=%s)", stderr.String())
-		}
+			},
+		})
+		t.Cleanup(d.cancel)
+		baseURL := "http://127.0.0.1:" + strconv.Itoa(d.ports[0])
+		stderr := d.stderr
+		done := d.done
+		cancel := d.cancel
+		udpPorts := []int{d.udpPort}
 
 		// During cold-start interval before graph-websocket catches up on ENTITY_STATES,
 		// /readyz is 503, / is 503 NOT READY, and "bbops host ready" must not be logged yet.
@@ -487,7 +438,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		}
 
 		// Wait with a bounded check for transition to 200 READY, SPA admission, and ready log.
-		deadline = time.Now().Add(15 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		ready := false
 		for time.Now().Before(deadline) {
 			select {
@@ -601,51 +552,27 @@ func TestRunCLIEntrypoint(t *testing.T) {
 				credURL := tc.buildURL(hostPort)
 				wantRedacted := "nats://" + hostPort
 
-				ports, err := host.AllocateLoopbackPorts(4)
-				if err != nil {
-					t.Fatalf("allocate loopback ports: %v", err)
-				}
-				udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-				if err != nil {
-					t.Fatalf("allocate loopback UDP port: %v", err)
-				}
+				d := startCLIDaemonEphemeral(t, cliDaemonSpec{
+					includeMetrics: false,
+					version:        "v0.1.0-dev",
+					commit:         "abc1234",
+					buildArgs: func(ports []int, udpPort int) []string {
+						return []string{
+							"-nats-url", credURL,
+							"-ui-dir", t.TempDir(),
+							"-bind-host", "127.0.0.1",
+							"-http-port", strconv.Itoa(ports[0]),
+							"-telemetry-ws-port", strconv.Itoa(ports[1]),
+							"-graph-ws-port", strconv.Itoa(ports[2]),
+							"-mavlink-udp-port", strconv.Itoa(udpPort),
+						}
+					},
+				})
+				d.stop(t)
 
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-
-				var stdout, stderr syncBuffer
-				done := make(chan int, 1)
-				go func() {
-					done <- runContext(ctx, []string{
-						"-nats-url", credURL,
-						"-ui-dir", t.TempDir(),
-						"-bind-host", "127.0.0.1",
-						"-http-port", strconv.Itoa(ports[0]),
-						"-telemetry-ws-port", strconv.Itoa(ports[1]),
-						"-graph-ws-port", strconv.Itoa(ports[2]),
-						"-metrics-port", strconv.Itoa(ports[3]),
-						"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
-					}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
-				}()
-
-				deadline := time.Now().Add(15 * time.Second)
-				ready := false
-				for time.Now().Before(deadline) {
-					if strings.Contains(stderr.String(), "bbops host ready") {
-						ready = true
-						break
-					}
-					time.Sleep(25 * time.Millisecond)
-				}
-				cancel()
-				code := <-done
-				if !ready || code != 0 {
-					t.Fatalf("daemon ready=%v exit=%d stderr=%s", ready, code, stderr.String())
-				}
-
-				combined := stdout.String() + "\n" + stderr.String()
-				if !strings.Contains(stderr.String(), "nats="+wantRedacted) {
-					t.Fatalf("expected redacted nats=%s in stderr, got:\n%s", wantRedacted, stderr.String())
+				combined := d.stdout.String() + "\n" + d.stderr.String()
+				if !strings.Contains(d.stderr.String(), "nats="+wantRedacted) {
+					t.Fatalf("expected redacted nats=%s in stderr, got:\n%s", wantRedacted, d.stderr.String())
 				}
 				for _, secret := range tc.forbidden {
 					if strings.Contains(combined, secret) {
@@ -665,55 +592,28 @@ func TestRunCLIEntrypoint(t *testing.T) {
 			t.Fatalf("-h stderr missing updated -metrics-port usage:\n%s", helpErr.String())
 		}
 
-		ports, err := host.AllocateLoopbackPorts(3)
-		if err != nil {
-			t.Fatalf("allocate loopback ports: %v", err)
+		d := startCLIDaemonEphemeral(t, cliDaemonSpec{
+			includeMetrics: false,
+			version:        "v0.1.0-dev",
+			commit:         "abc1234",
+			buildArgs: func(ports []int, udpPort int) []string {
+				return []string{
+					"-data-dir", t.TempDir(),
+					"-ui-dir", t.TempDir(),
+					"-http-port", strconv.Itoa(ports[0]),
+					"-telemetry-ws-port", strconv.Itoa(ports[1]),
+					"-graph-ws-port", strconv.Itoa(ports[2]),
+					"-mavlink-udp-port", strconv.Itoa(udpPort),
+				}
+			},
+		})
+		d.stop(t)
+		if strings.Contains(d.stderr.String(), "Metrics service started") {
+			t.Fatalf("default daemon unexpectedly started Metrics service when -metrics-port was omitted:\n%s", d.stderr.String())
 		}
-		udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-		if err != nil {
-			t.Fatalf("allocate loopback UDP port: %v", err)
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		var stdout, stderr syncBuffer
-		done := make(chan int, 1)
-		go func() {
-			done <- runContext(ctx, []string{
-				"-data-dir", t.TempDir(),
-				"-ui-dir", t.TempDir(),
-				"-http-port", strconv.Itoa(ports[0]),
-				"-telemetry-ws-port", strconv.Itoa(ports[1]),
-				"-graph-ws-port", strconv.Itoa(ports[2]),
-				"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
-			}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
-		}()
-
-		deadline := time.Now().Add(15 * time.Second)
-		ready := false
-		for time.Now().Before(deadline) {
-			if strings.Contains(stderr.String(), "bbops host ready") {
-				ready = true
-				break
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		cancel()
-		var code int
-		select {
-		case code = <-done:
-		case <-time.After(15 * time.Second):
-			t.Fatalf("CLI daemon did not exit within 15s after cancel; stderr=%s", stderr.String())
-		}
-		if !ready || code != 0 {
-			t.Fatalf("default daemon ready=%v exit=%d stderr=%s", ready, code, stderr.String())
-		}
-		if strings.Contains(stderr.String(), "Metrics service started") {
-			t.Fatalf("default daemon unexpectedly started Metrics service when -metrics-port was omitted:\n%s", stderr.String())
-		}
-		if !strings.Contains(stderr.String(), "telemetry_ws=ws://127.0.0.1:"+strconv.Itoa(ports[1])+"/ws") ||
-			!strings.Contains(stderr.String(), "graph_ws=ws://127.0.0.1:"+strconv.Itoa(ports[2])+"/ws") {
-			t.Fatalf("expected loopback telemetry_ws and graph_ws in ready stderr, got:\n%s", stderr.String())
+		if !strings.Contains(d.stderr.String(), "telemetry_ws=ws://127.0.0.1:"+strconv.Itoa(d.ports[1])+"/ws") ||
+			!strings.Contains(d.stderr.String(), "graph_ws=ws://127.0.0.1:"+strconv.Itoa(d.ports[2])+"/ws") {
+			t.Fatalf("expected loopback telemetry_ws and graph_ws in ready stderr, got:\n%s", d.stderr.String())
 		}
 	})
 }
@@ -1022,6 +922,58 @@ func TestCopilotConfigOfflineValidate(t *testing.T) {
 	}
 }
 
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestRunCLIMAVLinkLANBindAndRepeatablePeerAllowlistValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// Valid pinned LAN bind with repeatable single-value -mavlink-allow-peer exits 0.
+	code := run([]string{
+		"-validate",
+		"-mavlink-bind-host", "192.168.50.10",
+		"-mavlink-allow-peer", "192.168.50.2",
+		"-mavlink-allow-peer", "10.42.0.0/24",
+	}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	if code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("pinned LAN -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Loopback bind preserves explicit /0 allowlists across IPv4, IPv6, and IPv4-mapped IPv6 (exit 0).
+	for _, loopArgs := range [][]string{
+		{"-validate", "-mavlink-allow-peer", "0.0.0.0/0"},
+		{"-validate", "-mavlink-allow-peer", "::/0"},
+		{"-validate", "-mavlink-allow-peer", "::ffff:0.0.0.0/96"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if got := run(loopArgs, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 0 || stdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("loopback args %v: code=%d stdout=%q stderr=%q, want 0 valid", loopArgs, got, stdout.String(), stderr.String())
+		}
+	}
+
+	// Unpinned non-loopback bind, catch-all /0 on LAN, IPv4-mapped /96 on LAN, and comma-joined syntax fail validation (exit 1).
+	for _, args := range [][]string{
+		{"-validate", "-mavlink-bind-host", "192.168.50.10"},
+		{"-validate", "-mavlink-bind-host", "0.0.0.0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "0.0.0.0/0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "::/0"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "::ffff:0.0.0.0/96"},
+		{"-validate", "-mavlink-bind-host", "192.168.50.10", "-mavlink-allow-peer", "192.168.50.2,10.42.0.0/24"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if got := run(args, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 1 {
+			t.Fatalf("args %v: code=%d, want 1 (stdout=%q stderr=%q)", args, got, stdout.String(), stderr.String())
+		}
+	}
+
+	// Empty -mavlink-allow-peer value fails flag parsing with exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	if got := run([]string{"-validate", "-mavlink-allow-peer", "   "}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 2 {
+		t.Fatalf("empty -mavlink-allow-peer: code=%d, want 2 (stderr=%q)", got, stderr.String())
+	}
+}
+
 // spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
 func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 	// 1. Repeatable -allowed-host HOST (including valid hex-looking DNS label under ordinary suffix) passes offline -validate.
@@ -1131,47 +1083,28 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 
 	// 3. Live daemon with -allowed-host gcs.boxbotix.local admits Host gcs.boxbotix.local + Origin http://GCS.BOXBOTIX.LOCAL:80
 	// while rejecting DNS-rebinding evil.example with 403.
-	ports, err := host.AllocateLoopbackPorts(3)
-	if err != nil {
-		t.Fatalf("AllocateLoopbackPorts: %v", err)
-	}
-	udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-	if err != nil {
-		t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
-	}
+	d := startCLIDaemonEphemeral(t, cliDaemonSpec{
+		includeMetrics: false,
+		version:        "v0.1.0-dev",
+		commit:         "abc1234",
+		buildArgs: func(ports []int, udpPort int) []string {
+			return []string{
+				"-data-dir", filepath.Join(t.TempDir(), "data"),
+				"-ui-dir", t.TempDir(),
+				"-bind-host", "127.0.0.1",
+				"-http-port", strconv.Itoa(ports[0]),
+				"-telemetry-ws-port", strconv.Itoa(ports[1]),
+				"-graph-ws-port", strconv.Itoa(ports[2]),
+				"-mavlink-udp-port", strconv.Itoa(udpPort),
+				"-allowed-host", "gcs.boxbotix.local",
+			}
+		},
+	})
+	defer d.cancel()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	var runStdout, runStderr syncBuffer
-	done := make(chan int, 1)
-	go func() {
-		done <- runContext(ctx, []string{
-			"-data-dir", filepath.Join(t.TempDir(), "data"),
-			"-ui-dir", t.TempDir(),
-			"-bind-host", "127.0.0.1",
-			"-http-port", strconv.Itoa(ports[0]),
-			"-telemetry-ws-port", strconv.Itoa(ports[1]),
-			"-graph-ws-port", strconv.Itoa(ports[2]),
-			"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
-			"-allowed-host", "gcs.boxbotix.local",
-		}, &runStdout, &runStderr, "v0.1.0-dev", "abc1234")
-	}()
-
-	deadline := time.Now().Add(15 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		if strings.Contains(runStderr.String(), "bbops host ready") {
-			ready = true
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if !ready {
-		cancel()
-		<-done
-		t.Fatalf("daemon with -allowed-host did not reach ready; stderr=%s", runStderr.String())
-	}
-
-	baseURL := "http://127.0.0.1:" + strconv.Itoa(ports[0])
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(d.ports[0])
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	okReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/cop/copilot/status", nil)
@@ -1182,14 +1115,12 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 	okReq.Header.Set("Origin", "http://GCS.BOXBOTIX.LOCAL:80")
 	okResp, err := client.Do(okReq)
 	if err != nil {
-		cancel()
-		<-done
+		d.stop(t)
 		t.Fatalf("allowlisted GET /cop/copilot/status: %v", err)
 	}
 	_ = okResp.Body.Close()
 	if okResp.StatusCode != http.StatusOK {
-		cancel()
-		<-done
+		d.stop(t)
 		t.Fatalf("allowlisted GET /cop/copilot/status = %d, want 200", okResp.StatusCode)
 	}
 
@@ -1201,21 +1132,135 @@ func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
 	badReq.Header.Set("Origin", "http://evil.example")
 	badResp, err := client.Do(badReq)
 	if err != nil {
-		cancel()
-		<-done
+		d.stop(t)
 		t.Fatalf("DNS-rebinding GET /cop/copilot/status: %v", err)
 	}
 	_ = badResp.Body.Close()
 	if badResp.StatusCode != http.StatusForbidden {
-		cancel()
-		<-done
+		d.stop(t)
 		t.Fatalf("DNS-rebinding GET /cop/copilot/status = %d, want 403", badResp.StatusCode)
 	}
 
-	cancel()
-	if exitCode := <-done; exitCode != 0 {
-		t.Fatalf("daemon shutdown exit code = %d, want 0 (stderr=%s)", exitCode, runStderr.String())
+	d.stop(t)
+}
+
+type cliDaemonSpec struct {
+	includeMetrics bool
+	waitHealthOnly bool
+	version        string
+	commit         string
+	buildArgs      func(ports []int, udpPort int) []string
+}
+
+type cliDaemonHandle struct {
+	ports   []int
+	udpPort int
+	stdout  *syncBuffer
+	stderr  *syncBuffer
+	cancel  context.CancelFunc
+	done    <-chan int
+}
+
+func (h *cliDaemonHandle) stop(t *testing.T) {
+	t.Helper()
+	h.cancel()
+	select {
+	case code := <-h.done:
+		if code != 0 {
+			t.Fatalf("CLI daemon exit code = %d, want 0 (stderr=%s)", code, h.stderr.String())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("CLI daemon did not exit within 15s after cancel (stderr=%s)", h.stderr.String())
 	}
+}
+
+func startCLIDaemonEphemeral(t *testing.T, spec cliDaemonSpec) *cliDaemonHandle {
+	t.Helper()
+	const maxAttempts = 4
+	tcpCount := 3
+	if spec.includeMetrics {
+		tcpCount = 4
+	}
+	var lastStderr string
+	for attempt := range maxAttempts {
+		ports, err := host.AllocateLoopbackPorts(tcpCount)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackPorts(%d): %v", tcpCount, err)
+		}
+		udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+		if err != nil {
+			t.Fatalf("AllocateLoopbackUDPPorts(1): %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stdout := &syncBuffer{}
+		stderr := &syncBuffer{}
+		done := make(chan int, 1)
+		args := spec.buildArgs(ports, udpPorts[0])
+		go func() {
+			done <- runContext(ctx, args, stdout, stderr, spec.version, spec.commit)
+		}()
+
+		baseURL := "http://127.0.0.1:" + strconv.Itoa(ports[0])
+		deadline := time.Now().Add(15 * time.Second)
+		if spec.waitHealthOnly {
+			deadline = time.Now().Add(10 * time.Second)
+		}
+		ready := false
+		exited := false
+		exitCode := 0
+		for time.Now().Before(deadline) {
+			select {
+			case exitCode = <-done:
+				exited = true
+			default:
+			}
+			if exited {
+				break
+			}
+			if spec.waitHealthOnly {
+				resp, reqErr := http.Get(baseURL + "/healthz") //nolint:noctx
+				if reqErr == nil {
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						ready = true
+						break
+					}
+				}
+				time.Sleep(20 * time.Millisecond)
+			} else {
+				if strings.Contains(stderr.String(), "bbops host ready") {
+					ready = true
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}
+		if ready {
+			return &cliDaemonHandle{
+				ports:   ports,
+				udpPort: udpPorts[0],
+				stdout:  stdout,
+				stderr:  stderr,
+				cancel:  cancel,
+				done:    done,
+			}
+		}
+		cancel()
+		if !exited {
+			select {
+			case exitCode = <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatalf("CLI daemon did not exit after timeout (stderr=%s)", stderr.String())
+			}
+		}
+		lastStderr = stderr.String()
+		if exited && strings.Contains(strings.ToLower(lastStderr), "address already in use") && attempt+1 < maxAttempts {
+			continue
+		}
+		t.Fatalf("CLI daemon failed on attempt %d/%d (exit=%d): stderr=%s", attempt+1, maxAttempts, exitCode, lastStderr)
+	}
+	t.Fatalf("CLI daemon exhausted %d ephemeral port attempts: stderr=%s", maxAttempts, lastStderr)
+	return nil
 }
 
 func writeMutatedFlowFile(t *testing.T, mutate func(map[string]any)) string {

@@ -2,17 +2,34 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/boxbotix/bbops/internal/host"
 )
+
+type repeatableStringFlag []string
+
+func (f *repeatableStringFlag) String() string {
+	return strings.Join(*f, ",")
+}
+
+func (f *repeatableStringFlag) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return errors.New("value must not be empty")
+	}
+	*f = append(*f, trimmed)
+	return nil
+}
 
 var (
 	version = "dev"
@@ -50,9 +67,12 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		metricsPort     = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
 		mavlinkUDPPort  = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
 		bindHost        = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
+		mavlinkBindHost = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves HTTP and WebSockets on 127.0.0.1)")
 		shutdownTimeout = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
+		mavlinkPeers    repeatableStringFlag
 		allowedHosts    []string
 	)
+	fs.Var(&mavlinkPeers, "mavlink-allow-peer", "allowed MAVLink UDP peer IP or CIDR (repeatable; one entry per occurrence)")
 	fs.Func("allowed-host", "additional allowed HTTP Host/Origin hostname or IP for /control/*, /cop/*, and /ws/* (repeatable, one host per flag)", func(v string) error {
 		allowedHosts = append(allowedHosts, v)
 		return nil
@@ -71,12 +91,14 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	}
 
 	overrides := host.PortOverrides{
-		HTTPPort:        *httpPort,
-		TelemetryWSPort: *telemetryWSPort,
-		GraphWSPort:     *graphWSPort,
-		MetricsPort:     *metricsPort,
-		MAVLinkUDPPort:  *mavlinkUDPPort,
-		BindHost:        *bindHost,
+		HTTPPort:            *httpPort,
+		TelemetryWSPort:     *telemetryWSPort,
+		GraphWSPort:         *graphWSPort,
+		MetricsPort:         *metricsPort,
+		MAVLinkUDPPort:      *mavlinkUDPPort,
+		BindHost:            *bindHost,
+		MAVLinkBindHost:     strings.TrimSpace(*mavlinkBindHost),
+		MAVLinkAllowedPeers: []string(mavlinkPeers),
 	}
 
 	if *validateOnly {

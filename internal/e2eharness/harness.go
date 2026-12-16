@@ -49,6 +49,9 @@ type Options struct {
 	TilesDir          string
 	DataDir           string
 	TelemetryInterval time.Duration
+	// BenchGate4 runs a single pre-EKF pose-less direct-bench vehicle (HEARTBEAT + SYS_STATUS + STATUSTEXT only)
+	// whose #76 commands reply with wire MAV_RESULT_DENIED without mutating vehicle state.
+	BenchGate4 bool
 }
 
 // VehicleIDs identifies the 3 canonical multi-domain UXS entities streamed by Stack.
@@ -322,6 +325,9 @@ type vehicleSimState struct {
 	rollDeg                float64
 	pitchDeg               float64
 	yawDeg                 float64
+	poseLess               bool
+	denyAllCommands        bool
+	periodicPaused         bool
 	seq                    uint8
 	conn                   *net.UDPConn
 }
@@ -473,50 +479,70 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		CRSFLinkHealthy:       true,
 		CompanionTrunkHealthy: true,
 	}
-	specs := []*vehicleSimState{
-		{
-			sysid:     1,
-			domain:    mavcodec.DomainQuadcopter,
-			armed:     true,
-			authority: mavcodec.AuthorityCompanionTeleop,
-			mode:      mavcodec.ModeTeleopVelocity,
-			linkTier:  mavcodec.LinkTierSITLLocal,
-			flags:     healthyFlags,
-			ned:       [3]float64{24.0, -14.0, -128.5},
-			vel:       [3]float64{11.2, 3.6, -1.8},
-			rollDeg:   14.0,
-			pitchDeg:  -8.0,
-			yawDeg:    132.0,
-		},
-		{
-			sysid:     2,
-			domain:    mavcodec.DomainRover,
-			armed:     true,
-			authority: mavcodec.AuthorityCompanionAutonomous,
-			mode:      mavcodec.ModeAutonomousVelocity,
-			linkTier:  mavcodec.LinkTierMeshHighRate,
-			flags:     healthyFlags,
-			ned:       [3]float64{-18.0, 28.0, 0.0},
-			vel:       [3]float64{2.4, 1.2, 0.0},
-			rollDeg:   0.0,
-			pitchDeg:  2.0,
-			yawDeg:    63.0,
-		},
-		{
-			sysid:     3,
-			domain:    mavcodec.DomainSurfaceBoat,
-			armed:     true,
-			authority: mavcodec.AuthorityCompanionTeleop,
-			mode:      mavcodec.ModeTeleopVelocity,
-			linkTier:  mavcodec.LinkTierDirectBench,
-			flags:     healthyFlags,
-			// Bow points due East (90 deg) while cross-current pushes North (+2.2 m/s North, +3.8 m/s East => ~-30 deg crab).
-			ned:      [3]float64{8.0, 32.0, 0.0},
-			vel:      [3]float64{2.2, 3.8, 0.0},
-			rollDeg:  3.0,
-			pitchDeg: 1.0,
-			yawDeg:   90.0,
-		},
+	var specs []*vehicleSimState
+	if opts.BenchGate4 {
+		stack.info.Vehicles = VehicleIDs{Quadcopter: quadID}
+		stack.info.ExternalContactID = ""
+		stack.info.CorridorEntityID = ""
+		specs = []*vehicleSimState{
+			{
+				sysid:           1,
+				domain:          mavcodec.DomainQuadcopter,
+				armed:           false,
+				authority:       mavcodec.AuthorityCompanionTeleop,
+				mode:            mavcodec.ModeDisarmed,
+				linkTier:        mavcodec.LinkTierDirectBench,
+				flags:           healthyFlags,
+				poseLess:        true,
+				denyAllCommands: true,
+			},
+		}
+	} else {
+		specs = []*vehicleSimState{
+			{
+				sysid:     1,
+				domain:    mavcodec.DomainQuadcopter,
+				armed:     true,
+				authority: mavcodec.AuthorityCompanionTeleop,
+				mode:      mavcodec.ModeTeleopVelocity,
+				linkTier:  mavcodec.LinkTierSITLLocal,
+				flags:     healthyFlags,
+				ned:       [3]float64{24.0, -14.0, -128.5},
+				vel:       [3]float64{11.2, 3.6, -1.8},
+				rollDeg:   14.0,
+				pitchDeg:  -8.0,
+				yawDeg:    132.0,
+			},
+			{
+				sysid:     2,
+				domain:    mavcodec.DomainRover,
+				armed:     true,
+				authority: mavcodec.AuthorityCompanionAutonomous,
+				mode:      mavcodec.ModeAutonomousVelocity,
+				linkTier:  mavcodec.LinkTierMeshHighRate,
+				flags:     healthyFlags,
+				ned:       [3]float64{-18.0, 28.0, 0.0},
+				vel:       [3]float64{2.4, 1.2, 0.0},
+				rollDeg:   0.0,
+				pitchDeg:  2.0,
+				yawDeg:    63.0,
+			},
+			{
+				sysid:     3,
+				domain:    mavcodec.DomainSurfaceBoat,
+				armed:     true,
+				authority: mavcodec.AuthorityCompanionTeleop,
+				mode:      mavcodec.ModeTeleopVelocity,
+				linkTier:  mavcodec.LinkTierDirectBench,
+				flags:     healthyFlags,
+				// Bow points due East (90 deg) while cross-current pushes North (+2.2 m/s North, +3.8 m/s East => ~-30 deg crab).
+				ned:      [3]float64{8.0, 32.0, 0.0},
+				vel:      [3]float64{2.2, 3.8, 0.0},
+				rollDeg:  3.0,
+				pitchDeg: 1.0,
+				yawDeg:   90.0,
+			},
+		}
 	}
 
 	for _, vs := range specs {
@@ -534,43 +560,51 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 	}
 
 	stack.mu.Lock()
-	burstErr := stack.sendAllTelemetryLocked(true)
+	burstErr := stack.sendAllTelemetryLocked(0)
+	if burstErr == nil && opts.BenchGate4 {
+		burstErr = stack.sendFrameLocked(stack.vehicles[1], mavcodec.StatusText{
+			Severity: 6,
+			Text:     "bench gate4 pre-ekf trunk online",
+		})
+	}
 	stack.mu.Unlock()
 	if burstErr != nil {
 		_ = stack.Stop(context.Background())
 		return nil, burstErr
 	}
 
-	nowUTC := time.Now().UTC().Truncate(time.Millisecond)
-	observedUTC := nowUTC.Add(-12500 * time.Millisecond)
-	contactLLA, err := LocalNEDToLLA([3]float64{-26.0, -24.0, 0.0}, [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM})
-	if err != nil {
-		_ = stack.Stop(context.Background())
-		return nil, err
-	}
-	if err := stack.publishGraphable(ctx, &missionNodeSeed{
-		ID:    corridorID,
-		Title: "North Harbor Transit Corridor",
-	}); err != nil {
-		_ = stack.Stop(context.Background())
-		return nil, err
-	}
-	// Seed distinct ObservedAt vs ReceivedAt while omitting ExpiresAt and UncertaintyMeters so both delayed-feed freshness and unknown-preserving fields are verified.
-	if err := stack.UpsertExternalContact(ctx, ExternalContactSeed{
-		ID:               contactID,
-		Title:            "AIS Vessel Harbor-7",
-		ContactType:      "surface-vessel",
-		Source:           "ais-receiver-1",
-		FeedStatus:       "live",
-		Latitude:         contactLLA[0],
-		Longitude:        contactLLA[1],
-		ObservedAt:       &observedUTC,
-		ReceivedAt:       &nowUTC,
-		MonitorsEntityID: quadID,
-		CorridorEntityID: corridorID,
-	}); err != nil {
-		_ = stack.Stop(context.Background())
-		return nil, err
+	if !opts.BenchGate4 {
+		nowUTC := time.Now().UTC().Truncate(time.Millisecond)
+		observedUTC := nowUTC.Add(-12500 * time.Millisecond)
+		contactLLA, err := LocalNEDToLLA([3]float64{-26.0, -24.0, 0.0}, [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM})
+		if err != nil {
+			_ = stack.Stop(context.Background())
+			return nil, err
+		}
+		if err := stack.publishGraphable(ctx, &missionNodeSeed{
+			ID:    corridorID,
+			Title: "North Harbor Transit Corridor",
+		}); err != nil {
+			_ = stack.Stop(context.Background())
+			return nil, err
+		}
+		// Seed distinct ObservedAt vs ReceivedAt while omitting ExpiresAt and UncertaintyMeters so both delayed-feed freshness and unknown-preserving fields are verified.
+		if err := stack.UpsertExternalContact(ctx, ExternalContactSeed{
+			ID:               contactID,
+			Title:            "AIS Vessel Harbor-7",
+			ContactType:      "surface-vessel",
+			Source:           "ais-receiver-1",
+			FeedStatus:       "live",
+			Latitude:         contactLLA[0],
+			Longitude:        contactLLA[1],
+			ObservedAt:       &observedUTC,
+			ReceivedAt:       &nowUTC,
+			MonitorsEntityID: quadID,
+			CorridorEntityID: corridorID,
+		}); err != nil {
+			_ = stack.Stop(context.Background())
+			return nil, err
+		}
 	}
 
 	go stack.runLoop(interval)
@@ -640,8 +674,10 @@ func (s *Stack) PulseCRSFOverride(sysid uint8) error {
 		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
 	}
 	vs.authority = mavcodec.AuthorityDirectCRSFOverride
-	vs.mode = mavcodec.ModeHoldPosition
-	vs.linkTier = mavcodec.LinkTierMeshHighRate
+	if !vs.poseLess {
+		vs.mode = mavcodec.ModeHoldPosition
+		vs.linkTier = mavcodec.LinkTierMeshHighRate
+	}
 	vs.flags.TeleopDeadmanClamped = true
 	vs.teleopActive = false
 	vs.cmdVel = [3]float64{}
@@ -653,7 +689,8 @@ func (s *Stack) PulseCRSFOverride(sysid uint8) error {
 }
 
 // RestoreCompanionTeleop returns sysid to armed P2 CompanionTeleop (ModeTeleopVelocity)
-// while preserving its active LinkTier and immediately transmits a 0xB1 HEARTBEAT frame.
+// while preserving its active LinkTier (and disarmed state for pose-less bench vehicles)
+// and immediately transmits a 0xB1 HEARTBEAT frame.
 func (s *Stack) RestoreCompanionTeleop(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -661,9 +698,13 @@ func (s *Stack) RestoreCompanionTeleop(sysid uint8) error {
 	if !ok {
 		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
 	}
-	vs.armed = true
+	if !vs.poseLess {
+		vs.armed = true
+		vs.mode = mavcodec.ModeTeleopVelocity
+	} else if !vs.armed {
+		vs.mode = mavcodec.ModeDisarmed
+	}
 	vs.authority = mavcodec.AuthorityCompanionTeleop
-	vs.mode = mavcodec.ModeTeleopVelocity
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = true
 	vs.flags.TeleopDeadmanClamped = false
@@ -731,6 +772,57 @@ func (s *Stack) GCSHeartbeatCount(sysid uint8) int {
 	return vs.gcsHeartbeatCount
 }
 
+// TriggerTrunkPull simulates an instant CM5-to-MCU companion trunk disconnect
+// (`companion_trunk_healthy = false`, `mcu-failsafe`, failsafe increment) for sysid.
+func (s *Stack) TriggerTrunkPull(sysid uint8) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	vs.flags.CompanionTrunkHealthy = false
+	vs.authority = mavcodec.AuthorityMCUFailsafe
+	vs.failsafeCount++
+	if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
+		return err
+	}
+	return s.sendFrameLocked(vs, mavcodec.SysStatus{
+		Load:         820,
+		ErrorsComm:   0,
+		ErrorsCount1: vs.failsafeCount,
+		ErrorsCount2: 1100,
+		ErrorsCount3: 420,
+	})
+}
+
+// RestoreTrunkHealth restores companion trunk health and P2 CompanionTeleop for sysid.
+func (s *Stack) RestoreTrunkHealth(sysid uint8) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	vs.flags.CompanionTrunkHealthy = true
+	vs.authority = mavcodec.AuthorityCompanionTeleop
+	return s.sendVehicleHeartbeatLocked(vs)
+}
+
+// SetPeriodicTelemetryPaused suppresses or resumes periodic #0 HEARTBEAT / #1 SYS_STATUS
+// emissions in runLoop for sysid so E2E transition assertions prove immediate burst delivery
+// without periodic fallback masking a dropped burst.
+func (s *Stack) SetPeriodicTelemetryPaused(sysid uint8, paused bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	vs.periodicPaused = paused
+	return nil
+}
+
 // EmitStatusText transmits a MAVLink #253 STATUSTEXT datagram from sysid's UDP peer socket.
 func (s *Stack) EmitStatusText(sysid uint8, severity uint8, text string) error {
 	trimmed := strings.TrimSpace(text)
@@ -789,10 +881,9 @@ func (s *Stack) runLoop(interval time.Duration) {
 			return
 		case now := <-ticker.C:
 			tick++
-			includeHB := tick%10 == 0
 			s.mu.Lock()
 			s.stepSimulationLocked(now, dt)
-			_ = s.sendAllTelemetryLocked(includeHB)
+			_ = s.sendAllTelemetryLocked(tick)
 			s.mu.Unlock()
 		}
 	}
@@ -932,6 +1023,9 @@ func (s *Stack) handleOutboundFrameLocked(vs *vehicleSimState, frame mavcodec.Fr
 }
 
 func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.CommandLong, now time.Time) uint8 {
+	if vs.denyAllCommands {
+		return mavcodec.MAVResultDenied
+	}
 	switch msg.Command {
 	case mavcodec.MAVCmdComponentArmDisarm:
 		if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
@@ -1075,7 +1169,7 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 	}
 }
 
-func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
+func (s *Stack) sendAllTelemetryLocked(tick int) error {
 	now := time.Now()
 	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
 	for _, sysid := range []uint8{1, 2, 3} {
@@ -1083,7 +1177,18 @@ func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
 		if vs == nil {
 			continue
 		}
-		emitHB := includeHeartbeat
+		if tick > 0 && vs.periodicPaused {
+			continue
+		}
+		var emitHB, emitSysStatus bool
+		if vs.poseLess {
+			// Bench Gate 4 physical cadence at 50 ms base tick: 1 Hz #0 HEARTBEAT, 2 Hz #1 SYS_STATUS.
+			emitHB = tick%20 == 0
+			emitSysStatus = tick%10 == 0
+		} else {
+			emitHB = tick%10 == 0
+			emitSysStatus = true
+		}
 		if !vs.suppressHeartbeatUntil.IsZero() {
 			if now.Before(vs.suppressHeartbeatUntil) {
 				emitHB = false
@@ -1097,14 +1202,19 @@ func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
 				return err
 			}
 		}
-		if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
-			Load:         820,
-			ErrorsComm:   0,
-			ErrorsCount1: vs.failsafeCount,
-			ErrorsCount2: 1100,
-			ErrorsCount3: 420,
-		}); err != nil {
-			return err
+		if emitSysStatus {
+			if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
+				Load:         820,
+				ErrorsComm:   0,
+				ErrorsCount1: vs.failsafeCount,
+				ErrorsCount2: 1100,
+				ErrorsCount3: 420,
+			}); err != nil {
+				return err
+			}
+		}
+		if vs.poseLess {
+			continue
 		}
 		quat := EulerZYXDegToQuaternion(vs.rollDeg, vs.pitchDeg, vs.yawDeg)
 		if err := s.sendFrameLocked(vs, mavcodec.AttitudeQuaternion{
@@ -1185,12 +1295,18 @@ func (s *Stack) waitInitialConvergence(ctx context.Context) error {
 		return fmt.Errorf("e2eharness: lookup ENTITY_STATES: %w", err)
 	}
 
-	requiredKeys := []string{
+	candidateKeys := []string{
 		s.info.Vehicles.Quadcopter,
 		s.info.Vehicles.Rover,
 		s.info.Vehicles.SurfaceBoat,
 		s.info.ExternalContactID,
 		s.info.CorridorEntityID,
+	}
+	requiredKeys := make([]string, 0, len(candidateKeys))
+	for _, key := range candidateKeys {
+		if key != "" {
+			requiredKeys = append(requiredKeys, key)
+		}
 	}
 
 	for {
@@ -1201,7 +1317,7 @@ func (s *Stack) waitInitialConvergence(ctx context.Context) error {
 				break
 			}
 		}
-		if allPresent && s.isTwoHopPathIndexed(waitCtx) {
+		if allPresent && (s.info.ExternalContactID == "" || s.isTwoHopPathIndexed(waitCtx)) {
 			return nil
 		}
 		select {
