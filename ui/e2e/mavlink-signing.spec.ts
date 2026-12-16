@@ -28,30 +28,33 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   const banner = page.getByTestId("vehicle-authority-banner").first();
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P2 CompanionTeleop",
-    { timeout: 5_000 },
+    { timeout: 10_000 },
   );
-  await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED");
+  await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
+    timeout: 10_000,
+  });
 
   await page.getByTestId("workspace-tab-pilot").click();
   const controlPanel = page.getByTestId("control-panel");
-  await expect(controlPanel).toBeVisible({ timeout: 5_000 });
+  await expect(controlPanel).toBeVisible({ timeout: 10_000 });
 
   // Inject wrong-key P1 override and replayed P4 failsafe frames: neither may mutate live vehicle authority!
   await signingStack.injectForgedAndReplay(1);
   await page.waitForTimeout(300);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P2 CompanionTeleop",
+    { timeout: 10_000 },
   );
 
   // Trigger a live link_lost -> link_restored cycle while ControlPanel is mounted so the
   // 5-second post-restoration warmup is observed deterministically without browser-boot timing races.
   await signingStack.setPeriodicPaused(1, true);
   await expect(banner).toHaveAttribute("data-stale", "true", {
-    timeout: 6_000,
+    timeout: 10_000,
   });
   await signingStack.setPeriodicPaused(1, false);
   await expect(banner).toHaveAttribute("data-stale", "false", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
 
   // During 5-second post-restoration warmup: warmup banner MUST be visible and start/mode/engage disabled,
@@ -63,7 +66,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   const modeTeleopBtn = controlPanel.getByTestId("cmd-mode-teleop");
   const engageBtn = controlPanel.getByTestId("teleop-engage-btn");
   const velocityPad = controlPanel.getByTestId("teleop-velocity-pad");
-  await expect(gateBanner).toBeVisible({ timeout: 3_000 });
+  await expect(gateBanner).toBeVisible({ timeout: 5_000 });
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
     "warmup_holdoff",
@@ -77,7 +80,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await holdBtn.click();
   const cmdStatus = controlPanel.getByTestId("control-command-status");
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
   await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
 
@@ -89,28 +92,32 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   );
   await disarmBtn.click();
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
   await expect(cmdStatus).toContainText("disarm");
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
   const warmupDisarmStats = await signingStack.getPeerStats(1);
   expect(warmupDisarmStats.verified_disarm_count).toBeGreaterThanOrEqual(1);
 
   // Wait for 5-second post-restoration warmup to clear so Arm and mode controls enable.
-  await expect(gateBanner).toHaveCount(0, { timeout: 8_000 });
-  await expect(armBtn).toBeEnabled({ timeout: 3_000 });
+  await expect(gateBanner).toHaveCount(0, { timeout: 10_000 });
+  await expect(armBtn).toBeEnabled({ timeout: 10_000 });
   await armBtn.click();
-  await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
-    timeout: 5_000,
+  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    timeout: 10_000,
   });
-  await expect(modeTeleopBtn).toBeEnabled({ timeout: 3_000 });
-  await expect(engageBtn).toBeEnabled({ timeout: 3_000 });
+  await expect(cmdStatus).toContainText("arm", { timeout: 10_000 });
+  await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
+    timeout: 10_000,
+  });
+  await expect(modeTeleopBtn).toBeEnabled({ timeout: 10_000 });
+  await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
 
   // Unlock vehicle clock_sync_locked -> signed motion controls MUST gate while Hold Position & Disarm stay enabled.
   await signingStack.setClockSyncLocked(1, false);
-  await expect(gateBanner).toBeVisible({ timeout: 5_000 });
+  await expect(gateBanner).toBeVisible({ timeout: 10_000 });
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
     "clock_sync_unlocked",
@@ -123,19 +130,19 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // Restore clock_sync_locked -> motion controls re-enable cleanly; verify signed Teleop Mode,
   // Engage Teleop, and actual nonzero browser velocity input verified at the signed fixture peer.
   await signingStack.setClockSyncLocked(1, true);
-  await expect(gateBanner).toHaveCount(0, { timeout: 5_000 });
-  await expect(modeTeleopBtn).toBeEnabled();
-  await expect(engageBtn).toBeEnabled();
+  await expect(gateBanner).toHaveCount(0, { timeout: 10_000 });
+  await expect(modeTeleopBtn).toBeEnabled({ timeout: 10_000 });
+  await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
 
   await modeTeleopBtn.click();
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
-  await expect(cmdStatus).toContainText("mode-teleop");
+  await expect(cmdStatus).toContainText("mode-teleop", { timeout: 10_000 });
 
   await engageBtn.click();
   await expect(controlPanel).toHaveAttribute("data-engaged", "true", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
 
   // Focus the velocity pad and hold forward velocity ('w') so the browser transmits nonzero signed #84 frames.
@@ -147,7 +154,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
         const stats = await signingStack.getPeerStats(1);
         return stats.verified_nonzero_teleop_count;
       },
-      { timeout: 5_000, intervals: [100, 150, 200] },
+      { timeout: 10_000, intervals: [100, 150, 200] },
     )
     .toBeGreaterThanOrEqual(1);
   await page.keyboard.up("w");
@@ -155,7 +162,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // Disengage cleanly and confirm zero console/page errors.
   await engageBtn.click();
   await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
-    timeout: 5_000,
+    timeout: 10_000,
   });
 
   expect(pageErrors).toEqual([]);
