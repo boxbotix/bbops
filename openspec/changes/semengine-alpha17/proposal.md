@@ -11,7 +11,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (touches the host boot path, configuration validation, and `openspec/specs/host-runtime/spec.md`).
 Issue: #117
 Author: gemini (gemini-4-neon, high)
-Approved-by:
+Approved-by: cglusky (2026-12-16) sha256:bf64b2d4f4a9
 
 ## Why
 
