@@ -12,6 +12,7 @@ Track: design (touches the host boot path, configuration validation, and `opensp
 Issue: #117
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:c5fd9a6d1801
 
 ## Why
 

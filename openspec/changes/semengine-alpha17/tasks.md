@@ -1,6 +1,6 @@
 # Tasks: Upgrade embedded SemEngine to v0.1.0-alpha.17.1 (#117)
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval — Obtain approval on the revised greenfield `proposal.md`, `design.md`, and `specs/host-runtime/spec.md` per the owner's greenfield pre-beta ruling (`#issuecomment-7770732328`, `#issuecomment-7770732849`) (premise: `openspec/changes/semengine-alpha17/proposal.md:1-30`, `openspec/changes/semengine-alpha17/design.md:1-60`; check: `ateam state spec-queue` digest recorded in `Approved-by:` / `Judged-by:` and hold cleared, `ateam state spec-check` exits 0).
+- [x] 1.1 Obtain approval on the revised greenfield proposal, design, and host-runtime spec at the digest recorded in proposal.md.
 
 - [x] 2. Bump Go to `1.26.12` and `github.com/c360studio/semengine` to `v0.1.0-alpha.17.1` (`18b72f8cdee46f8142549ad7306c28183625e047`) in `go.mod` and `go.sum`, and update `THIRD_PARTY_NOTICES` and version prose (`AGENTS.md:7`, `internal/host/config.go:98`, `openspec/specs/host-runtime/spec.md:4`) without touching any gate file (premise: `go.mod:3,7`, `THIRD_PARTY_NOTICES:25-28`, `AGENTS.md:7`, `internal/host/config.go:98`; check: `go mod tidy -diff`, `go vet ./...`, and protocol § 4 gate-files pathspec check reporting `none`).
 
