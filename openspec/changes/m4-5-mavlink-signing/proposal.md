@@ -13,6 +13,7 @@ Track: design (adds requirements across `host-runtime`, `mavlink-ingest`, `uxs-c
 Issue: #113
 Author: gemini (gemini-4-neon, high)
 Approved-by:
+Judged-by: codex (gpt-6.2-astra, high) sha256:cece0f1c9081
 
 ## Why
 
