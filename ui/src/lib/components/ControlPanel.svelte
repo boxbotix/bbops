@@ -360,7 +360,11 @@
   }
 
   function onPadPointerMove(ev: PointerEvent): void {
-    if (!controller.engaged || activePointerId !== ev.pointerId) {
+    if (
+      !controller.engaged ||
+      !controller.pointerDragging ||
+      activePointerId !== ev.pointerId
+    ) {
       return;
     }
     ev.preventDefault();

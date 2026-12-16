@@ -46,11 +46,16 @@ Open `http://127.0.0.1:8080` in the workstation browser.
 
 ### Terminal 2 — CM5 (`bbnav`)
 
-Push passive pre-EKF `0xB1` MAVLink v2 UDP telemetry (`1 Hz` `#0 HEARTBEAT`, `2 Hz` `#1 SYS_STATUS`, `#253 STATUSTEXT`) to the workstation:
+Push passive pre-EKF `0xB1` MAVLink v2 UDP telemetry (`1 Hz` `#0 HEARTBEAT`, `2 Hz` `#1 SYS_STATUS`, `#253 STATUSTEXT`) to the workstation using the `bbnav trunk` subcommand with explicit LAN UDP bind opt-in:
 
 ```sh
-bbnav --mavlink-peer <WORKSTATION_IP>:14550
+bbnav trunk \
+  --mavlink-udp 0.0.0.0:14550 \
+  --mavlink-allow-network-bind \
+  --mavlink-peer <WORKSTATION_IP>:14550
 ```
+
+*You may also bind a specific CM5 LAN interface IP with `--mavlink-udp <CM5_IP>:14550` alongside `--mavlink-allow-network-bind`; both `--mavlink-udp` and `--mavlink-peer` require literal IP:port socket addresses (hostnames are rejected by `bbnav`).*
 
 ---
 
@@ -95,6 +100,6 @@ Before running step 5, check the vehicle's current `ControlAuthority` and arming
 | **`P4 McuFailsafe` + `ARMED`** | **Locally gated** (`409 authority_preempted`; UI disabled; `0` UDP frames) | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | **Locally gated** |
 | **`P4 McuFailsafe` + `DISARMED`** | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | UI disabled (already disarmed) | **Locally gated** |
 | **`P2 CompanionTeleop` or `P3 CompanionAutonomous` + `DISARMED`** *(recommended for Gate 4 step 5)* | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | UI disabled (already disarmed) | **Locally gated** |
-| **`P2 CompanionTeleop` or `P3 CompanionAutonomous` + `ARMED`** | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | **Locally gated** |
+| **`P2 CompanionTeleop` or `P3 CompanionAutonomous` + `ARMED`** | **Transmits `#76`** (`Hold Position`, `Teleop Mode`, `Auto Mode`) → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)`; **`Arm`** button disabled in UI (already armed) | **Transmits `#76`** → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)` | **Locally gated** |
 
 > **Tip:** If clicking **`Hold Position`** appears disabled on the bench, check whether the RC transmitter switch is holding **`P1 DirectCrsfOverride`** (which `bbops` intentionally gates locally). Move the RC switch to companion mode (**`P2 CompanionTeleop`**, disarmed) so `bbops` transmits the unsigned `#76` frame on the wire and exercises `bbnav`'s wire `MAV_RESULT_DENIED` path.

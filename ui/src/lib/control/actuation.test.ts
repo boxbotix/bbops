@@ -5708,4 +5708,497 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Attitude-gated ControlPanel frame selection, single host+browser Bench Gate 4 qualification, and operator runbook
+  it("clears active keyboard and pointer movement on automatic body-ned to local-ned fallback across both WS #1 and reconcileVehicle paths and requires fresh input for nonzero motion", async () => {
+    vi.useFakeTimers();
+    try {
+      const baseMs = Date.parse("2026-12-16T10:30:00.000Z");
+      let nowMs = baseMs;
+      let perfMs = 1_000;
+      const telemetryRig = new MockWebSocketRig();
+      const skgRig = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        url: "ws://127.0.0.1:8081/ws",
+        createSocket: (url) => telemetryRig.createSocket(url),
+        now: () => nowMs,
+      });
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8082/ws",
+        createSocket: (url) => skgRig.createSocket(url),
+        now: () => nowMs,
+      });
+
+      const sentTeleop: ControlTeleopRequest[] = [];
+      const client: ControlClient = {
+        async submitCommand(req) {
+          return {
+            ok: true,
+            result: {
+              command_id: `boxbotix.bbops.robotics.uxs.command.s${req.sysid}-1`,
+              sysid: req.sysid,
+              action: req.action,
+              cmd_id: 17,
+              phase: "pending",
+              ack_result: -1,
+              detail: "Dispatched",
+              issued_ms: nowMs,
+            },
+          };
+        },
+        async submitTeleop(req) {
+          sentTeleop.push(req);
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              lease_active: !req.stop,
+              expires_ms: nowMs + 240,
+            },
+          };
+        },
+      };
+      const controller = createActuationController({
+        telemetryStore,
+        skgStore,
+        client,
+        now: () => nowMs,
+        perfNow: () => perfMs,
+        teleopIntervalMs: 50,
+      });
+
+      telemetryStore.connect();
+      skgStore.connect();
+      telemetryRig.latest.serverOpen();
+      skgRig.latest.serverOpen();
+
+      const putVehicle = (
+        rev: number,
+        tsMs: number,
+        measuredAttitude: boolean,
+      ) => {
+        const tsIso = new Date(tsMs).toISOString();
+        const payload = buildVehicleStoredPayload(
+          1,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.mode.companion": "teleop-velocity",
+            "uxs.link.tier": "direct-bench",
+            "uxs.health.armed": true,
+            "uxs.kinematics.headingdeg": measuredAttitude ? 90 : 0,
+          },
+          {
+            org: "boxbotix",
+            platform: "bbops",
+            observedAt: tsIso,
+            updatedAt: tsIso,
+          },
+        );
+        payload.triples = payload.triples.map((tr) =>
+          tr.predicate === "uxs.attitude.quaternion"
+            ? makeTriple(
+                payload.id,
+                tr.predicate,
+                measuredAttitude
+                  ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+                  : [0, 0, 0, 0],
+                {
+                  source: "mavlink_0xb1",
+                  timestamp: tsIso,
+                  confidence: measuredAttitude ? 1 : 0,
+                  context: measuredAttitude ? "measured" : "unmeasured",
+                },
+              )
+            : tr,
+        );
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: payload.id,
+            revision: rev,
+            payload,
+          }),
+        );
+        if (rev === 1) {
+          skgStore.ingestRawFrame(
+            JSON.stringify({
+              type: "synced",
+              bucket: "ENTITY_STATES",
+              revision: rev,
+            }),
+          );
+        }
+        flushSync();
+        return skgStore.getVehicle(payload.id)!;
+      };
+
+      const sendKinematics = (
+        seq: number,
+        tsMs: number,
+        hasAttitude: boolean,
+      ) => {
+        telemetryStore.ingestRawFrame(
+          JSON.stringify({
+            type: "data",
+            subject: "bbops.telemetry.1",
+            payload: {
+              sysid: 1,
+              domain: "quadcopter",
+              seq,
+              msg_id: hasAttitude ? 31 : 32,
+              quat_wxyz: hasAttitude
+                ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+                : [0, 0, 0, 0],
+              has_attitude: hasAttitude,
+              body_rates: [0, 0, 0],
+              ned_xyz: [0, 0, 0],
+              has_local_pos: true,
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [0, 0, 0],
+              has_global_pos: false,
+              hdg_deg: hasAttitude ? 90 : 0,
+              has_heading: hasAttitude,
+              timestamp: tsMs,
+            },
+          }),
+        );
+        flushSync();
+      };
+
+      try {
+        // Path A: Held keyboard movement during WS #1 (onKinematicsAccepted) fallback.
+        const v1 = putVehicle(1, nowMs, true);
+        controller.reconcileVehicle(v1);
+        controller.setFrame("body-ned");
+        expect(controller.frame).toBe("body-ned");
+        expect(await controller.engageTeleop(v1)).toBe(true);
+
+        const keyDown = {
+          key: "w",
+          code: "KeyW",
+          repeat: false,
+          preventDefault: vi.fn(),
+          stopPropagation: vi.fn(),
+        };
+        expect(controller.handlePadKeyDown(keyDown)).toBe(true);
+        await Promise.resolve();
+        expect(sentTeleop.at(-1)).toMatchObject({ frame: "body-ned", vx: 4 });
+
+        const countBeforeWsFallback = sentTeleop.length;
+        nowMs += 50;
+        perfMs += 50;
+        sendKinematics(10, nowMs, false);
+        await Promise.resolve();
+
+        expect(controller.frame).toBe("local-ned");
+        expect(controller.axes).toEqual({ vx: 0, vy: 0, vz: 0, yawRate: 0 });
+        // Immediate zero-velocity nudge sent on fallback; no nonzero local-ned nudge!
+        expect(sentTeleop.length).toBeGreaterThan(countBeforeWsFallback);
+        expect(sentTeleop.at(-1)).toMatchObject({
+          frame: "local-ned",
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          yaw_rate: 0,
+        });
+
+        // OS keyboard auto-repeat while W is still held MUST NOT resume nonzero motion,
+        // and renewal timer ticks across 100ms MUST stay zero-velocity.
+        controller.handlePadKeyDown({
+          key: "w",
+          code: "KeyW",
+          repeat: true,
+          preventDefault: vi.fn(),
+          stopPropagation: vi.fn(),
+        });
+        for (let step = 0; step < 2; step += 1) {
+          nowMs += 50;
+          perfMs += 50;
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        const postWsFallback = sentTeleop.slice(countBeforeWsFallback);
+        expect(postWsFallback.length).toBeGreaterThanOrEqual(3);
+        for (const req of postWsFallback) {
+          expect(req.frame).toBe("local-ned");
+          expect(req.vx).toBe(0);
+          expect(req.vy).toBe(0);
+          expect(req.vz).toBe(0);
+          expect(req.yaw_rate).toBe(0);
+        }
+
+        // Fresh keypress (repeat: false) resumes nonzero local-ned motion.
+        expect(controller.handlePadKeyDown(keyDown)).toBe(true);
+        await Promise.resolve();
+        expect(sentTeleop.at(-1)).toMatchObject({ frame: "local-ned", vx: 4 });
+        controller.handlePadKeyUp({
+          key: "w",
+          code: "KeyW",
+          preventDefault: vi.fn(),
+          stopPropagation: vi.fn(),
+        });
+        await Promise.resolve();
+
+        // Path B: Held pointer drag during WS #2 (reconcileVehicle) fallback.
+        nowMs += 50;
+        perfMs += 50;
+        sendKinematics(11, nowMs, true);
+        controller.setFrame("body-ned");
+        expect(controller.frame).toBe("body-ned");
+
+        controller.setPadVector(0, 1, true);
+        expect(controller.pointerDragging).toBe(true);
+        nowMs += 50;
+        perfMs += 50;
+        await vi.advanceTimersByTimeAsync(50);
+        expect(sentTeleop.at(-1)).toMatchObject({ frame: "body-ned", vx: 4 });
+
+        const countBeforeSkgFallback = sentTeleop.length;
+        nowMs += 50;
+        perfMs += 50;
+        const v2 = putVehicle(2, nowMs, false);
+        controller.reconcileVehicle(v2);
+        await Promise.resolve();
+
+        expect(controller.frame).toBe("local-ned");
+        expect(controller.pointerDragging).toBe(false);
+        expect(controller.axes).toEqual({ vx: 0, vy: 0, vz: 0, yawRate: 0 });
+
+        // Continued pre-fallback pointer drag moves (without releasing first) MUST stay ignored.
+        controller.setPadVector(0, 0.9, true);
+        expect(controller.axes).toEqual({ vx: 0, vy: 0, vz: 0, yawRate: 0 });
+        for (let step = 0; step < 2; step += 1) {
+          nowMs += 50;
+          perfMs += 50;
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        const postSkgFallback = sentTeleop.slice(countBeforeSkgFallback);
+        expect(postSkgFallback.length).toBeGreaterThanOrEqual(3);
+        for (const req of postSkgFallback) {
+          expect(req.frame).toBe("local-ned");
+          expect(req.vx).toBe(0);
+          expect(req.vy).toBe(0);
+          expect(req.vz).toBe(0);
+          expect(req.yaw_rate).toBe(0);
+        }
+
+        // Releasing pointer and starting a fresh drag resumes nonzero local-ned motion.
+        controller.releasePadPointer();
+        controller.setPadVector(0, 0.5, true);
+        nowMs += 50;
+        perfMs += 50;
+        await vi.advanceTimersByTimeAsync(50);
+        expect(sentTeleop.at(-1)).toMatchObject({ frame: "local-ned", vx: 2 });
+
+        await controller.disengageTeleop({ sendZero: true });
+      } finally {
+        controller.dispose();
+        telemetryStore.disconnect();
+        skgStore.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Attitude-gated ControlPanel frame selection, single host+browser Bench Gate 4 qualification, and operator runbook
+  it("uses the shared cross-stream pose resolver in onKinematicsAccepted and reconcileVehicle across both stream arrival orders", () => {
+    const baseMs = Date.parse("2026-12-16T10:35:00.000Z");
+    let nowMs = baseMs;
+    const telemetryRig = new MockWebSocketRig();
+    const skgRig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: (url) => telemetryRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: (url) => skgRig.createSocket(url),
+      now: () => nowMs,
+    });
+    const client: ControlClient = {
+      async submitCommand() {
+        return {
+          ok: true,
+          result: {
+            command_id: "boxbotix.bbops.robotics.uxs.command.s1-1",
+            sysid: 1,
+            action: "hold-position",
+            cmd_id: 17,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Dispatched",
+            issued_ms: nowMs,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: !req.stop,
+            expires_ms: nowMs + 240,
+          },
+        };
+      },
+    };
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+    });
+
+    telemetryStore.connect();
+    skgStore.connect();
+    telemetryRig.latest.serverOpen();
+    skgRig.latest.serverOpen();
+
+    const putVehicle = (
+      rev: number,
+      tsMs: number,
+      measuredAttitude: boolean,
+    ) => {
+      const tsIso = new Date(tsMs).toISOString();
+      const payload = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": true,
+          "uxs.kinematics.headingdeg": measuredAttitude ? 90 : 0,
+        },
+        {
+          org: "boxbotix",
+          platform: "bbops",
+          observedAt: tsIso,
+          updatedAt: tsIso,
+        },
+      );
+      payload.triples = payload.triples.map((tr) =>
+        tr.predicate === "uxs.attitude.quaternion"
+          ? makeTriple(
+              payload.id,
+              tr.predicate,
+              measuredAttitude
+                ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+                : [0, 0, 0, 0],
+              {
+                source: "mavlink_0xb1",
+                timestamp: tsIso,
+                confidence: measuredAttitude ? 1 : 0,
+                context: measuredAttitude ? "measured" : "unmeasured",
+              },
+            )
+          : tr,
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: payload.id,
+          revision: rev,
+          payload,
+        }),
+      );
+      if (rev === 1) {
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      flushSync();
+      return skgStore.getVehicle(payload.id)!;
+    };
+
+    const sendKin = (seq: number, tsMs: number, hasAttitude: boolean) => {
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq,
+            msg_id: hasAttitude ? 31 : 32,
+            quat_wxyz: hasAttitude
+              ? [Math.SQRT1_2, 0, 0, Math.SQRT1_2]
+              : [0, 0, 0, 0],
+            has_attitude: hasAttitude,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: hasAttitude ? 90 : 0,
+            has_heading: hasAttitude,
+            timestamp: tsMs,
+          },
+        }),
+      );
+      flushSync();
+    };
+
+    try {
+      // Order 1: Fresher measured WS #2 pose arrives first; an older unmeasured WS #1 frame (-50ms)
+      // MUST NOT override the shared pose resolver or revert Body NED.
+      const vMeasured = putVehicle(1, baseMs, true);
+      controller.reconcileVehicle(vMeasured);
+      controller.setFrame("body-ned");
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      sendKin(1, baseMs - 50, false);
+      const safetyAfterOlderWs1 = resolveLiveActuationSafety(
+        vMeasured,
+        telemetryStore,
+        skgStore,
+        undefined,
+        nowMs,
+      );
+      expect(safetyAfterOlderWs1.hasAttitude).toBe(true);
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      // Order 2: Newer unmeasured WS #1 frame (+50ms) supersedes WS #2 and reverts Body NED.
+      nowMs = baseMs + 50;
+      sendKin(2, baseMs + 50, false);
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+
+      // Order 3: Newer measured WS #1 frame (+100ms) enables Body NED, and an older unmeasured WS #2
+      // update (+75ms) MUST NOT revert Body NED, whereas a newer unmeasured WS #2 update (+150ms) DOES.
+      nowMs = baseMs + 100;
+      sendKin(3, baseMs + 100, true);
+      expect(controller.hasAttitude).toBe(true);
+      controller.setFrame("body-ned");
+      expect(controller.frame).toBe("body-ned");
+
+      const vOlderUnmeasured = putVehicle(2, baseMs + 75, false);
+      const safetyAfterOlderSkg = controller.reconcileVehicle(vOlderUnmeasured);
+      expect(safetyAfterOlderSkg?.hasAttitude).toBe(true);
+      expect(controller.hasAttitude).toBe(true);
+      expect(controller.frame).toBe("body-ned");
+
+      nowMs = baseMs + 150;
+      const vNewerUnmeasured = putVehicle(3, baseMs + 150, false);
+      const safetyAfterNewerSkg = controller.reconcileVehicle(vNewerUnmeasured);
+      expect(safetyAfterNewerSkg?.hasAttitude).toBe(false);
+      expect(controller.hasAttitude).toBe(false);
+      expect(controller.frame).toBe("local-ned");
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

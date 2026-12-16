@@ -184,6 +184,9 @@ func PrepareConfig(path string, overrides PortOverrides, version string) (*Prepa
 	if err := ApplyPortOverrides(effectiveCfg, overrides); err != nil {
 		return nil, err
 	}
+	if err := applyDefaultHTTPHost(effectiveCfg); err != nil {
+		return nil, err
+	}
 	if version != "" {
 		if err := setServerVersion(effectiveCfg, version); err != nil {
 			return nil, err
@@ -674,6 +677,44 @@ func patchJSONField(services types.ServiceConfigs, serviceName, key string, valu
 	}
 	entry.Config = encoded
 	services[serviceName] = entry
+	return nil
+}
+
+// applyDefaultHTTPHost sets service-manager.config.http_host to "127.0.0.1" on
+// an effective runtime config whenever the key is absent (for example on warm
+// pre-http_host KV stores or explicit -config files that omit http_host), while
+// preserving any explicit http_host value (including "", "0.0.0.0", "::", "::1",
+// custom IPs, or null so SemEngine's strict decoder still rejects null).
+func applyDefaultHTTPHost(cfg *config.Config) error {
+	if cfg == nil {
+		return errors.New("host: nil configuration")
+	}
+	if cfg.Services == nil {
+		cfg.Services = make(types.ServiceConfigs)
+	}
+	entry, exists := cfg.Services["service-manager"]
+	raw := map[string]any{}
+	if exists && !isEmptyOrNullJSON(entry.Config) {
+		if err := json.Unmarshal(entry.Config, &raw); err != nil {
+			return fmt.Errorf("decode service-manager config: %w", err)
+		}
+		if raw == nil {
+			raw = map[string]any{}
+		}
+	}
+	if _, present := raw["http_host"]; present {
+		return nil
+	}
+	raw["http_host"] = "127.0.0.1"
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("encode service-manager config: %w", err)
+	}
+	if !exists {
+		entry.Enabled = true
+	}
+	entry.Config = encoded
+	cfg.Services["service-manager"] = entry
 	return nil
 }
 

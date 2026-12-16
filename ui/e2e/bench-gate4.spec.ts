@@ -74,11 +74,15 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(frameSelect).toHaveAttribute("data-has-attitude", "false");
   await expect(frameSelect.locator('option[value="body-ned"]')).toBeDisabled();
 
+  // Gate periodic 1 Hz #0 / 2 Hz #1 emissions during transition assertions so any dropped
+  // immediate burst fails deterministically instead of being masked by a periodic heartbeat.
+  await benchGate4Stack.setPeriodicPaused(1, true);
+
   // Trigger instant RC-override transition burst and verify P1 authority surfaces immediately.
   await benchGate4Stack.pulseCrsfOverride(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P1 DirectCrsfOverride",
-    { timeout: 5_000 },
+    { timeout: 2_000 },
   );
   await expect(
     controlPanel.getByTestId("control-preemption-banner"),
@@ -88,31 +92,34 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await benchGate4Stack.restoreCompanionTeleop(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P2 CompanionTeleop",
-    { timeout: 5_000 },
+    { timeout: 2_000 },
   );
 
   // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe.
   await benchGate4Stack.triggerTrunkPull(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P4 McuFailsafe",
-    { timeout: 5_000 },
+    { timeout: 2_000 },
   );
   await expect(
     page
       .getByTestId("pilot-abnormal-strip")
       .locator('[data-chip-key="companion_trunk_healthy"]'),
-  ).toContainText("FAULT", { timeout: 5_000 });
+  ).toContainText("FAULT", { timeout: 2_000 });
 
   await benchGate4Stack.restoreTrunkHealth(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P2 CompanionTeleop",
-    { timeout: 5_000 },
+    { timeout: 2_000 },
   );
   await expect(
     page.locator(
       '[data-testid="pilot-abnormal-strip"] [data-chip-key="companion_trunk_healthy"]',
     ),
-  ).toHaveCount(0, { timeout: 5_000 });
+  ).toHaveCount(0, { timeout: 2_000 });
+
+  // Resume normal 1 Hz #0 / 2 Hz #1 Bench Gate 4 periodic cadence.
+  await benchGate4Stack.setPeriodicPaused(1, false);
 
   // Emit a discrete STATUSTEXT and confirm transition events in Diagnostics + SKG triples in Analysis.
   await benchGate4Stack.emitStatusText(1, 6, "gate4 unsigned cmd check");
@@ -145,7 +152,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(cmdStatus).toContainText("REJECTED");
   await expect(cmdStatus).toContainText("Denied by vehicle");
 
-  // Confirm UI vehicle state remains unmutated after wire DENIED.
+  // Confirm UI vehicle state and SKG companion mode remain unmutated after wire DENIED.
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "P2 CompanionTeleop",
   );
@@ -153,6 +160,14 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(banner.getByTestId("banner-link-tier")).toHaveText("Bench");
   await expect(frameSelect).toHaveValue("local-ned");
   await expect(frameSelect.locator('option[value="body-ned"]')).toBeDisabled();
+
+  await page.getByTestId("workspace-tab-cortex").click();
+  await expect(provenance).toContainText("uxs.mode.companion");
+  await expect(provenance).toContainText("disarmed");
+  await expect(provenance).toContainText("uxs.link.tier");
+  await expect(provenance).toContainText("direct-bench");
+  await expect(provenance).toContainText("uxs.authority.state");
+  await expect(provenance).toContainText("companion-teleop");
 
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);

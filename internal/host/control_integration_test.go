@@ -10,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/c360studio/semengine/graph"
@@ -1438,5 +1441,161 @@ func assertLoopbackOnlyTCPListener(t *testing.T, label string, port int, lanIP s
 			t.Fatalf("%s: expected %s to remain free when bound strictly to 127.0.0.1, got %v", label, addr, listenErr)
 		}
 		_ = ln.Close()
+	}
+}
+
+// spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
+func TestRuntimeDefaultHTTPHostLoopbackOnWarmStoreAndExplicitConfigOmission(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	lanIP := findNonLoopbackIPv4ForTest()
+	writeFlow := func(mutate func(smCfg map[string]any)) string {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal(configs.DefaultFlowJSON, &doc); err != nil {
+			t.Fatalf("unmarshal DefaultFlowJSON: %v", err)
+		}
+		services := doc["services"].(map[string]any)
+		sm := services["service-manager"].(map[string]any)
+		smCfg := sm["config"].(map[string]any)
+		mutate(smCfg)
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal flow: %v", err)
+		}
+		p := filepath.Join(t.TempDir(), "flow.json")
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatalf("write flow: %v", err)
+		}
+		return p
+	}
+
+	noHTTPHostPath := writeFlow(func(smCfg map[string]any) {
+		delete(smCfg, "http_host")
+	})
+
+	// 1. Explicit -config file omitting http_host defaults to 127.0.0.1 at socket bind AND seeds
+	// a warm 1.0.0 KV store whose persisted service-manager config also omits http_host.
+	warmDataDir := t.TempDir()
+	rt1, err := StartEphemeral(ctx, Options{
+		ConfigPath: noHTTPHostPath,
+		DataDir:    warmDataDir,
+		Logger:     slog.New(slog.DiscardHandler),
+		UIDir:      t.TempDir(),
+		Version:    "test-explicit-no-httphost",
+		Overrides:  PortOverrides{MetricsPort: -1},
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral explicit -config omitting http_host: %v", err)
+	}
+	if err := rt1.WaitReady(ctx); err != nil {
+		_ = rt1.Stop(context.Background())
+		t.Fatalf("WaitReady explicit -config: %v", err)
+	}
+	assertLoopbackOnlyTCPListener(t, "explicit -config omitting http_host", rt1.Endpoints().HTTPPort, lanIP)
+	stopCtx1, stopCancel1 := context.WithTimeout(context.Background(), 15*time.Second)
+	stopErr1 := rt1.Stop(stopCtx1)
+	stopCancel1()
+	if stopErr1 != nil {
+		t.Fatalf("Stop explicit -config: %v", stopErr1)
+	}
+
+	// 2. Restart on the SAME base-version (1.0.0) warm KV store using default embedded config:
+	// ConfigManager selects the stored 1.0.0 snapshot (omitting http_host), and post-arbitration
+	// defaulting still binds the actual HTTP listener strictly to 127.0.0.1.
+	rt2, err := StartEphemeral(ctx, Options{
+		DataDir:   warmDataDir,
+		Logger:    slog.New(slog.DiscardHandler),
+		UIDir:     t.TempDir(),
+		Version:   "test-warm-store-no-httphost",
+		Overrides: PortOverrides{MetricsPort: -1},
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral warm 1.0.0 KV store: %v", err)
+	}
+	if err := rt2.WaitReady(ctx); err != nil {
+		_ = rt2.Stop(context.Background())
+		t.Fatalf("WaitReady warm store: %v", err)
+	}
+	assertLoopbackOnlyTCPListener(t, "warm 1.0.0 KV store omitting http_host", rt2.Endpoints().HTTPPort, lanIP)
+	stopCtx2, stopCancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+	stopErr2 := rt2.Stop(stopCtx2)
+	stopCancel2()
+	if stopErr2 != nil {
+		t.Fatalf("Stop warm store: %v", stopErr2)
+	}
+
+	// 3. Explicit operator http_host ("" for wildcard, "::1" for IPv6 loopback) is preserved
+	// both in PrepareConfig and on a warm KV store restart.
+	explicitWildcardPath := writeFlow(func(smCfg map[string]any) {
+		smCfg["http_host"] = ""
+	})
+	wildPrep, err := PrepareConfig(explicitWildcardPath, PortOverrides{}, "test-explicit-wildcard")
+	if err != nil {
+		t.Fatalf("PrepareConfig explicit wildcard http_host=\"\": %v", err)
+	}
+	var smWild struct {
+		HTTPHost *string `json:"http_host"`
+	}
+	if err := json.Unmarshal(wildPrep.Effective.Services["service-manager"].Config, &smWild); err != nil {
+		t.Fatalf("unmarshal explicit wildcard service-manager: %v", err)
+	}
+	if smWild.HTTPHost == nil || *smWild.HTTPHost != "" {
+		t.Fatalf("explicit http_host=\"\" was overwritten: got %v", smWild.HTTPHost)
+	}
+
+	if probeV6, v6Err := net.Listen("tcp6", "[::1]:0"); v6Err == nil {
+		_ = probeV6.Close()
+		v6Path := writeFlow(func(smCfg map[string]any) {
+			smCfg["http_host"] = "::1"
+		})
+		v6DataDir := t.TempDir()
+		rtV6Seed, err := StartEphemeral(ctx, Options{
+			ConfigPath: v6Path,
+			DataDir:    v6DataDir,
+			Logger:     slog.New(slog.DiscardHandler),
+			UIDir:      t.TempDir(),
+			Version:    "test-v6-seed",
+			Overrides:  PortOverrides{MetricsPort: -1},
+		}, 4)
+		if err != nil {
+			t.Fatalf("StartEphemeral explicit ::1 seed: %v", err)
+		}
+		if err := rtV6Seed.WaitReady(ctx); err != nil {
+			_ = rtV6Seed.Stop(context.Background())
+			t.Fatalf("WaitReady explicit ::1 seed: %v", err)
+		}
+		stopCtxV6A, stopCancelV6A := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = rtV6Seed.Stop(stopCtxV6A)
+		stopCancelV6A()
+
+		// Warm restart on the ::1 stored KV snapshot preserves stored operator http_host="::1".
+		rtV6Warm, err := StartEphemeral(ctx, Options{
+			DataDir:   v6DataDir,
+			Logger:    slog.New(slog.DiscardHandler),
+			UIDir:     t.TempDir(),
+			Version:   "test-v6-warm",
+			Overrides: PortOverrides{MetricsPort: -1},
+		}, 4)
+		if err != nil {
+			t.Fatalf("StartEphemeral warm ::1 store: %v", err)
+		}
+		defer func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stopCancel()
+			_ = rtV6Warm.Stop(stopCtx)
+		}()
+		if err := rtV6Warm.WaitReady(ctx); err != nil {
+			t.Fatalf("WaitReady warm ::1 store: %v", err)
+		}
+		if !strings.HasPrefix(rtV6Warm.Endpoints().HTTPBaseURL, "http://[::1]:") {
+			t.Fatalf("warm ::1 HTTPBaseURL = %q, want http://[::1]:...", rtV6Warm.Endpoints().HTTPBaseURL)
+		}
+		v6Conn, dErr := net.DialTimeout("tcp6", net.JoinHostPort("::1", strconv.Itoa(rtV6Warm.Endpoints().HTTPPort)), time.Second)
+		if dErr != nil {
+			t.Fatalf("expected stored operator http_host=::1 to listen on [::1]:%d, got %v", rtV6Warm.Endpoints().HTTPPort, dErr)
+		}
+		_ = v6Conn.Close()
 	}
 }

@@ -327,6 +327,7 @@ type vehicleSimState struct {
 	yawDeg                 float64
 	poseLess               bool
 	denyAllCommands        bool
+	periodicPaused         bool
 	seq                    uint8
 	conn                   *net.UDPConn
 }
@@ -559,7 +560,7 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 	}
 
 	stack.mu.Lock()
-	burstErr := stack.sendAllTelemetryLocked(true)
+	burstErr := stack.sendAllTelemetryLocked(0)
 	if burstErr == nil && opts.BenchGate4 {
 		burstErr = stack.sendFrameLocked(stack.vehicles[1], mavcodec.StatusText{
 			Severity: 6,
@@ -808,6 +809,20 @@ func (s *Stack) RestoreTrunkHealth(sysid uint8) error {
 	return s.sendVehicleHeartbeatLocked(vs)
 }
 
+// SetPeriodicTelemetryPaused suppresses or resumes periodic #0 HEARTBEAT / #1 SYS_STATUS
+// emissions in runLoop for sysid so E2E transition assertions prove immediate burst delivery
+// without periodic fallback masking a dropped burst.
+func (s *Stack) SetPeriodicTelemetryPaused(sysid uint8, paused bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	vs.periodicPaused = paused
+	return nil
+}
+
 // EmitStatusText transmits a MAVLink #253 STATUSTEXT datagram from sysid's UDP peer socket.
 func (s *Stack) EmitStatusText(sysid uint8, severity uint8, text string) error {
 	trimmed := strings.TrimSpace(text)
@@ -866,10 +881,9 @@ func (s *Stack) runLoop(interval time.Duration) {
 			return
 		case now := <-ticker.C:
 			tick++
-			includeHB := tick%10 == 0
 			s.mu.Lock()
 			s.stepSimulationLocked(now, dt)
-			_ = s.sendAllTelemetryLocked(includeHB)
+			_ = s.sendAllTelemetryLocked(tick)
 			s.mu.Unlock()
 		}
 	}
@@ -1155,7 +1169,7 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 	}
 }
 
-func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
+func (s *Stack) sendAllTelemetryLocked(tick int) error {
 	now := time.Now()
 	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
 	for _, sysid := range []uint8{1, 2, 3} {
@@ -1163,7 +1177,18 @@ func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
 		if vs == nil {
 			continue
 		}
-		emitHB := includeHeartbeat
+		if tick > 0 && vs.periodicPaused {
+			continue
+		}
+		var emitHB, emitSysStatus bool
+		if vs.poseLess {
+			// Bench Gate 4 physical cadence at 50 ms base tick: 1 Hz #0 HEARTBEAT, 2 Hz #1 SYS_STATUS.
+			emitHB = tick%20 == 0
+			emitSysStatus = tick%10 == 0
+		} else {
+			emitHB = tick%10 == 0
+			emitSysStatus = true
+		}
 		if !vs.suppressHeartbeatUntil.IsZero() {
 			if now.Before(vs.suppressHeartbeatUntil) {
 				emitHB = false
@@ -1177,14 +1202,16 @@ func (s *Stack) sendAllTelemetryLocked(includeHeartbeat bool) error {
 				return err
 			}
 		}
-		if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
-			Load:         820,
-			ErrorsComm:   0,
-			ErrorsCount1: vs.failsafeCount,
-			ErrorsCount2: 1100,
-			ErrorsCount3: 420,
-		}); err != nil {
-			return err
+		if emitSysStatus {
+			if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
+				Load:         820,
+				ErrorsComm:   0,
+				ErrorsCount1: vs.failsafeCount,
+				ErrorsCount2: 1100,
+				ErrorsCount3: 420,
+			}); err != nil {
+				return err
+			}
 		}
 		if vs.poseLess {
 			continue

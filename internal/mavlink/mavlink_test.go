@@ -2043,6 +2043,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					wasLost := rv.linkLost
 					if wasLost && peer != rv.peerAddr {
 						sawPeerRebindAfterLoss++
+						rv.hasAttitude = false
 					}
 					rv.peerAddr = peer
 					changed := rv.domain != domS || rv.armed != armed || rv.authority != authS ||
@@ -2774,14 +2775,21 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		t.Fatalf("pre-admission COMMAND_ACK outcome = %+v, want ignored", preAdmitAck)
 	}
 
-	// Admit sysid=1 from peerPinned (via IPv4-mapped IPv6 to verify canonical normalization).
+	// Admit sysid=1 from peerPinned (via IPv4-mapped IPv6 to verify canonical normalization),
+	// then measure attitude on peerPinned so peer rotation after link loss proves attitude invalidation.
 	admitOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 3, hbTeleop), peerPinnedV6Mapped, t0)
 	if !admitOut.Accepted || admitOut.CountedError {
 		t.Fatalf("admission outcome = %+v, want Accepted", admitOut)
 	}
+	initAttOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 4, mavcodec.AttitudeQuaternion{
+		Q1: 0.7071068, Q2: 0, Q3: 0, Q4: 0.7071068, Rollspeed: 0.1, Pitchspeed: -0.2, Yawspeed: 0.3,
+	}), peerPinnedV6Mapped, t0.Add(100*time.Millisecond))
+	if !initAttOut.Accepted || initAttOut.CountedError || initAttOut.Telemetry == nil || !initAttOut.Telemetry.HasAttitude {
+		t.Fatalf("initial peer #31 ATTITUDE_QUATERNION outcome = %+v, want Accepted + HasAttitude", initAttOut)
+	}
 	target, ok := tracker.ActuationTarget(1)
-	if !ok || target.PeerAddr != peerPinned || !target.Armed || target.Authority != uxsvocab.AuthorityCompanionTeleop || target.LinkLost {
-		t.Fatalf("ActuationTarget(1) = (%+v, %v), want pinned %v armed companion-teleop", target, ok, peerPinned)
+	if !ok || target.PeerAddr != peerPinned || !target.Armed || !target.HasAttitude || target.Authority != uxsvocab.AuthorityCompanionTeleop || target.LinkLost {
+		t.Fatalf("ActuationTarget(1) = (%+v, %v), want pinned %v armed HasAttitude=true companion-teleop", target, ok, peerPinned)
 	}
 
 	snapBeforeSpoof, _ := tracker.Snapshot(1)
@@ -2830,17 +2838,50 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		t.Fatalf("disallowed peer HEARTBEAT after link_lost = %+v, want rejected", rotDisallowedHB)
 	}
 
-	// Valid 0xB1 #0 HEARTBEAT from allowed rotated peer after link_lost cleanly re-binds PeerAddr and emits link_restored.
+	// Valid 0xB1 #0 HEARTBEAT from allowed rotated peer after link_lost cleanly re-binds PeerAddr,
+	// emits link_restored, and invalidates the previous peer's attitude across ActuationTarget, SKG, and telemetry.
 	rebindOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 32, hbTeleop), peerRotated, t0.Add(4*time.Second))
-	if !rebindOut.Accepted || rebindOut.CountedError || len(rebindOut.Events) != 1 || rebindOut.Events[0].Kind != EventKindLinkRestored {
-		t.Fatalf("rebind HEARTBEAT after link_lost = %+v, want Accepted + link_restored", rebindOut)
+	if !rebindOut.Accepted || rebindOut.CountedError || !rebindOut.UrgentSKGSync || len(rebindOut.Events) != 1 || rebindOut.Events[0].Kind != EventKindLinkRestored {
+		t.Fatalf("rebind HEARTBEAT after link_lost = %+v, want Accepted + UrgentSKGSync + link_restored", rebindOut)
 	}
 	if gotPeer, _ := tracker.PeerAddr(1); gotPeer != peerRotated {
 		t.Fatalf("PeerAddr(1) after rebind = %v, want %v", gotPeer, peerRotated)
 	}
+	reboundTarget, ok := tracker.ActuationTarget(1)
+	if !ok || reboundTarget.PeerAddr != peerRotated || reboundTarget.HasAttitude {
+		t.Fatalf("ActuationTarget(1) after peer rebind = (%+v, %v), want PeerAddr=%v HasAttitude=false", reboundTarget, ok, peerRotated)
+	}
+	reboundSnap, ok := tracker.Snapshot(1)
+	if !ok || reboundSnap.HasAttitude || reboundSnap.Quaternion != [4]float64{} || reboundSnap.BodyRates != [3]float64{} {
+		t.Fatalf("Snapshot(1) after peer rebind = (%+v, %v), want cleared attitude (HasAttitude=false, zero quat/rates)", reboundSnap, ok)
+	}
+
+	// Telemetry frames from the replacement peer before its own #31 report HasAttitude=false with zero quat/rates.
+	rotPosOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 33, mavcodec.LocalPositionNED{X: 1.5, Y: -0.5, Z: -2.0}), peerRotated, t0.Add(4100*time.Millisecond))
+	if !rotPosOut.Accepted || rotPosOut.Telemetry == nil || rotPosOut.Telemetry.HasAttitude ||
+		rotPosOut.Telemetry.QuatWXYZ != [4]float64{} || rotPosOut.Telemetry.BodyRates != [3]float64{} {
+		t.Fatalf("replacement peer pre-#31 telemetry = %+v, want HasAttitude=false and zero attitude", rotPosOut.Telemetry)
+	}
+
+	// Replacement peer's first valid #31 ATTITUDE_QUATERNION re-establishes measured attitude under the new peer.
+	rotAttOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 34, mavcodec.AttitudeQuaternion{
+		Q1: 1, Q2: 0, Q3: 0, Q4: 0,
+	}), peerRotated, t0.Add(4150*time.Millisecond))
+	if !rotAttOut.Accepted || rotAttOut.CountedError || rotAttOut.Telemetry == nil || !rotAttOut.Telemetry.HasAttitude ||
+		rotAttOut.Telemetry.QuatWXYZ != [4]float64{1, 0, 0, 0} {
+		t.Fatalf("replacement peer first #31 outcome = %+v, want Accepted + HasAttitude=true + identity quat", rotAttOut)
+	}
+	rotAttTarget, ok := tracker.ActuationTarget(1)
+	if !ok || !rotAttTarget.HasAttitude || rotAttTarget.PeerAddr != peerRotated {
+		t.Fatalf("ActuationTarget(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true on %v", rotAttTarget, ok, peerRotated)
+	}
+	rotAttSnap, ok := tracker.Snapshot(1)
+	if !ok || !rotAttSnap.HasAttitude || rotAttSnap.Quaternion != [4]float64{1, 0, 0, 0} {
+		t.Fatalf("Snapshot(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true + identity quat", rotAttSnap, ok)
+	}
 
 	// #77 COMMAND_ACK from the newly pinned peer is accepted and surfaced on IngestOutcome.CommandAck.
-	ackOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 33, mavcodec.CommandAck{
+	ackOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 35, mavcodec.CommandAck{
 		Command:      mavcodec.MAVCmdComponentArmDisarm,
 		Result:       mavcodec.MAVResultAccepted,
 		TargetSystem: mavcodec.GCSSystemID,
@@ -4965,17 +5006,33 @@ func TestNonLoopbackAllowedPeersFailClosedAndActuationTargetHasAttitude(t *testi
 		}
 	}
 
-	// Catch-all prefixes fail closed AFTER address normalization (including IPv4-mapped IPv6).
-	for _, catchAll := range []string{
+	// Paired loopback vs non-loopback catch-all checks across native IPv4, IPv6, and IPv4-mapped IPv6:
+	// loopback binds preserve previously valid explicit /0 allowlists, while non-loopback binds fail closed.
+	catchAlls := []string{
 		"0.0.0.0/0",
 		"::/0",
 		"::ffff:0.0.0.0/96",
 		"::ffff:192.168.50.2/96",
 		"::ffff:0.0.0.0/80",
-	} {
-		raw := fmt.Sprintf(`{"allowed_peers":[%q],"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":"192.168.50.10","port":14550}}]}}`, catchAll)
-		if _, err := resolveConfig(json.RawMessage(raw)); err == nil {
-			t.Fatalf("resolveConfig catch-all allowed_peers %q succeeded, want error", catchAll)
+	}
+	for _, loopHost := range []string{"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"} {
+		for _, catchAll := range catchAlls {
+			raw := fmt.Sprintf(`{"allowed_peers":[%q],"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, catchAll, loopHost)
+			cfg, err := resolveConfig(json.RawMessage(raw))
+			if err != nil {
+				t.Fatalf("resolveConfig loopback %q with explicit %q failed: %v", loopHost, catchAll, err)
+			}
+			if len(cfg.allowedPeers) != 1 || cfg.allowedPeers[0].Bits() != 0 {
+				t.Fatalf("resolveConfig loopback %q with %q allowedPeers = %v, want normalized /0 prefix", loopHost, catchAll, cfg.allowedPeers)
+			}
+		}
+	}
+	for _, lanHost := range []string{"192.168.50.10", "0.0.0.0", "::"} {
+		for _, catchAll := range catchAlls {
+			raw := fmt.Sprintf(`{"allowed_peers":[%q],"ports":{"inputs":[{"name":"mavlink_udp","external":true,"config":{"kind":"network","protocol":"udp","host":%q,"port":14550}}]}}`, catchAll, lanHost)
+			if _, err := resolveConfig(json.RawMessage(raw)); err == nil {
+				t.Fatalf("resolveConfig non-loopback %q with catch-all %q succeeded, want error", lanHost, catchAll)
+			}
 		}
 	}
 

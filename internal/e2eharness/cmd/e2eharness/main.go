@@ -24,6 +24,7 @@ type commandRequest struct {
 	Text     string                          `json:"text,omitempty"`
 	Tier     string                          `json:"tier,omitempty"`
 	Count    int                             `json:"count,omitempty"`
+	Paused   bool                            `json:"paused,omitempty"`
 	Contact  *e2eharness.ExternalContactSeed `json:"contact,omitempty"`
 }
 
@@ -154,6 +155,11 @@ func main() {
 				}
 			case "restoreTrunkHealth":
 				if actErr := stack.RestoreTrunkHealth(req.SysID); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "setPeriodicPaused":
+				if actErr := stack.SetPeriodicTelemetryPaused(req.SysID, req.Paused); actErr != nil {
 					reply.OK = false
 					reply.Error = actErr.Error()
 				}

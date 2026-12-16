@@ -407,6 +407,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 				}
 			},
 		})
+		t.Cleanup(d.cancel)
 		baseURL := "http://127.0.0.1:" + strconv.Itoa(d.ports[0])
 		stderr := d.stderr
 		done := d.done
@@ -936,7 +937,20 @@ func TestRunCLIMAVLinkLANBindAndRepeatablePeerAllowlistValidation(t *testing.T) 
 		t.Fatalf("pinned LAN -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 
-	// Unpinned non-loopback bind, catch-all /0, IPv4-mapped /96, and comma-joined syntax fail validation (exit 1).
+	// Loopback bind preserves explicit /0 allowlists across IPv4, IPv6, and IPv4-mapped IPv6 (exit 0).
+	for _, loopArgs := range [][]string{
+		{"-validate", "-mavlink-allow-peer", "0.0.0.0/0"},
+		{"-validate", "-mavlink-allow-peer", "::/0"},
+		{"-validate", "-mavlink-allow-peer", "::ffff:0.0.0.0/96"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if got := run(loopArgs, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 0 || stdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("loopback args %v: code=%d stdout=%q stderr=%q, want 0 valid", loopArgs, got, stdout.String(), stderr.String())
+		}
+	}
+
+	// Unpinned non-loopback bind, catch-all /0 on LAN, IPv4-mapped /96 on LAN, and comma-joined syntax fail validation (exit 1).
 	for _, args := range [][]string{
 		{"-validate", "-mavlink-bind-host", "192.168.50.10"},
 		{"-validate", "-mavlink-bind-host", "0.0.0.0"},

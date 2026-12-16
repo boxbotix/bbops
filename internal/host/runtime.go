@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -202,6 +203,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	effectiveCfg := cfgMgr.GetConfig().Get()
 	if err := ApplyPortOverrides(effectiveCfg, opts.Overrides); err != nil {
 		return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+	}
+	if err := applyDefaultHTTPHost(effectiveCfg); err != nil {
+		return cleanup(fmt.Errorf("apply default service-manager http_host after config arbitration: %w", err))
 	}
 	if opts.Version != "" {
 		if err := setServerVersion(effectiveCfg, opts.Version); err != nil {
@@ -451,7 +455,6 @@ func startEphemeralWith(
 		maxAttempts = 1
 	}
 	excluded := ephemeralExcludedTCPPorts(opts.Overrides)
-	pinnedPorts := callerPinnedPorts(opts.Overrides)
 	needHTTP := opts.Overrides.HTTPPort == 0
 	needTelWS := opts.Overrides.TelemetryWSPort == 0
 	needGraphWS := opts.Overrides.GraphWSPort == 0
@@ -466,7 +469,6 @@ func startEphemeralWith(
 	if needGraphWS {
 		tcpCount++
 	}
-	hasAutoAllocated := tcpCount > 0 || needUDP
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -474,11 +476,13 @@ func startEphemeralWith(
 		if tryOpts.Overrides.BindHost == "" {
 			tryOpts.Overrides.BindHost = "127.0.0.1"
 		}
+		var autoTCP []int
 		if tcpCount > 0 {
 			ports, err := allocTCP(tcpCount, excluded)
 			if err != nil {
 				return nil, err
 			}
+			autoTCP = ports
 			idx := 0
 			if needHTTP {
 				tryOpts.Overrides.HTTPPort = ports[idx]
@@ -492,11 +496,13 @@ func startEphemeralWith(
 				tryOpts.Overrides.GraphWSPort = ports[idx]
 			}
 		}
+		var autoUDP []int
 		if needUDP {
 			udpPorts, udpErr := allocUDP(1)
 			if udpErr != nil {
 				return nil, udpErr
 			}
+			autoUDP = udpPorts
 			tryOpts.Overrides.MAVLinkUDPPort = udpPorts[0]
 		}
 		rt, err := startFn(ctx, tryOpts)
@@ -504,7 +510,7 @@ func startEphemeralWith(
 			return rt, nil
 		}
 		lastErr = err
-		if !isAddrInUseError(err) || !hasAutoAllocated || errorMatchesAnyPort(err, pinnedPorts) {
+		if !isRetryableAutoAllocatedAddrInUse(err, autoTCP, autoUDP) {
 			return nil, err
 		}
 	}
@@ -521,16 +527,6 @@ func ephemeralExcludedTCPPorts(ov PortOverrides) map[int]struct{} {
 	return excluded
 }
 
-func callerPinnedPorts(ov PortOverrides) []int {
-	var pinned []int
-	for _, port := range []int{ov.HTTPPort, ov.TelemetryWSPort, ov.GraphWSPort, ov.MetricsPort, ov.MAVLinkUDPPort} {
-		if port > 0 {
-			pinned = append(pinned, port)
-		}
-	}
-	return pinned
-}
-
 func isAddrInUseError(err error) bool {
 	if err == nil {
 		return false
@@ -538,40 +534,97 @@ func isAddrInUseError(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE) || strings.Contains(strings.ToLower(err.Error()), "address already in use")
 }
 
-func errorMatchesAnyPort(err error, ports []int) bool {
-	if err == nil || len(ports) == 0 {
+// isRetryableAutoAllocatedAddrInUse reports whether err is an EADDRINUSE bind
+// failure whose (transport, port) matches one of the ports auto-allocated for
+// this StartEphemeral attempt. Explicit caller-pinned port conflicts and
+// unrelated bind failures return false.
+func isRetryableAutoAllocatedAddrInUse(err error, autoTCP, autoUDP []int) bool {
+	if !isAddrInUseError(err) || (len(autoTCP) == 0 && len(autoUDP) == 0) {
 		return false
 	}
-	msg := err.Error()
-	for _, port := range ports {
-		if port <= 0 {
-			continue
-		}
-		if textContainsPortToken(msg, port) {
-			return true
-		}
+	transport, port, ok := extractBindAddrInUseEndpoint(err)
+	if !ok {
+		return false
 	}
-	return false
+	switch transport {
+	case "tcp":
+		return slices.Contains(autoTCP, port)
+	case "udp":
+		return slices.Contains(autoUDP, port)
+	default:
+		return false
+	}
 }
 
-func textContainsPortToken(msg string, port int) bool {
-	portStr := strconv.Itoa(port)
-	for _, prefix := range []string{":", "port "} {
-		needle := prefix + portStr
-		offset := 0
-		for {
-			idx := strings.Index(msg[offset:], needle)
-			if idx < 0 {
-				break
+func normalizeBindTransport(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tcp", "tcp4", "tcp6":
+		return "tcp"
+	case "udp", "udp4", "udp6":
+		return "udp"
+	default:
+		return ""
+	}
+}
+
+func extractBindAddrInUseEndpoint(err error) (string, int, bool) {
+	if err == nil {
+		return "", 0, false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Addr != nil {
+		if transport := normalizeBindTransport(opErr.Net); transport != "" {
+			switch a := opErr.Addr.(type) {
+			case *net.TCPAddr:
+				if a.Port > 0 {
+					return transport, a.Port, true
+				}
+			case *net.UDPAddr:
+				if a.Port > 0 {
+					return transport, a.Port, true
+				}
+			default:
+				if _, portStr, splitErr := net.SplitHostPort(opErr.Addr.String()); splitErr == nil {
+					if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+						return transport, p, true
+					}
+				}
 			}
-			end := offset + idx + len(needle)
-			if end == len(msg) || msg[end] < '0' || msg[end] > '9' {
-				return true
-			}
-			offset = end
 		}
 	}
-	return false
+
+	msg := err.Error()
+	const marker = "listen "
+	offset := 0
+	for {
+		idx := strings.Index(msg[offset:], marker)
+		if idx < 0 {
+			return "", 0, false
+		}
+		rest := msg[offset+idx+len(marker):]
+		sp := strings.IndexByte(rest, ' ')
+		if sp <= 0 {
+			offset += idx + len(marker)
+			continue
+		}
+		transport := normalizeBindTransport(rest[:sp])
+		if transport == "" {
+			offset += idx + len(marker)
+			continue
+		}
+		afterNet := rest[sp+1:]
+		colon := strings.Index(afterNet, ": ")
+		addrToken := afterNet
+		if colon >= 0 {
+			addrToken = afterNet[:colon]
+		}
+		if _, portStr, splitErr := net.SplitHostPort(addrToken); splitErr == nil {
+			if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+				return transport, p, true
+			}
+		}
+		offset += idx + len(marker)
+	}
 }
 
 // AllocateLoopbackPorts reserves count distinct free TCP ports in 1024..65535

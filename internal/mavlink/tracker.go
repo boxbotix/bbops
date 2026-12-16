@@ -861,6 +861,7 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 	if wasLost {
 		if normPeer.IsValid() && s.peerAddr.IsValid() && normPeer != s.peerAddr {
 			s.seenLinkHbHistory = [256][]linkHbHistoryEntry{}
+			s.hasAttitude = false
 		}
 		s.authorityEpoch++
 		s.linkEpoch++
@@ -1544,6 +1545,12 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 	if !ok {
 		return IngestOutcome{CountedError: true}
 	}
+	if wasLost && normPeer.IsValid() && sess.peerAddr.IsValid() && normPeer != sess.peerAddr {
+		obsNs := unixNanoOrZero(wallUTC)
+		sess.hasAttitude = false
+		clearAttitudeSnapshot(&sess.snap, obsNs)
+		clearAttitudeSnapshot(&next, obsNs)
+	}
 	candLifePos := sess.projectedLifetimePos(seq)
 	if wasLost && sess.shouldHoldPreLossHeartbeatAt(seq, normPeer, prev, next, candLifePos) {
 		sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
@@ -1669,6 +1676,14 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		Events:        append(gapEvents, hbEvents...),
 		UrgentSKGSync: gapUrgent || hbUrgent,
 	}
+}
+
+func clearAttitudeSnapshot(snap *uxsvocab.VehicleSnapshot, obsNs int64) {
+	snap.Quaternion = [4]float64{}
+	snap.BodyRates = [3]float64{}
+	snap.PoseMetadata = true
+	snap.HasAttitude = false
+	snap.AttitudeObservedUnixNs = obsNs
 }
 
 func diffHeartbeatReasons(prev, next uxsvocab.VehicleSnapshot) []string {

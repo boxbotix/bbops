@@ -1541,7 +1541,92 @@ func TestAllocateLoopbackPortsDualStackAndStartEphemeralRetry(t *testing.T) {
 			t.Fatalf("pinned HTTPPort conflict: calls=%d err=%v, want calls=1 non-nil err", httpPinnedCalls, err)
 		}
 
-		// 4. All ports caller-pinned makes zero allocator calls and fails immediately without retry.
+		// 4. Cross-transport port overlap: auto-allocated TCP port == caller-pinned UDP port (and vice versa)
+		// MUST still retry because collision classification matches (transport, port).
+		tcpOverlapCalls := 0
+		tcpOverlapBatches := [][]int{{42500, 42501, 42502}, {42510, 42511, 42512}}
+		rt, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MAVLinkUDPPort: 42500}},
+			3,
+			func(count int, _ map[int]struct{}) ([]int, error) {
+				b := tcpOverlapBatches[tcpOverlapCalls]
+				return b[:count], nil
+			},
+			func(int) ([]int, error) {
+				t.Fatal("allocUDP must not be called when MAVLinkUDPPort is caller-pinned")
+				return nil, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				tcpOverlapCalls++
+				if tcpOverlapCalls == 1 {
+					return nil, fmt.Errorf("bind HTTP listener: listen tcp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.HTTPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil || tcpOverlapCalls != 2 {
+			t.Fatalf("auto TCP == pinned UDP overlap: rt=%v calls=%d err=%v, want retry success in 2 calls", rt, tcpOverlapCalls, err)
+		}
+
+		udpOverlapCalls := 0
+		udpOverlapBatches := [][]int{{42600}, {42601}}
+		rt, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{HTTPPort: 42600}},
+			3,
+			func(count int, _ map[int]struct{}) ([]int, error) { return []int{42611, 42612}[:count], nil },
+			func(int) ([]int, error) {
+				b := udpOverlapBatches[udpOverlapCalls]
+				return b, nil
+			},
+			func(_ context.Context, tryOpts Options) (*Runtime, error) {
+				udpOverlapCalls++
+				if udpOverlapCalls == 1 {
+					return nil, fmt.Errorf("mavlink udp bind: listen udp 127.0.0.1:%d: bind: address already in use", tryOpts.Overrides.MAVLinkUDPPort)
+				}
+				return &Runtime{}, nil
+			},
+		)
+		if err != nil || rt == nil || udpOverlapCalls != 2 {
+			t.Fatalf("auto UDP == pinned TCP overlap: rt=%v calls=%d err=%v, want retry success in 2 calls", rt, udpOverlapCalls, err)
+		}
+
+		// 5. Genuine caller-pinned UDP conflict (even when an auto-allocated TCP port shares the same number)
+		// and unrelated bind errors (not in auto-allocated endpoints) fail immediately.
+		pinnedUDPCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{Overrides: PortOverrides{MAVLinkUDPPort: 42700}},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42700, 42701, 42702}, nil },
+			func(int) ([]int, error) { return nil, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				pinnedUDPCalls++
+				return nil, errors.New("mavlink udp bind: listen udp 127.0.0.1:42700: bind: address already in use")
+			},
+		)
+		if err == nil || pinnedUDPCalls != 1 {
+			t.Fatalf("pinned UDP conflict: calls=%d err=%v, want calls=1 non-nil err", pinnedUDPCalls, err)
+		}
+
+		unrelatedBindCalls := 0
+		_, err = startEphemeralWith(
+			ctx,
+			Options{},
+			4,
+			func(int, map[int]struct{}) ([]int, error) { return []int{42801, 42802, 42803}, nil },
+			func(int) ([]int, error) { return []int{43801}, nil },
+			func(_ context.Context, _ Options) (*Runtime, error) {
+				unrelatedBindCalls++
+				return nil, errors.New("start embedded nats: listen tcp 127.0.0.1:4222: bind: address already in use")
+			},
+		)
+		if err == nil || unrelatedBindCalls != 1 {
+			t.Fatalf("unrelated bind EADDRINUSE: calls=%d err=%v, want calls=1 non-nil err", unrelatedBindCalls, err)
+		}
+
+		// 6. All ports caller-pinned makes zero allocator calls and fails immediately without retry.
 		allPinnedCalls := 0
 		_, err = startEphemeralWith(
 			ctx,

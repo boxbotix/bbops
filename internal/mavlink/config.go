@@ -246,8 +246,9 @@ func isLoopbackUDPHost(udpHost string) bool {
 }
 
 func resolveAllowedPeers(udpHost string, rawPeers []string) ([]netip.Prefix, error) {
+	loopbackBind := isLoopbackUDPHost(udpHost)
 	if len(rawPeers) == 0 {
-		if isLoopbackUDPHost(udpHost) {
+		if loopbackBind {
 			return []netip.Prefix{
 				netip.MustParsePrefix("127.0.0.0/8"),
 				netip.MustParsePrefix("::1/128"),
@@ -270,13 +271,17 @@ func resolveAllowedPeers(udpHost string, rawPeers []string) ([]netip.Prefix, err
 			bits := pfx.Bits()
 			if pfx.Addr().Is4In6() {
 				if bits <= 96 {
-					return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited", entry)
+					if !loopbackBind {
+						return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited for non-loopback UDP bind %q", entry, udpHost)
+					}
+					bits = 0
+				} else {
+					bits -= 96
 				}
-				bits -= 96
 			}
 			norm := netip.PrefixFrom(unmapped, bits).Masked()
-			if norm.Bits() == 0 {
-				return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited", entry)
+			if !loopbackBind && norm.Bits() == 0 {
+				return nil, fmt.Errorf("mavlink: catch-all allowed_peers CIDR %q is prohibited for non-loopback UDP bind %q", entry, udpHost)
 			}
 			prefixes = append(prefixes, norm)
 			continue

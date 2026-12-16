@@ -58,6 +58,7 @@ export interface CopStackFixture {
   emitStatusText(sysid: number, severity: number, text: string): Promise<void>;
   triggerTrunkPull(sysid: number): Promise<void>;
   restoreTrunkHealth(sysid: number): Promise<void>;
+  setPeriodicPaused(sysid: number, paused: boolean): Promise<void>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
 }
 
@@ -281,6 +282,8 @@ async function runWithStackFixture(
         harness.sendCommand({ action: "triggerTrunkPull", sysid }),
       restoreTrunkHealth: (sysid) =>
         harness.sendCommand({ action: "restoreTrunkHealth", sysid }),
+      setPeriodicPaused: (sysid, paused) =>
+        harness.sendCommand({ action: "setPeriodicPaused", sysid, paused }),
       upsertExternalContact: (contact) =>
         harness.sendCommand({ action: "upsertExternalContact", contact }),
     });
