@@ -122,15 +122,6 @@
                 }
               }
             }
-          ],
-          "outputs": [
-            {
-              "name": "entity_states",
-              "config": {
-                "kind": "kv-write",
-                "bucket": "ENTITY_STATES"
-              }
-            }
           ]
         },
         "enable_hierarchy": false,
@@ -150,36 +141,6 @@
               "config": {
                 "kind": "kv-watch",
                 "bucket": "ENTITY_STATES"
-              }
-            }
-          ],
-          "outputs": [
-            {
-              "name": "outgoing_index",
-              "config": {
-                "kind": "kv-write",
-                "bucket": "OUTGOING_INDEX"
-              }
-            },
-            {
-              "name": "incoming_index",
-              "config": {
-                "kind": "kv-write",
-                "bucket": "INCOMING_INDEX"
-              }
-            },
-            {
-              "name": "alias_index",
-              "config": {
-                "kind": "kv-write",
-                "bucket": "ALIAS_INDEX"
-              }
-            },
-            {
-              "name": "predicate_index",
-              "config": {
-                "kind": "kv-write",
-                "bucket": "PREDICATE_INDEX"
               }
             }
           ]

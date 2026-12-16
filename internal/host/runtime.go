@@ -22,7 +22,6 @@ import (
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/boxbotix/bbops/internal/tak"
-	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/graph/kvcatalog"
@@ -34,7 +33,6 @@ import (
 	"github.com/c360studio/semengine/service"
 	"github.com/c360studio/semengine/types"
 	natsserver "github.com/nats-io/nats-server/v2/server"
-	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -42,6 +40,10 @@ const (
 	defaultUIDir           = "ui/build"
 	embeddedNATSReadyBound = 10 * time.Second
 	natsConnectBound       = 10 * time.Second
+	// embeddedNATSMaxPending configures nats-server's per-connection pending byte
+	// limit to 512 MiB per SemEngine docs/boot.md so concurrent whole-bucket
+	// replays during warm restarts do not trigger slow-consumer disconnects.
+	embeddedNATSMaxPending = 512 * 1024 * 1024
 )
 
 // Options configures a bbops embedded SemEngine + NATS/JetStream runtime instance.
@@ -66,7 +68,6 @@ type Options struct {
 	Now                    func() time.Time
 	RegisterPayloads       func(*payloadregistry.Registry) error
 	Contracts              []projection.Contract
-	beforeMigrationCreate  func(ctx context.Context, client *natsclient.Client) error
 	beforeOverrideSnapshot func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
 	afterOverrideSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
 	afterEndpointSnapshot  func(ctx context.Context, client *natsclient.Client, cfgMgr *config.Manager) error
@@ -178,10 +179,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	rt.natsClient = client
 
-	if err := config.NewStreamsManager(client, logger).EnsureStreams(ctx, baseCfg); err != nil {
-		return cleanup(fmt.Errorf("ensure JetStream streams: %w", err))
-	}
-
 	cfgMgr, err := config.NewConfigManager(baseCfg.Clone(), client, logger)
 	if err != nil {
 		return cleanup(fmt.Errorf("create config manager: %w", err))
@@ -191,57 +188,24 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	rt.configManager = cfgMgr
 
-	// Migrate valid pre-M1.2 persisted KV flows by conditionally creating the
-	// missing mavlink-ingest component while preserving existing operator writes.
-	// When migration writes or adopts a KV entry, restart ConfigManager from
-	// baseCfg.Clone() so syncFromKV loads the migrated key before UpdatesOnly()
-	// watches open and no delayed migration watch replay can revert overrides.
-	migrated, err := migratePersistedFlow(ctx, client, cfgMgr, baseCfg, opts.Overrides, opts.Version, opts.beforeMigrationCreate)
-	if err != nil {
-		return cleanup(fmt.Errorf("migrate persisted configuration: %w", err))
-	}
-	if migrated {
-		stopMgrCtx, stopMgrCancel := context.WithTimeout(ctx, 5*time.Second)
-		stopMgrErr := cfgMgr.Stop(stopMgrCtx)
-		stopMgrCancel()
-		rt.configManager = nil
-		if stopMgrErr != nil {
-			return cleanup(fmt.Errorf("stop bootstrap config manager after migration: %w", stopMgrErr))
-		}
-		cfgMgr, err = config.NewConfigManager(baseCfg.Clone(), client, logger)
-		if err != nil {
-			return cleanup(fmt.Errorf("recreate config manager after migration: %w", err))
-		}
-		if err := cfgMgr.Start(ctx); err != nil {
-			return cleanup(fmt.Errorf("restart config manager after migration: %w", err))
-		}
-		rt.configManager = cfgMgr
-	}
-
 	if opts.beforeOverrideSnapshot != nil {
 		if err := opts.beforeOverrideSnapshot(ctx, client, cfgMgr); err != nil {
 			return cleanup(fmt.Errorf("before override snapshot hook: %w", err))
 		}
 	}
 
-	// Apply explicit process listener overrides and server version AFTER KV
-	// arbitration and capture effectiveCfg inside the same SafeConfig.Mutate
-	// lock so no concurrent KV watcher update can slip in between applying
-	// process overrides and snapshotting the boot configuration.
-	var effectiveCfg *config.Config
-	if err := cfgMgr.GetConfig().Mutate(func(c *config.Config) error {
-		if err := ApplyPortOverrides(c, opts.Overrides); err != nil {
-			return err
-		}
-		if opts.Version != "" {
-			if err := setServerVersion(c, opts.Version); err != nil {
-				return err
-			}
-		}
-		effectiveCfg = c.Clone()
-		return nil
-	}); err != nil {
+	// Capture the effective configuration once after identity arbitration and
+	// apply process-only listener overrides and server version onto that
+	// detached copy (docs/boot.md steps 4 and 8). Live cfgMgr stays untouched
+	// watching KV for /health and /services while BootConfig feeds constructors.
+	effectiveCfg := cfgMgr.GetConfig().Get()
+	if err := ApplyPortOverrides(effectiveCfg, opts.Overrides); err != nil {
 		return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+	}
+	if opts.Version != "" {
+		if err := setServerVersion(effectiveCfg, opts.Version); err != nil {
+			return cleanup(fmt.Errorf("apply process overrides after config arbitration: %w", err))
+		}
 	}
 
 	if opts.afterOverrideSnapshot != nil {
@@ -252,6 +216,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 
 	if _, err := ValidateOffline(effectiveCfg); err != nil {
 		return cleanup(fmt.Errorf("validate effective configuration: %w", err))
+	}
+	if err := config.NewStreamsManager(client, logger).EnsureStreams(ctx, effectiveCfg); err != nil {
+		return cleanup(fmt.Errorf("ensure JetStream streams: %w", err))
 	}
 	endpoints, err := ResolveEndpoints(effectiveCfg)
 	if err != nil {
@@ -345,15 +312,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return cleanup(err)
 	}
 
-	payloadReg := payloadregistry.New()
-	if err := uxsvocab.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register uxs payloads: %w", err))
-	}
-	if err := copvocab.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register cop payloads: %w", err))
-	}
-	if err := lifecycle.RegisterPayloads(payloadReg); err != nil {
-		return cleanup(fmt.Errorf("register lifecycle payloads: %w", err))
+	payloadReg, err := newHostPayloadRegistry()
+	if err != nil {
+		return cleanup(err)
 	}
 	if opts.RegisterPayloads != nil {
 		if err := opts.RegisterPayloads(payloadReg); err != nil {
@@ -361,12 +322,8 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		}
 	}
 
-	bootCfgMgr, err := config.NewConfigManager(effectiveCfg.Clone(), client, logger)
-	if err != nil {
-		return cleanup(fmt.Errorf("create immutable boot config manager: %w", err))
-	}
-	svcReg, err := newBootServiceRegistry(bootCfgMgr)
-	if err != nil {
+	svcReg := service.NewServiceRegistry()
+	if err := service.RegisterAll(svcReg); err != nil {
 		return cleanup(fmt.Errorf("register framework services: %w", err))
 	}
 
@@ -444,6 +401,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		Logger:            logger,
 		Platform:          rt.platform,
 		Manager:           cfgMgr,
+		BootConfig:        effectiveCfg.Clone(),
 		ComponentRegistry: compReg,
 		PayloadRegistry:   payloadReg,
 	}
@@ -968,12 +926,13 @@ func (rt *Runtime) Stop(ctx context.Context) error {
 
 func startEmbeddedNATS(ctx context.Context, storeDir string) (*natsserver.Server, error) {
 	srv, err := natsserver.NewServer(&natsserver.Options{
-		Host:      "127.0.0.1",
-		Port:      -1,
-		NoLog:     true,
-		NoSigs:    true,
-		JetStream: true,
-		StoreDir:  storeDir,
+		Host:       "127.0.0.1",
+		Port:       -1,
+		NoLog:      true,
+		NoSigs:     true,
+		JetStream:  true,
+		StoreDir:   storeDir,
+		MaxPending: embeddedNATSMaxPending,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure embedded NATS server: %w", err)
@@ -1156,109 +1115,4 @@ func setServerVersion(cfg *config.Config, ver string) error {
 	svc.Config = encoded
 	cfg.Services["service-manager"] = svc
 	return nil
-}
-
-func migratePersistedFlow(
-	ctx context.Context,
-	client *natsclient.Client,
-	cfgMgr *config.Manager,
-	baseCfg *config.Config,
-	overrides PortOverrides,
-	version string,
-	beforeCreate func(ctx context.Context, client *natsclient.Client) error,
-) (bool, error) {
-	if client == nil || cfgMgr == nil || baseCfg == nil {
-		return false, errors.New("host: nil NATS client, config manager, or base configuration")
-	}
-	current := cfgMgr.GetConfig().Get()
-	if _, exists := current.Components[MAVLinkIngestComponent]; exists {
-		return false, nil
-	}
-
-	mavComp, ok := baseCfg.Clone().Components[MAVLinkIngestComponent]
-	if !ok {
-		return false, fmt.Errorf("base configuration missing %q", MAVLinkIngestComponent)
-	}
-
-	// Validate the migrated candidate (preserving existing KV settings + overrides)
-	// before mutating KV so corrupt or foreign KV stores fail closed untouched.
-	candidate := current.Clone()
-	if candidate.Components == nil {
-		candidate.Components = make(config.ComponentConfigs)
-	}
-	candidate.Components[MAVLinkIngestComponent] = mavComp
-	if err := ApplyPortOverrides(candidate, overrides); err != nil {
-		return false, err
-	}
-	if version != "" {
-		if err := setServerVersion(candidate, version); err != nil {
-			return false, err
-		}
-	}
-	if _, err := ValidateOffline(candidate); err != nil {
-		return false, err
-	}
-
-	if beforeCreate != nil {
-		if err := beforeCreate(ctx, client); err != nil {
-			return false, err
-		}
-	}
-
-	js, err := client.JetStream()
-	if err != nil {
-		return false, fmt.Errorf("acquire JetStream for config migration: %w", err)
-	}
-	bucketName, err := config.BucketName(baseCfg.Platform.Org, baseCfg.Platform.ID)
-	if err != nil {
-		return false, fmt.Errorf("resolve config bucket name: %w", err)
-	}
-	kv, err := js.KeyValue(ctx, bucketName)
-	if err != nil {
-		return false, fmt.Errorf("open config bucket %q: %w", bucketName, err)
-	}
-	rawComp, err := json.Marshal(mavComp)
-	if err != nil {
-		return false, fmt.Errorf("encode %s component config: %w", MAVLinkIngestComponent, err)
-	}
-
-	kvKey := "components." + MAVLinkIngestComponent
-	if _, createErr := kv.Create(ctx, kvKey, rawComp); createErr != nil && !errors.Is(createErr, jetstream.ErrKeyExists) {
-		return false, fmt.Errorf("conditionally create %s component during upgrade: %w", MAVLinkIngestComponent, createErr)
-	}
-	return true, nil
-}
-
-func newBootServiceRegistry(bootCfgMgr *config.Manager) (*service.Registry, error) {
-	baseReg := service.NewServiceRegistry()
-	if err := service.RegisterAll(baseReg); err != nil {
-		return nil, err
-	}
-	reg := service.NewServiceRegistry()
-	for _, name := range []string{
-		"metrics",
-		"component-manager",
-		"message-logger",
-		service.StorageObservabilityServiceName,
-		"heartbeat",
-		"metrics-forwarder",
-		"log-forwarder",
-	} {
-		ctor, ok := baseReg.Constructor(name)
-		if !ok {
-			continue
-		}
-		orig := ctor
-		if err := reg.Register(name, func(raw json.RawMessage, deps *service.Dependencies) (service.Service, error) {
-			if deps != nil && bootCfgMgr != nil {
-				frozen := *deps
-				frozen.Manager = bootCfgMgr
-				return orig(raw, &frozen)
-			}
-			return orig(raw, deps)
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return reg, nil
 }

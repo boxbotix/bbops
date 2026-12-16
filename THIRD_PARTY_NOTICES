@@ -24,8 +24,8 @@
 
 4. **SemEngine (`C360Studio/semengine`) — MIT License**
    Copyright (c) 2026 Complete 360 Studio
-   - Embedded Semantic Knowledge Graph (SKG) runtime dependency (`github.com/c360studio/semengine v0.1.0-alpha.7`) and component port configuration schema (`configs/bbops.json` adapted from `config/example_config.json`):
-     `C360Studio/semengine` `config/example_config.json` @ `3d89a31775219e7f7aaa44ab10892bbc804ae08e` (`v0.1.0-alpha.7`)
+   - Embedded Semantic Knowledge Graph (SKG) runtime dependency (`github.com/c360studio/semengine v0.1.0-alpha.17.1`) and component port configuration schema (`configs/bbops.json` adapted from `config/example_config.json`):
+     `C360Studio/semengine` `config/example_config.json` @ `18b72f8cdee46f8142549ad7306c28183625e047` (`v0.1.0-alpha.17.1`)
 
 5. **SemStreams UI (`C360Studio/semstreams-ui`) — MIT License**
    Copyright (c) 2026 Complete 360 Studio

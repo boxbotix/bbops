@@ -1,12 +1,11 @@
 package host
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,12 +21,11 @@ import (
 
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/mavcodec"
-	"github.com/boxbotix/bbops/internal/mavlink"
+	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/composition"
 	"github.com/c360studio/semengine/config"
 	"github.com/c360studio/semengine/natsclient"
 	"github.com/c360studio/semengine/types"
-	natsserver "github.com/nats-io/nats-server/v2/server"
 )
 
 // spec: host-runtime / Host CLI version and flag entrypoint
@@ -873,317 +871,29 @@ func TestRuntimeStopDoesNotDeadlockInFlightPreReadyUIRequest(t *testing.T) {
 // spec: host-runtime / Host CLI version and flag entrypoint
 // spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
 // spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
-func TestLegacyFlowFileUpgradeAndConcurrentKVMigration(t *testing.T) {
+func TestBootSnapshotImmunityAcrossDelayedWatcherUpdates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	// 1. Construct the exact pre-M1.2 base configs/bbops.json (7 components, no mavlink-ingest)
-	// and verify both PrepareConfig and live runtime boot succeed in memory without touching disk.
-	mavStart := bytes.Index(configs.DefaultFlowJSON, []byte(`    "mavlink-ingest": {`))
-	giStart := bytes.Index(configs.DefaultFlowJSON, []byte(`    "graph-ingest": {`))
-	if mavStart < 0 || giStart <= mavStart {
-		t.Fatalf("unexpected DefaultFlowJSON layout (mavStart=%d giStart=%d)", mavStart, giStart)
-	}
-	legacyRaw := append([]byte{}, configs.DefaultFlowJSON[:mavStart]...)
-	legacyRaw = append(legacyRaw, configs.DefaultFlowJSON[giStart:]...)
-
-	parsedCheck, err := config.NewLoader().LoadFromBytes(legacyRaw)
-	if err != nil {
-		t.Fatalf("LoadFromBytes(legacyRaw): %v", err)
-	}
-	if len(parsedCheck.Components) != 7 || parsedCheck.Version != "1.0.0" {
-		t.Fatalf("legacyRaw = (%d components, version %q), want (7, \"1.0.0\")", len(parsedCheck.Components), parsedCheck.Version)
-	}
-
-	baseLegacyPath := filepath.Join(t.TempDir(), "legacy-m02-bbops.json")
-	if err := os.WriteFile(baseLegacyPath, legacyRaw, 0o600); err != nil {
-		t.Fatalf("WriteFile(baseLegacyPath): %v", err)
-	}
-
-	prepared, err := PrepareConfig(baseLegacyPath, PortOverrides{}, "v0.3.0")
-	if err != nil {
-		t.Fatalf("PrepareConfig(baseLegacyPath) failed: %v", err)
-	}
-	if got, want := len(prepared.Composition.Graph.Nodes), 8; got != want {
-		t.Fatalf("legacy PrepareConfig admitted %d nodes, want %d", got, want)
-	}
-	baseEP, err := ResolveEndpoints(prepared.Base)
-	if err != nil {
-		t.Fatalf("ResolveEndpoints(prepared.Base): %v", err)
-	}
-	if baseEP.MAVLinkUDPPort != 14550 || baseEP.MAVLinkUDPAddr != "127.0.0.1:14550" {
-		t.Fatalf("legacy prepared Base MAVLink endpoint = (%d, %q), want (14550, 127.0.0.1:14550)",
-			baseEP.MAVLinkUDPPort, baseEP.MAVLinkUDPAddr)
-	}
-
-	// 1b. Customized valid legacy flows (bumped operator version 1.0.1, or additional
-	// disabled graph-index instance) preserve operator revision and entries while passing validation;
-	// malformed flows (missing required M0.2 component, empty semver, or broken enabled extra component) fail closed.
-	writeFlow := func(name string, mutate func(doc map[string]any)) string {
-		var doc map[string]any
-		if uErr := json.Unmarshal(legacyRaw, &doc); uErr != nil {
-			t.Fatalf("Unmarshal legacyRaw: %v", uErr)
-		}
-		mutate(doc)
-		raw, mErr := json.Marshal(doc)
-		if mErr != nil {
-			t.Fatalf("Marshal %s: %v", name, mErr)
-		}
-		p := filepath.Join(t.TempDir(), name)
-		if wErr := os.WriteFile(p, raw, 0o600); wErr != nil {
-			t.Fatalf("WriteFile %s: %v", name, wErr)
-		}
-		return p
-	}
-
-	bumpedVersionPath := writeFlow("legacy-v101.json", func(doc map[string]any) {
-		doc["version"] = "1.0.1"
-	})
-	bumpedBeforeBytes, err := os.ReadFile(bumpedVersionPath)
-	if err != nil {
-		t.Fatalf("ReadFile(bumpedVersionPath): %v", err)
-	}
-	preparedBumped, err := PrepareConfig(bumpedVersionPath, PortOverrides{}, "v0.3.0")
-	if err != nil {
-		t.Fatalf("PrepareConfig(bumpedVersionPath) failed: %v", err)
-	}
-	if preparedBumped.Base.Version != "1.0.1" || len(preparedBumped.Composition.Graph.Nodes) != 8 {
-		t.Fatalf("preparedBumped = (version %q, %d nodes), want (\"1.0.1\", 8)",
-			preparedBumped.Base.Version, len(preparedBumped.Composition.Graph.Nodes))
-	}
-
-	extraDisabledPath := writeFlow("legacy-extra-disabled.json", func(doc map[string]any) {
-		comps := doc["components"].(map[string]any)
-		comps["graph-index-spare"] = map[string]any{
-			"type":    "processor",
-			"name":    "graph-index",
-			"enabled": false,
-			"config":  map[string]any{},
-		}
-	})
-	preparedExtra, err := PrepareConfig(extraDisabledPath, PortOverrides{}, "v0.3.0")
-	if err != nil {
-		t.Fatalf("PrepareConfig(extraDisabledPath) failed: %v", err)
-	}
-	spareComp, hasSpare := preparedExtra.Base.Components["graph-index-spare"]
-	if !hasSpare || spareComp.Enabled || len(preparedExtra.Composition.Graph.Nodes) != 8 {
-		t.Fatalf("preparedExtra spare=(%v, enabled=%v), nodes=%d, want preserved disabled entry and 8 nodes",
-			hasSpare, spareComp.Enabled, len(preparedExtra.Composition.Graph.Nodes))
-	}
-
-	invalidPlatformPath := writeFlow("invalid-platform.json", func(doc map[string]any) {
-		doc["platform"] = map[string]any{"org": "invalid org!", "id": "bbops-node-1"}
-	})
-	if _, bErr := PrepareConfig(invalidPlatformPath, PortOverrides{}, "v0.3.0"); bErr == nil {
-		t.Fatal("PrepareConfig(invalidPlatformPath) unexpectedly succeeded")
-	}
-
-	missingM02Path := writeFlow("missing-m02.json", func(doc map[string]any) {
-		comps := doc["components"].(map[string]any)
-		delete(comps, "graph-index")
-	})
-	if _, mErr := PrepareConfig(missingM02Path, PortOverrides{}, "v0.3.0"); mErr == nil || !strings.Contains(mErr.Error(), "graph-index") {
-		t.Fatalf("PrepareConfig(missingM02Path) = %v, want missing graph-index error", mErr)
-	}
-
-	rogueEnabledPath := writeFlow("rogue-enabled.json", func(doc map[string]any) {
-		comps := doc["components"].(map[string]any)
-		comps["rogue-extra"] = map[string]any{"type": "input", "name": "websocket", "enabled": true, "config": map[string]any{}}
-	})
-	if _, eErr := PrepareConfig(rogueEnabledPath, PortOverrides{}, "v0.3.0"); eErr == nil || !strings.Contains(eErr.Error(), "rogue-extra") {
-		t.Fatalf("PrepareConfig(rogueEnabledPath) = %v, want composition error naming rogue-extra", eErr)
-	}
-
 	uiDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>legacy-file</html>"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>delayed-watcher</html>"), 0o600); err != nil {
 		t.Fatalf("write index.html: %v", err)
 	}
 
-	seedLegacyM02KV := func(dataDir string) {
-		srv, sErr := natsserver.NewServer(&natsserver.Options{
-			Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, JetStream: true,
-			StoreDir: filepath.Join(dataDir, "jetstream"),
-		})
-		if sErr != nil {
-			t.Fatalf("NewServer: %v", sErr)
-		}
-		srv.Start()
-		if !srv.ReadyForConnections(10 * time.Second) {
-			srv.Shutdown()
-			srv.WaitForShutdown()
-			t.Fatal("seed NATS server not ready")
-		}
-		defer func() {
-			srv.Shutdown()
-			srv.WaitForShutdown()
-		}()
-		discardLogger := slog.New(slog.DiscardHandler)
-		seedCfg := parsedCheck.Clone()
-		seedCfg.NATS.URLs = []string{srv.ClientURL()}
-		seedClient, cErr := natsclient.NewClient(srv.ClientURL(), natsclient.WithLogger(discardLogger))
-		if cErr != nil {
-			t.Fatalf("NewClient: %v", cErr)
-		}
-		if cErr := seedClient.Connect(ctx); cErr != nil {
-			t.Fatalf("seedClient.Connect: %v", cErr)
-		}
-		defer func() { _ = seedClient.Close(context.Background()) }()
-		if eErr := config.NewStreamsManager(seedClient, discardLogger).EnsureStreams(ctx, seedCfg); eErr != nil {
-			t.Fatalf("EnsureStreams: %v", eErr)
-		}
-		seedMgr, mErr := config.NewConfigManager(seedCfg, seedClient, discardLogger)
-		if mErr != nil {
-			t.Fatalf("NewConfigManager: %v", mErr)
-		}
-		if stErr := seedMgr.Start(ctx); stErr != nil {
-			t.Fatalf("seedMgr.Start: %v", stErr)
-		}
-		_ = seedMgr.Stop(context.Background())
-	}
-
-	// Boot bumpedVersionPath (1.0.1) over an existing 1.0.0 KV store and verify 1.0.1 supersedes KV while leaving disk untouched.
-	bumpedDataDir := t.TempDir()
-	seedLegacyM02KV(bumpedDataDir)
-	rtFile, err := StartEphemeral(ctx, Options{
-		ConfigPath: bumpedVersionPath,
-		DataDir:    bumpedDataDir,
-		UIDir:      uiDir,
-		Version:    "v0.3.0",
-	}, 3)
-	if err != nil {
-		t.Fatalf("StartEphemeral(bumpedVersionPath): %v", err)
-	}
-	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
-	if err := rtFile.WaitReady(readyCtx); err != nil {
-		readyCancel()
-		_ = rtFile.Stop(context.Background())
-		t.Fatalf("rtFile.WaitReady: %v", err)
-	}
-	readyCancel()
-	if rtFile.MAVLinkIngest() == nil || rtFile.Endpoints().MAVLinkUDPPort == 0 {
-		_ = rtFile.Stop(context.Background())
-		t.Fatalf("rtFile MAVLinkIngest = %v, endpoints = %+v, want active UDP listener", rtFile.MAVLinkIngest(), rtFile.Endpoints())
-	}
-	stopFileCtx, stopFileCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := rtFile.Stop(stopFileCtx); err != nil {
-		stopFileCancel()
-		t.Fatalf("rtFile.Stop: %v", err)
-	}
-	stopFileCancel()
-
-	afterBytes, err := os.ReadFile(baseLegacyPath)
-	if err != nil {
-		t.Fatalf("ReadFile(baseLegacyPath): %v", err)
-	}
-	afterBumpedBytes, err := os.ReadFile(bumpedVersionPath)
-	if err != nil {
-		t.Fatalf("ReadFile(bumpedVersionPath): %v", err)
-	}
-	if !bytes.Equal(afterBytes, legacyRaw) || !bytes.Equal(afterBumpedBytes, bumpedBeforeBytes) {
-		t.Fatal("explicit legacy flow file on disk was modified")
-	}
-
-	// 2. Synchronized concurrent operator write between KV snapshot lookup and conditional kv.Create:
-	// seed a 7-component M0.2 KV store, then create components.mavlink-ingest (enabled: false)
-	// inside beforeMigrationCreate and assert both KV and effective listener state honor the operator winner.
-	raceDataDir := t.TempDir()
-	seedLegacyM02KV(raceDataDir)
-
-	var hookFired atomic.Bool
-	var operatorRev atomic.Uint64
-	rtRace, err := StartEphemeral(ctx, Options{
-		DataDir: raceDataDir,
-		UIDir:   uiDir,
-		Version: "v0.3.0-race",
-		beforeMigrationCreate: func(hookCtx context.Context, client *natsclient.Client) error {
-			hookFired.Store(true)
-			js, jsErr := client.JetStream()
-			if jsErr != nil {
-				return jsErr
-			}
-			bucketName, bErr := config.BucketName("boxbotix", "bbops")
-			if bErr != nil {
-				return bErr
-			}
-			kv, kvErr := js.KeyValue(hookCtx, bucketName)
-			if kvErr != nil {
-				return kvErr
-			}
-			operatorWinner := types.ComponentConfig{
-				Type:    types.ComponentTypeInput,
-				Name:    mavlink.FactoryName,
-				Enabled: false,
-			}
-			rawWinner, mErr := json.Marshal(operatorWinner)
-			if mErr != nil {
-				return mErr
-			}
-			rev, cErr := kv.Create(hookCtx, "components."+MAVLinkIngestComponent, rawWinner)
-			if cErr != nil {
-				return fmt.Errorf("operator concurrent kv.Create: %w", cErr)
-			}
-			operatorRev.Store(rev)
-			return nil
-		},
-	}, 1)
-	if err != nil {
-		t.Fatalf("StartEphemeral concurrent migration race failed: %v", err)
-	}
-	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stopCancel()
-		_ = rtRace.Stop(stopCtx)
-	})
-	if !hookFired.Load() || operatorRev.Load() == 0 {
-		t.Fatal("beforeMigrationCreate hook did not fire")
-	}
-
-	raceReadyCtx, raceReadyCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer raceReadyCancel()
-	if err := rtRace.WaitReady(raceReadyCtx); err != nil {
-		t.Fatalf("rtRace.WaitReady: %v", err)
-	}
-
-	// Assert the concurrent operator write (enabled: false, exact KV revision) was NOT overwritten in KV.
-	js, err := rtRace.NATSClient().JetStream()
-	if err != nil {
-		t.Fatalf("rtRace JetStream: %v", err)
-	}
 	bucketName, err := config.BucketName("boxbotix", "bbops")
 	if err != nil {
 		t.Fatalf("BucketName: %v", err)
 	}
-	kv, err := js.KeyValue(ctx, bucketName)
-	if err != nil {
-		t.Fatalf("KeyValue: %v", err)
-	}
-	entry, err := kv.Get(ctx, "components."+MAVLinkIngestComponent)
-	if err != nil {
-		t.Fatalf("kv.Get components.%s: %v", MAVLinkIngestComponent, err)
-	}
-	var stored types.ComponentConfig
-	if err := json.Unmarshal(entry.Value(), &stored); err != nil {
-		t.Fatalf("Unmarshal stored %s: %v", MAVLinkIngestComponent, err)
-	}
-	if entry.Revision() != operatorRev.Load() || stored.Enabled {
-		t.Fatalf("concurrent operator write overwritten: rev=%d (want %d) stored=%+v, want enabled=false",
-			entry.Revision(), operatorRev.Load(), stored)
-	}
 
-	// Assert effective runtime listener state honors enabled: false (no UDP listener started).
-	if rtRace.MAVLinkIngest() != nil || rtRace.Endpoints().MAVLinkUDPPort != 0 || rtRace.Endpoints().MAVLinkUDPAddr != "" {
-		t.Fatalf("effective runtime ignored concurrent operator enabled=false: ingest=%v endpoints=%+v",
-			rtRace.MAVLinkIngest(), rtRace.Endpoints())
-	}
-
-	// 3. Synchronized delayed-watcher test during upgrade with an explicit UDP port override:
-	// deliver real KV watcher updates carrying distinct stale stored ports on BOTH sides of
-	// boot snapshot capture (before SafeConfig.Mutate, immediately after Mutate before
-	// ValidateOffline/ResolveEndpoints, and after ResolveEndpoints before ComponentManager
-	// construction), then verify both the advertised endpoint and bound UDP socket match the
-	// requested override and receive live MAVLink traffic.
+	// Synchronized delayed-watcher test with an explicit UDP port override:
+	// seed a valid persisted KV store, then deliver real KV watcher updates
+	// carrying distinct stale stored ports on BOTH sides of boot snapshot
+	// capture (before capture, immediately after capture before ValidateOffline/
+	// ResolveEndpoints, and after ResolveEndpoints before ComponentManager
+	// construction), and verify both the advertised endpoint and bound UDP
+	// socket match the requested override and receive live MAVLink traffic.
 	watcherDataDir := t.TempDir()
-	seedLegacyM02KV(watcherDataDir)
+	seedPersistedKV(t, ctx, watcherDataDir, nil)
 
 	tcpPorts, err := AllocateLoopbackPorts(4)
 	if err != nil {
@@ -1624,4 +1334,176 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "non-excluded ports") {
 		t.Fatalf("expected exhausted non-excluded port error, got %v", err)
 	}
+}
+
+type stubOfflineLifecycleComponent struct {
+	initErr     error
+	initCalls   atomic.Int32
+	startCalls  atomic.Int32
+	inputPorts  []component.Port
+	outputPorts []component.Port
+}
+
+func (s *stubOfflineLifecycleComponent) InputPorts() []component.Port  { return s.inputPorts }
+func (s *stubOfflineLifecycleComponent) OutputPorts() []component.Port { return s.outputPorts }
+func (s *stubOfflineLifecycleComponent) Health() component.HealthStatus {
+	return component.HealthStatus{Healthy: true}
+}
+func (s *stubOfflineLifecycleComponent) DataFlow() component.FlowMetrics {
+	return component.FlowMetrics{}
+}
+func (s *stubOfflineLifecycleComponent) Initialize() error {
+	s.initCalls.Add(1)
+	return s.initErr
+}
+func (s *stubOfflineLifecycleComponent) Start(context.Context) error {
+	s.startCalls.Add(1)
+	return nil
+}
+func (s *stubOfflineLifecycleComponent) Stop(context.Context) error { return nil }
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and fail-closed config admission
+func TestStartEmbeddedNATSMaxPending512MiB(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	srv, err := startEmbeddedNATS(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("startEmbeddedNATS: %v", err)
+	}
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+
+	varz, err := srv.Varz(nil)
+	if err != nil {
+		t.Fatalf("srv.Varz: %v", err)
+	}
+	const wantMaxPending int64 = 536870912 // 512 MiB per SemEngine docs/boot.md
+	if varz.MaxPending != wantMaxPending {
+		t.Fatalf("embedded NATS MaxPending = %d, want %d (512 MiB)", varz.MaxPending, wantMaxPending)
+	}
+}
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and fail-closed config admission
+func TestValidateServiceCompositionOfflineLifecycleAdmission(t *testing.T) {
+	t.Run("rejects unknown component-manager keys and trailing JSON offline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  json.RawMessage
+		}{
+			{name: "retired watch_config key", raw: json.RawMessage(`{"watch_config":true}`)},
+			{name: "unknown key", raw: json.RawMessage(`{"unknown_field":1}`)},
+			{name: "trailing JSON value", raw: json.RawMessage(`{}{}`)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg, err := LoadConfig("", PortOverrides{})
+				if err != nil {
+					t.Fatalf("LoadConfig: %v", err)
+				}
+				cm := cfg.Services["component-manager"]
+				cm.Config = tc.raw
+				cfg.Services["component-manager"] = cm
+				if _, err := ValidateOffline(cfg); err == nil {
+					t.Fatalf("ValidateOffline accepted invalid component-manager config %s", string(tc.raw))
+				}
+			})
+		}
+	})
+
+	t.Run("rejects unknown enabled service offline", func(t *testing.T) {
+		cfg, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfg.Services["nonexistent-framework-service"] = types.ServiceConfig{
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		if _, err := ValidateOffline(cfg); err == nil || !strings.Contains(err.Error(), "nonexistent-framework-service") {
+			t.Fatalf("expected unknown service error, got %v", err)
+		}
+	})
+
+	t.Run("catches graph-ingest enable_hierarchy missing inference payload offline", func(t *testing.T) {
+		cfg, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		gi := cfg.Components["graph-ingest"]
+		var raw map[string]any
+		if err := json.Unmarshal(gi.Config, &raw); err != nil {
+			t.Fatalf("unmarshal graph-ingest config: %v", err)
+		}
+		raw["enable_hierarchy"] = true
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatalf("marshal graph-ingest config: %v", err)
+		}
+		gi.Config = encoded
+		cfg.Components["graph-ingest"] = gi
+		if _, err := ValidateOffline(cfg); err == nil || !strings.Contains(err.Error(), "enable_hierarchy") {
+			t.Fatalf("expected offline enable_hierarchy payload refusal, got %v", err)
+		}
+	})
+
+	t.Run("runs component Lifecycle Initialize admission callback offline without starting", func(t *testing.T) {
+		makeStubRegistry := func(stub *stubOfflineLifecycleComponent) *component.Registry {
+			reg := component.NewRegistry()
+			if err := RegisterComponents(reg); err != nil {
+				t.Fatalf("RegisterComponents: %v", err)
+			}
+			if err := reg.Register(component.Registration{
+				Name: "offline-init-probe",
+				Type: types.ComponentTypeProcessor,
+				Factory: func(json.RawMessage, component.Dependencies) (component.Discoverable, error) {
+					return stub, nil
+				},
+				Ports: func(json.RawMessage, string) (component.PortConfig, error) {
+					return component.PortConfigFrom(nil, nil), nil
+				},
+			}); err != nil {
+				t.Fatalf("register offline-init-probe: %v", err)
+			}
+			return reg
+		}
+
+		failStub := &stubOfflineLifecycleComponent{initErr: errors.New("synthetic init invariant failed")}
+		cfgFail, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfgFail.Components["init-probe"] = types.ComponentConfig{
+			Type:    types.ComponentTypeProcessor,
+			Name:    "offline-init-probe",
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		err = validateServiceCompositionOfflineWithRegistry(cfgFail, makeStubRegistry(failStub))
+		if err == nil || !strings.Contains(err.Error(), "synthetic init invariant failed") {
+			t.Fatalf("expected Initialize() error offline, got %v", err)
+		}
+		if failStub.initCalls.Load() != 1 || failStub.startCalls.Load() != 0 {
+			t.Fatalf("failStub calls = (init=%d, start=%d), want (1, 0)", failStub.initCalls.Load(), failStub.startCalls.Load())
+		}
+
+		okStub := &stubOfflineLifecycleComponent{}
+		cfgOK, err := LoadConfig("", PortOverrides{})
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		cfgOK.Components["init-probe"] = types.ComponentConfig{
+			Type:    types.ComponentTypeProcessor,
+			Name:    "offline-init-probe",
+			Enabled: true,
+			Config:  json.RawMessage(`{}`),
+		}
+		if err := validateServiceCompositionOfflineWithRegistry(cfgOK, makeStubRegistry(okStub)); err != nil {
+			t.Fatalf("validateServiceCompositionOfflineWithRegistry(okStub): %v", err)
+		}
+		if okStub.initCalls.Load() != 1 || okStub.startCalls.Load() != 0 {
+			t.Fatalf("okStub calls = (init=%d, start=%d), want (1, 0)", okStub.initCalls.Load(), okStub.startCalls.Load())
+		}
+	})
 }
