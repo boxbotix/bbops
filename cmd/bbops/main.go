@@ -70,8 +70,13 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		mavlinkBindHost = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves WebSockets on 127.0.0.1)")
 		shutdownTimeout = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
 		mavlinkPeers    repeatableStringFlag
+		allowedHosts    []string
 	)
 	fs.Var(&mavlinkPeers, "mavlink-allow-peer", "allowed MAVLink UDP peer IP or CIDR (repeatable; one entry per occurrence)")
+	fs.Func("allowed-host", "additional allowed HTTP Host/Origin hostname or IP for /control/*, /cop/*, and /ws/* (repeatable, one host per flag)", func(v string) error {
+		allowedHosts = append(allowedHosts, v)
+		return nil
+	})
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -117,6 +122,10 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
+		if err := host.ValidateAllowedHosts(allowedHosts); err != nil {
+			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
+			return 1
+		}
 		_, _ = fmt.Fprintln(stdout, "bbops configuration valid")
 		return 0
 	}
@@ -131,6 +140,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		COPFeedsPath:      *copFeeds,
 		TAKConfigPath:     *takConfig,
 		CopilotConfigPath: *copilotConfig,
+		AllowedHosts:      allowedHosts,
 		Version:           ver,
 		Overrides:         overrides,
 		Logger:            logger,

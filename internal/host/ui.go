@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/boxbotix/bbops/internal/control"
@@ -24,11 +26,13 @@ const (
 
 // WebSocketProxyRoutes holds the resolved internal output/websocket URLs to
 // expose at same-origin /ws/telemetry and /ws/graph on the HTTP front door,
-// plus the optional read-only SKG search requester, offline PMTiles/OGC handler,
-// and same-origin UXS control service.
+// plus optional explicitly allowlisted HTTP Host/Origin hostnames, the
+// read-only SKG search requester, offline PMTiles/OGC handler, and same-origin
+// UXS control and COP director services.
 type WebSocketProxyRoutes struct {
 	TelemetryWS      string
 	GraphWS          string
+	AllowedHosts     []string
 	GraphSearch      GraphRequester
 	Control          *control.Service
 	COPMCP           *copmcp.Server
@@ -46,15 +50,21 @@ func NewStaticUIMiddleware(uiDir string, isReady func() bool) service.HTTPMiddle
 	return mw
 }
 
-// NewUIMiddleware extends NewStaticUIMiddleware with same-origin WebSocket
-// reverse-proxying for /ws/telemetry and /ws/graph, the read-only SKG
-// POST /graph-gateway/search bridge, and same-origin UXS control routes gated on readiness.
+// NewUIMiddleware extends NewStaticUIMiddleware with front-door Host/Origin
+// allowlist enforcement and reverse-proxying for middleware-handled /ws/telemetry
+// and /ws/graph routes (optional direct-output ui/Caddyfile routes bypass this
+// middleware), the read-only SKG POST /graph-gateway/search bridge, and
+// same-origin UXS control and COP director routes gated on readiness.
 func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyRoutes) (service.HTTPMiddleware, error) {
-	telemetryProxy, err := newSingleEndpointWSProxy("telemetry_ws", wsRoutes.TelemetryWS)
+	telemetryProxy, telemetryHost, err := newSingleEndpointWSProxy("telemetry_ws", wsRoutes.TelemetryWS)
 	if err != nil {
 		return nil, err
 	}
-	graphProxy, err := newSingleEndpointWSProxy("graph_ws", wsRoutes.GraphWS)
+	graphProxy, graphHost, err := newSingleEndpointWSProxy("graph_ws", wsRoutes.GraphWS)
+	if err != nil {
+		return nil, err
+	}
+	allowlist, err := newHostAllowlist(wsRoutes.AllowedHosts, telemetryHost, graphHost)
 	if err != nil {
 		return nil, err
 	}
@@ -104,34 +114,42 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 				return
 			}
 
-			if normalizedPath == control.CommandFrontDoorPath || normalizedPath == control.TeleopFrontDoorPath {
-				if r.Method != http.MethodPost {
-					w.Header().Set("Allow", http.MethodPost)
-					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-					return
-				}
-				if !isSameOriginWebSocketRequest(r) {
+			if isReservedControlPath(normalizedPath) {
+				if !allowlist.allowsSameOriginRequest(r) {
 					http.Error(w, "forbidden control origin", http.StatusForbidden)
 					return
 				}
-				if isReady != nil && !isReady() {
-					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = w.Write([]byte("NOT READY"))
+				if normalizedPath == control.CommandFrontDoorPath || normalizedPath == control.TeleopFrontDoorPath {
+					if r.Method != http.MethodPost {
+						w.Header().Set("Allow", http.MethodPost)
+						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+						return
+					}
+					if isReady != nil && !isReady() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte("NOT READY"))
+						return
+					}
+					if wsRoutes.Control == nil {
+						next.ServeHTTP(w, r)
+						return
+					}
+					if normalizedPath == control.CommandFrontDoorPath {
+						wsRoutes.Control.ServeCommand(w, r, wsRoutes.ShutdownCtx)
+						return
+					}
+					wsRoutes.Control.ServeTeleop(w, r, wsRoutes.ShutdownCtx)
 					return
 				}
-				if wsRoutes.Control == nil {
-					next.ServeHTTP(w, r)
-					return
-				}
-				if normalizedPath == control.CommandFrontDoorPath {
-					wsRoutes.Control.ServeCommand(w, r, wsRoutes.ShutdownCtx)
-					return
-				}
-				wsRoutes.Control.ServeTeleop(w, r, wsRoutes.ShutdownCtx)
+				next.ServeHTTP(w, r)
 				return
 			}
 
-			if normalizedPath == "/cop" || strings.HasPrefix(normalizedPath, "/cop/") {
+			if isReservedCOPPath(normalizedPath) {
+				if !allowlist.allowsSameOriginRequest(r) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
 				if wsRoutes.COPMCP == nil {
 					next.ServeHTTP(w, r)
 					return
@@ -147,12 +165,12 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 
 			wsProxy := matchWebSocketProxy(normalizedPath, telemetryProxy, graphProxy)
 			if wsProxy != nil || isReservedWebSocketPath(normalizedPath) {
-				if r.Method != http.MethodGet {
-					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				if !allowlist.allowsSameOriginRequest(r) {
+					http.Error(w, "forbidden websocket origin", http.StatusForbidden)
 					return
 				}
-				if !isSameOriginWebSocketRequest(r) {
-					http.Error(w, "forbidden websocket origin", http.StatusForbidden)
+				if r.Method != http.MethodGet {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 					return
 				}
 				if isReady != nil && !isReady() {
@@ -233,7 +251,80 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 	}, nil
 }
 
-func isSameOriginWebSocketRequest(r *http.Request) bool {
+// ValidateAllowedHosts validates explicit operator-supplied Host/Origin
+// allowlist entries offline and before listener bind. Each entry must be a
+// single hostname or bare non-wildcard IP literal with no port, scheme, path,
+// wildcard, trailing dot, IPv4-mapped IPv6 form, or IPv6 zone ID.
+// Diagnostics omit raw rejected values so malformed URLs cannot disclose credentials.
+func ValidateAllowedHosts(hosts []string) error {
+	for i, raw := range hosts {
+		if _, err := normalizeAllowedHost(raw); err != nil {
+			return fmt.Errorf("allowed-host[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+type hostAllowlist struct {
+	hosts map[string]struct{}
+}
+
+func newHostAllowlist(explicitHosts []string, derivedHosts ...string) (*hostAllowlist, error) {
+	if err := ValidateAllowedHosts(explicitHosts); err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]struct{}, len(explicitHosts)+len(derivedHosts))
+	for i, raw := range explicitHosts {
+		canonical, err := normalizeAllowedHost(raw)
+		if err != nil {
+			return nil, fmt.Errorf("allowed-host[%d]: %w", i, err)
+		}
+		allowed[canonical] = struct{}{}
+	}
+	for _, raw := range derivedHosts {
+		if raw == "" {
+			continue
+		}
+		canonical, err := normalizeAllowedHost(raw)
+		if err != nil {
+			return nil, fmt.Errorf("derived listener host: %w", err)
+		}
+		allowed[canonical] = struct{}{}
+	}
+	return &hostAllowlist{hosts: allowed}, nil
+}
+
+func (a *hostAllowlist) admitsHost(canonicalHost string) bool {
+	if canonicalHost == "" {
+		return false
+	}
+	if canonicalHost == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(canonicalHost); err == nil {
+		if !addr.Is4In6() && addr.Zone() == "" && addr.IsLoopback() {
+			return true
+		}
+	}
+	_, ok := a.hosts[canonicalHost]
+	return ok
+}
+
+func (a *hostAllowlist) allowsSameOriginRequest(r *http.Request) bool {
+	if a == nil || r == nil {
+		return false
+	}
+	reqScheme := "http"
+	defaultPort := "80"
+	if r.TLS != nil {
+		reqScheme = "https"
+		defaultPort = "443"
+	}
+	reqHost, reqPort, ok := parseRequestHostHeader(r.Host, defaultPort)
+	if !ok || !a.admitsHost(reqHost) {
+		return false
+	}
+
 	origins := r.Header.Values("Origin")
 	if len(origins) == 0 {
 		return true
@@ -242,58 +333,207 @@ func isSameOriginWebSocketRequest(r *http.Request) bool {
 		return false
 	}
 	rawOrigin := strings.TrimSpace(origins[0])
-	if rawOrigin == "" {
+	if rawOrigin == "" || strings.ContainsAny(rawOrigin, "?#") {
 		return false
 	}
 	originURL, err := url.Parse(rawOrigin)
 	if err != nil || originURL.Host == "" || originURL.User != nil ||
-		originURL.Path != "" || originURL.RawQuery != "" || originURL.Fragment != "" {
+		originURL.Path != "" || originURL.RawPath != "" ||
+		originURL.RawQuery != "" || originURL.ForceQuery || originURL.Fragment != "" {
 		return false
-	}
-	reqScheme := "http"
-	if r.TLS != nil {
-		reqScheme = "https"
 	}
 	if strings.ToLower(originURL.Scheme) != reqScheme {
 		return false
 	}
-	reqHost := strings.TrimSpace(r.Host)
-	if reqHost == "" {
+	originHost, originPort, ok := parseRequestHostHeader(originURL.Host, defaultPort)
+	if !ok {
 		return false
 	}
-	reqURL, err := url.Parse(reqScheme + "://" + reqHost)
-	if err != nil || reqURL.Host == "" || reqURL.User != nil ||
-		reqURL.Path != "" || reqURL.RawQuery != "" || reqURL.Fragment != "" {
-		return false
-	}
-	originHostname := originURL.Hostname()
-	reqHostname := reqURL.Hostname()
-	if originHostname == "" || reqHostname == "" || !strings.EqualFold(originHostname, reqHostname) {
-		return false
-	}
-	defaultPort := "80"
-	if reqScheme == "https" {
-		defaultPort = "443"
-	}
-	originPort := originURL.Port()
-	if originPort == "" {
-		originPort = defaultPort
-	}
-	reqPort := reqURL.Port()
-	if reqPort == "" {
-		reqPort = defaultPort
-	}
-	return originPort == reqPort
+	return originHost == reqHost && originPort == reqPort
 }
 
-func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, error) {
+func normalizeAllowedHost(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("must not be empty")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f {
+			return "", fmt.Errorf("must contain only printable ASCII without whitespace")
+		}
+		switch c {
+		case '/', '\\', '?', '#', '@', '*', ',', '[', ']', '%':
+			return "", fmt.Errorf("contains disallowed character")
+		}
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		if addr.Zone() != "" {
+			return "", fmt.Errorf("IPv6 zone IDs are not allowed")
+		}
+		if addr.Is4In6() {
+			return "", fmt.Errorf("IPv4-mapped IPv6 addresses are not allowed")
+		}
+		if addr.IsUnspecified() {
+			return "", fmt.Errorf("wildcard address is not allowed")
+		}
+		return addr.String(), nil
+	}
+	if strings.Contains(raw, ":") {
+		return "", fmt.Errorf("must be a bare hostname or IP without a port")
+	}
+	lower := strings.ToLower(raw)
+	if len(lower) > 253 {
+		return "", fmt.Errorf("hostname exceeds 253 characters")
+	}
+	labels := strings.Split(lower, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return "", fmt.Errorf("invalid hostname label")
+		}
+		if !isASCIIAlnum(label[0]) || !isASCIIAlnum(label[len(label)-1]) {
+			return "", fmt.Errorf("hostname label must start and end with alphanumeric character")
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isASCIIAlnum(c) && c != '-' {
+				return "", fmt.Errorf("hostname label contains invalid character")
+			}
+		}
+	}
+	lastLabel := labels[len(labels)-1]
+	if isWHATWGIPv4NumberLabel(lastLabel) {
+		return "", fmt.Errorf("hostname top-level label must not be a numeric IPv4 component")
+	}
+	hasAlpha := false
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] >= 'a' && lastLabel[i] <= 'z' {
+			hasAlpha = true
+			break
+		}
+	}
+	if !hasAlpha {
+		return "", fmt.Errorf("hostname top-level label must contain an ASCII letter")
+	}
+	return lower, nil
+}
+
+// isWHATWGIPv4NumberLabel reports whether a lowercase label matches the WHATWG
+// URL Standard "ends in a number" IPv4 component check: all ASCII decimal
+// digits ("0".."9") or "0x" followed by zero or more ASCII hex digits.
+func isWHATWGIPv4NumberLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") {
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func parseRequestHostHeader(rawHost, defaultPort string) (string, string, bool) {
+	if rawHost == "" {
+		return "", "", false
+	}
+	for i := 0; i < len(rawHost); i++ {
+		c := rawHost[i]
+		if c <= 0x20 || c >= 0x7f {
+			return "", "", false
+		}
+		switch c {
+		case '/', '\\', '?', '#', '@', '*', ',', '%':
+			return "", "", false
+		}
+	}
+
+	var hostPart, portPart string
+	if rawHost[0] == '[' {
+		closeIdx := strings.IndexByte(rawHost, ']')
+		if closeIdx < 2 {
+			return "", "", false
+		}
+		hostPart = rawHost[1:closeIdx]
+		addr, err := netip.ParseAddr(hostPart)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return "", "", false
+		}
+		rest := rawHost[closeIdx+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || len(rest) == 1 {
+				return "", "", false
+			}
+			portPart = rest[1:]
+		}
+	} else {
+		if strings.ContainsAny(rawHost, "[]") {
+			return "", "", false
+		}
+		switch strings.Count(rawHost, ":") {
+		case 0:
+			hostPart = rawHost
+		case 1:
+			var found bool
+			hostPart, portPart, found = strings.Cut(rawHost, ":")
+			if !found || hostPart == "" || portPart == "" {
+				return "", "", false
+			}
+		default:
+			return "", "", false
+		}
+	}
+
+	effectivePort := defaultPort
+	if portPart != "" {
+		p, err := strconv.Atoi(portPart)
+		if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != portPart {
+			return "", "", false
+		}
+		effectivePort = portPart
+	}
+
+	canonicalHost, err := normalizeAllowedHost(hostPart)
+	if err != nil {
+		return "", "", false
+	}
+	return canonicalHost, effectivePort, true
+}
+
+func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, string, error) {
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" {
-		return nil, nil
+		return nil, "", nil
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid %s URL %q", label, rawTarget)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid %s URL: malformed URL", label)
+	}
+	if parsed.User != nil {
+		return nil, "", fmt.Errorf("invalid %s URL: userinfo is not allowed", label)
+	}
+	if parsed.Host == "" {
+		return nil, "", fmt.Errorf("invalid %s URL: missing host", label)
+	}
+	rawHost := parsed.Hostname()
+	if rawHost == "" {
+		return nil, "", fmt.Errorf("invalid %s URL: empty hostname", label)
+	}
+	canonicalHost, err := normalizeAllowedHost(rawHost)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid %s host: %w", label, err)
 	}
 	var scheme string
 	switch strings.ToLower(parsed.Scheme) {
@@ -302,7 +542,7 @@ func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, error) {
 	case "wss", "https":
 		scheme = "https"
 	default:
-		return nil, fmt.Errorf("unsupported %s scheme %q", label, parsed.Scheme)
+		return nil, "", fmt.Errorf("unsupported %s URL scheme (expected ws, wss, http, or https)", label)
 	}
 	targetPath := parsed.Path
 	if targetPath == "" {
@@ -321,7 +561,7 @@ func newSingleEndpointWSProxy(label, rawTarget string) (http.Handler, error) {
 			pr.SetXForwarded()
 		},
 	}
-	return proxy, nil
+	return proxy, canonicalHost, nil
 }
 
 func matchWebSocketProxy(normalizedPath string, telemetryProxy, graphProxy http.Handler) http.Handler {
@@ -333,6 +573,14 @@ func matchWebSocketProxy(normalizedPath string, telemetryProxy, graphProxy http.
 	default:
 		return nil
 	}
+}
+
+func isReservedControlPath(normalizedPath string) bool {
+	return normalizedPath == "/control" || strings.HasPrefix(normalizedPath, "/control/")
+}
+
+func isReservedCOPPath(normalizedPath string) bool {
+	return normalizedPath == "/cop" || strings.HasPrefix(normalizedPath, "/cop/")
 }
 
 func isReservedWebSocketPath(normalizedPath string) bool {
@@ -394,20 +642,12 @@ func serveCOPDirectorRoute(
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
 		srv.ServeMCP(w, r, shutdownCtx)
 
 	case normalizedPath == copmcp.DirectorEventsPath:
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
 		srv.Director().ServeEvents(w, r, shutdownCtx)
@@ -418,20 +658,12 @@ func serveCOPDirectorRoute(
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
 		srv.ServeCreateAnnotation(w, r, shutdownCtx)
 
 	case strings.HasPrefix(normalizedPath, copmcp.AnnotationsPrefixPath):
 		if r.Method != http.MethodDelete {
 			w.Header().Set("Allow", http.MethodDelete)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
 		srv.ServeDeleteAnnotation(w, r, shutdownCtx)
@@ -450,20 +682,12 @@ func serveCOPDirectorRoute(
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
 		srv.ServeCopilotSession(w, r)
 
 	case normalizedPath == copmcp.CopilotTurnPath:
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isSameOriginWebSocketRequest(r) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
 		srv.ServeCopilotTurn(w, r, shutdownCtx)

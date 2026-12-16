@@ -133,38 +133,34 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		}
 	})
 
-	t.Run("validate and boot accept explicit legacy M0.2 flow file in memory while preserving operator settings and file on disk", func(t *testing.T) {
-		legacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+	t.Run("validate and boot preserve valid operator flow files while failing closed on stale files missing mavlink-ingest", func(t *testing.T) {
+		customPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			telWS := components[host.TelemetryWSComponent].(map[string]any)
-			telWS["config"].(map[string]any)["path"] = "/legacy-file-ws"
+			telWS["config"].(map[string]any)["path"] = "/operator-file-ws"
 		})
-		diskBefore, err := os.ReadFile(legacyPath)
+		diskBefore, err := os.ReadFile(customPath)
 		if err != nil {
 			t.Fatalf("ReadFile before: %v", err)
 		}
 
 		var valStdout, valStderr bytes.Buffer
-		if code := run([]string{"-validate", "-config", legacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", customPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("custom -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		// Customized valid legacy files (bumped operator version 1.0.1, and extra disabled graph-index instance) also pass -validate.
-		bumpedLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		// Customized valid files (bumped operator version 1.0.1, and extra disabled graph-index instance) also pass -validate.
+		bumpedPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			doc["version"] = "1.0.1"
-			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 		})
 		valStdout.Reset()
 		valStderr.Reset()
-		if code := run([]string{"-validate", "-config", bumpedLegacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("bumped 1.0.1 legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", bumpedPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("bumped 1.0.1 -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		extraDisabledLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		extraDisabledPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			components["graph-index-canary"] = map[string]any{
 				"type":    "processor",
 				"name":    "graph-index",
@@ -174,30 +170,46 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		})
 		valStdout.Reset()
 		valStderr.Reset()
-		if code := run([]string{"-validate", "-config", extraDisabledLegacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("extra disabled legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", extraDisabledPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("extra disabled -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		// Malformed legacy flows (missing graph-ingest, or rogue enabled component) still fail closed.
-		malformedLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		// Stale legacy flow missing required mavlink-ingest fails closed without altering disk.
+		staleLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
 			delete(components, host.MAVLinkIngestComponent)
+		})
+		staleBefore, err := os.ReadFile(staleLegacyPath)
+		if err != nil {
+			t.Fatalf("ReadFile stale before: %v", err)
+		}
+		var badStdout, badStderr bytes.Buffer
+		if code := run([]string{"-validate", "-config", staleLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), host.MAVLinkIngestComponent) {
+			t.Fatalf("stale legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming %s", code, badStdout.String(), badStderr.String(), host.MAVLinkIngestComponent)
+		}
+		if staleAfter, readErr := os.ReadFile(staleLegacyPath); readErr != nil || !bytes.Equal(staleAfter, staleBefore) {
+			t.Fatalf("stale legacy flow file on disk was modified (err=%v)", readErr)
+		}
+
+		// Malformed flows (missing graph-ingest, or rogue enabled component) fail closed.
+		malformedPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+			components := doc["components"].(map[string]any)
 			delete(components, "graph-ingest")
 		})
-		var badStdout, badStderr bytes.Buffer
-		if code := run([]string{"-validate", "-config", malformedLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "graph-ingest") {
-			t.Fatalf("malformed legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming graph-ingest", code, badStdout.String(), badStderr.String())
+		badStdout.Reset()
+		badStderr.Reset()
+		if code := run([]string{"-validate", "-config", malformedPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "graph-ingest") {
+			t.Fatalf("malformed -validate: code=%d stdout=%q stderr=%q, want exit 1 naming graph-ingest", code, badStdout.String(), badStderr.String())
 		}
 
-		rogueLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		roguePath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			components["rogue-extra"] = map[string]any{"type": "input", "name": "websocket", "enabled": true, "config": map[string]any{}}
 		})
 		badStdout.Reset()
 		badStderr.Reset()
-		if code := run([]string{"-validate", "-config", rogueLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "rogue-extra") {
-			t.Fatalf("rogue legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming rogue-extra", code, badStdout.String(), badStderr.String())
+		if code := run([]string{"-validate", "-config", roguePath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "rogue-extra") {
+			t.Fatalf("rogue -validate: code=%d stdout=%q stderr=%q, want exit 1 naming rogue-extra", code, badStdout.String(), badStderr.String())
 		}
 
 		ports, err := host.AllocateLoopbackPorts(4)
@@ -209,7 +221,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 			t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
 		}
 		uiDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>legacy-cfg</html>"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>custom-cfg</html>"), 0o600); err != nil {
 			t.Fatalf("write index.html: %v", err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -218,7 +230,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		done := make(chan int, 1)
 		go func() {
 			done <- runContext(ctx, []string{
-				"-config", legacyPath,
+				"-config", customPath,
 				"-data-dir", filepath.Join(t.TempDir(), "data"),
 				"-ui-dir", uiDir,
 				"-bind-host", "127.0.0.1",
@@ -242,13 +254,13 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		if !ready {
 			cancel()
 			<-done
-			t.Fatalf("legacy -config daemon did not reach ready; stderr=%s", runStderr.String())
+			t.Fatalf("custom -config daemon did not reach ready; stderr=%s", runStderr.String())
 		}
-		if !strings.Contains(runStderr.String(), "/legacy-file-ws") ||
+		if !strings.Contains(runStderr.String(), "/operator-file-ws") ||
 			!strings.Contains(runStderr.String(), "mavlink_udp=127.0.0.1:"+strconv.Itoa(udpPorts[0])) {
 			cancel()
 			<-done
-			t.Fatalf("legacy -config ready log missing preserved /legacy-file-ws or mavlink_udp: %s", runStderr.String())
+			t.Fatalf("custom -config ready log missing preserved /operator-file-ws or mavlink_udp: %s", runStderr.String())
 		}
 		resp, getErr := http.Get("http://127.0.0.1:" + strconv.Itoa(ports[0]) + "/readyz") //nolint:noctx
 		if getErr != nil {
@@ -264,15 +276,15 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		}
 		cancel()
 		if exitCode := <-done; exitCode != 0 {
-			t.Fatalf("legacy -config daemon exit = %d, want 0", exitCode)
+			t.Fatalf("custom -config daemon exit = %d, want 0", exitCode)
 		}
 
-		diskAfter, err := os.ReadFile(legacyPath)
+		diskAfter, err := os.ReadFile(customPath)
 		if err != nil {
 			t.Fatalf("ReadFile after: %v", err)
 		}
 		if !bytes.Equal(diskAfter, diskBefore) {
-			t.Fatal("legacy flow file on disk was modified")
+			t.Fatal("explicit flow file on disk was modified")
 		}
 	})
 
@@ -1046,6 +1058,202 @@ func TestRunCLIMAVLinkLANBindAndRepeatablePeerAllowlistValidation(t *testing.T) 
 	stderr.Reset()
 	if got := run([]string{"-validate", "-mavlink-allow-peer", "   "}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); got != 2 {
 		t.Fatalf("empty -mavlink-allow-peer: code=%d, want 2 (stderr=%q)", got, stderr.String())
+	}
+}
+
+// spec: host-runtime / DNS-rebinding Host and Origin allowlist enforcement across control, COP, and WebSocket routes
+func TestAllowedHostCLIFlagValidationAndRuntime(t *testing.T) {
+	// 1. Repeatable -allowed-host HOST (including valid hex-looking DNS label under ordinary suffix) passes offline -validate.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-validate", "-allowed-host", "gcs.boxbotix.local", "-allowed-host", "192.168.1.50", "-allowed-host", "0x1.boxbotix.local"}, &stdout, &stderr, "v0.1.0-dev", "abc1234")
+	if code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("valid repeatable -allowed-host -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Wildcard -bind-host continues mapping to loopback and passes offline -validate.
+	stdout.Reset()
+	stderr.Reset()
+	if c := run([]string{"-validate", "-bind-host", "0.0.0.0", "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("wildcard -bind-host 0.0.0.0 -validate: code=%d stdout=%q stderr=%q", c, stdout.String(), stderr.String())
+	}
+
+	// Invalid -bind-host and invalid WS hosts in file config fail offline -validate and startup before initializing JetStream
+	// and never disclose raw rejected host strings or synthetic credentials in stdout/stderr.
+	const syntheticSecret = "s3cr3t_cli_pw_106"
+	for _, badBind := range []string{"localhost.", "0x0", "0x7f000001", "gcs.boxbotix.local:80", "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"} {
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-validate", "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
+			t.Fatalf("-validate -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("-validate -bind-host disclosed synthetic credential in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		dataDir := filepath.Join(t.TempDir(), "untouched-data")
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-data-dir", dataDir, "-bind-host", badBind, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || stderr.Len() == 0 {
+			t.Fatalf("startup -bind-host %q: code=%d stderr=%q, want 1", badBind, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("startup -bind-host disclosed synthetic credential in output: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("startup -bind-host %q created data dir %q before failing validation", badBind, dataDir)
+		}
+	}
+	for _, wsComp := range []string{host.TelemetryWSComponent, host.GraphWSComponent} {
+		for _, badVal := range []string{"0x0", "ws://op:" + syntheticSecret + "@127.0.0.1:8081/ws"} {
+			badCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
+				comps := doc["components"].(map[string]any)
+				comp := comps[wsComp].(map[string]any)
+				cfg := comp["config"].(map[string]any)
+				ports := cfg["ports"].(map[string]any)
+				outputs := ports["outputs"].([]any)
+				out := outputs[0].(map[string]any)
+				out["config"].(map[string]any)["host"] = badVal
+			})
+			stdout.Reset()
+			stderr.Reset()
+			if c := run([]string{"-validate", "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
+				t.Fatalf("-validate -config (%s): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+			}
+			if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+				t.Fatalf("-validate -config (%s) disclosed synthetic credential: stderr=%q", wsComp, stderr.String())
+			}
+			dataDir := filepath.Join(t.TempDir(), "untouched-cfg-data")
+			stdout.Reset()
+			stderr.Reset()
+			if c := run([]string{"-data-dir", dataDir, "-config", badCfg, "-mavlink-udp-port=-1"}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), wsComp) {
+				t.Fatalf("startup -config (%s): code=%d stderr=%q, want 1 naming %s", wsComp, c, stderr.String(), wsComp)
+			}
+			if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+				t.Fatalf("startup -config (%s) disclosed synthetic credential: stderr=%q", wsComp, stderr.String())
+			}
+			if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+				t.Fatalf("startup -config (%s) created data dir %q before failing validation", wsComp, dataDir)
+			}
+		}
+	}
+
+	// 2. Port-bearing, wildcard, hex-IPv4, credential-bearing, comma-separated, and malformed -allowed-host values fail both -validate and startup before bind without echoing credentials.
+	for _, bad := range []string{
+		"gcs.boxbotix.local:80",
+		"0.0.0.0",
+		"::",
+		"0x0",
+		"0x7f000001",
+		"127.0.0.0x1",
+		"*.boxbotix.local",
+		"a.local,b.local",
+		"http://gcs.boxbotix.local",
+		"http://op:" + syntheticSecret + "@127.0.0.1:8080",
+		"",
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-validate", "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
+			t.Fatalf("-validate -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("-validate -allowed-host disclosed synthetic credential: stderr=%q", stderr.String())
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if c := run([]string{"-data-dir", filepath.Join(t.TempDir(), "data"), "-allowed-host", bad}, &stdout, &stderr, "v0.1.0-dev", "abc1234"); c != 1 || !strings.Contains(stderr.String(), "allowed-host") {
+			t.Fatalf("startup -allowed-host %q: code=%d stderr=%q, want 1 naming allowed-host", bad, c, stderr.String())
+		}
+		if strings.Contains(stdout.String(), syntheticSecret) || strings.Contains(stderr.String(), syntheticSecret) {
+			t.Fatalf("startup -allowed-host disclosed synthetic credential: stderr=%q", stderr.String())
+		}
+	}
+
+	// 3. Live daemon with -allowed-host gcs.boxbotix.local admits Host gcs.boxbotix.local + Origin http://GCS.BOXBOTIX.LOCAL:80
+	// while rejecting DNS-rebinding evil.example with 403.
+	ports, err := host.AllocateLoopbackPorts(3)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackPorts: %v", err)
+	}
+	udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var runStdout, runStderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- runContext(ctx, []string{
+			"-data-dir", filepath.Join(t.TempDir(), "data"),
+			"-ui-dir", t.TempDir(),
+			"-bind-host", "127.0.0.1",
+			"-http-port", strconv.Itoa(ports[0]),
+			"-telemetry-ws-port", strconv.Itoa(ports[1]),
+			"-graph-ws-port", strconv.Itoa(ports[2]),
+			"-mavlink-udp-port", strconv.Itoa(udpPorts[0]),
+			"-allowed-host", "gcs.boxbotix.local",
+		}, &runStdout, &runStderr, "v0.1.0-dev", "abc1234")
+	}()
+
+	deadline := time.Now().Add(15 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if strings.Contains(runStderr.String(), "bbops host ready") {
+			ready = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ready {
+		cancel()
+		<-done
+		t.Fatalf("daemon with -allowed-host did not reach ready; stderr=%s", runStderr.String())
+	}
+
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(ports[0])
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	okReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/cop/copilot/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okReq.Host = "gcs.boxbotix.local"
+	okReq.Header.Set("Origin", "http://GCS.BOXBOTIX.LOCAL:80")
+	okResp, err := client.Do(okReq)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("allowlisted GET /cop/copilot/status: %v", err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		cancel()
+		<-done
+		t.Fatalf("allowlisted GET /cop/copilot/status = %d, want 200", okResp.StatusCode)
+	}
+
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/cop/copilot/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badReq.Host = "evil.example"
+	badReq.Header.Set("Origin", "http://evil.example")
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		cancel()
+		<-done
+		t.Fatalf("DNS-rebinding GET /cop/copilot/status: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusForbidden {
+		cancel()
+		<-done
+		t.Fatalf("DNS-rebinding GET /cop/copilot/status = %d, want 403", badResp.StatusCode)
+	}
+
+	cancel()
+	if exitCode := <-done; exitCode != 0 {
+		t.Fatalf("daemon shutdown exit code = %d, want 0 (stderr=%s)", exitCode, runStderr.String())
 	}
 }
 

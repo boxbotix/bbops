@@ -4,7 +4,7 @@ Adapted from C360Studio/ateam AGENTS.md @ 579e7ef5f6899730d4d20e67ccfb70eb913220
 
 # Repository Agent Instructions (`bbops`)
 
-`bbops` is the clean-slate **BoxBotix Multi-Domain Ground Control Station (GCS) & Common Operating Picture (COP)** (`MIT`), running as one standalone Go host binary (`module github.com/boxbotix/bbops`, embedding `github.com/c360studio/semengine v0.1.0-alpha.7` in `M0.2+`) paired with a **SvelteKit 2 + Svelte 5 Runes + TypeScript** UI (`ui/`).
+`bbops` is the clean-slate **BoxBotix Multi-Domain Ground Control Station (GCS) & Common Operating Picture (COP)** (`MIT`), running as one standalone Go host binary (`module github.com/boxbotix/bbops`, embedding `github.com/c360studio/semengine v0.1.0-alpha.17.1` in `M0.2+`) paired with a **SvelteKit 2 + Svelte 5 Runes + TypeScript** UI (`ui/`).
 
 Guidance for coding agents. Codex and Gemini load this file as `AGENTS.md`; `CLAUDE.md` imports it (`@AGENTS.md`), keeping a single copy strictly under 24,000 bytes.
 
