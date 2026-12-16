@@ -133,38 +133,34 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		}
 	})
 
-	t.Run("validate and boot accept explicit legacy M0.2 flow file in memory while preserving operator settings and file on disk", func(t *testing.T) {
-		legacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+	t.Run("validate and boot preserve valid operator flow files while failing closed on stale files missing mavlink-ingest", func(t *testing.T) {
+		customPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			telWS := components[host.TelemetryWSComponent].(map[string]any)
-			telWS["config"].(map[string]any)["path"] = "/legacy-file-ws"
+			telWS["config"].(map[string]any)["path"] = "/operator-file-ws"
 		})
-		diskBefore, err := os.ReadFile(legacyPath)
+		diskBefore, err := os.ReadFile(customPath)
 		if err != nil {
 			t.Fatalf("ReadFile before: %v", err)
 		}
 
 		var valStdout, valStderr bytes.Buffer
-		if code := run([]string{"-validate", "-config", legacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", customPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("custom -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		// Customized valid legacy files (bumped operator version 1.0.1, and extra disabled graph-index instance) also pass -validate.
-		bumpedLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		// Customized valid files (bumped operator version 1.0.1, and extra disabled graph-index instance) also pass -validate.
+		bumpedPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			doc["version"] = "1.0.1"
-			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 		})
 		valStdout.Reset()
 		valStderr.Reset()
-		if code := run([]string{"-validate", "-config", bumpedLegacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("bumped 1.0.1 legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", bumpedPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("bumped 1.0.1 -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		extraDisabledLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		extraDisabledPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			components["graph-index-canary"] = map[string]any{
 				"type":    "processor",
 				"name":    "graph-index",
@@ -174,30 +170,46 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		})
 		valStdout.Reset()
 		valStderr.Reset()
-		if code := run([]string{"-validate", "-config", extraDisabledLegacyPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
-			t.Fatalf("extra disabled legacy -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
+		if code := run([]string{"-validate", "-config", extraDisabledPath}, &valStdout, &valStderr, "v0.3.0", "abc1234"); code != 0 || valStdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("extra disabled -validate: code=%d stdout=%q stderr=%q", code, valStdout.String(), valStderr.String())
 		}
 
-		// Malformed legacy flows (missing graph-ingest, or rogue enabled component) still fail closed.
-		malformedLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		// Stale legacy flow missing required mavlink-ingest fails closed without altering disk.
+		staleLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
 			delete(components, host.MAVLinkIngestComponent)
+		})
+		staleBefore, err := os.ReadFile(staleLegacyPath)
+		if err != nil {
+			t.Fatalf("ReadFile stale before: %v", err)
+		}
+		var badStdout, badStderr bytes.Buffer
+		if code := run([]string{"-validate", "-config", staleLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), host.MAVLinkIngestComponent) {
+			t.Fatalf("stale legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming %s", code, badStdout.String(), badStderr.String(), host.MAVLinkIngestComponent)
+		}
+		if staleAfter, readErr := os.ReadFile(staleLegacyPath); readErr != nil || !bytes.Equal(staleAfter, staleBefore) {
+			t.Fatalf("stale legacy flow file on disk was modified (err=%v)", readErr)
+		}
+
+		// Malformed flows (missing graph-ingest, or rogue enabled component) fail closed.
+		malformedPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+			components := doc["components"].(map[string]any)
 			delete(components, "graph-ingest")
 		})
-		var badStdout, badStderr bytes.Buffer
-		if code := run([]string{"-validate", "-config", malformedLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "graph-ingest") {
-			t.Fatalf("malformed legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming graph-ingest", code, badStdout.String(), badStderr.String())
+		badStdout.Reset()
+		badStderr.Reset()
+		if code := run([]string{"-validate", "-config", malformedPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "graph-ingest") {
+			t.Fatalf("malformed -validate: code=%d stdout=%q stderr=%q, want exit 1 naming graph-ingest", code, badStdout.String(), badStderr.String())
 		}
 
-		rogueLegacyPath := writeMutatedFlowFile(t, func(doc map[string]any) {
+		roguePath := writeMutatedFlowFile(t, func(doc map[string]any) {
 			components := doc["components"].(map[string]any)
-			delete(components, host.MAVLinkIngestComponent)
 			components["rogue-extra"] = map[string]any{"type": "input", "name": "websocket", "enabled": true, "config": map[string]any{}}
 		})
 		badStdout.Reset()
 		badStderr.Reset()
-		if code := run([]string{"-validate", "-config", rogueLegacyPath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "rogue-extra") {
-			t.Fatalf("rogue legacy -validate: code=%d stdout=%q stderr=%q, want exit 1 naming rogue-extra", code, badStdout.String(), badStderr.String())
+		if code := run([]string{"-validate", "-config", roguePath}, &badStdout, &badStderr, "v0.3.0", "abc1234"); code != 1 || !strings.Contains(badStderr.String(), "rogue-extra") {
+			t.Fatalf("rogue -validate: code=%d stdout=%q stderr=%q, want exit 1 naming rogue-extra", code, badStdout.String(), badStderr.String())
 		}
 
 		ports, err := host.AllocateLoopbackPorts(4)
@@ -209,7 +221,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 			t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
 		}
 		uiDir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>legacy-cfg</html>"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>custom-cfg</html>"), 0o600); err != nil {
 			t.Fatalf("write index.html: %v", err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -218,7 +230,7 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		done := make(chan int, 1)
 		go func() {
 			done <- runContext(ctx, []string{
-				"-config", legacyPath,
+				"-config", customPath,
 				"-data-dir", filepath.Join(t.TempDir(), "data"),
 				"-ui-dir", uiDir,
 				"-bind-host", "127.0.0.1",
@@ -242,13 +254,13 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		if !ready {
 			cancel()
 			<-done
-			t.Fatalf("legacy -config daemon did not reach ready; stderr=%s", runStderr.String())
+			t.Fatalf("custom -config daemon did not reach ready; stderr=%s", runStderr.String())
 		}
-		if !strings.Contains(runStderr.String(), "/legacy-file-ws") ||
+		if !strings.Contains(runStderr.String(), "/operator-file-ws") ||
 			!strings.Contains(runStderr.String(), "mavlink_udp=127.0.0.1:"+strconv.Itoa(udpPorts[0])) {
 			cancel()
 			<-done
-			t.Fatalf("legacy -config ready log missing preserved /legacy-file-ws or mavlink_udp: %s", runStderr.String())
+			t.Fatalf("custom -config ready log missing preserved /operator-file-ws or mavlink_udp: %s", runStderr.String())
 		}
 		resp, getErr := http.Get("http://127.0.0.1:" + strconv.Itoa(ports[0]) + "/readyz") //nolint:noctx
 		if getErr != nil {
@@ -264,15 +276,15 @@ func TestRunCLIEntrypoint(t *testing.T) {
 		}
 		cancel()
 		if exitCode := <-done; exitCode != 0 {
-			t.Fatalf("legacy -config daemon exit = %d, want 0", exitCode)
+			t.Fatalf("custom -config daemon exit = %d, want 0", exitCode)
 		}
 
-		diskAfter, err := os.ReadFile(legacyPath)
+		diskAfter, err := os.ReadFile(customPath)
 		if err != nil {
 			t.Fatalf("ReadFile after: %v", err)
 		}
 		if !bytes.Equal(diskAfter, diskBefore) {
-			t.Fatal("legacy flow file on disk was modified")
+			t.Fatal("explicit flow file on disk was modified")
 		}
 	})
 

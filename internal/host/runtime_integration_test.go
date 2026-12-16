@@ -1715,22 +1715,18 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 
 // spec: host-runtime / Embedded NATS JetStream and SemEngine SKG pipeline lifecycle
 // spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
-func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.T) {
+func TestRuntimeWarmBootPersistedFlowPreservesOperatorSettings(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	seedLegacyKV := func(t *testing.T, dataDir string, mutate func(*config.Config)) {
+	seedKV := func(t *testing.T, dataDir string, mutate func(*config.Config)) {
 		t.Helper()
-		legacyCfg, err := config.NewLoader().LoadFromBytes(configs.DefaultFlowJSON)
+		seedCfg, err := config.NewLoader().LoadFromBytes(configs.DefaultFlowJSON)
 		if err != nil {
 			t.Fatalf("LoadFromBytes: %v", err)
 		}
-		delete(legacyCfg.Components, host.MAVLinkIngestComponent)
-		if len(legacyCfg.Components) != 7 || legacyCfg.Version != "1.0.0" {
-			t.Fatalf("legacy flow = (%d components, version %q), want (7, \"1.0.0\")", len(legacyCfg.Components), legacyCfg.Version)
-		}
 		if mutate != nil {
-			mutate(legacyCfg)
+			mutate(seedCfg)
 		}
 
 		srv, err := natsserver.NewServer(&natsserver.Options{
@@ -1748,7 +1744,7 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 		if !srv.ReadyForConnections(10 * time.Second) {
 			srv.Shutdown()
 			srv.WaitForShutdown()
-			t.Fatal("legacy embedded NATS did not become ready")
+			t.Fatal("seed embedded NATS did not become ready")
 		}
 		defer func() {
 			srv.Shutdown()
@@ -1756,7 +1752,7 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 		}()
 
 		discardLogger := slog.New(slog.DiscardHandler)
-		legacyCfg.NATS.URLs = []string{srv.ClientURL()}
+		seedCfg.NATS.URLs = []string{srv.ClientURL()}
 		client, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithLogger(discardLogger))
 		if err != nil {
 			t.Fatalf("NewClient: %v", err)
@@ -1769,18 +1765,15 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 			t.Fatalf("WaitForConnection: %v", err)
 		}
 
-		if err := config.NewStreamsManager(client, discardLogger).EnsureStreams(ctx, legacyCfg); err != nil {
+		if err := config.NewStreamsManager(client, discardLogger).EnsureStreams(ctx, seedCfg); err != nil {
 			t.Fatalf("EnsureStreams: %v", err)
 		}
-		cfgMgr, err := config.NewConfigManager(legacyCfg, client, discardLogger)
+		cfgMgr, err := config.NewConfigManager(seedCfg, client, discardLogger)
 		if err != nil {
 			t.Fatalf("NewConfigManager: %v", err)
 		}
 		if err := cfgMgr.Start(ctx); err != nil {
 			t.Fatalf("cfgMgr.Start: %v", err)
-		}
-		if _, hasMAV := cfgMgr.GetConfig().Get().Components[host.MAVLinkIngestComponent]; hasMAV {
-			t.Fatal("legacy KV unexpectedly contained mavlink-ingest")
 		}
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stopCancel()
@@ -1789,16 +1782,16 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 		}
 	}
 
-	// 1. Seed a pre-M1.2 (7-component, version 1.0.0) JetStream directory with operator customizations:
+	// 1. Seed a valid persisted JetStream directory with operator customizations:
 	//    - metrics.config.path = "/operator-custom-metrics" (default "/metrics")
 	//    - telemetry-websocket output path = "/operator-tel-ws" (default "/ws")
 	//    - graph-index.config.coalesce_ms = 225 (default 500)
 	dataDir := t.TempDir()
 	uiDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>upgraded-cop</html>"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>warm-cop</html>"), 0o600); err != nil {
 		t.Fatalf("write index.html: %v", err)
 	}
-	seedLegacyKV(t, dataDir, func(c *config.Config) {
+	seedKV(t, dataDir, func(c *config.Config) {
 		metricsSvc := c.Services["metrics"]
 		metricsSvc.Enabled = true
 		metricsSvc.Config = json.RawMessage(`{"port":9090,"path":"/operator-custom-metrics"}`)
@@ -1974,16 +1967,16 @@ func TestRuntimeUpgradeFromM02PersistedFlowPreservesOperatorSettings(t *testing.
 		t.Fatalf("upgraded UDP -> custom WS #1 frame = (%q, %+v), want subject=bbops.telemetry.1 NEDXYZ[0]=77", wsFrame.Subject, tf)
 	}
 
-	// 5. Verify a corrupt pre-M1.2 KV store (missing required graph-ingest) fails closed WITHOUT mutating KV.
+	// 5. Verify a stale pre-M1.2 KV store (missing required mavlink-ingest) fails closed WITHOUT mutating KV.
 	corruptDir := t.TempDir()
-	seedLegacyKV(t, corruptDir, func(c *config.Config) {
-		delete(c.Components, "graph-ingest")
+	seedKV(t, corruptDir, func(c *config.Config) {
+		delete(c.Components, host.MAVLinkIngestComponent)
 	})
 	if _, corruptErr := host.StartEphemeral(ctx, host.Options{
 		DataDir: corruptDir,
 		UIDir:   uiDir,
-	}, 1); corruptErr == nil || !strings.Contains(corruptErr.Error(), `required component "graph-ingest" is missing`) {
-		t.Fatalf("corrupt KV StartEphemeral err = %v, want missing graph-ingest error", corruptErr)
+	}, 1); corruptErr == nil || !strings.Contains(corruptErr.Error(), host.MAVLinkIngestComponent) {
+		t.Fatalf("stale KV StartEphemeral err = %v, want missing %s error", corruptErr, host.MAVLinkIngestComponent)
 	}
 	verifySrv, err := natsserver.NewServer(&natsserver.Options{
 		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, JetStream: true,
