@@ -5,4 +5,4 @@
 
 #### Scenario: Invalid signing key files fail offline validation before socket bind and valid keys stay redacted across logs and KV
 - **WHEN** `bbops -validate` and `host.Start` evaluate missing, non-regular, 31-byte, 33-byte, and group/world-readable (`0o644`) signing key files versus a valid 32-byte `0o600` key file, and inspect runtime logs, formatted errors, `ConfigManager` KV, and `GET /control/status` Host/Origin checks
-- **THEN** every invalid or overly permissive key file fails closed before binding any listener, the valid 32-byte `0o600` key enables signed `mavlink-ingest` with persisted outbound watermarks under `DataDir`, zero key bytes appear in logs or KV, and `GET /control/status` enforces same-origin allowlist checks
+- **THEN** every invalid or overly permissive key file fails closed before binding any listener, the valid 32-byte `0o600` key enables signed `mavlink-ingest` with durable outbound watermark persistence under `DataDir`, zero key bytes appear in logs or KV, and `GET /control/status` enforces same-origin allowlist checks
