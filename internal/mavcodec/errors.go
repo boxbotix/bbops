@@ -34,6 +34,17 @@ var (
 	// ErrInvalidFrame indicates malformed framing, truncated or trailing bytes,
 	// unverified incompatibility flags, zero sender IDs, or out-of-bounds fields.
 	ErrInvalidFrame = errors.New("mavcodec: invalid frame")
+
+	// ErrSignatureRequired indicates an unsigned MAVLink v2 frame arrived where
+	// a signed frame (MAVLINK_IFLAG_SIGNED = 0x01) is required.
+	ErrSignatureRequired = errors.New("mavcodec: signature required")
+
+	// ErrBadSignature indicates a MAVLink v2 SHA-256 signature verification failure.
+	ErrBadSignature = errors.New("mavcodec: signature verification failed")
+
+	// ErrTimestampExhausted indicates a 48-bit MAVLink v2 signing timestamp
+	// exceeded 0xFFFF_FFFF_FFFF and cannot be encoded safely.
+	ErrTimestampExhausted = errors.New("mavcodec: 48-bit signing timestamp exhausted")
 )
 
 // DecodeError is the structured error type returned by all mavcodec pack/unpack

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -15,6 +17,10 @@ const (
 
 	// TeleopFrontDoorPath is the same-origin HTTP POST endpoint for 10-30 Hz #84 velocity setpoints.
 	TeleopFrontDoorPath = "/control/teleop"
+
+	// StatusFrontDoorPath is the read-only same-origin HTTP GET endpoint reporting signing
+	// activation and authoritative per-vehicle warmup holdoff remaining duration.
+	StatusFrontDoorPath = "/control/status"
 
 	// MaxControlBodyBytes caps inbound JSON request bodies on /control/* at 16 KiB.
 	MaxControlBodyBytes = 16 * 1024
@@ -72,6 +78,29 @@ func (s *Service) ServeTeleop(w http.ResponseWriter, r *http.Request, shutdownCt
 		return
 	}
 	writeControlJSON(w, http.StatusOK, Envelope[TeleopResult]{
+		OK:     true,
+		Result: &res,
+	})
+}
+
+// ServeStatus handles GET /control/status after host middleware validates HTTP method,
+// same-origin Host/Origin allowlist, and runtime readiness. An optional ?sysid=<1..254>
+// query parameter filters the vehicles array to that vehicle.
+func (s *Service) ServeStatus(w http.ResponseWriter, r *http.Request) {
+	var filterSysID *uint8
+	if rawSysID := strings.TrimSpace(r.URL.Query().Get("sysid")); rawSysID != "" {
+		parsed, err := strconv.ParseUint(rawSysID, 10, 8)
+		if err != nil || !isValidVehicleSysID(uint8(parsed)) {
+			writeControlError[StatusResult](w, http.StatusBadRequest, "invalid_sysid", "sysid query parameter must be an integer in [1..254]")
+			return
+		}
+		v := uint8(parsed)
+		filterSysID = &v
+	}
+
+	res := s.Status(filterSysID)
+	w.Header().Set("Cache-Control", "no-store")
+	writeControlJSON(w, http.StatusOK, Envelope[StatusResult]{
 		OK:     true,
 		Result: &res,
 	})

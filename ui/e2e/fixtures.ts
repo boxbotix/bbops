@@ -59,6 +59,8 @@ export interface CopStackFixture {
   triggerTrunkPull(sysid: number): Promise<void>;
   restoreTrunkHealth(sysid: number): Promise<void>;
   setPeriodicPaused(sysid: number, paused: boolean): Promise<void>;
+  injectForgedAndReplay(sysid: number): Promise<void>;
+  setClockSyncLocked(sysid: number, locked: boolean): Promise<void>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
 }
 
@@ -284,6 +286,10 @@ async function runWithStackFixture(
         harness.sendCommand({ action: "restoreTrunkHealth", sysid }),
       setPeriodicPaused: (sysid, paused) =>
         harness.sendCommand({ action: "setPeriodicPaused", sysid, paused }),
+      injectForgedAndReplay: (sysid) =>
+        harness.sendCommand({ action: "injectForgedAndReplay", sysid }),
+      setClockSyncLocked: (sysid, locked) =>
+        harness.sendCommand({ action: "setClockSyncLocked", sysid, locked }),
       upsertExternalContact: (contact) =>
         harness.sendCommand({ action: "upsertExternalContact", contact }),
     });
@@ -296,6 +302,7 @@ export const test = base.extend<{
   copStack: CopStackFixture;
   copStackCustomTiles: CopStackFixture;
   benchGate4Stack: CopStackFixture;
+  signingStack: CopStackFixture;
 }>({
   copStack: async ({ page }, use) => {
     await runWithStackFixture(page, [], use);
@@ -305,6 +312,9 @@ export const test = base.extend<{
   },
   benchGate4Stack: async ({ page }, use) => {
     await runWithStackFixture(page, ["-bench-gate4"], use);
+  },
+  signingStack: async ({ page }, use) => {
+    await runWithStackFixture(page, ["-signing"], use);
   },
 });
 

@@ -52,6 +52,9 @@ type Options struct {
 	// BenchGate4 runs a single pre-EKF pose-less direct-bench vehicle (HEARTBEAT + SYS_STATUS + STATUSTEXT only)
 	// whose #76 commands reply with wire MAV_RESULT_DENIED without mutating vehicle state.
 	BenchGate4 bool
+	// Signing boots bbops with an ephemeral 32-byte 0600 MAVLink v2 signing key and runs a
+	// signed direct-bench Rover peer verifying all outbound bbops frames and signing telemetry.
+	Signing bool
 }
 
 // VehicleIDs identifies the 3 canonical multi-domain UXS entities streamed by Stack.
@@ -329,6 +332,8 @@ type vehicleSimState struct {
 	denyAllCommands        bool
 	periodicPaused         bool
 	seq                    uint8
+	lastOutSigningTs       uint64
+	lastInSigningTs        uint64
 	conn                   *net.UDPConn
 }
 
@@ -339,6 +344,8 @@ type Stack struct {
 	ownedTmpDir string
 	serverUDP   *net.UDPAddr
 	info        StackInfo
+	signingKey  mavcodec.SigningKey
+	wrongKey    mavcodec.SigningKey
 
 	mu       sync.Mutex
 	vehicles map[uint8]*vehicleSimState
@@ -382,11 +389,42 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		}
 	}
 
+	var signingKeyPath string
+	var signingKey, wrongKey mavcodec.SigningKey
+	if opts.Signing {
+		rawKey := make([]byte, mavcodec.SigningKeySize)
+		rawWrong := make([]byte, mavcodec.SigningKeySize)
+		for i := range rawKey {
+			rawKey[i] = byte(0x31 + i)
+			rawWrong[i] = byte(0x91 + i)
+		}
+		signingKey, err = mavcodec.NewSigningKey(rawKey)
+		if err != nil {
+			cleanupTmp()
+			return nil, err
+		}
+		wrongKey, err = mavcodec.NewSigningKey(rawWrong)
+		if err != nil {
+			cleanupTmp()
+			return nil, err
+		}
+		signingKeyPath = filepath.Join(dataDir, "e2e-mavlink-signing.key")
+		if err := os.WriteFile(signingKeyPath, rawKey, 0o600); err != nil {
+			cleanupTmp()
+			return nil, fmt.Errorf("e2eharness: write signing key: %w", err)
+		}
+		if err := os.Chmod(signingKeyPath, 0o600); err != nil {
+			cleanupTmp()
+			return nil, fmt.Errorf("e2eharness: chmod signing key: %w", err)
+		}
+	}
+
 	rt, err := host.StartEphemeral(ctx, host.Options{
-		DataDir:  dataDir,
-		UIDir:    uiDir,
-		TilesDir: opts.TilesDir,
-		Version:  "v0.1.0-e2e",
+		DataDir:               dataDir,
+		UIDir:                 uiDir,
+		TilesDir:              opts.TilesDir,
+		MAVLinkSigningKeyFile: signingKeyPath,
+		Version:               "v0.1.0-e2e",
 		Overrides: host.PortOverrides{
 			MetricsPort: -1,
 		},
@@ -458,6 +496,8 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		rt:          rt,
 		ownedTmpDir: ownedTmpDir,
 		serverUDP:   serverUDP,
+		signingKey:  signingKey,
+		wrongKey:    wrongKey,
 		info: StackInfo{
 			Ready:             true,
 			BaseURL:           endpoints.HTTPBaseURL,
@@ -495,6 +535,26 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 				flags:           healthyFlags,
 				poseLess:        true,
 				denyAllCommands: true,
+			},
+		}
+	} else if opts.Signing {
+		stack.info.Vehicles = VehicleIDs{Quadcopter: quadID}
+		stack.info.ExternalContactID = ""
+		stack.info.CorridorEntityID = ""
+		specs = []*vehicleSimState{
+			{
+				sysid:     1,
+				domain:    mavcodec.DomainRover,
+				armed:     true,
+				authority: mavcodec.AuthorityCompanionTeleop,
+				mode:      mavcodec.ModeTeleopVelocity,
+				linkTier:  mavcodec.LinkTierDirectBench,
+				flags:     healthyFlags,
+				ned:       [3]float64{12.0, -8.0, 0.0},
+				vel:       [3]float64{0.0, 0.0, 0.0},
+				rollDeg:   0.0,
+				pitchDeg:  1.0,
+				yawDeg:    45.0,
 			},
 		}
 	} else {
@@ -573,7 +633,7 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		return nil, burstErr
 	}
 
-	if !opts.BenchGate4 {
+	if !opts.BenchGate4 && !opts.Signing {
 		nowUTC := time.Now().UTC().Truncate(time.Millisecond)
 		observedUTC := nowUTC.Add(-12500 * time.Millisecond)
 		contactLLA, err := LocalNEDToLLA([3]float64{-26.0, -24.0, 0.0}, [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM})
@@ -947,7 +1007,24 @@ func (s *Stack) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 				return
 			}
 		}
-		frame, decErr := mavcodec.DecodeFrame(buf[:n])
+		var frame mavcodec.Frame
+		var decErr error
+		if !s.signingKey.IsZero() {
+			var sig mavcodec.Signature
+			frame, sig, decErr = mavcodec.DecodeVerifiedFrame(buf[:n], s.signingKey)
+			if decErr != nil {
+				continue
+			}
+			s.mu.Lock()
+			vs := s.vehicles[sysid]
+			if vs != nil && sig.Timestamp > vs.lastInSigningTs {
+				vs.lastInSigningTs = sig.Timestamp
+				s.handleOutboundFrameLocked(vs, frame, time.Now())
+			}
+			s.mu.Unlock()
+			continue
+		}
+		frame, decErr = mavcodec.DecodeFrame(buf[:n])
 		if decErr != nil {
 			continue
 		}
@@ -1271,14 +1348,117 @@ func (s *Stack) sendVehicleHeartbeatLocked(vs *vehicleSimState) error {
 	return s.sendFrameLocked(vs, hb)
 }
 
+// InjectForgedAndReplay sends a wrong-key signed heartbeat claiming P1 CRSF override
+// and a replayed signed heartbeat claiming P4 MCU failsafe against sysid.
+func (s *Stack) InjectForgedAndReplay(sysid uint8) error {
+	if s.signingKey.IsZero() {
+		return errors.New("e2eharness: signing is not enabled")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	nowTicks, err := mavcodec.SigningTimestampFromTime(time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	// 1. Wrong-key packet attempting to spoof P1 DirectCrsfOverride with far-future timestamp.
+	forgedHB, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        vs.armed,
+		SystemStatus: mavcodec.MAVStateActive,
+		Custom: mavcodec.CustomMode{
+			Domain:           vs.domain,
+			ControlAuthority: mavcodec.AuthorityDirectCRSFOverride,
+			CompanionMode:    vs.mode,
+			LinkTier:         vs.linkTier,
+			HealthFlags:      vs.flags,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	forgedRaw, err := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+		Sequence:    vs.seq + 1,
+		SystemID:    vs.sysid,
+		ComponentID: mavcodec.CompIDAutopilot1,
+		Message:     forgedHB,
+	}, s.wrongKey, 0, nowTicks+10_000_000)
+	if err != nil {
+		return err
+	}
+	if _, err := vs.conn.WriteToUDP(forgedRaw, s.serverUDP); err != nil {
+		return err
+	}
+	// 2. Replayed timestamp packet signed with the real key attempting to spoof P4 McuFailsafe.
+	replayTs := vs.lastOutSigningTs
+	if replayTs == 0 {
+		replayTs = nowTicks
+	}
+	replayHB, err := mavcodec.EncodeVehicleHeartbeat(mavcodec.VehicleHeartbeat{
+		Armed:        vs.armed,
+		SystemStatus: mavcodec.MAVStateActive,
+		Custom: mavcodec.CustomMode{
+			Domain:           vs.domain,
+			ControlAuthority: mavcodec.AuthorityMCUFailsafe,
+			CompanionMode:    vs.mode,
+			LinkTier:         vs.linkTier,
+			HealthFlags:      vs.flags,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	replayRaw, err := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+		Sequence:    vs.seq + 2,
+		SystemID:    vs.sysid,
+		ComponentID: mavcodec.CompIDAutopilot1,
+		Message:     replayHB,
+	}, s.signingKey, 0, replayTs)
+	if err != nil {
+		return err
+	}
+	_, err = vs.conn.WriteToUDP(replayRaw, s.serverUDP)
+	return err
+}
+
+// SetClockSyncLocked updates sysid's clock_sync_locked health flag and immediately bursts a HEARTBEAT.
+func (s *Stack) SetClockSyncLocked(sysid uint8, locked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	vs.flags.ClockSyncLocked = locked
+	return s.sendVehicleHeartbeatLocked(vs)
+}
+
 func (s *Stack) sendFrameLocked(vs *vehicleSimState, msg mavcodec.Message) error {
 	vs.seq++
-	raw, err := mavcodec.EncodeFrame(mavcodec.Frame{
+	frame := mavcodec.Frame{
 		Sequence:    vs.seq,
 		SystemID:    vs.sysid,
 		ComponentID: mavcodec.CompIDAutopilot1,
 		Message:     msg,
-	})
+	}
+	var raw []byte
+	var err error
+	if !s.signingKey.IsZero() {
+		nowTicks, tsErr := mavcodec.SigningTimestampFromTime(time.Now().UTC())
+		if tsErr != nil {
+			return tsErr
+		}
+		ts := vs.lastOutSigningTs + 1
+		if nowTicks > ts {
+			ts = nowTicks
+		}
+		vs.lastOutSigningTs = ts
+		raw, err = mavcodec.EncodeSignedFrame(frame, s.signingKey, 0, ts)
+	} else {
+		raw, err = mavcodec.EncodeFrame(frame)
+	}
 	if err != nil {
 		return err
 	}

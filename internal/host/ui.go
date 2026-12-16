@@ -119,6 +119,24 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 					http.Error(w, "forbidden control origin", http.StatusForbidden)
 					return
 				}
+				if normalizedPath == control.StatusFrontDoorPath {
+					if r.Method != http.MethodGet {
+						w.Header().Set("Allow", http.MethodGet)
+						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+						return
+					}
+					if isReady != nil && !isReady() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte("NOT READY"))
+						return
+					}
+					if wsRoutes.Control == nil {
+						next.ServeHTTP(w, r)
+						return
+					}
+					wsRoutes.Control.ServeStatus(w, r)
+					return
+				}
 				if normalizedPath == control.CommandFrontDoorPath || normalizedPath == control.TeleopFrontDoorPath {
 					if r.Method != http.MethodPost {
 						w.Header().Set("Allow", http.MethodPost)

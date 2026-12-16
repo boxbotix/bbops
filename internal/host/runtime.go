@@ -62,6 +62,7 @@ type Options struct {
 	TAKConfig              *tak.Config
 	CopilotConfigPath      string
 	CopilotConfig          *copmcp.CopilotConfig
+	MAVLinkSigningKeyFile  string
 	AllowedHosts           []string
 	AllowLoopbackUpstream  bool
 	Version                string
@@ -137,10 +138,26 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	signingKey, err := ValidateMAVLinkSigningKeyFile(opts.MAVLinkSigningKeyFile)
+	if err != nil {
+		return nil, err
+	}
 	if err := ValidateAllowedHosts(opts.AllowedHosts); err != nil {
 		return nil, err
 	}
 	baseCfg := prepared.Base
+
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir = defaultDataDir
+	}
+	var watermarkStore *mavlink.SigningWatermarkStore
+	if !signingKey.IsZero() {
+		watermarkStore, err = mavlink.OpenSigningWatermarkStore(filepath.Join(dataDir, mavlink.DefaultSigningWatermarkFilename))
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	wsProxyCtx, wsProxyCancel := context.WithCancel(context.Background())
 	rt := &Runtime{wsProxyCancel: wsProxyCancel}
@@ -151,10 +168,6 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, cause
 	}
 
-	dataDir := opts.DataDir
-	if dataDir == "" {
-		dataDir = defaultDataDir
-	}
 	rawNATSURL := strings.TrimSpace(opts.NATSURL)
 	if rawNATSURL == "" {
 		srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
@@ -169,6 +182,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	secrets = append(secrets, copfeeds.Config{Feeds: resolvedCOPFeeds}.SecretStrings()...)
 	secrets = append(secrets, resolvedTAKCfg.SecretStrings()...)
 	secrets = append(secrets, resolvedCopilotCfg.SecretStrings()...)
+	secrets = append(secrets, signingKey.SecretStrings()...)
 	logger := newRedactingLogger(baseLogger, secrets)
 
 	rt.natsURL = redactedNATSURL
@@ -310,6 +324,13 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	if err := registerComponentsWithHook(compReg, func(c *mavlink.Component) {
 		if opts.Now != nil {
 			c.SetWallClock(opts.Now)
+		}
+		if !signingKey.IsZero() {
+			_ = c.ConfigureSigning(mavlink.SigningConfig{
+				Key:    signingKey,
+				LinkID: mavlink.DefaultSigningLinkID,
+				Store:  watermarkStore,
+			})
 		}
 		c.SetActuationFrameCallbacks(ctrlSvc.OnTransitionEvent, ctrlSvc.OnCommandAckFrame)
 		rt.mavlinkIngest.Store(c)
@@ -918,6 +939,15 @@ func ValidateCOPFeeds(copFeedsPath string, extra []copfeeds.FeedConfig) ([]copfe
 	return combined, nil
 }
 
+// ValidateMAVLinkSigningKeyFile validates an optional local 32-byte owner-only (0600)
+// MAVLink v2 signing key file offline without binding sockets or writing KV.
+func ValidateMAVLinkSigningKeyFile(path string) (mavcodec.SigningKey, error) {
+	if strings.TrimSpace(path) == "" {
+		return mavcodec.SigningKey{}, nil
+	}
+	return mavlink.LoadSigningKeyFile(path)
+}
+
 // NATSURL returns the active NATS client URL with any credentials redacted.
 func (rt *Runtime) NATSURL() string { return rt.natsURL }
 
@@ -933,6 +963,7 @@ type runtimeMAVLinkBridge struct {
 
 var (
 	_ control.TargetSource        = runtimeMAVLinkBridge{}
+	_ control.SigningStatusSource = runtimeMAVLinkBridge{}
 	_ control.ObservationResolver = runtimeMAVLinkBridge{}
 	_ control.FrameSender         = runtimeMAVLinkBridge{}
 	_ tak.VehicleSource           = runtimeMAVLinkBridge{}
@@ -947,6 +978,28 @@ func (b runtimeMAVLinkBridge) ActuationTarget(sysid uint8) (mavlink.ActuationTar
 		return mavlink.ActuationTarget{}, false
 	}
 	return c.ActuationTarget(sysid)
+}
+
+func (b runtimeMAVLinkBridge) ActuationTargets() []mavlink.ActuationTarget {
+	if b.comp == nil {
+		return nil
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return nil
+	}
+	return c.ActuationTargets()
+}
+
+func (b runtimeMAVLinkBridge) SigningActive() bool {
+	if b.comp == nil {
+		return false
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return false
+	}
+	return c.SigningActive()
 }
 
 func (b runtimeMAVLinkBridge) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
