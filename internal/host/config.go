@@ -539,19 +539,32 @@ func ResolveEndpoints(cfg *config.Config) (ResolvedEndpoints, error) {
 	}
 
 	httpPort := 8080
+	httpHost := ""
 	if svc, ok := resolvedServices["service-manager"]; ok && !isEmptyOrNullJSON(svc.Config) {
 		var parsed struct {
-			HTTPPort int `json:"http_port"`
+			HTTPHost string `json:"http_host"`
+			HTTPPort int    `json:"http_port"`
 		}
 		if err := json.Unmarshal(svc.Config, &parsed); err != nil {
 			return ResolvedEndpoints{}, fmt.Errorf("decode service-manager config: %w", err)
 		}
+		httpHost = strings.TrimSpace(parsed.HTTPHost)
 		if parsed.HTTPPort != 0 {
 			httpPort = parsed.HTTPPort
 		}
 	}
 	if err := validateUserPort("service-manager.http_port", httpPort); err != nil {
 		return ResolvedEndpoints{}, err
+	}
+	httpDialHost := "127.0.0.1"
+	if httpHost != "" {
+		ip := net.ParseIP(httpHost)
+		if ip == nil {
+			return ResolvedEndpoints{}, fmt.Errorf("service-manager.http_host %q must be an IP address", httpHost)
+		}
+		if !ip.IsUnspecified() {
+			httpDialHost = httpHost
+		}
 	}
 
 	portsUsed := map[int]string{httpPort: "service-manager"}
@@ -608,7 +621,7 @@ func ResolveEndpoints(cfg *config.Config) (ResolvedEndpoints, error) {
 		HTTPPort:       httpPort,
 		MetricsPort:    metricsPort,
 		MAVLinkUDPPort: mavlinkPort,
-		HTTPBaseURL:    fmt.Sprintf("http://127.0.0.1:%d", httpPort),
+		HTTPBaseURL:    "http://" + net.JoinHostPort(httpDialHost, strconv.Itoa(httpPort)),
 		TelemetryWS:    telemetryURL,
 		GraphWS:        graphURL,
 		MAVLinkUDPAddr: mavlinkAddr,

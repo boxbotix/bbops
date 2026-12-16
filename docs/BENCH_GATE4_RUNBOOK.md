@@ -57,14 +57,13 @@ bbnav --mavlink-peer <WORKSTATION_IP>:14550
 ## 3. Bench Gate 4 Verification Checklist
 
 1. **Pose-less pre-EKF health & freshness (no `#31/#32/#33`):**
-   - Confirm `Telemetry` (`WS #1`) reports `connected` and `Fleet data` (`WS #2`) reports `synced`.
-   - Select `UXS #1` and open the **Vehicle** workspace.
-   - Verify the authority banner shows:
+   - Confirm `Telemetry` (`WS #1`) reports `Live` (`connected`) and `Fleet data` (`WS #2`) reports `Live · synced`.
+   - Select `UXS #1` from the filmstrip and check the topbar authority banner plus the **Diagnostics** (`B`) and **Analysis** (`K`) workspaces:
      - Link tier badge: **`Bench`** (`direct-bench`),
      - Vehicle domain (`quadcopter`, `rover`, or `surface-boat`),
-     - **`Clock: LOCKED`** and **`Trunk: OK`**,
+     - **`Clock: LOCKED`** and **`Trunk: OK`** in **Diagnostics**,
      - Active `ControlAuthority` (for example **`P2 CompanionTeleop`**),
-     - **`DISARMED`**, and companion mode in the **Fleet** SKG triple inspector (`uxs.mode.companion`).
+     - **`DISARMED`**, and companion mode in **Analysis → Grounded Provenance** (`uxs.mode.companion`).
    - Wait at least `10 s` with zero `#31`/`#32`/`#33` pose frames and confirm the vehicle stays live (never `STALE` or `LINK LOST`).
 
 2. **Attitude-gated frame selection (`Local NED` default, `Body NED` disabled):**
@@ -73,16 +72,16 @@ bbnav --mavlink-peer <WORKSTATION_IP>:14550
 
 3. **Instant RC-override transition burst (`P1 DirectCrsfOverride`):**
    - Flip the physical RC transmitter override switch on, then off.
-   - Verify the authority banner transitions immediately to **`P1 DirectCrsfOverride`** (and records the Lane 3 `heartbeat_edge` in **Fleet → Alerts**), then returns to **`P2 CompanionTeleop`**.
+   - Verify the authority banner transitions immediately to **`P1 DirectCrsfOverride`** (and records the Lane 3 `heartbeat_edge` in the **Diagnostics** transition timeline), then returns to **`P2 CompanionTeleop`**.
 
 4. **Instant companion trunk-pull transition burst (`P4 McuFailsafe`):**
    - Pull (or interrupt) the CM5↔ARK FPV UART trunk link, then reconnect it.
-   - Verify **`Trunk: FAULT`** and **`P4 McuFailsafe`** surface immediately in the banner and **Fleet → Alerts** timeline without waiting for the periodic SKG tick, then recover to **`Trunk: OK`** once reconnected.
+   - Verify **`Trunk: FAULT`** and **`P4 McuFailsafe`** surface immediately in the **Vehicle** abnormal strip, authority banner, and **Diagnostics** transition timeline without waiting for the periodic SKG tick, then recover to **`Trunk: OK`** once reconnected.
 
 5. **Keyless-LAN unsigned `#76 COMMAND_LONG` → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)`:**
    - Ensure the vehicle is in an authority state that transmits `#76` on the wire (see Section 4 below; **`P2 CompanionTeleop`, disarmed** is the standard Bench Gate 4 state).
    - Click **`Hold Position`** in **Vehicle → Guarded Actuation**.
-   - Verify the command status badge transitions `PENDING` → **`REJECTED`** with `MAV_RESULT_DENIED` detail, while vehicle state (`DISARMED`, `P2 CompanionTeleop`, `Bench`, selection, and `Local NED`) remains completely unmutated.
+   - Verify the command status badge transitions `PENDING` → **`REJECTED`** with `Denied by vehicle` (`MAV_RESULT_DENIED`) detail, while vehicle state (`DISARMED`, `P2 CompanionTeleop`, `Bench`, selection, and `Local NED`) remains completely unmutated.
 
 ---
 

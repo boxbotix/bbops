@@ -67,7 +67,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		metricsPort     = fs.Int("metrics-port", 0, "enable and override Prometheus metrics port (1024..65535; <0 disables)")
 		mavlinkUDPPort  = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
 		bindHost        = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
-		mavlinkBindHost = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves WebSockets on 127.0.0.1)")
+		mavlinkBindHost = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves HTTP and WebSockets on 127.0.0.1)")
 		shutdownTimeout = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
 		mavlinkPeers    repeatableStringFlag
 		allowedHosts    []string

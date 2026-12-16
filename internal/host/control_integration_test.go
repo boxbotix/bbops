@@ -9,6 +9,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1102,7 +1104,16 @@ func TestRuntimeBenchGate4FocusedPeerAttitudeAndWireDenied(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1. Unlisted peer is rejected by explicit MAVLinkAllowedPeers while both UI WebSockets bind loopback.
+	// Find an active non-loopback IPv4 address if present so we can exercise a live
+	// non-loopback MAVLink UDP bind while proving HTTP and both UI WebSockets bind 127.0.0.1 only.
+	lanIP := findNonLoopbackIPv4ForTest()
+	mavBindHost := "127.0.0.1"
+	if lanIP != "" {
+		mavBindHost = lanIP
+	}
+
+	// 1. Unlisted peer is rejected by explicit MAVLinkAllowedPeers while HTTP (:http_port) and
+	// both UI WebSockets bind strictly to 127.0.0.1 (never wildcard 0.0.0.0 / ::) at the OS socket layer.
 	rtBlocked, err := StartEphemeral(ctx, Options{
 		DataDir: t.TempDir(),
 		Logger:  slog.New(slog.DiscardHandler),
@@ -1110,7 +1121,7 @@ func TestRuntimeBenchGate4FocusedPeerAttitudeAndWireDenied(t *testing.T) {
 		Version: "test-gate4-peer",
 		Overrides: PortOverrides{
 			MetricsPort:         -1,
-			MAVLinkBindHost:     "127.0.0.1",
+			MAVLinkBindHost:     mavBindHost,
 			MAVLinkAllowedPeers: []string{"192.0.2.99"},
 		},
 	}, 4)
@@ -1122,16 +1133,38 @@ func TestRuntimeBenchGate4FocusedPeerAttitudeAndWireDenied(t *testing.T) {
 		t.Fatalf("WaitReady peer-pinned: %v", err)
 	}
 	blockedEp := rtBlocked.Endpoints()
-	if !strings.HasPrefix(blockedEp.TelemetryWS, "ws://127.0.0.1:") || !strings.HasPrefix(blockedEp.GraphWS, "ws://127.0.0.1:") {
+	if !strings.HasPrefix(blockedEp.HTTPBaseURL, "http://127.0.0.1:") ||
+		!strings.HasPrefix(blockedEp.TelemetryWS, "ws://127.0.0.1:") ||
+		!strings.HasPrefix(blockedEp.GraphWS, "ws://127.0.0.1:") {
 		_ = rtBlocked.Stop(context.Background())
-		t.Fatalf("expected loopback WebSocket endpoints under MAVLinkBindHost, got %+v", blockedEp)
+		t.Fatalf("expected loopback HTTP + WebSocket endpoints under MAVLinkBindHost=%q, got %+v", mavBindHost, blockedEp)
 	}
-	blockedDst, err := net.ResolveUDPAddr("udp", blockedEp.MAVLinkUDPAddr)
+	if boundUDP := rtBlocked.MAVLinkIngest().BoundAddr(); !boundUDP.IsValid() || boundUDP.Addr().String() != mavBindHost {
+		_ = rtBlocked.Stop(context.Background())
+		t.Fatalf("MAVLinkIngest().BoundAddr() = %v, want IP %q", boundUDP, mavBindHost)
+	}
+	parseWSPort := func(rawURL string) int {
+		t.Helper()
+		u, uErr := url.Parse(rawURL)
+		if uErr != nil {
+			t.Fatalf("url.Parse(%q): %v", rawURL, uErr)
+		}
+		p, pErr := strconv.Atoi(u.Port())
+		if pErr != nil {
+			t.Fatalf("strconv.Atoi(%q): %v", u.Port(), pErr)
+		}
+		return p
+	}
+	assertLoopbackOnlyTCPListener(t, "service-manager HTTP", blockedEp.HTTPPort, lanIP)
+	assertLoopbackOnlyTCPListener(t, "telemetry-websocket", parseWSPort(blockedEp.TelemetryWS), lanIP)
+	assertLoopbackOnlyTCPListener(t, "graph-websocket", parseWSPort(blockedEp.GraphWS), lanIP)
+
+	blockedDst, err := net.ResolveUDPAddr("udp4", blockedEp.MAVLinkUDPAddr)
 	if err != nil {
 		_ = rtBlocked.Stop(context.Background())
 		t.Fatalf("ResolveUDPAddr blocked: %v", err)
 	}
-	unlistedConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	unlistedConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(mavBindHost), Port: 0})
 	if err != nil {
 		_ = rtBlocked.Stop(context.Background())
 		t.Fatalf("ListenUDP unlisted: %v", err)
@@ -1328,5 +1361,82 @@ func TestRuntimeBenchGate4FocusedPeerAttitudeAndWireDenied(t *testing.T) {
 	if !ok || afterTgt.Armed != beforeTgt.Armed || afterTgt.Authority != beforeTgt.Authority ||
 		afterTgt.CompanionMode != beforeTgt.CompanionMode || afterTgt.LinkTier != beforeTgt.LinkTier || afterTgt.HasAttitude {
 		t.Fatalf("vehicle state mutated after wire DENIED: before=%+v after=%+v", beforeTgt, afterTgt)
+	}
+}
+
+func findNonLoopbackIPv4ForTest() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+				continue
+			}
+			return v4.String()
+		}
+	}
+	return ""
+}
+
+func assertLoopbackOnlyTCPListener(t *testing.T, label string, port int, lanIP string) {
+	t.Helper()
+	portStr := strconv.Itoa(port)
+
+	loopConn, dialErr := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", portStr), time.Second)
+	if dialErr != nil {
+		t.Fatalf("%s: expected 127.0.0.1:%d to accept TCP, got %v", label, port, dialErr)
+	}
+	_ = loopConn.Close()
+
+	// Verify dual-stack wildcard (:: / :<port>) is not bound when IPv6 loopback is available.
+	if probeV6, v6Err := net.Listen("tcp6", "[::1]:0"); v6Err == nil {
+		_ = probeV6.Close()
+		v6Addr := net.JoinHostPort("::1", portStr)
+		if c, err := net.DialTimeout("tcp6", v6Addr, 200*time.Millisecond); err == nil {
+			_ = c.Close()
+			t.Fatalf("%s: %s unexpectedly accepted TCP connection (dual-stack wildcard bind leak)", label, v6Addr)
+		}
+		lnV6, listenErr := net.Listen("tcp6", v6Addr)
+		if listenErr != nil {
+			t.Fatalf("%s: expected %s to remain free when bound strictly to 127.0.0.1, got %v", label, v6Addr, listenErr)
+		}
+		_ = lnV6.Close()
+	}
+
+	// Verify IPv4 wildcard (0.0.0.0:<port>) is not bound on any active non-loopback IPv4 interface
+	// or alternate loopback IP (127.0.0.2 on Linux).
+	probeV4Hosts := make([]string, 0, 2)
+	if lanIP != "" {
+		probeV4Hosts = append(probeV4Hosts, lanIP)
+	}
+	if probeAltLoop, altErr := net.Listen("tcp4", "127.0.0.2:0"); altErr == nil {
+		_ = probeAltLoop.Close()
+		probeV4Hosts = append(probeV4Hosts, "127.0.0.2")
+	}
+	for _, host := range probeV4Hosts {
+		addr := net.JoinHostPort(host, portStr)
+		if c, err := net.DialTimeout("tcp4", addr, 200*time.Millisecond); err == nil {
+			_ = c.Close()
+			t.Fatalf("%s: %s unexpectedly accepted TCP connection (IPv4 wildcard bind leak)", label, addr)
+		}
+		ln, listenErr := net.Listen("tcp4", addr)
+		if listenErr != nil {
+			t.Fatalf("%s: expected %s to remain free when bound strictly to 127.0.0.1, got %v", label, addr, listenErr)
+		}
+		_ = ln.Close()
 	}
 }

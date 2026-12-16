@@ -1338,6 +1338,16 @@ func TestSelectDistinctPortsExcludesExplicitMetricsPort(t *testing.T) {
 
 // spec: host-runtime / Decoupled MAVLink UDP LAN bind host, loopback HTTP default, and repeatable peer allowlist CLI overrides
 func TestDecoupledMAVLinkLANBindAndAllowedPeersOverrides(t *testing.T) {
+	extractHTTPHost := func(cfg *config.Config) string {
+		t.Helper()
+		var parsed struct {
+			HTTPHost string `json:"http_host"`
+		}
+		if err := json.Unmarshal(cfg.Services["service-manager"].Config, &parsed); err != nil {
+			t.Fatalf("unmarshal service-manager: %v", err)
+		}
+		return parsed.HTTPHost
+	}
 	extractWSHost := func(cfg *config.Config, name string) string {
 		t.Helper()
 		var parsed struct {
@@ -1372,13 +1382,25 @@ func TestDecoupledMAVLinkLANBindAndAllowedPeersOverrides(t *testing.T) {
 		return parsed.Ports.Inputs[0].Config.Host, parsed.AllowedPeers
 	}
 
-	// Pinned LAN MAVLink bind leaves both WebSockets on 127.0.0.1 and passes PrepareConfig offline.
+	// Default config binds service-manager HTTP to 127.0.0.1.
+	defaultPrep, err := PrepareConfig("", PortOverrides{}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig default: %v", err)
+	}
+	if got := extractHTTPHost(defaultPrep.Effective); got != "127.0.0.1" {
+		t.Fatalf("default service-manager http_host = %q, want 127.0.0.1", got)
+	}
+
+	// Pinned LAN MAVLink bind leaves HTTP and both WebSockets on 127.0.0.1 and passes PrepareConfig offline.
 	prep, err := PrepareConfig("", PortOverrides{
 		MAVLinkBindHost:     "192.168.50.10",
 		MAVLinkAllowedPeers: []string{"192.168.50.2", "10.42.0.0/24"},
 	}, "v0.1.0-test")
 	if err != nil {
 		t.Fatalf("PrepareConfig pinned LAN MAVLink: %v", err)
+	}
+	if got := extractHTTPHost(prep.Effective); got != "127.0.0.1" {
+		t.Fatalf("service-manager http_host under MAVLinkBindHost = %q, want 127.0.0.1", got)
 	}
 	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
 		if got := extractWSHost(prep.Effective, wsComp); got != "127.0.0.1" {
@@ -1393,8 +1415,63 @@ func TestDecoupledMAVLinkLANBindAndAllowedPeersOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveEndpoints: %v", err)
 	}
+	if ep.HTTPBaseURL != "http://127.0.0.1:8080" {
+		t.Fatalf("HTTPBaseURL = %q, want http://127.0.0.1:8080", ep.HTTPBaseURL)
+	}
 	if ep.MAVLinkUDPAddr != "192.168.50.10:14550" {
 		t.Fatalf("MAVLinkUDPAddr = %q, want 192.168.50.10:14550", ep.MAVLinkUDPAddr)
+	}
+
+	// BindHost keeps its existing WebSocket + MAVLink UDP scope and never alters service-manager http_host.
+	bindHostOnly, err := PrepareConfig("", PortOverrides{
+		BindHost:            "192.168.50.10",
+		MAVLinkAllowedPeers: []string{"192.168.50.2"},
+	}, "v0.1.0-test")
+	if err != nil {
+		t.Fatalf("PrepareConfig BindHost non-loopback with pinned peer: %v", err)
+	}
+	if got := extractHTTPHost(bindHostOnly.Effective); got != "127.0.0.1" {
+		t.Fatalf("service-manager http_host under -bind-host = %q, want 127.0.0.1", got)
+	}
+	for _, wsComp := range []string{TelemetryWSComponent, GraphWSComponent} {
+		if got := extractWSHost(bindHostOnly.Effective, wsComp); got != "192.168.50.10" {
+			t.Fatalf("%s host under -bind-host = %q, want 192.168.50.10", wsComp, got)
+		}
+	}
+
+	// ResolveEndpoints honors explicit service-manager.http_host and rejects non-IP values.
+	for _, tc := range []struct {
+		httpHost string
+		wantURL  string
+		wantErr  bool
+	}{
+		{httpHost: "::1", wantURL: "http://[::1]:8080"},
+		{httpHost: "0.0.0.0", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "::", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "", wantURL: "http://127.0.0.1:8080"},
+		{httpHost: "not-an-ip", wantErr: true},
+		{httpHost: "127.0.0.1:8080", wantErr: true},
+	} {
+		customCfg, lErr := LoadConfig("", PortOverrides{})
+		if lErr != nil {
+			t.Fatalf("LoadConfig(%q): %v", tc.httpHost, lErr)
+		}
+		if pErr := patchJSONField(customCfg.Services, "service-manager", "http_host", tc.httpHost, false); pErr != nil {
+			t.Fatalf("patch http_host=%q: %v", tc.httpHost, pErr)
+		}
+		gotEp, rErr := ResolveEndpoints(customCfg)
+		if tc.wantErr {
+			if rErr == nil {
+				t.Fatalf("ResolveEndpoints(http_host=%q) succeeded (%+v), want error", tc.httpHost, gotEp)
+			}
+			continue
+		}
+		if rErr != nil {
+			t.Fatalf("ResolveEndpoints(http_host=%q): %v", tc.httpHost, rErr)
+		}
+		if gotEp.HTTPBaseURL != tc.wantURL {
+			t.Fatalf("ResolveEndpoints(http_host=%q).HTTPBaseURL = %q, want %q", tc.httpHost, gotEp.HTTPBaseURL, tc.wantURL)
+		}
 	}
 
 	// MAVLinkBindHost takes precedence over BindHost for mavlink-ingest while BindHost keeps WebSockets scope.
