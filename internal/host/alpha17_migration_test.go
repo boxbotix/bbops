@@ -584,7 +584,7 @@ func TestMaxDeliveryObserverDefaultOnAndOptOut(t *testing.T) {
 
 // spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and fail-closed config admission
 func TestGreenfieldFailClosedStaleConfigsAndDistinctMixedCaseInstances(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	uiDir := t.TempDir()
@@ -940,5 +940,215 @@ func TestGreenfieldFailClosedStaleConfigsAndDistinctMixedCaseInstances(t *testin
 				t.Fatalf("raw legacy KV entry mutated on refusal: rev=%d (want %d) bytesEqual=%v", got.rev, want.rev, bytes.Equal(got.val, rawCustom))
 			}
 		})
+	})
+
+	t.Run("newer shipped flow file (1.0.0) replaces lower-version (0.9.0) persisted KV store during SemEngine startup arbitration", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			seed   func(t *testing.T, cfg *config.Config)
+			verify func(t *testing.T, rt *Runtime, beforeSnap map[string]kvSnapshotEntry, kv jetstream.KeyValue)
+		}{
+			{
+				name: "lower-version 0.9.0 store with legacy graph-index ports.outputs and coalesce_ms 750",
+				seed: func(t *testing.T, cfg *config.Config) {
+					cfg.Version = "0.9.0"
+					gx := cfg.Components["graph-index"]
+					injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 750})
+					cfg.Components["graph-index"] = gx
+				},
+				verify: func(t *testing.T, rt *Runtime, beforeSnap map[string]kvSnapshotEntry, kv jetstream.KeyValue) {
+					entry, gErr := kv.Get(ctx, "components.graph-index")
+					if gErr != nil {
+						t.Fatalf("kv.Get(components.graph-index): %v", gErr)
+					}
+					if entry.Revision() <= beforeSnap["components.graph-index"].rev {
+						t.Fatalf("components.graph-index revision did not advance: got %d, before %d", entry.Revision(), beforeSnap["components.graph-index"].rev)
+					}
+					var persisted types.ComponentConfig
+					if uErr := json.Unmarshal(entry.Value(), &persisted); uErr != nil {
+						t.Fatalf("unmarshal persisted graph-index: %v", uErr)
+					}
+					var cfgDoc map[string]any
+					if uErr := json.Unmarshal(persisted.Config, &cfgDoc); uErr != nil {
+						t.Fatalf("unmarshal persisted graph-index config: %v", uErr)
+					}
+					if got, ok := cfgDoc["coalesce_ms"].(float64); !ok || got != 500 {
+						t.Fatalf("persisted graph-index coalesce_ms = %v, want 500", cfgDoc["coalesce_ms"])
+					}
+					if ports, ok := cfgDoc["ports"].(map[string]any); ok {
+						if _, hasOutputs := ports["outputs"]; hasOutputs {
+							t.Fatalf("persisted graph-index still contains obsolete ports.outputs: %s", string(persisted.Config))
+						}
+					}
+
+					resp, hErr := http.Get(rt.Endpoints().HTTPBaseURL + "/components/config/graph-index") //nolint:noctx
+					if hErr != nil {
+						t.Fatalf("GET /components/config/graph-index: %v", hErr)
+					}
+					body, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"coalesce_ms":500`) || strings.Contains(string(body), `"coalesce_ms":750`) || strings.Contains(string(body), `"outputs"`) {
+						t.Fatalf("GET /components/config/graph-index = %d %s, want 200 with shipped coalesce_ms 500 and no outputs", resp.StatusCode, string(body))
+					}
+				},
+			},
+			{
+				name: "lower-version 0.9.0 store missing mavlink-ingest",
+				seed: func(_ *testing.T, cfg *config.Config) {
+					cfg.Version = "0.9.0"
+					delete(cfg.Components, MAVLinkIngestComponent)
+				},
+				verify: func(t *testing.T, rt *Runtime, beforeSnap map[string]kvSnapshotEntry, kv jetstream.KeyValue) {
+					if _, existed := beforeSnap["components."+MAVLinkIngestComponent]; existed {
+						t.Fatal("precondition failed: mavlink-ingest should be absent in seeded 0.9.0 store")
+					}
+					entry, gErr := kv.Get(ctx, "components."+MAVLinkIngestComponent)
+					if gErr != nil {
+						t.Fatalf("kv.Get(components.%s) after newer-file arbitration: %v", MAVLinkIngestComponent, gErr)
+					}
+					if len(entry.Value()) == 0 {
+						t.Fatal("persisted mavlink-ingest entry is empty")
+					}
+					if rt.MAVLinkIngest() == nil {
+						t.Fatal("live runtime MAVLinkIngest is nil after newer-file arbitration")
+					}
+					resp, hErr := http.Get(rt.Endpoints().HTTPBaseURL + "/components/config/" + MAVLinkIngestComponent) //nolint:noctx
+					if hErr != nil {
+						t.Fatalf("GET /components/config/%s: %v", MAVLinkIngestComponent, hErr)
+					}
+					body, _ := io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"mavlink-udp"`) {
+						t.Fatalf("GET /components/config/%s = %d %s, want 200 listing mavlink-udp", MAVLinkIngestComponent, resp.StatusCode, string(body))
+					}
+				},
+			},
+			{
+				name: "valid lower-version 0.9.0 store with operator coalesce_ms 750 and ingest_lanes 4",
+				seed: func(t *testing.T, cfg *config.Config) {
+					cfg.Version = "0.9.0"
+
+					gx := cfg.Components["graph-index"]
+					var gxDoc map[string]any
+					if uErr := json.Unmarshal(gx.Config, &gxDoc); uErr != nil {
+						t.Fatalf("unmarshal graph-index: %v", uErr)
+					}
+					gxDoc["coalesce_ms"] = 750
+					gx.Config, _ = json.Marshal(gxDoc)
+					cfg.Components["graph-index"] = gx
+
+					gi := cfg.Components["graph-ingest"]
+					var giDoc map[string]any
+					if uErr := json.Unmarshal(gi.Config, &giDoc); uErr != nil {
+						t.Fatalf("unmarshal graph-ingest: %v", uErr)
+					}
+					giDoc["ingest_lanes"] = 4
+					gi.Config, _ = json.Marshal(giDoc)
+					cfg.Components["graph-ingest"] = gi
+				},
+				verify: func(t *testing.T, rt *Runtime, beforeSnap map[string]kvSnapshotEntry, kv jetstream.KeyValue) {
+					for _, tc := range []struct {
+						comp      string
+						field     string
+						wantVal   float64
+						wantJSON  string
+						staleJSON string
+					}{
+						{comp: "graph-index", field: "coalesce_ms", wantVal: 500, wantJSON: `"coalesce_ms":500`, staleJSON: `"coalesce_ms":750`},
+						{comp: "graph-ingest", field: "ingest_lanes", wantVal: 8, wantJSON: `"ingest_lanes":8`, staleJSON: `"ingest_lanes":4`},
+					} {
+						key := "components." + tc.comp
+						entry, gErr := kv.Get(ctx, key)
+						if gErr != nil {
+							t.Fatalf("kv.Get(%s): %v", key, gErr)
+						}
+						if entry.Revision() <= beforeSnap[key].rev {
+							t.Fatalf("%s revision did not advance: got %d, before %d", key, entry.Revision(), beforeSnap[key].rev)
+						}
+						var persisted types.ComponentConfig
+						if uErr := json.Unmarshal(entry.Value(), &persisted); uErr != nil {
+							t.Fatalf("unmarshal persisted %s: %v", tc.comp, uErr)
+						}
+						var cfgDoc map[string]any
+						if uErr := json.Unmarshal(persisted.Config, &cfgDoc); uErr != nil {
+							t.Fatalf("unmarshal persisted %s config: %v", tc.comp, uErr)
+						}
+						if got, ok := cfgDoc[tc.field].(float64); !ok || got != tc.wantVal {
+							t.Fatalf("persisted %s %s = %v, want %v", tc.comp, tc.field, cfgDoc[tc.field], tc.wantVal)
+						}
+
+						resp, hErr := http.Get(rt.Endpoints().HTTPBaseURL + "/components/config/" + tc.comp) //nolint:noctx
+						if hErr != nil {
+							t.Fatalf("GET /components/config/%s: %v", tc.comp, hErr)
+						}
+						body, _ := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), tc.wantJSON) || strings.Contains(string(body), tc.staleJSON) {
+							t.Fatalf("GET /components/config/%s = %d %s, want 200 with %s (and not %s)", tc.comp, resp.StatusCode, string(body), tc.wantJSON, tc.staleJSON)
+						}
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dataDir := t.TempDir()
+				seedPersistedKV(t, ctx, dataDir, func(cfg *config.Config) {
+					tc.seed(t, cfg)
+				})
+				beforeSnap := snapshotConfigKV(t, ctx, dataDir, bucketName)
+				if string(beforeSnap["version"].val) != `"0.9.0"` {
+					t.Fatalf("seeded version = %s, want \"0.9.0\"", string(beforeSnap["version"].val))
+				}
+
+				rt, startErr := StartEphemeral(ctx, Options{
+					DataDir: dataDir,
+					UIDir:   uiDir,
+					Version: "v0.17.1-newer-file",
+				}, 3)
+				if startErr != nil {
+					t.Fatalf("StartEphemeral(%s): %v", tc.name, startErr)
+				}
+				t.Cleanup(func() {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer stopCancel()
+					_ = rt.Stop(stopCtx)
+				})
+
+				readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+				defer readyCancel()
+				if err := rt.WaitReady(readyCtx); err != nil {
+					t.Fatalf("WaitReady(%s): %v", tc.name, err)
+				}
+
+				healthResp, hErr := http.Get(rt.Endpoints().HTTPBaseURL + "/health") //nolint:noctx
+				if hErr != nil {
+					t.Fatalf("GET /health(%s): %v", tc.name, hErr)
+				}
+				_ = healthResp.Body.Close()
+				if healthResp.StatusCode != http.StatusOK {
+					t.Fatalf("GET /health(%s) = %d, want 200", tc.name, healthResp.StatusCode)
+				}
+
+				js, jsErr := rt.NATSClient().JetStream()
+				if jsErr != nil {
+					t.Fatalf("JetStream: %v", jsErr)
+				}
+				kv, kvErr := js.KeyValue(ctx, bucketName)
+				if kvErr != nil {
+					t.Fatalf("KeyValue: %v", kvErr)
+				}
+				verEntry, vErr := kv.Get(ctx, "version")
+				if vErr != nil {
+					t.Fatalf("kv.Get(version): %v", vErr)
+				}
+				if verEntry.Revision() <= beforeSnap["version"].rev || string(verEntry.Value()) != `"1.0.0"` {
+					t.Fatalf("version after newer-file arbitration = rev %d val %s, want rev > %d val \"1.0.0\"", verEntry.Revision(), string(verEntry.Value()), beforeSnap["version"].rev)
+				}
+
+				tc.verify(t, rt, beforeSnap, kv)
+			})
+		}
 	})
 }
