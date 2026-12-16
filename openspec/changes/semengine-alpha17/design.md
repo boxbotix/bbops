@@ -8,7 +8,7 @@
 
 ## Goals / Non-Goals
 
-- **Goals:** Upgrade `bbops` to `semengine v0.1.0-alpha.17.1` and `go 1.26.12`; pass the captured effective boot snapshot via `service.Dependencies.BootConfig` while keeping live `cfgMgr` active with zero second storage arbitration or KV writes; run full offline service and component factory/`Initialize` validation without sockets; remove `ports.outputs` from `configs/bbops.json` and delete all pre-beta persisted-KV / legacy-flow migration shims so stale stores or files fail closed under standard validation; enable `max-delivery-observer` and `512 MiB` `MaxPending`; pass `ateam mutate` and `task verify`.
+- **Goals:** Upgrade `bbops` to `semengine v0.1.0-alpha.17.1` and `go 1.26.12`; pass the captured effective boot snapshot via `service.Dependencies.BootConfig` while keeping live `cfgMgr` active with zero second storage arbitration or KV writes; run full offline service and component factory/`Initialize` validation without sockets; remove `ports.outputs` from `configs/bbops.json` and delete all pre-beta persisted-KV / legacy-flow migration shims so incompatible configurations selected for validation fail closed under standard validation; enable `max-delivery-observer` and `512 MiB` `MaxPending`; pass `ateam mutate` and `task verify`.
 - **Non-Goals:** Pre-beta persisted-KV or legacy flow-file migration/rewriting shims (deferred until beta per owner ruling); adding `http_host` socket binding (`#112`); adopting optional `composition/cli` verbs or spatial/temporal/rule processors; modifying gate files or UI code.
 
 ## Decisions
