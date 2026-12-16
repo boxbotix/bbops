@@ -26,6 +26,7 @@ import (
 	"github.com/c360studio/semengine/composition"
 	"github.com/c360studio/semengine/config"
 	graphgateway "github.com/c360studio/semengine/gateway/graph-gateway"
+	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/metric"
 	"github.com/c360studio/semengine/model"
 	"github.com/c360studio/semengine/natsclient"
@@ -208,10 +209,13 @@ func upgradeLegacyFlowInMemory(cfg *config.Config) error {
 	return nil
 }
 
-// stripLegacyGraphOutputs removes obsolete non-empty ports.outputs arrays from
+// stripLegacyGraphOutputs removes obsolete legacy ports.outputs arrays from
 // graph-ingest and graph-index component configs (rejected by SemEngine
-// v0.1.0-alpha.13+) while preserving all other fields and leaving malformed
-// configs untouched so validation fails closed.
+// v0.1.0-alpha.13+) only after proving the declared outputs form a valid legacy
+// alpha.7 declaration for that exact factory (strict port schema, kv-write kind,
+// and exact factory-owned buckets). Malformed, foreign, incomplete, duplicate,
+// or mixed valid/invalid output declarations return an error fail-closed without
+// stripping or modifying any field.
 func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig, bool, error) {
 	if comp.Name != "graph-ingest" && comp.Name != "graph-index" {
 		return comp, false, nil
@@ -226,17 +230,31 @@ func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig,
 		// Leave malformed JSON untouched so ValidateOffline fails closed.
 		return comp, false, nil
 	}
-	portsMap, ok := doc["ports"].(map[string]any)
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return comp, false, nil
+	}
+	portsRaw, hasPorts := doc["ports"]
+	if !hasPorts || portsRaw == nil {
+		return comp, false, nil
+	}
+	portsMap, ok := portsRaw.(map[string]any)
 	if !ok {
 		return comp, false, nil
 	}
-	outputsRaw, hasOutputs := portsMap["outputs"]
-	if !hasOutputs {
+	outputsVal, hasOutputs := portsMap["outputs"]
+	if !hasOutputs || outputsVal == nil {
 		return comp, false, nil
 	}
-	outputsList, ok := outputsRaw.([]any)
-	if !ok || len(outputsList) == 0 {
-		// Leave empty slices and non-array corrupt values untouched.
+	rawOutputs, err := json.Marshal(outputsVal)
+	if err != nil {
+		return comp, false, fmt.Errorf("encode %s ports.outputs for legacy validation: %w", comp.Name, err)
+	}
+	validLegacy, err := validateLegacyGraphOutputs(comp.Name, rawOutputs)
+	if err != nil {
+		return comp, false, err
+	}
+	if !validLegacy {
 		return comp, false, nil
 	}
 	delete(portsMap, "outputs")
@@ -246,6 +264,115 @@ func stripLegacyGraphOutputs(comp types.ComponentConfig) (types.ComponentConfig,
 	}
 	comp.Config = encoded
 	return comp, true, nil
+}
+
+// validateLegacyGraphOutputs verifies rawOutputs matches a valid pre-alpha.13
+// output declaration for graph-ingest or graph-index (strict PortDefinition
+// schema, kv-write direction/kind, and exact owned catalog bucket set). Empty
+// slices return (false, nil); malformed, non-array, wrong-kind, duplicate,
+// incomplete, or foreign-bucket declarations return an explicit error.
+func validateLegacyGraphOutputs(factory string, rawOutputs json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(rawOutputs)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	var defs []component.PortDefinition
+	if err := json.Unmarshal(trimmed, &defs); err != nil {
+		return false, fmt.Errorf("invalid legacy %s ports.outputs: %w", factory, err)
+	}
+	if len(defs) == 0 {
+		return false, nil
+	}
+
+	seenNames := make(map[string]struct{}, len(defs))
+	seenBuckets := make(map[string]struct{}, len(defs))
+	var requiredBuckets map[string]bool
+	switch factory {
+	case "graph-ingest":
+		requiredBuckets = map[string]bool{
+			graph.BucketEntityStates: false,
+		}
+	case "graph-index":
+		requiredBuckets = map[string]bool{
+			graph.BucketOutgoingIndex:  false,
+			graph.BucketIncomingIndex:  false,
+			graph.BucketAliasIndex:     false,
+			graph.BucketPredicateIndex: false,
+		}
+	default:
+		return false, fmt.Errorf("unsupported legacy output factory %q", factory)
+	}
+
+	for _, def := range defs {
+		if _, dup := seenNames[def.Name]; dup {
+			return false, fmt.Errorf("invalid legacy %s ports.outputs: duplicate port name %q", factory, def.Name)
+		}
+		seenNames[def.Name] = struct{}{}
+
+		port, err := def.Resolve(component.DirectionOutput)
+		if err != nil {
+			return false, fmt.Errorf("invalid legacy %s output port %q: %w", factory, def.Name, err)
+		}
+		kvOut, ok := port.Config.(component.KVWritePort)
+		if !ok {
+			return false, fmt.Errorf("invalid legacy %s output port %q: expected kv-write port, got %q", factory, def.Name, port.Config.Kind())
+		}
+		if _, allowed := requiredBuckets[kvOut.Bucket]; !allowed {
+			return false, fmt.Errorf("invalid legacy %s output port %q: bucket %q is not owned by %s", factory, def.Name, kvOut.Bucket, factory)
+		}
+		if _, dup := seenBuckets[kvOut.Bucket]; dup {
+			return false, fmt.Errorf("invalid legacy %s output port %q: duplicate bucket %q", factory, def.Name, kvOut.Bucket)
+		}
+		seenBuckets[kvOut.Bucket] = struct{}{}
+		requiredBuckets[kvOut.Bucket] = true
+	}
+
+	for _, bucket := range slices.Sorted(maps.Keys(requiredBuckets)) {
+		if !requiredBuckets[bucket] {
+			return false, fmt.Errorf("invalid legacy %s ports.outputs: missing required bucket %q", factory, bucket)
+		}
+	}
+	return true, nil
+}
+
+// patchLegacyGraphOutputsEnvelope patches only the nested config.ports.outputs
+// field inside a raw KV component JSON envelope, preserving every unrelated
+// top-level envelope member and exact integer JSON representation.
+func patchLegacyGraphOutputsEnvelope(rawEnvelope []byte) ([]byte, types.ComponentConfig, bool, error) {
+	var stored types.ComponentConfig
+	if err := json.Unmarshal(rawEnvelope, &stored); err != nil {
+		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode component envelope: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawEnvelope))
+	dec.UseNumber()
+	var envelope map[string]any
+	if err := dec.Decode(&envelope); err != nil {
+		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode raw component envelope: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, types.ComponentConfig{}, false, errors.New("decode raw component envelope: multiple JSON values")
+		}
+		return nil, types.ComponentConfig{}, false, fmt.Errorf("decode raw component envelope: %w", err)
+	}
+	if envelope == nil {
+		return nil, types.ComponentConfig{}, false, errors.New("decode raw component envelope: null envelope")
+	}
+
+	cleaned, changed, err := stripLegacyGraphOutputs(stored)
+	if err != nil {
+		return nil, stored, false, err
+	}
+	if !changed {
+		return rawEnvelope, stored, false, nil
+	}
+	envelope["config"] = json.RawMessage(cleaned.Config)
+	patchedRaw, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, types.ComponentConfig{}, false, fmt.Errorf("encode patched component envelope: %w", err)
+	}
+	return patchedRaw, cleaned, true, nil
 }
 
 // PrepareConfig reads path once, validates the un-overridden base flow that

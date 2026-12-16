@@ -236,8 +236,105 @@ func TestStripLegacyGraphOutputsIndependentOracle(t *testing.T) {
 			Enabled: true,
 			Config:  json.RawMessage(`{"ports":{"outputs":"not-an-array"}}`),
 		}
-		if _, changed, err := stripLegacyGraphOutputs(corruptOut); err != nil || changed {
-			t.Fatalf("corrupt outputs strip = (%v, %v), want (false, nil)", changed, err)
+		if _, changed, err := stripLegacyGraphOutputs(corruptOut); err == nil || changed {
+			t.Fatalf("corrupt outputs strip = (%v, %v), want error and changed=false", changed, err)
+		}
+	})
+
+	t.Run("rejects malformed, foreign-bucket, wrong-kind, incomplete, duplicate, and mixed legacy outputs on both graph factories in files", func(t *testing.T) {
+		badCases := []struct {
+			name      string
+			component string
+			outputs   any
+		}{
+			{name: "graph-index boolean element", component: "graph-index", outputs: []any{false}},
+			{name: "graph-ingest boolean element", component: "graph-ingest", outputs: []any{false}},
+			{
+				name:      "graph-index wrong bucket",
+				component: "graph-index",
+				outputs: []any{
+					map[string]any{"name": "outgoing_index", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+					map[string]any{"name": "incoming_index", "config": map[string]any{"kind": "kv-write", "bucket": "INCOMING_INDEX"}},
+					map[string]any{"name": "alias_index", "config": map[string]any{"kind": "kv-write", "bucket": "ALIAS_INDEX"}},
+					map[string]any{"name": "predicate_index", "config": map[string]any{"kind": "kv-write", "bucket": "PREDICATE_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-ingest wrong bucket",
+				component: "graph-ingest",
+				outputs: []any{
+					map[string]any{"name": "entity_states", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-index wrong port kind",
+				component: "graph-index",
+				outputs: []any{
+					map[string]any{"name": "outgoing_index", "config": map[string]any{"kind": "nats", "subject": "foo.bar"}},
+					map[string]any{"name": "incoming_index", "config": map[string]any{"kind": "kv-write", "bucket": "INCOMING_INDEX"}},
+					map[string]any{"name": "alias_index", "config": map[string]any{"kind": "kv-write", "bucket": "ALIAS_INDEX"}},
+					map[string]any{"name": "predicate_index", "config": map[string]any{"kind": "kv-write", "bucket": "PREDICATE_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-ingest wrong port kind",
+				component: "graph-ingest",
+				outputs: []any{
+					map[string]any{"name": "entity_states", "config": map[string]any{"kind": "nats", "subject": "entity.out"}},
+				},
+			},
+			{
+				name:      "graph-index incomplete required buckets",
+				component: "graph-index",
+				outputs: []any{
+					map[string]any{"name": "outgoing_index", "config": map[string]any{"kind": "kv-write", "bucket": "OUTGOING_INDEX"}},
+					map[string]any{"name": "incoming_index", "config": map[string]any{"kind": "kv-write", "bucket": "INCOMING_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-index mixed valid and invalid list",
+				component: "graph-index",
+				outputs: append(legacyAlpha7GraphIndexOutputs(),
+					map[string]any{"name": "extra_bad", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+				),
+			},
+			{
+				name:      "graph-ingest mixed valid and invalid list",
+				component: "graph-ingest",
+				outputs: append(legacyAlpha7GraphIngestOutputs(),
+					map[string]any{"name": "extra_bad", "config": map[string]any{"kind": "kv-write", "bucket": "OUTGOING_INDEX"}},
+				),
+			},
+			{
+				name:      "graph-ingest duplicate bucket",
+				component: "graph-ingest",
+				outputs: append(legacyAlpha7GraphIngestOutputs(),
+					map[string]any{"name": "entity_states_dup", "config": map[string]any{"kind": "kv-write", "bucket": "ENTITY_STATES"}},
+				),
+			},
+		}
+
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				var doc map[string]any
+				if err := json.Unmarshal(configs.DefaultFlowJSON, &doc); err != nil {
+					t.Fatalf("unmarshal default flow: %v", err)
+				}
+				comps := doc["components"].(map[string]any)
+				targetCfg := comps[tc.component].(map[string]any)["config"].(map[string]any)
+				targetCfg["ports"].(map[string]any)["outputs"] = tc.outputs
+				raw, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatalf("marshal bad flow: %v", err)
+				}
+				badPath := filepath.Join(t.TempDir(), "bad-legacy.json")
+				if err := os.WriteFile(badPath, raw, 0o600); err != nil {
+					t.Fatalf("write bad flow: %v", err)
+				}
+				if _, err := PrepareConfig(badPath, PortOverrides{}, "v0.17.1-bad"); err == nil {
+					t.Fatalf("PrepareConfig unexpectedly accepted %s", tc.name)
+				}
+			})
 		}
 	})
 }
@@ -941,6 +1038,467 @@ func TestMaxDeliveryObserverDefaultOnAndOptOut(t *testing.T) {
 		}
 		if _, exists := svcMgr.GetService("max-delivery-observer"); exists {
 			t.Fatal("max-delivery-observer unexpectedly instantiated when enabled=false")
+		}
+	})
+}
+
+// spec: host-runtime / SemEngine v0.1.0-alpha.17 host lifecycle, observer, and legacy KV migration
+func TestRound1MigrationInvariantsNoSecondArbitrationStrictOutputsOrderedConflictAndEnvelopePreservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	uiDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>round2</html>"), 0o600); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	bucketName, err := config.BucketName("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("BucketName: %v", err)
+	}
+
+	writeVersionDowngrade := func(hookCtx context.Context, client *natsclient.Client, revOut *atomic.Uint64) error {
+		if revOut.Load() != 0 {
+			return nil
+		}
+		js, jsErr := client.JetStream()
+		if jsErr != nil {
+			return jsErr
+		}
+		kv, kvErr := js.KeyValue(hookCtx, bucketName)
+		if kvErr != nil {
+			return kvErr
+		}
+		rev, pErr := kv.Put(hookCtx, "version", []byte(`"0.1.0"`))
+		if pErr != nil {
+			return pErr
+		}
+		revOut.Store(rev)
+		return nil
+	}
+
+	t.Run("Finding 1: migration keeps original cfgMgr running with zero second arbitration across update-only, create-only, and combined migrations", func(t *testing.T) {
+		for _, mode := range []string{"update-only", "create-only", "combined"} {
+			t.Run(mode, func(t *testing.T) {
+				dataDir := t.TempDir()
+				seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+					gx := cfg.Components["graph-index"]
+					if mode == "update-only" || mode == "combined" {
+						injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 750})
+					} else {
+						var doc map[string]any
+						_ = json.Unmarshal(gx.Config, &doc)
+						doc["coalesce_ms"] = 750
+						gx.Config, _ = json.Marshal(doc)
+					}
+					cfg.Components["graph-index"] = gx
+
+					if mode == "update-only" || mode == "combined" {
+						gi := cfg.Components["graph-ingest"]
+						injectOutputsOnComponent(t, &gi, legacyAlpha7GraphIngestOutputs(), map[string]any{"ingest_lanes": 4})
+						cfg.Components["graph-ingest"] = gi
+					}
+					if mode == "create-only" || mode == "combined" {
+						delete(cfg.Components, MAVLinkIngestComponent)
+					}
+				})
+
+				var downgradeRev atomic.Uint64
+				rt, err := StartEphemeral(ctx, Options{
+					DataDir: dataDir,
+					UIDir:   uiDir,
+					Version: "v0.17.1-" + mode,
+					beforeMigrationCreate: func(hookCtx context.Context, client *natsclient.Client) error {
+						return writeVersionDowngrade(hookCtx, client, &downgradeRev)
+					},
+					beforeMigrationUpdate: func(hookCtx context.Context, client *natsclient.Client, _ string) error {
+						return writeVersionDowngrade(hookCtx, client, &downgradeRev)
+					},
+				}, 3)
+				if err != nil {
+					t.Fatalf("StartEphemeral(%s): %v", mode, err)
+				}
+				t.Cleanup(func() {
+					stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer stopCancel()
+					_ = rt.Stop(stopCtx)
+				})
+				if downgradeRev.Load() == 0 {
+					t.Fatalf("downgrade hook did not run for %s", mode)
+				}
+
+				readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+				defer readyCancel()
+				if err := rt.WaitReady(readyCtx); err != nil {
+					t.Fatalf("WaitReady(%s): %v", mode, err)
+				}
+
+				js, err := rt.NATSClient().JetStream()
+				if err != nil {
+					t.Fatalf("JetStream: %v", err)
+				}
+				kv, err := js.KeyValue(ctx, bucketName)
+				if err != nil {
+					t.Fatalf("KeyValue: %v", err)
+				}
+				verEntry, err := kv.Get(ctx, "version")
+				if err != nil {
+					t.Fatalf("kv.Get(version): %v", err)
+				}
+				if verEntry.Revision() != downgradeRev.Load() || string(verEntry.Value()) != `"0.1.0"` {
+					t.Fatalf("%s: second arbitration overwrote KV version: rev=%d (want %d) val=%s",
+						mode, verEntry.Revision(), downgradeRev.Load(), string(verEntry.Value()))
+				}
+
+				gxEntry, err := kv.Get(ctx, "components.graph-index")
+				if err != nil {
+					t.Fatalf("kv.Get(graph-index): %v", err)
+				}
+				var storedGX types.ComponentConfig
+				if err := json.Unmarshal(gxEntry.Value(), &storedGX); err != nil {
+					t.Fatalf("unmarshal graph-index: %v", err)
+				}
+				hasGXOut, gxDoc := componentHasPortsOutputs(t, storedGX.Config)
+				if hasGXOut || gxDoc["coalesce_ms"].(json.Number).String() != "750" {
+					t.Fatalf("%s: graph-index = (hasOut=%v, doc=%v), want no outputs and coalesce_ms=750", mode, hasGXOut, gxDoc)
+				}
+				if rt.MAVLinkIngest() == nil || rt.Endpoints().MAVLinkUDPPort == 0 {
+					t.Fatalf("%s: mavlink-ingest missing from running host", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 2: persisted KV rejects foreign or malformed legacy outputs on both graph factories untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			component string
+			outputs   any
+		}{
+			{
+				name:      "graph-index wrong bucket in KV",
+				component: "graph-index",
+				outputs: []any{
+					map[string]any{"name": "outgoing_index", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+					map[string]any{"name": "incoming_index", "config": map[string]any{"kind": "kv-write", "bucket": "INCOMING_INDEX"}},
+					map[string]any{"name": "alias_index", "config": map[string]any{"kind": "kv-write", "bucket": "ALIAS_INDEX"}},
+					map[string]any{"name": "predicate_index", "config": map[string]any{"kind": "kv-write", "bucket": "PREDICATE_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-ingest wrong bucket in KV",
+				component: "graph-ingest",
+				outputs: []any{
+					map[string]any{"name": "entity_states", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+				},
+			},
+			{
+				name:      "graph-index mixed valid and invalid in KV",
+				component: "graph-index",
+				outputs: append(legacyAlpha7GraphIndexOutputs(),
+					map[string]any{"name": "extra_bad", "config": map[string]any{"kind": "kv-write", "bucket": "WRONG_INDEX"}},
+				),
+			},
+			{
+				name:      "graph-ingest mixed valid and invalid in KV",
+				component: "graph-ingest",
+				outputs: append(legacyAlpha7GraphIngestOutputs(),
+					map[string]any{"name": "bogus", "config": map[string]any{"kind": "kv-write", "bucket": "OUTGOING_INDEX"}},
+				),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dataDir := t.TempDir()
+				seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+					comp := cfg.Components[tc.component]
+					injectOutputsOnComponent(t, &comp, tc.outputs, nil)
+					cfg.Components[tc.component] = comp
+				})
+
+				if rt, err := StartEphemeral(ctx, Options{DataDir: dataDir, UIDir: uiDir}, 1); err == nil {
+					_ = rt.Stop(context.Background())
+					t.Fatalf("expected StartEphemeral to reject %s", tc.name)
+				}
+
+				// Confirm KV entry was not erased or modified.
+				srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+				if err != nil {
+					t.Fatalf("startEmbeddedNATS: %v", err)
+				}
+				defer func() {
+					srv.Shutdown()
+					srv.WaitForShutdown()
+				}()
+				client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.DiscardHandler), nil, nil)
+				if err != nil {
+					t.Fatalf("openNATSClient: %v", err)
+				}
+				defer func() { _ = client.Close(context.Background()) }()
+				js, err := client.JetStream()
+				if err != nil {
+					t.Fatalf("JetStream: %v", err)
+				}
+				kv, err := js.KeyValue(ctx, bucketName)
+				if err != nil {
+					t.Fatalf("KeyValue: %v", err)
+				}
+				entry, err := kv.Get(ctx, "components."+tc.component)
+				if err != nil {
+					t.Fatalf("kv.Get(%s): %v", tc.component, err)
+				}
+				var stored types.ComponentConfig
+				if err := json.Unmarshal(entry.Value(), &stored); err != nil {
+					t.Fatalf("unmarshal %s: %v", tc.component, err)
+				}
+				hasOut, _ := componentHasPortsOutputs(t, stored.Config)
+				if !hasOut {
+					t.Fatalf("%s: invalid outputs were erased from KV despite boot rejection", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("Finding 3: mixed migration executes in sorted key order and stops subsequent writes on create conflict", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+			delete(cfg.Components, MAVLinkIngestComponent)
+
+			gx := cfg.Components["graph-index"]
+			injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 750})
+			cfg.Components["graph-index"] = gx
+
+			// Disabled legacy graph-index instance whose key sorts AFTER components.mavlink-ingest.
+			zComp := gx
+			zComp.Enabled = false
+			cfg.Components["z-graph-index"] = zComp
+		})
+
+		var opOrder []string
+		var gxMigratedRev, winnerRev, zInitialRev atomic.Uint64
+
+		rt, err := StartEphemeral(ctx, Options{
+			DataDir: dataDir,
+			UIDir:   uiDir,
+			beforeMigrationUpdate: func(hookCtx context.Context, client *natsclient.Client, componentName string) error {
+				opOrder = append(opOrder, "update:"+componentName)
+				if componentName == "graph-index" {
+					js, _ := client.JetStream()
+					kv, _ := js.KeyValue(hookCtx, bucketName)
+					if ze, gErr := kv.Get(hookCtx, "components.z-graph-index"); gErr == nil {
+						zInitialRev.Store(ze.Revision())
+					}
+				}
+				return nil
+			},
+			beforeMigrationCreate: func(hookCtx context.Context, client *natsclient.Client) error {
+				opOrder = append(opOrder, "create:"+MAVLinkIngestComponent)
+				js, jsErr := client.JetStream()
+				if jsErr != nil {
+					return jsErr
+				}
+				kv, kvErr := js.KeyValue(hookCtx, bucketName)
+				if kvErr != nil {
+					return kvErr
+				}
+				gxEntry, gErr := kv.Get(hookCtx, "components.graph-index")
+				if gErr != nil {
+					return gErr
+				}
+				gxMigratedRev.Store(gxEntry.Revision())
+
+				// Competing operator write with invalid factory.
+				badWinner := types.ComponentConfig{
+					Type:    types.ComponentTypeInput,
+					Name:    "invalid-operator-factory",
+					Enabled: true,
+					Config:  json.RawMessage(`{}`),
+				}
+				rawBad, mErr := json.Marshal(badWinner)
+				if mErr != nil {
+					return mErr
+				}
+				rev, cErr := kv.Create(hookCtx, "components."+MAVLinkIngestComponent, rawBad)
+				if cErr != nil {
+					return cErr
+				}
+				winnerRev.Store(rev)
+				return nil
+			},
+		}, 1)
+		if err == nil {
+			_ = rt.Stop(context.Background())
+			t.Fatal("expected mixed migration to stop on mavlink-ingest create conflict")
+		}
+		if !strings.Contains(err.Error(), "conflicted with concurrent write") {
+			t.Fatalf("unexpected error = %v, want create conflict error", err)
+		}
+		// Must have run graph-index update first, then mavlink-ingest create, and STOPPED before z-graph-index!
+		if len(opOrder) != 2 || opOrder[0] != "update:graph-index" || opOrder[1] != "create:"+MAVLinkIngestComponent {
+			t.Fatalf("opOrder = %v, want [update:graph-index create:mavlink-ingest]", opOrder)
+		}
+
+		// Inspect KV: completed graph-index kept its migrated revision, competing winner survived,
+		// and z-graph-index (sorting after the conflict) retained its exact original revision.
+		srv, err := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+		if err != nil {
+			t.Fatalf("startEmbeddedNATS: %v", err)
+		}
+		defer func() {
+			srv.Shutdown()
+			srv.WaitForShutdown()
+		}()
+		client, err := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.DiscardHandler), nil, nil)
+		if err != nil {
+			t.Fatalf("openNATSClient: %v", err)
+		}
+		defer func() { _ = client.Close(context.Background()) }()
+		js, err := client.JetStream()
+		if err != nil {
+			t.Fatalf("JetStream: %v", err)
+		}
+		kv, err := js.KeyValue(ctx, bucketName)
+		if err != nil {
+			t.Fatalf("KeyValue: %v", err)
+		}
+
+		gxEntry, err := kv.Get(ctx, "components.graph-index")
+		if err != nil || gxEntry.Revision() != gxMigratedRev.Load() {
+			t.Fatalf("graph-index rev=%v err=%v, want rev=%d", gxEntry.Revision(), err, gxMigratedRev.Load())
+		}
+		mavEntry, err := kv.Get(ctx, "components."+MAVLinkIngestComponent)
+		if err != nil || mavEntry.Revision() != winnerRev.Load() || !strings.Contains(string(mavEntry.Value()), "invalid-operator-factory") {
+			t.Fatalf("mavlink-ingest winner altered: rev=%d (want %d) val=%s err=%v", mavEntry.Revision(), winnerRev.Load(), string(mavEntry.Value()), err)
+		}
+		zEntry, err := kv.Get(ctx, "components.z-graph-index")
+		if err != nil || zEntry.Revision() != zInitialRev.Load() {
+			t.Fatalf("z-graph-index mutated after earlier conflict: rev=%d, want %d (err=%v)", zEntry.Revision(), zInitialRev.Load(), err)
+		}
+	})
+
+	t.Run("Finding 4: KV CAS migration preserves unrelated envelope fields and exact 64-bit integers on both graph factories", func(t *testing.T) {
+		dataDir := t.TempDir()
+		seedLegacyAlpha7KV(t, ctx, dataDir, func(cfg *config.Config) {
+			gi := cfg.Components["graph-ingest"]
+			injectOutputsOnComponent(t, &gi, legacyAlpha7GraphIngestOutputs(), map[string]any{"ingest_lanes": 4})
+			cfg.Components["graph-ingest"] = gi
+
+			gx := cfg.Components["graph-index"]
+			injectOutputsOnComponent(t, &gx, legacyAlpha7GraphIndexOutputs(), map[string]any{"coalesce_ms": 750})
+			cfg.Components["graph-index"] = gx
+		})
+
+		// Inject extra top-level envelope members (string + large integer > 2^53) into both KV entries.
+		{
+			srv, sErr := startEmbeddedNATS(ctx, filepath.Join(dataDir, "jetstream"))
+			if sErr != nil {
+				t.Fatalf("startEmbeddedNATS envelope seed: %v", sErr)
+			}
+			client, cErr := openNATSClient(ctx, srv.ClientURL(), slog.New(slog.DiscardHandler), nil, nil)
+			if cErr != nil {
+				srv.Shutdown()
+				srv.WaitForShutdown()
+				t.Fatalf("openNATSClient envelope seed: %v", cErr)
+			}
+			js, jsErr := client.JetStream()
+			if jsErr != nil {
+				_ = client.Close(context.Background())
+				srv.Shutdown()
+				srv.WaitForShutdown()
+				t.Fatalf("JetStream envelope seed: %v", jsErr)
+			}
+			kv, kvErr := js.KeyValue(ctx, bucketName)
+			if kvErr != nil {
+				_ = client.Close(context.Background())
+				srv.Shutdown()
+				srv.WaitForShutdown()
+				t.Fatalf("KeyValue envelope seed: %v", kvErr)
+			}
+			for _, compName := range []string{"graph-index", "graph-ingest"} {
+				entry, gErr := kv.Get(ctx, "components."+compName)
+				if gErr != nil {
+					t.Fatalf("kv.Get(%s): %v", compName, gErr)
+				}
+				dec := json.NewDecoder(bytes.NewReader(entry.Value()))
+				dec.UseNumber()
+				var env map[string]any
+				if dErr := dec.Decode(&env); dErr != nil {
+					t.Fatalf("decode %s envelope: %v", compName, dErr)
+				}
+				env["operator_note"] = "preserve-" + compName
+				env["operator_seq"] = json.Number("9007199254740993")
+				rawEnv, mErr := json.Marshal(env)
+				if mErr != nil {
+					t.Fatalf("marshal %s envelope: %v", compName, mErr)
+				}
+				if _, pErr := kv.Put(ctx, "components."+compName, rawEnv); pErr != nil {
+					t.Fatalf("kv.Put(%s): %v", compName, pErr)
+				}
+			}
+			_ = client.Close(context.Background())
+			srv.Shutdown()
+			srv.WaitForShutdown()
+		}
+
+		rt, err := StartEphemeral(ctx, Options{
+			DataDir: dataDir,
+			UIDir:   uiDir,
+			Version: "v0.17.1-envelope",
+		}, 3)
+		if err != nil {
+			t.Fatalf("StartEphemeral(envelope preservation): %v", err)
+		}
+		t.Cleanup(func() {
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopCancel()
+			_ = rt.Stop(stopCtx)
+		})
+
+		readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer readyCancel()
+		if err := rt.WaitReady(readyCtx); err != nil {
+			t.Fatalf("WaitReady(envelope): %v", err)
+		}
+
+		js, err := rt.NATSClient().JetStream()
+		if err != nil {
+			t.Fatalf("JetStream: %v", err)
+		}
+		kv, err := js.KeyValue(ctx, bucketName)
+		if err != nil {
+			t.Fatalf("KeyValue: %v", err)
+		}
+		for _, tc := range []struct {
+			name        string
+			nestedKey   string
+			nestedValue string
+		}{
+			{name: "graph-index", nestedKey: "coalesce_ms", nestedValue: "750"},
+			{name: "graph-ingest", nestedKey: "ingest_lanes", nestedValue: "4"},
+		} {
+			entry, gErr := kv.Get(ctx, "components."+tc.name)
+			if gErr != nil {
+				t.Fatalf("kv.Get(%s): %v", tc.name, gErr)
+			}
+			dec := json.NewDecoder(bytes.NewReader(entry.Value()))
+			dec.UseNumber()
+			var env map[string]any
+			if dErr := dec.Decode(&env); dErr != nil {
+				t.Fatalf("decode migrated %s envelope: %v", tc.name, dErr)
+			}
+			if got := env["operator_note"]; got != "preserve-"+tc.name {
+				t.Fatalf("%s operator_note = %v, want %q", tc.name, got, "preserve-"+tc.name)
+			}
+			if got, ok := env["operator_seq"].(json.Number); !ok || got.String() != "9007199254740993" {
+				t.Fatalf("%s operator_seq = %v (%T), want json.Number(9007199254740993)", tc.name, env["operator_seq"], env["operator_seq"])
+			}
+			cfgMap := env["config"].(map[string]any)
+			if portsMap, ok := cfgMap["ports"].(map[string]any); ok {
+				if _, stillHas := portsMap["outputs"]; stillHas {
+					t.Fatalf("%s still carries ports.outputs after migration", tc.name)
+				}
+			}
+			if got, ok := cfgMap[tc.nestedKey].(json.Number); !ok || got.String() != tc.nestedValue {
+				t.Fatalf("%s %s = %v, want %s", tc.name, tc.nestedKey, cfgMap[tc.nestedKey], tc.nestedValue)
+			}
 		}
 	})
 }
