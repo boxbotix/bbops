@@ -772,3 +772,21 @@ func TestSignedOutboundConcurrentHeartbeatsAndCommandsStrictlyOrdered(t *testing
 		prevTS = sig.Timestamp
 	}
 }
+
+// spec: mavlink-ingest / Clean-room MAVLink v2 SHA-256 frame signing, verification, and replay protection
+func TestComponentSetMonoClockPreservesDefaultWallClock(t *testing.T) {
+	c := &Component{}
+	epoch := time.Unix(0, 0).UTC()
+	c.SetMonoClock(func() time.Time { return epoch })
+
+	before := time.Now().Add(-time.Second)
+	wall, mono := c.currentClocks()
+	after := time.Now().Add(time.Second)
+
+	if !mono.Equal(epoch) {
+		t.Fatalf("mono = %v, want %v", mono, epoch)
+	}
+	if wall.Before(before) || wall.After(after) {
+		t.Fatalf("wall = %v, want unmodified current wall time within [%v, %v]", wall, before, after)
+	}
+}

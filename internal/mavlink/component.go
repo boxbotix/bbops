@@ -282,14 +282,16 @@ func (c *Component) SetMonoClock(fn func() time.Time) {
 }
 
 func (c *Component) currentClocks() (time.Time, time.Time) {
-	mono := time.Now()
+	now := time.Now()
+	wall := now
+	mono := now
+	if ptr := c.wallNowFn.Load(); ptr != nil && *ptr != nil {
+		wall = (*ptr)()
+	}
 	if ptr := c.monoNowFn.Load(); ptr != nil && *ptr != nil {
 		mono = (*ptr)()
 	}
-	if ptr := c.wallNowFn.Load(); ptr != nil && *ptr != nil {
-		return (*ptr)(), mono
-	}
-	return mono, mono
+	return wall, mono
 }
 
 // SetActuationCallbacks registers synchronous callbacks invoked on Lane 3 state

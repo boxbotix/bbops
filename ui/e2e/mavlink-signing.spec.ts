@@ -76,15 +76,22 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(holdBtn).toBeEnabled();
   await expect(disarmBtn).toBeEnabled();
 
-  // Issue signed Hold Position immediately during warmup and verify signed ACK acceptance.
+  // Issue signed Hold Position immediately during warmup and verify signed ACK acceptance
+  // WITHOUT incrementing the signed peer Disarm counter.
+  const preHoldStats = await signingStack.getPeerStats(1);
   await holdBtn.click();
   const cmdStatus = controlPanel.getByTestId("control-command-status");
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
     timeout: 10_000,
   });
   await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
+  const postHoldStats = await signingStack.getPeerStats(1);
+  expect(postHoldStats.verified_disarm_count).toBe(
+    preHoldStats.verified_disarm_count,
+  );
 
-  // Issue signed Disarm WHILE STILL IN THE FRESH WARMUP WINDOW and verify signed peer ACK + DISARMED transition!
+  // Issue signed Disarm WHILE STILL IN THE FRESH WARMUP WINDOW and verify signed peer ACK,
+  // DISARMED transition, and an exact +1 increment from the pre-Disarm baseline!
   await expect(gateBanner).toBeVisible();
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
@@ -99,7 +106,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     timeout: 10_000,
   });
   const warmupDisarmStats = await signingStack.getPeerStats(1);
-  expect(warmupDisarmStats.verified_disarm_count).toBeGreaterThanOrEqual(1);
+  expect(warmupDisarmStats.verified_disarm_count).toBe(
+    postHoldStats.verified_disarm_count + 1,
+  );
 
   // Wait for 5-second post-restoration warmup to clear so Arm and mode controls enable.
   await expect(gateBanner).toHaveCount(0, { timeout: 10_000 });

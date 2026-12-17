@@ -151,3 +151,79 @@ func TestHarnessDoSetModeRequiresOwnDomain0xB1WordAndPreservesAuthorityGate(t *t
 		}
 	})
 }
+
+// spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+func TestPeerStatsCountsOnlySignedAcceptedDisarmAndRejectsUnsigned(t *testing.T) {
+	rawKey := make([]byte, mavcodec.SigningKeySize)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 7)
+	}
+	key, err := mavcodec.NewSigningKey(rawKey)
+	if err != nil {
+		t.Fatalf("NewSigningKey: %v", err)
+	}
+
+	vs := &vehicleSimState{
+		sysid:     1,
+		domain:    mavcodec.DomainRover,
+		armed:     true,
+		authority: mavcodec.AuthorityCompanionTeleop,
+		mode:      mavcodec.ModeTeleopVelocity,
+		linkTier:  mavcodec.LinkTierDirectBench,
+	}
+
+	// Unsigned stack: PeerStats MUST fail closed and unsigned Disarm MUST NOT increment verified counters.
+	unsignedStack := &Stack{vehicles: map[uint8]*vehicleSimState{1: vs}}
+	unsignedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
+		TargetSystem:    1,
+		TargetComponent: 1,
+		Command:         mavcodec.MAVCmdComponentArmDisarm,
+		Param1:          0,
+	}, time.Now())
+	if vs.verifiedDisarmCount != 0 {
+		t.Fatalf("unsigned Disarm incremented verifiedDisarmCount to %d, want 0", vs.verifiedDisarmCount)
+	}
+	if _, err := unsignedStack.PeerStats(1); err == nil {
+		t.Fatal("PeerStats on unsigned stack unexpectedly succeeded")
+	}
+
+	// Signed stack: Hold Position MUST NOT increment verifiedDisarmCount; Disarm MUST increment by +1.
+	vs.armed = true
+	vs.mode = mavcodec.ModeTeleopVelocity
+	signedStack := &Stack{
+		signingKey: key,
+		vehicles:   map[uint8]*vehicleSimState{1: vs},
+	}
+	resHold := signedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
+		TargetSystem:    1,
+		TargetComponent: 1,
+		Command:         mavcodec.MAVCmdNavLoiterUnlim,
+	}, time.Now())
+	if resHold != mavcodec.MAVResultAccepted {
+		t.Fatalf("Hold Position result = %d, want MAVResultAccepted", resHold)
+	}
+	statsAfterHold, err := signedStack.PeerStats(1)
+	if err != nil {
+		t.Fatalf("PeerStats(after Hold): %v", err)
+	}
+	if statsAfterHold.VerifiedDisarmCount != 0 {
+		t.Fatalf("Hold alone counted %d Disarms, want 0", statsAfterHold.VerifiedDisarmCount)
+	}
+
+	resDisarm := signedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
+		TargetSystem:    1,
+		TargetComponent: 1,
+		Command:         mavcodec.MAVCmdComponentArmDisarm,
+		Param1:          0,
+	}, time.Now())
+	if resDisarm != mavcodec.MAVResultAccepted {
+		t.Fatalf("Disarm result = %d, want MAVResultAccepted", resDisarm)
+	}
+	statsAfterDisarm, err := signedStack.PeerStats(1)
+	if err != nil {
+		t.Fatalf("PeerStats(after Disarm): %v", err)
+	}
+	if statsAfterDisarm.VerifiedDisarmCount != statsAfterHold.VerifiedDisarmCount+1 {
+		t.Fatalf("post-Disarm VerifiedDisarmCount = %d, want %d", statsAfterDisarm.VerifiedDisarmCount, statsAfterHold.VerifiedDisarmCount+1)
+	}
+}

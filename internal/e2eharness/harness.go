@@ -1078,7 +1078,7 @@ func (s *Stack) handleOutboundFrameLocked(vs *vehicleSimState, frame mavcodec.Fr
 		vs.flags.TeleopDeadmanClamped = false
 		vs.lastTeleopAt = now
 		vs.teleopActive = math.Abs(vN) > 1e-4 || math.Abs(vE) > 1e-4 || math.Abs(vz) > 1e-4 || math.Abs(yawRate) > 1e-4
-		if vs.teleopActive {
+		if !s.signingKey.IsZero() && vs.teleopActive {
 			vs.verifiedNonZeroTeleopCount++
 			vs.lastVerifiedNonZeroVel = [3]float64{vN, vE, vz}
 		}
@@ -1137,7 +1137,9 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 			vs.authority = mavcodec.AuthorityCompanionTeleop
 			vs.flags.CompanionTrunkHealthy = true
 		}
-		vs.verifiedDisarmCount++
+		if !s.signingKey.IsZero() {
+			vs.verifiedDisarmCount++
+		}
 		recomputeEffectiveVelLocked(vs)
 		return mavcodec.MAVResultAccepted
 
@@ -1150,7 +1152,6 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 		vs.teleopActive = false
 		vs.cmdVel = [3]float64{}
 		vs.yawRateDegS = 0
-		vs.verifiedDisarmCount++
 		recomputeEffectiveVelLocked(vs)
 		return mavcodec.MAVResultAccepted
 
@@ -1440,8 +1441,11 @@ type PeerStats struct {
 	LastVerifiedNonZeroVel     [3]float64 `json:"last_verified_nonzero_vel"`
 }
 
-// PeerStats returns verified inbound actuation counters observed by sysid's UDP peer.
+// PeerStats returns verified inbound actuation counters observed by sysid's signed UDP peer.
 func (s *Stack) PeerStats(sysid uint8) (PeerStats, error) {
+	if s.signingKey.IsZero() {
+		return PeerStats{}, errors.New("e2eharness: signing is not enabled")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	vs, ok := s.vehicles[sysid]
