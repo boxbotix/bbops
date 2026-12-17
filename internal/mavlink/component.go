@@ -42,6 +42,8 @@ type Component struct {
 
 	actuationHooks atomic.Pointer[actuationCallbacks]
 	wallNowFn      atomic.Pointer[func() time.Time]
+	monoNowFn      atomic.Pointer[func() time.Time]
+	signing        atomic.Pointer[signingState]
 
 	skgIntervalNs  atomic.Int64
 	skgRateChanged chan struct{}
@@ -57,6 +59,7 @@ type Component struct {
 	// Test-only synchronization hooks (nil in production).
 	beforeIngestFrame func(frame mavcodec.Frame)
 	afterSilenceEval  func(ev TransitionEvent)
+	beforeSignedWrite func(frame mavcodec.Frame, raw []byte)
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
@@ -217,6 +220,36 @@ func (c *Component) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 	return c.tracker.ActuationTarget(sysid)
 }
 
+// ActuationTargets returns all currently admitted vehicles' actuation targets in sysid order.
+func (c *Component) ActuationTargets() []ActuationTarget {
+	return c.tracker.ActuationTargets()
+}
+
+// ConfigureSigning enables strict MAVLink v2 message signing and verification on c.
+// Must be called before Start.
+func (c *Component) ConfigureSigning(cfg SigningConfig) error {
+	st, err := newSigningState(cfg)
+	if err != nil {
+		return err
+	}
+	c.signing.Store(st)
+	c.tracker.SetSigningActive(true)
+	return nil
+}
+
+// SigningActive reports whether MAVLink v2 message signing is enabled on c.
+func (c *Component) SigningActive() bool {
+	return c.signing.Load() != nil
+}
+
+// SigningReplayStreamCount returns the number of admitted signed replay streams tracked by c.
+func (c *Component) SigningReplayStreamCount() int {
+	if st := c.signing.Load(); st != nil {
+		return st.ReplayStreamCount()
+	}
+	return 0
+}
+
 // ShareSnapshot returns a value copy of the current VehicleSnapshot and its
 // active link-tier freshness timeout for sysid, if admitted.
 func (c *Component) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
@@ -238,12 +271,27 @@ func (c *Component) SetWallClock(fn func() time.Time) {
 	c.wallNowFn.Store(&fn)
 }
 
-func (c *Component) currentClocks() (time.Time, time.Time) {
-	mono := time.Now()
-	if ptr := c.wallNowFn.Load(); ptr != nil && *ptr != nil {
-		return (*ptr)(), mono
+// SetMonoClock configures an optional monotonic elapsed-time clock source for
+// deterministic tests; production defaults to time.Now().
+func (c *Component) SetMonoClock(fn func() time.Time) {
+	if fn == nil {
+		c.monoNowFn.Store(nil)
+		return
 	}
-	return mono, mono
+	c.monoNowFn.Store(&fn)
+}
+
+func (c *Component) currentClocks() (time.Time, time.Time) {
+	now := time.Now()
+	wall := now
+	mono := now
+	if ptr := c.wallNowFn.Load(); ptr != nil && *ptr != nil {
+		wall = (*ptr)()
+	}
+	if ptr := c.monoNowFn.Load(); ptr != nil && *ptr != nil {
+		mono = (*ptr)()
+	}
+	return wall, mono
 }
 
 // SetActuationCallbacks registers synchronous callbacks invoked on Lane 3 state
@@ -339,8 +387,8 @@ func (c *Component) Stats() IngestStats {
 	}
 }
 
-// SendFrame encodes frame as a MAVLink v2 (`0xFD`) packet and transmits it over
-// the bound UDP socket to peer.
+// SendFrame encodes frame as a MAVLink v2 (`0xFD`) packet (signed when signing is
+// configured) and transmits it over the bound UDP socket to peer.
 func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
 	if !peer.IsValid() {
 		return errors.New("mavlink: invalid peer address")
@@ -348,6 +396,20 @@ func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
 	conn := c.UDPConn()
 	if conn == nil {
 		return errors.New("mavlink: UDP socket is not running")
+	}
+	if st := c.signing.Load(); st != nil {
+		st.sendMu.Lock()
+		defer st.sendMu.Unlock()
+		wallNow, _ := c.currentClocks()
+		raw, _, err := st.EncodeOutbound(frame, wallNow)
+		if err != nil {
+			return err
+		}
+		if c.beforeSignedWrite != nil {
+			c.beforeSignedWrite(frame, raw)
+		}
+		_, err = conn.WriteToUDPAddrPort(raw, peer)
+		return err
 	}
 	raw, err := mavcodec.EncodeFrame(frame)
 	if err != nil {
@@ -449,6 +511,28 @@ func (c *Component) readLoop(ctx context.Context, conn *net.UDPConn) {
 		c.udpDatagramsRead.Add(1)
 		procStart := time.Now()
 
+		if st := c.signing.Load(); st != nil {
+			if !c.tracker.PeerAllowed(peerAddr) {
+				c.decodeErrors.Add(1)
+				c.lifecycle.CountError()
+				c.recordReadLoopProc(procStart)
+				continue
+			}
+			frame, sig, decErr := mavcodec.DecodeVerifiedFrame(buf[:n], st.key)
+			if decErr != nil {
+				c.decodeErrors.Add(1)
+				c.lifecycle.CountError()
+				c.recordReadLoopProc(procStart)
+				continue
+			}
+			if c.beforeIngestFrame != nil {
+				c.beforeIngestFrame(frame)
+			}
+			c.ingestDecodedFrame(ctx, frame, peerAddr, n, st, &sig)
+			c.recordReadLoopProc(procStart)
+			continue
+		}
+
 		frame, decErr := mavcodec.DecodeFrame(buf[:n])
 		if decErr != nil {
 			c.decodeErrors.Add(1)
@@ -459,7 +543,7 @@ func (c *Component) readLoop(ctx context.Context, conn *net.UDPConn) {
 		if c.beforeIngestFrame != nil {
 			c.beforeIngestFrame(frame)
 		}
-		c.ingestDecodedFrame(ctx, frame, peerAddr, n)
+		c.ingestDecodedFrame(ctx, frame, peerAddr, n, nil, nil)
 		c.recordReadLoopProc(procStart)
 	}
 }
@@ -470,10 +554,31 @@ func (c *Component) recordReadLoopProc(start time.Time) {
 	}
 }
 
-func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame, peerAddr netip.AddrPort, n int) {
+func (c *Component) ingestDecodedFrame(
+	ctx context.Context,
+	frame mavcodec.Frame,
+	peerAddr netip.AddrPort,
+	n int,
+	signing *signingState,
+	sig *mavcodec.Signature,
+) {
 	wallNow, monoNow := c.currentClocks()
 	mu := &c.sysidMu[frame.SystemID]
 	mu.Lock()
+	var streamKey ReplayStreamKey
+	if signing != nil && sig != nil {
+		streamKey = ReplayStreamKey{
+			LinkID: sig.LinkID,
+			SysID:  frame.SystemID,
+			CompID: frame.ComponentID,
+		}
+		if err := signing.CheckInboundReplay(streamKey, sig.Timestamp, wallNow); err != nil {
+			c.decodeErrors.Add(1)
+			c.lifecycle.CountError()
+			mu.Unlock()
+			return
+		}
+	}
 	outcome := c.tracker.IngestFrameWithClock(frame, peerAddr, wallNow, monoNow)
 	if outcome.CountedError {
 		c.lifecycle.CountError()
@@ -483,6 +588,9 @@ func (c *Component) ingestDecodedFrame(ctx context.Context, frame mavcodec.Frame
 	if !outcome.Accepted {
 		mu.Unlock()
 		return
+	}
+	if signing != nil && sig != nil {
+		signing.CommitInboundReplay(streamKey, sig.Timestamp)
 	}
 	c.lifecycle.CountInput(n)
 	c.acceptedFrames.Add(1)

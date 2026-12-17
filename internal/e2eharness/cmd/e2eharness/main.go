@@ -25,13 +25,15 @@ type commandRequest struct {
 	Tier     string                          `json:"tier,omitempty"`
 	Count    int                             `json:"count,omitempty"`
 	Paused   bool                            `json:"paused,omitempty"`
+	Locked   bool                            `json:"locked,omitempty"`
 	Contact  *e2eharness.ExternalContactSeed `json:"contact,omitempty"`
 }
 
 type commandReply struct {
-	ID    string `json:"id"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	ID        string                `json:"id"`
+	OK        bool                  `json:"ok"`
+	Error     string                `json:"error,omitempty"`
+	PeerStats *e2eharness.PeerStats `json:"peer_stats,omitempty"`
 }
 
 func seedDemoTilesDir() (string, error) {
@@ -65,11 +67,12 @@ func seedDemoTilesDir() (string, error) {
 
 func main() {
 	var uiDir, tilesDir string
-	var seedDemoTiles, benchGate4 bool
+	var seedDemoTiles, benchGate4, signing bool
 	flag.StringVar(&uiDir, "ui-dir", "", "Path to compiled SvelteKit ui/build directory")
 	flag.StringVar(&tilesDir, "tiles-dir", "", "Optional directory of offline .pmtiles archives")
 	flag.BoolVar(&seedDemoTiles, "seed-demo-tiles", false, "Seed temporary Terrarium DEM and custom roads vector .pmtiles directory")
 	flag.BoolVar(&benchGate4, "bench-gate4", false, "Run a single pose-less direct-bench vehicle returning MAV_RESULT_DENIED on #76 commands")
+	flag.BoolVar(&signing, "signing", false, "Run a single signed direct-bench Rover peer with an ephemeral 32-byte 0600 signing key")
 	flag.Parse()
 
 	if seedDemoTiles && tilesDir == "" {
@@ -89,6 +92,7 @@ func main() {
 		UIDir:      uiDir,
 		TilesDir:   tilesDir,
 		BenchGate4: benchGate4,
+		Signing:    signing,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2eharness start failed: %v\n", err)
@@ -162,6 +166,24 @@ func main() {
 				if actErr := stack.SetPeriodicTelemetryPaused(req.SysID, req.Paused); actErr != nil {
 					reply.OK = false
 					reply.Error = actErr.Error()
+				}
+			case "injectForgedAndReplay":
+				if actErr := stack.InjectForgedAndReplay(req.SysID); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "setClockSyncLocked":
+				if actErr := stack.SetClockSyncLocked(req.SysID, req.Locked); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "getPeerStats":
+				stats, actErr := stack.PeerStats(req.SysID)
+				if actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				} else {
+					reply.PeerStats = &stats
 				}
 			case "upsertExternalContact":
 				if req.Contact == nil {

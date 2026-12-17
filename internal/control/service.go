@@ -42,12 +42,42 @@ const (
 	// DefaultSupervisoryAckTimeout is the non-retrying #77 COMMAND_ACK wait bound on mesh-supervisory links.
 	DefaultSupervisoryAckTimeout = 3500 * time.Millisecond
 
+	// DefaultSigningHoldoff enforces bbnav's 5-second post-connect / link-restoration warmup
+	// holdoff on signed start/mode/non-zero velocity commands while adding zero delay to
+	// otherwise eligible disarm, hold-position, and stop requests.
+	DefaultSigningHoldoff = 5 * time.Second
+
 	maxStoppedSessionsPerVehicle = 64
 )
 
 // TargetSource provides atomic per-sysid pinned peer and safety snapshots (`OQ1 Option A`).
 type TargetSource interface {
 	ActuationTarget(sysid uint8) (mavlink.ActuationTarget, bool)
+}
+
+// SigningStatusSource optionally exposes link-wide signing state and all admitted
+// targets so GET /control/status works even before the first vehicle connects.
+type SigningStatusSource interface {
+	SigningActive() bool
+	ActuationTargets() []mavlink.ActuationTarget
+}
+
+// VehicleControlStatus reports authoritative host-computed signing holdoff and clock-lock
+// status for a single admitted vehicle.
+type VehicleControlStatus struct {
+	SysID              uint8 `json:"sysid"`
+	SigningActive      bool  `json:"signing_active"`
+	ClockSyncLocked    bool  `json:"clock_sync_locked"`
+	LinkLost           bool  `json:"link_lost"`
+	HoldoffRemainingMs int64 `json:"holdoff_remaining_ms"`
+}
+
+// StatusResult is the JSON payload returned by GET /control/status.
+type StatusResult struct {
+	SigningActive bool                   `json:"signing_active"`
+	HoldoffMs     int64                  `json:"holdoff_ms"`
+	ServerNowMs   int64                  `json:"server_now_ms"`
+	Vehicles      []VehicleControlStatus `json:"vehicles"`
 }
 
 // ObservationResolver optionally resolves a vehicle observation (optional obsRev,
@@ -288,6 +318,7 @@ type Options struct {
 	Store                 RecoverableCommandStore
 	Logger                *slog.Logger
 	Now                   func() time.Time
+	MonoNow               func() time.Time
 	TeleopLeaseTTL        time.Duration
 	TickInterval          time.Duration
 	GCSHeartbeatInterval  time.Duration
@@ -584,6 +615,7 @@ type Service struct {
 	store                 RecoverableCommandStore
 	logger                *slog.Logger
 	nowFn                 func() time.Time
+	monoNowFn             func() time.Time
 	bootTime              time.Time
 	teleopTTL             time.Duration
 	tickInterval          time.Duration
@@ -694,6 +726,10 @@ func NewService(opts Options) (*Service, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	monoNowFn := opts.MonoNow
+	if monoNowFn == nil {
+		monoNowFn = nowFn
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -731,6 +767,7 @@ func NewService(opts Options) (*Service, error) {
 		store:                   opts.Store,
 		logger:                  logger,
 		nowFn:                   nowFn,
+		monoNowFn:               monoNowFn,
 		bootTime:                nowFn(),
 		teleopTTL:               teleopTTL,
 		tickInterval:            tickInterval,
@@ -1808,7 +1845,109 @@ func (s *Service) HasActiveLease(sysid uint8) bool {
 	return ok && s.nowFn().Before(lease.expiresAt)
 }
 
+// Status computes the authoritative signing activation and per-vehicle warmup holdoff
+// remaining duration at the host's current clock.
+func (s *Service) Status(filterSysID *uint8) StatusResult {
+	wallNow := s.nowFn().UTC()
+	monoNow := s.monoNowFn()
+	res := StatusResult{
+		HoldoffMs:   DefaultSigningHoldoff.Milliseconds(),
+		ServerNowMs: wallNow.UnixMilli(),
+		Vehicles:    []VehicleControlStatus{},
+	}
+
+	if src, ok := s.targets.(SigningStatusSource); ok {
+		res.SigningActive = src.SigningActive()
+		if filterSysID != nil {
+			if tgt, found := s.targets.ActuationTarget(*filterSysID); found {
+				if tgt.SigningActive {
+					res.SigningActive = true
+				}
+				res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
+			}
+			return res
+		}
+		for _, tgt := range src.ActuationTargets() {
+			if tgt.SigningActive {
+				res.SigningActive = true
+			}
+			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
+		}
+		return res
+	}
+
+	if filterSysID != nil {
+		if tgt, found := s.targets.ActuationTarget(*filterSysID); found {
+			res.SigningActive = tgt.SigningActive
+			res.Vehicles = append(res.Vehicles, buildVehicleControlStatus(tgt, monoNow))
+		}
+	}
+	return res
+}
+
+func buildVehicleControlStatus(target mavlink.ActuationTarget, now time.Time) VehicleControlStatus {
+	return VehicleControlStatus{
+		SysID:              target.SysID,
+		SigningActive:      target.SigningActive,
+		ClockSyncLocked:    target.ClockSyncLocked,
+		LinkLost:           target.LinkLost,
+		HoldoffRemainingMs: signingHoldoffRemainingMs(target, now),
+	}
+}
+
+func signingHoldoffRemainingMs(target mavlink.ActuationTarget, now time.Time) int64 {
+	if !target.SigningActive {
+		return 0
+	}
+	if target.LinkLost || target.LinkConnectedAt.IsZero() {
+		return DefaultSigningHoldoff.Milliseconds()
+	}
+	elapsed := now.Sub(target.LinkConnectedAt)
+	if elapsed < 0 {
+		return DefaultSigningHoldoff.Milliseconds()
+	}
+	if elapsed >= DefaultSigningHoldoff {
+		return 0
+	}
+	rem := DefaultSigningHoldoff - elapsed
+	return int64((rem + time.Millisecond - 1) / time.Millisecond)
+}
+
+func isSigningStartAction(actionSlug string) bool {
+	switch actionSlug {
+	case ActionArm, ActionModeTeleop, ActionModeAutonomous:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSigningMotionGate(sysid uint8, target mavlink.ActuationTarget, now time.Time) error {
+	if !target.SigningActive {
+		return nil
+	}
+	if remMs := signingHoldoffRemainingMs(target, now); remMs > 0 {
+		return &ControlError{
+			Status:  http.StatusConflict,
+			Code:    "signing_holdoff_active",
+			Message: fmt.Sprintf("vehicle sysid %d signed post-connect warmup holdoff active (%d ms remaining)", sysid, remMs),
+		}
+	}
+	if !target.ClockSyncLocked {
+		return &ControlError{
+			Status:  http.StatusConflict,
+			Code:    "clock_sync_unlocked",
+			Message: fmt.Sprintf("vehicle sysid %d clock_sync_locked is false (signed motion commands refused; stop/hold/disarm remain available)", sysid),
+		}
+	}
+	return nil
+}
+
 func validateTeleopTarget(sysid uint8, coordFrame uint8, target mavlink.ActuationTarget, ok bool) error {
+	return validateTeleopTargetAt(sysid, coordFrame, false, target, ok, time.Now())
+}
+
+func validateTeleopTargetAt(sysid uint8, coordFrame uint8, nonZeroVelocity bool, target mavlink.ActuationTarget, ok bool, now time.Time) error {
 	if !ok || !target.PeerAddr.IsValid() {
 		return &ControlError{
 			Status:  http.StatusNotFound,
@@ -1875,10 +2014,19 @@ func validateTeleopTarget(sysid uint8, coordFrame uint8, target mavlink.Actuatio
 			Message: fmt.Sprintf("vehicle sysid %d lacks measured attitude (#31 ATTITUDE_QUATERNION required for body-ned teleop)", sysid),
 		}
 	}
+	if nonZeroVelocity {
+		if err := validateSigningMotionGate(sysid, target, now); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func validateCommandTarget(sysid uint8, actionSlug string, sitlOnly bool, target mavlink.ActuationTarget, ok bool) error {
+	return validateCommandTargetAt(sysid, actionSlug, sitlOnly, target, ok, time.Now())
+}
+
+func validateCommandTargetAt(sysid uint8, actionSlug string, sitlOnly bool, target mavlink.ActuationTarget, ok bool, now time.Time) error {
 	if !ok || !target.PeerAddr.IsValid() {
 		return &ControlError{
 			Status:  http.StatusNotFound,
@@ -1953,6 +2101,11 @@ func validateCommandTarget(sysid uint8, actionSlug string, sitlOnly bool, target
 				Status:  http.StatusConflict,
 				Code:    "authority_preempted",
 				Message: "actuator authority is uncertain (authority_preempted)",
+			}
+		}
+		if isSigningStartAction(actionSlug) {
+			if err := validateSigningMotionGate(sysid, target, now); err != nil {
+				return err
 			}
 		}
 	}
@@ -2376,8 +2529,10 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 		return TeleopResult{SysID: req.SysID, LeaseActive: false}, nil
 	}
 
+	nonZeroVelocity := vx32 != 0 || vy32 != 0 || vz32 != 0 || yaw32 != 0
+	monoNow := s.monoNowFn()
 	initialTarget, ok := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTarget(req.SysID, coordFrame, initialTarget, ok); err != nil {
+	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, initialTarget, ok, monoNow); err != nil {
 		if ok && initialTarget.TeleopUncertain {
 			s.revokeUncertainLease(req.SysID, session, req.Engage, initialTarget)
 		}
@@ -2452,7 +2607,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	_ = inlineExpired
 	expiresAt := now.Add(s.teleopTTL)
 	curTarget, curOK := s.targets.ActuationTarget(req.SysID)
-	if err := validateTeleopTarget(req.SysID, coordFrame, curTarget, curOK); err != nil {
+	if err := validateTeleopTargetAt(req.SysID, coordFrame, nonZeroVelocity, curTarget, curOK, s.monoNowFn()); err != nil {
 		var zeroPeer netip.AddrPort
 		var zeroFrame uint8
 		var shouldZero bool
@@ -2637,12 +2792,13 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 
 	s.ensureRecovered(ctx)
 
+	initialMonoNow := s.monoNowFn()
 	initialTarget, ok := s.targets.ActuationTarget(req.SysID)
-	if err := validateCommandTarget(req.SysID, actionSlug, spec.sitlOnly, initialTarget, ok); err != nil {
+	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, initialTarget, ok, initialMonoNow); err != nil {
 		return CommandResult{}, err
 	}
 
-	now := s.nowFn().UTC()
+	now := s.nowFn()
 	s.mu.Lock()
 	lastHB, seenHB := s.lastGCSHB[req.SysID]
 	shouldSendGCSHB := !seenHB || now.Before(lastHB) || !now.Before(lastHB.Add(s.gcsHeartbeatInterval))
@@ -2652,14 +2808,15 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		_ = s.sendGCSHeartbeat(initialTarget.PeerAddr)
 	}
 
-	now = s.nowFn().UTC()
+	now = s.nowFn()
+	nowUTC := now.UTC()
 	ackWait := s.commandAckTimeout
 	if initialTarget.LinkTier == uxsvocab.LinkTierMeshSupervisory {
 		ackWait = s.supervisoryAckTimeout
 	}
 
 	cmdSeq := s.cmdCounter.Add(1)
-	instance := fmt.Sprintf("s%dt%sn%sc%d", req.SysID, strconv.FormatInt(now.UnixNano(), 36), s.bootNonce, cmdSeq)
+	instance := fmt.Sprintf("s%dt%sn%sc%d", req.SysID, strconv.FormatInt(nowUTC.UnixNano(), 36), s.bootNonce, cmdSeq)
 	entityID, err := CommandEntityID(s.org, s.platform, instance)
 	if err != nil {
 		return CommandResult{}, err
@@ -2667,7 +2824,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 
 	s.mu.Lock()
 	curTarget, curOK := s.targets.ActuationTarget(req.SysID)
-	if err := validateCommandTarget(req.SysID, actionSlug, spec.sitlOnly, curTarget, curOK); err != nil {
+	if err := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, curTarget, curOK, s.monoNowFn()); err != nil {
 		s.mu.Unlock()
 		return CommandResult{}, err
 	}
@@ -2762,8 +2919,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		AckResult:  UnacknowledgedResult,
 		Displaced:  DisplacedIntact,
 		Detail:     "Awaiting COMMAND_ACK",
-		IssuedMs:   now.UnixMilli(),
-		UpdatedMs:  now.UnixMilli(),
+		IssuedMs:   nowUTC.UnixMilli(),
+		UpdatedMs:  nowUTC.UnixMilli(),
 	}
 	if err := s.store.Create(ctx, entity); err != nil {
 		s.mu.Lock()
@@ -2787,8 +2944,9 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		curMeta.displaced = DisplacedIntact
 	}
 	s.persistedAckMeta[entityID] = curMeta
+	sendMonoNow := s.monoNowFn()
 	sendTarget, sendOK := s.targets.ActuationTarget(req.SysID)
-	targetErr := validateCommandTarget(req.SysID, actionSlug, spec.sitlOnly, sendTarget, sendOK)
+	targetErr := validateCommandTargetAt(req.SysID, actionSlug, spec.sitlOnly, sendTarget, sendOK, sendMonoNow)
 	peerChanged := targetErr == nil && (normalizeControlPeer(sendTarget.PeerAddr) != normPeer ||
 		(entity.Target != "" && sendTarget.EntityID != entity.Target) ||
 		(entity.Domain != "" && sendTarget.Domain != entity.Domain))

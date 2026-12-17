@@ -46,6 +46,12 @@ export interface ExternalContactFixtureInput {
   readonly corridor_entity_id?: string;
 }
 
+export interface PeerStatsFixture {
+  readonly verified_disarm_count: number;
+  readonly verified_nonzero_teleop_count: number;
+  readonly last_verified_nonzero_vel: readonly [number, number, number];
+}
+
 export interface CopStackFixture {
   readonly page: Page;
   readonly info: StackInfo;
@@ -59,6 +65,9 @@ export interface CopStackFixture {
   triggerTrunkPull(sysid: number): Promise<void>;
   restoreTrunkHealth(sysid: number): Promise<void>;
   setPeriodicPaused(sysid: number, paused: boolean): Promise<void>;
+  injectForgedAndReplay(sysid: number): Promise<void>;
+  setClockSyncLocked(sysid: number, locked: boolean): Promise<void>;
+  getPeerStats(sysid: number): Promise<PeerStatsFixture>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
 }
 
@@ -67,6 +76,7 @@ interface HarnessReply {
   ok?: boolean;
   error?: string;
   ready?: boolean;
+  peer_stats?: PeerStatsFixture;
 }
 
 function ensureCompiledUiBuild(): string {
@@ -86,7 +96,7 @@ class HarnessProcess {
   private readonly proc: ChildProcessWithoutNullStreams;
   private readonly pending = new Map<
     string,
-    { resolve: () => void; reject: (err: Error) => void }
+    { resolve: (reply: HarnessReply) => void; reject: (err: Error) => void }
   >();
   private nextReqId = 0;
   private stderrBuf = "";
@@ -180,7 +190,7 @@ class HarnessProcess {
             if (waiter) {
               harness.pending.delete(parsed.id);
               if (parsed.ok) {
-                waiter.resolve();
+                waiter.resolve(parsed);
               } else {
                 waiter.reject(
                   new Error(parsed.error ?? "e2eharness action failed"),
@@ -193,11 +203,11 @@ class HarnessProcess {
     );
   }
 
-  async sendCommand(payload: Record<string, unknown>): Promise<void> {
+  async sendCommand(payload: Record<string, unknown>): Promise<HarnessReply> {
     this.nextReqId += 1;
     const id = `req-${this.nextReqId}`;
     const line = `${JSON.stringify({ id, ...payload })}\n`;
-    await new Promise<void>((resolve, reject) => {
+    return await new Promise<HarnessReply>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.proc.stdin.write(line, (err) => {
         if (err) {
@@ -263,29 +273,66 @@ async function runWithStackFixture(
       info,
       pageErrors,
       consoleErrors,
-      pulseCrsfOverride: (sysid) =>
-        harness.sendCommand({ action: "pulseCrsfOverride", sysid }),
-      restoreCompanionTeleop: (sysid) =>
-        harness.sendCommand({ action: "restoreCompanionTeleop", sysid }),
-      setLinkTier: (sysid, tier) =>
-        harness.sendCommand({ action: "setLinkTier", sysid, tier }),
-      setDropCommandAck: (sysid, count) =>
-        harness.sendCommand({ action: "setDropCommandAck", sysid, count }),
-      emitStatusText: (sysid, severity, text) =>
-        harness.sendCommand({
+      pulseCrsfOverride: async (sysid) => {
+        await harness.sendCommand({ action: "pulseCrsfOverride", sysid });
+      },
+      restoreCompanionTeleop: async (sysid) => {
+        await harness.sendCommand({ action: "restoreCompanionTeleop", sysid });
+      },
+      setLinkTier: async (sysid, tier) => {
+        await harness.sendCommand({ action: "setLinkTier", sysid, tier });
+      },
+      setDropCommandAck: async (sysid, count) => {
+        await harness.sendCommand({
+          action: "setDropCommandAck",
+          sysid,
+          count,
+        });
+      },
+      emitStatusText: async (sysid, severity, text) => {
+        await harness.sendCommand({
           action: "emitStatusText",
           sysid,
           severity,
           text,
-        }),
-      triggerTrunkPull: (sysid) =>
-        harness.sendCommand({ action: "triggerTrunkPull", sysid }),
-      restoreTrunkHealth: (sysid) =>
-        harness.sendCommand({ action: "restoreTrunkHealth", sysid }),
-      setPeriodicPaused: (sysid, paused) =>
-        harness.sendCommand({ action: "setPeriodicPaused", sysid, paused }),
-      upsertExternalContact: (contact) =>
-        harness.sendCommand({ action: "upsertExternalContact", contact }),
+        });
+      },
+      triggerTrunkPull: async (sysid) => {
+        await harness.sendCommand({ action: "triggerTrunkPull", sysid });
+      },
+      restoreTrunkHealth: async (sysid) => {
+        await harness.sendCommand({ action: "restoreTrunkHealth", sysid });
+      },
+      setPeriodicPaused: async (sysid, paused) => {
+        await harness.sendCommand({
+          action: "setPeriodicPaused",
+          sysid,
+          paused,
+        });
+      },
+      injectForgedAndReplay: async (sysid) => {
+        await harness.sendCommand({ action: "injectForgedAndReplay", sysid });
+      },
+      setClockSyncLocked: async (sysid, locked) => {
+        await harness.sendCommand({
+          action: "setClockSyncLocked",
+          sysid,
+          locked,
+        });
+      },
+      getPeerStats: async (sysid) => {
+        const reply = await harness.sendCommand({
+          action: "getPeerStats",
+          sysid,
+        });
+        if (!reply.peer_stats) {
+          throw new Error("e2eharness getPeerStats returned no peer_stats");
+        }
+        return reply.peer_stats;
+      },
+      upsertExternalContact: async (contact) => {
+        await harness.sendCommand({ action: "upsertExternalContact", contact });
+      },
     });
   } finally {
     await harness.stop();
@@ -296,6 +343,7 @@ export const test = base.extend<{
   copStack: CopStackFixture;
   copStackCustomTiles: CopStackFixture;
   benchGate4Stack: CopStackFixture;
+  signingStack: CopStackFixture;
 }>({
   copStack: async ({ page }, use) => {
     await runWithStackFixture(page, [], use);
@@ -305,6 +353,9 @@ export const test = base.extend<{
   },
   benchGate4Stack: async ({ page }, use) => {
     await runWithStackFixture(page, ["-bench-gate4"], use);
+  },
+  signingStack: async ({ page }, use) => {
+    await runWithStackFixture(page, ["-signing"], use);
   },
 });
 

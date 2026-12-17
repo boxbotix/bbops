@@ -130,6 +130,9 @@ type ActuationTarget struct {
 	Domain                    string
 	Armed                     bool
 	HasAttitude               bool
+	SigningActive             bool
+	ClockSyncLocked           bool
+	LinkConnectedAt           time.Time
 	Authority                 string
 	AuthorityIncarnation      string
 	AuthorityEpoch            uint64
@@ -287,6 +290,7 @@ type vehicleSession struct {
 	seenLinkHbHistory               [256][]linkHbHistoryEntry
 	seenSeqOrder                    [256]uint64
 	lastPacketAt                    time.Time
+	linkConnectedAt                 time.Time
 	lastSeq                         uint8
 	lastMsgID                       uint32
 	linkLost                        bool
@@ -855,7 +859,7 @@ func (s *vehicleSession) recordAuthorityObservation(wallUTC time.Time) {
 	}
 }
 
-func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer netip.AddrPort, monoSample time.Time) {
+func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer netip.AddrPort, wallUTC, monoSample time.Time) {
 	normPeer := normalizeAddrPort(peer)
 	wasLost := s.linkLost
 	if wasLost {
@@ -863,6 +867,7 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 			s.seenLinkHbHistory = [256][]linkHbHistoryEntry{}
 			s.hasAttitude = false
 		}
+		s.linkConnectedAt = monoSample
 		s.authorityEpoch++
 		s.linkEpoch++
 		s.lastHbMonoAt = time.Time{}
@@ -948,9 +953,25 @@ type Tracker struct {
 	linkTimeout        time.Duration
 	supervisoryTimeout time.Duration
 	allowedPeers       []netip.Prefix
+	signingActive      atomic.Bool
 
 	mu       sync.RWMutex
 	sessions map[uint8]*vehicleSession
+}
+
+// SetSigningActive marks whether MAVLink v2 message signing is active on the tracker's link.
+func (t *Tracker) SetSigningActive(active bool) {
+	t.signingActive.Store(active)
+}
+
+// SigningActive reports whether MAVLink v2 message signing is active on the tracker's link.
+func (t *Tracker) SigningActive() bool {
+	return t.signingActive.Load()
+}
+
+// PeerAllowed reports whether peer is admitted by the tracker's configured allowed_peers prefixes.
+func (t *Tracker) PeerAllowed(peer netip.AddrPort) bool {
+	return t.peerAllowed(peer)
 }
 
 // Incarnation returns the unique per-instance tracker incarnation identifier.
@@ -1141,6 +1162,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	wasLost bool,
 	wallUTC, monoSample time.Time,
 ) ([]TransitionEvent, bool) {
+	wasUnconfirmed := !sess.currentLinkHbConfirmed
 	sess.currentLinkHbConfirmed = true
 	sess.clearTeleopUncertain()
 	sess.clearPendingNonSITLLinkTier()
@@ -1171,7 +1193,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	sess.recordAuthorityObservation(wallUTC)
 
 	var events []TransitionEvent
-	urgent := false
+	urgent := wasUnconfirmed
 	if wasLost {
 		events = append(events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		urgent = true
@@ -1332,6 +1354,7 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 						if diff := diffHeartbeatReasons(sess.snap, appliedNext); len(diff) > 0 {
 							return t.commitConfirmedHeartbeatLocked(sess, sysid, gapSeq, sess.snap, appliedNext, gapOrder, gapHbReceiptSeq, false, gapHbWall, gapHbMono)
 						}
+						wasUnconfirmed := !sess.currentLinkHbConfirmed
 						sess.currentLinkHbConfirmed = true
 						if gapOrder > sess.lastHbOrder {
 							sess.lastHbOrder = gapOrder
@@ -1342,6 +1365,12 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 						sess.recordLinkHbHistory(gapSeq, appliedKey)
 						sess.clearTeleopUncertain()
 						sess.clearPendingNonSITLLinkTier()
+						if wasUnconfirmed {
+							sess.snap.HeartbeatObservedUnixNs = appliedNext.HeartbeatObservedUnixNs
+							sess.snap.ObservedAt = appliedNext.ObservedAt
+							sess.rev++
+							return nil, true
+						}
 					}
 				}
 				return nil, false
@@ -1446,10 +1475,11 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			snapHbOrder:            1,
 			currentLinkHbConfirmed: true,
 			linkEpoch:              1,
+			linkConnectedAt:        monoSample,
 		}
 		initKey := hbStateKeyOf(*snap)
 		newSess.recordHbSlot(seq, 1, initKey)
-		newSess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+		newSess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 		newSess.recordLinkHbHistory(seq, initKey)
 		newSess.recordAuthorityObservation(wallUTC)
 		t.sessions[sysid] = newSess
@@ -1498,7 +1528,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		if !confirmedOrder {
 			priorRestrictionOrder := sess.activeRestrictionMinOrder()
 			candLifePos := sess.projectedLifetimePos(seq)
-			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 			var preemptEvents []TransitionEvent
 			preemptUrgent := false
 			prev := sess.snap
@@ -1553,7 +1583,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 	}
 	candLifePos := sess.projectedLifetimePos(seq)
 	if wasLost && sess.shouldHoldPreLossHeartbeatAt(seq, normPeer, prev, next, candLifePos) {
-		sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+		sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 		var holdEvents []TransitionEvent
 		if isPreemptAuthority(next.Authority) {
 			preemptEvents, _ := t.applyUncorroboratedPreemptLocked(sess, sysid, seq, prev, next, 1, receiptSeq, true, wallUTC, monoSample)
@@ -1594,7 +1624,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		hbOrder <= sess.activeRestrictionMinOrder() {
 		nextKey := hbStateKeyOf(next)
 		if isPreemptAuthority(next.Authority) {
-			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 			if sess.currentLinkHbConfirmed || !sess.wasHbStateSeenBeforeCurrentLinkAt(seq, normPeer, nextKey, candLifePos) {
 				sess.recordLinkHbHistoryAtOrder(seq, hbOrder, nextKey)
 			}
@@ -1631,7 +1661,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			sess.shouldHoldPreLossHeartbeatAt(seq, normPeer, prev, next, candLifePos)) {
 		nextKey := hbStateKeyOf(next)
 		if isPreemptAuthority(next.Authority) {
-			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+			sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 			if sess.currentLinkHbConfirmed || !sess.wasHbStateSeenBeforeCurrentLinkAt(seq, normPeer, nextKey, candLifePos) {
 				sess.recordLinkHbHistoryAtOrder(seq, hbOrder, nextKey)
 			}
@@ -1668,7 +1698,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		}
 	}
 
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 	hbEvents, hbUrgent := t.commitConfirmedHeartbeatLocked(sess, sysid, seq, prev, next, hbOrder, receiptSeq, wasLost, wallUTC, monoSample)
 	return IngestOutcome{
 		Accepted:      true,
@@ -1751,7 +1781,7 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	sess.snap = next
 	sess.hasSysStatus = true
 	sess.rev++
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, peer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, peer, wallUTC, monoSample)
 	failsafeInc := hadSysStatus && next.Failsafes > prevFailsafes
 	if wasLost || failsafeInc {
 		sess.recordAuthorityObservation(wallUTC)
@@ -1858,7 +1888,7 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 	sess.hasAttitude = true
 	sess.hasHeading = true
 	sess.rev++
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDAttitudeQuaternion, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDAttitudeQuaternion, normPeer, wallUTC, monoSample)
 
 	tf := buildTelemetryFrame(sess, seq, mavcodec.MsgIDAttitudeQuaternion, wallUTC)
 	out := IngestOutcome{
@@ -1923,7 +1953,7 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 	sess.snap = next
 	sess.hasLocalPos = true
 	sess.rev++
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDLocalPositionNED, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDLocalPositionNED, normPeer, wallUTC, monoSample)
 
 	tf := buildTelemetryFrame(sess, seq, mavcodec.MsgIDLocalPositionNED, wallUTC)
 	out := IngestOutcome{
@@ -2008,7 +2038,7 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 		sess.hasHeading = hasFallbackHdg
 	}
 	sess.rev++
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDGlobalPositionInt, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDGlobalPositionInt, normPeer, wallUTC, monoSample)
 
 	tf := buildTelemetryFrame(sess, seq, mavcodec.MsgIDGlobalPositionInt, wallUTC)
 	out := IngestOutcome{
@@ -2066,7 +2096,7 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 		sess.rev++
 		urgent = true
 	}
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDCommandAck, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDCommandAck, normPeer, wallUTC, monoSample)
 	if wasLost {
 		candPos = 1
 		advanceHead = true
@@ -2166,7 +2196,7 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 		snap = next
 		urgent = true
 	}
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDStatusText, normPeer, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDStatusText, normPeer, wallUTC, monoSample)
 	if wasLost {
 		sess.recordAuthorityObservation(wallUTC)
 		events = append(events, newLinkTransitionEvent(snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDStatusText, EventKindLinkRestored, "link_restored", wallUTC))
@@ -2417,6 +2447,28 @@ func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 	if !ok || !sess.peerAddr.IsValid() {
 		return ActuationTarget{}, false
 	}
+	return t.buildActuationTargetLocked(sysid, sess), true
+}
+
+// ActuationTargets returns a deterministic sysid-ordered snapshot of all admitted
+// vehicles' ActuationTarget records under the Tracker lock.
+func (t *Tracker) ActuationTargets() []ActuationTarget {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]ActuationTarget, 0, len(t.sessions))
+	for sysid, sess := range t.sessions {
+		if !sess.peerAddr.IsValid() {
+			continue
+		}
+		out = append(out, t.buildActuationTargetLocked(sysid, sess))
+	}
+	slices.SortFunc(out, func(a, b ActuationTarget) int {
+		return int(a.SysID) - int(b.SysID)
+	})
+	return out
+}
+
+func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) ActuationTarget {
 	uncertainTier := sess.pendingNonSITLLinkTier
 	if uncertainTier == "" {
 		uncertainTier = sess.uncertainLinkTier
@@ -2428,6 +2480,9 @@ func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 		PeerAddr:                  sess.peerAddr,
 		Armed:                     sess.snap.Armed,
 		HasAttitude:               sess.hasAttitude,
+		SigningActive:             t.signingActive.Load(),
+		ClockSyncLocked:           sess.currentLinkHbConfirmed && !sess.linkLost && sess.snap.Flags.ClockSyncLocked,
+		LinkConnectedAt:           sess.linkConnectedAt,
 		Authority:                 sess.snap.Authority,
 		AuthorityIncarnation:      t.incarnation,
 		AuthorityEpoch:            sess.authorityEpoch,
@@ -2451,7 +2506,7 @@ func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 		UncertainLinkTier:         uncertainTier,
 		UncertainArmed:            sess.uncertainArmed,
 		HeartbeatObservedUnixNs:   sess.snap.HeartbeatObservedUnixNs,
-	}, true
+	}
 }
 
 // ResolveObservation resolves an inbound operator observation (optional obsRev,

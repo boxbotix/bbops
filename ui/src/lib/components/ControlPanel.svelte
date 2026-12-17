@@ -69,6 +69,10 @@
       : safety.hasAttitude,
   );
 
+  const signingMotionBlocked = $derived(
+    controller.signingMotionGateReason !== null,
+  );
+
   let trackedVehicleSysId: number | null = null;
   $effect(() => {
     const nextSysId = vehicle.sysid;
@@ -484,6 +488,40 @@
     </div>
   {/if}
 
+  {#if controller.signingActive && controller.signingMotionGateReason !== null}
+    <div
+      class="signing-gate-banner"
+      data-testid="control-signing-gate-banner"
+      data-gate-reason={controller.signingMotionGateReason}
+      role="status"
+      aria-live="polite"
+    >
+      {#if controller.signingMotionGateReason === "status_pending"}
+        <strong>SIGNED C2 · CHECKING WARMUP</strong>
+        <span>
+          Awaiting host signing warmup status — Hold Position and Disarm remain
+          available.
+        </span>
+      {:else if controller.signingMotionGateReason === "warmup_holdoff"}
+        <strong>
+          SIGNED C2 WARMUP · {(
+            controller.signingHoldoffRemainingMs / 1000
+          ).toFixed(1)}s
+        </strong>
+        <span>
+          5-second post-connect holdoff active — Hold Position and Disarm remain
+          available immediately.
+        </span>
+      {:else}
+        <strong>SIGNED C2 · CLOCK UNLOCKED</strong>
+        <span>
+          Vehicle clock sync is unlocked — Arm, mode changes, and velocity
+          commands are blocked; Hold Position and Disarm remain available.
+        </span>
+      {/if}
+    </div>
+  {/if}
+
   {#if controller.lastError}
     <div class="error-banner" data-testid="control-error-banner" role="alert">
       <span>{controller.lastError}</span>
@@ -509,7 +547,8 @@
       data-testid="cmd-arm"
       disabled={!safety.canIssueStandardCommand ||
         safety.armed ||
-        isCommandPending}
+        isCommandPending ||
+        signingMotionBlocked}
       onclick={() => sendAction("arm")}
     >
       Arm
@@ -527,7 +566,9 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-mode-teleop"
-      disabled={!safety.canIssueStandardCommand || isCommandPending}
+      disabled={!safety.canIssueStandardCommand ||
+        isCommandPending ||
+        signingMotionBlocked}
       onclick={() => sendAction("mode-teleop")}
     >
       Teleop Mode
@@ -536,7 +577,9 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-mode-autonomous"
-      disabled={!safety.canIssueStandardCommand || isCommandPending}
+      disabled={!safety.canIssueStandardCommand ||
+        isCommandPending ||
+        signingMotionBlocked}
       onclick={() => sendAction("mode-autonomous")}
     >
       Auto Mode
@@ -615,7 +658,8 @@
           class:active={controller.engaged}
           data-testid="teleop-engage-btn"
           aria-pressed={controller.engaged}
-          disabled={!controller.engaged && !safety.canEngageTeleop}
+          disabled={!controller.engaged &&
+            (!safety.canEngageTeleop || signingMotionBlocked)}
           onpointerdown={(ev) => {
             if (ev.button === 0) {
               activeButtonKey = null;
@@ -854,6 +898,18 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.66rem;
     color: #fecaca;
+  }
+
+  .signing-gate-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    border: 1px solid #f59e0b;
+    background: rgba(120, 53, 15, 0.72);
+    color: #fef3c7;
+    font-size: 0.72rem;
   }
 
   .error-banner {

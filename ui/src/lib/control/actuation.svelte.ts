@@ -29,6 +29,10 @@ import {
 
 export const CONTROL_COMMAND_PATH = "/control/command";
 export const CONTROL_TELEOP_PATH = "/control/teleop";
+export const CONTROL_STATUS_PATH = "/control/status";
+export const DEFAULT_SIGNING_HOLDOFF_MS = 5000;
+const SIGNING_COUNTDOWN_TICK_MS = 100;
+const SIGNING_STATUS_RETRY_MS = 250;
 
 export const DEFAULT_TELEOP_INTERVAL_MS = 50; // 20 Hz within [10..30 Hz] contract
 export const DEFAULT_TELEOP_LEASE_TTL_MS = 240; // Conservative match for server 240 ms #84 lease TTL
@@ -119,6 +123,24 @@ export interface ControlTeleopWireResult {
   readonly expires_ms?: number;
 }
 
+export interface ControlVehicleStatusWire {
+  readonly sysid: number;
+  readonly signing_active: boolean;
+  readonly clock_sync_locked: boolean;
+  readonly link_lost: boolean;
+  readonly holdoff_remaining_ms: number;
+}
+
+export interface ControlStatusWireResult {
+  readonly signing_active: boolean;
+  readonly holdoff_ms: number;
+  readonly server_now_ms: number;
+  readonly vehicles: readonly ControlVehicleStatusWire[];
+}
+
+export type SigningMotionGateReason =
+  "status_pending" | "warmup_holdoff" | "clock_sync_unlocked";
+
 export interface ControlErrorDetail {
   readonly code: string;
   readonly message: string;
@@ -136,6 +158,7 @@ export interface ControlClient {
   submitTeleop(
     req: ControlTeleopRequest,
   ): Promise<ControlResponse<ControlTeleopWireResult>>;
+  getStatus?(sysid?: number): Promise<ControlResponse<ControlStatusWireResult>>;
 }
 
 export interface CreateControlClientOptions {
@@ -160,6 +183,7 @@ export interface LiveActuationSafety {
   readonly sysid: number;
   readonly armed: boolean;
   readonly hasAttitude: boolean;
+  readonly clockSyncLocked: boolean;
   readonly authority: ControlAuthority;
   readonly companionMode: CompanionMode;
   readonly linkTier: LinkTier;
@@ -227,6 +251,10 @@ export interface ActuationController {
   readonly engagedSession: string | null;
   readonly leaseRenewalPending: boolean;
   readonly hasAttitude: boolean;
+  readonly signingActive: boolean;
+  readonly signingStatusPending: boolean;
+  readonly signingHoldoffRemainingMs: number;
+  readonly signingMotionGateReason: SigningMotionGateReason | null;
   readonly frame: TeleopFrame;
   readonly axes: TeleopAxes;
   readonly padNormX: number;
@@ -261,6 +289,7 @@ export interface ActuationController {
     params?: { param1?: number; param2?: number; param3?: number },
     freshnessContext?: FleetFreshnessContext,
   ): Promise<ControlResponse<ControlCommandWireResult>>;
+  refreshSigningStatus(sysid?: number): Promise<void>;
   clearError(): void;
   dispose(): void;
 }
@@ -294,32 +323,9 @@ function roundAxis(v: number): number {
   return Math.round(v * 1000) / 1000;
 }
 
-async function postControlJson<T>(
-  fetchImpl: typeof fetch,
-  url: string,
-  payload: unknown,
+async function parseControlJsonResponse<T>(
+  resp: Response,
 ): Promise<ControlResponse<T>> {
-  let resp: Response;
-  try {
-    resp = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      error: {
-        code: "network_error",
-        message:
-          err instanceof Error ? err.message : "Control HTTP request failed",
-        status: 0,
-      },
-    };
-  }
-
   let parsed: unknown = null;
   try {
     parsed = await resp.json();
@@ -369,6 +375,60 @@ async function postControlJson<T>(
   };
 }
 
+async function postControlJson<T>(
+  fetchImpl: typeof fetch,
+  url: string,
+  payload: unknown,
+): Promise<ControlResponse<T>> {
+  let resp: Response;
+  try {
+    resp = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: "network_error",
+        message:
+          err instanceof Error ? err.message : "Control HTTP request failed",
+        status: 0,
+      },
+    };
+  }
+  return parseControlJsonResponse<T>(resp);
+}
+
+async function getControlJson<T>(
+  fetchImpl: typeof fetch,
+  url: string,
+): Promise<ControlResponse<T>> {
+  let resp: Response;
+  try {
+    resp = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: "network_error",
+        message:
+          err instanceof Error ? err.message : "Control status request failed",
+        status: 0,
+      },
+    };
+  }
+  return parseControlJsonResponse<T>(resp);
+}
+
 export function createControlClient(
   options: CreateControlClientOptions = {},
 ): ControlClient {
@@ -389,6 +449,14 @@ export function createControlClient(
         fetchImpl,
         `${baseUrl}${CONTROL_TELEOP_PATH}`,
         req,
+      );
+    },
+    getStatus(sysid) {
+      const qs =
+        sysid !== undefined && Number.isInteger(sysid) ? `?sysid=${sysid}` : "";
+      return getControlJson<ControlStatusWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_STATUS_PATH}${qs}`,
       );
     },
   };
@@ -713,6 +781,9 @@ export function resolveLiveActuationSafety(
       : undefined;
 
   const armed = useEventOverlay ? latestEv.armed : vehicle.armed;
+  const clockSyncLocked = useEventOverlay
+    ? latestEv.flags.clock_sync_locked
+    : vehicle.healthFlags.clock_sync_locked;
   const authority = useEventOverlay ? latestEv.authority : vehicle.authority;
   const companionMode = useEventOverlay
     ? latestEv.companion_mode
@@ -754,6 +825,7 @@ export function resolveLiveActuationSafety(
     sysid: vehicle.sysid,
     armed,
     hasAttitude,
+    clockSyncLocked,
     authority,
     companionMode,
     linkTier,
@@ -848,6 +920,34 @@ export function createActuationController(
   let leaseConfirmed = $state(false);
   let renewalGraceActive = $state(false);
   let activeHasAttitude = $state(false);
+  let activeClockSyncLocked = $state(false);
+  let signingActive = $state(false);
+  let signingStatusKnown = $state(typeof client.getStatus !== "function");
+  let holdoffTickPerf = $state(perfNow());
+  interface VehicleSigningStatusEntry {
+    readonly holdoffDeadlinePerf: number;
+    readonly clockSyncLocked: boolean;
+  }
+  const vehicleSigningStatusBySysId = new SvelteMap<
+    number,
+    VehicleSigningStatusEntry
+  >();
+  let holdoffCountdownTimer: ReturnType<typeof setInterval> | null = null;
+  type StatusScopeKey = number | "global";
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const statusRetryTimersByScope = new Map<
+    StatusScopeKey,
+    ReturnType<typeof setTimeout>
+  >();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const statusGenByScope = new Map<StatusScopeKey, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const statusInFlightGenByScope = new Map<StatusScopeKey, number>();
+  let hostSessionEpoch = 0;
+  let lastTelemetryReconnectCount = telemetryStore.reconnectCount;
+  let lastSkgStatus = skgStore.status;
+  let lastActiveLinkLost = false;
+  let disposed = false;
   let frame = $state<TeleopFrame>("local-ned");
   let axes = $state<TeleopAxes>(ZERO_TELEOP_AXES);
   let padNormX = $state(0);
@@ -1210,6 +1310,18 @@ export function createActuationController(
       return false;
     }
     syncActiveAttitudeState(sysid, liveSafety.hasAttitude, false);
+    const gateReason = computeSigningMotionGateReasonForSysId(
+      sysid,
+      liveSafety,
+    );
+    if (gateReason !== null) {
+      if (activeSysId === sysid) {
+        activeClockSyncLocked = liveSafety.clockSyncLocked;
+      }
+      lastError = signingMotionGateMessage(sysid, gateReason);
+      void disengageTeleop({ sendZero: true });
+      return false;
+    }
     if (liveSafety.canEngageTeleop) {
       return true;
     }
@@ -1514,8 +1626,458 @@ export function createActuationController(
     }
   }
 
+  function statusScopeKey(sysid?: number): StatusScopeKey {
+    return sysid !== undefined ? sysid : "global";
+  }
+
+  function stopHoldoffCountdownTimer(): void {
+    if (holdoffCountdownTimer !== null) {
+      clearIntervalFn(holdoffCountdownTimer);
+      holdoffCountdownTimer = null;
+    }
+  }
+
+  function clearStatusRetryTimerForScope(scope: StatusScopeKey): void {
+    const existing = statusRetryTimersByScope.get(scope);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      statusRetryTimersByScope.delete(scope);
+    }
+  }
+
+  function clearAllStatusRetryTimers(): void {
+    for (const timer of statusRetryTimersByScope.values()) {
+      clearTimeout(timer);
+    }
+    statusRetryTimersByScope.clear();
+  }
+
+  function bumpStatusGeneration(scope: StatusScopeKey): number {
+    const next = (statusGenByScope.get(scope) ?? 0) + 1;
+    statusGenByScope.set(scope, next);
+    return next;
+  }
+
+  function computeSigningMotionGateReasonForSysId(
+    sysid: number,
+    liveSafety: LiveActuationSafety | null,
+  ): SigningMotionGateReason | null {
+    if (typeof client.getStatus !== "function") {
+      return null;
+    }
+    if (!signingStatusKnown) {
+      return "status_pending";
+    }
+    if (!signingActive) {
+      return null;
+    }
+    const entry = vehicleSigningStatusBySysId.get(sysid);
+    if (!entry) {
+      return "status_pending";
+    }
+    if (Math.max(0, Math.ceil(entry.holdoffDeadlinePerf - perfNow())) > 0) {
+      return "warmup_holdoff";
+    }
+    const liveClockLocked = liveSafety
+      ? liveSafety.clockSyncLocked
+      : activeSysId === sysid
+        ? activeClockSyncLocked
+        : false;
+    if (!entry.clockSyncLocked || !liveClockLocked) {
+      return "clock_sync_unlocked";
+    }
+    return null;
+  }
+
+  function activeHoldoffRemainingMsAt(nowPerf: number): number {
+    if (!signingActive || activeSysId === null) {
+      return 0;
+    }
+    const entry = vehicleSigningStatusBySysId.get(activeSysId);
+    if (!entry) {
+      return 0;
+    }
+    return Math.max(0, Math.ceil(entry.holdoffDeadlinePerf - nowPerf));
+  }
+
+  function syncHoldoffCountdownTimer(): void {
+    if (disposed || !signingActive || activeSysId === null) {
+      stopHoldoffCountdownTimer();
+      return;
+    }
+    const curPerf = perfNow();
+    holdoffTickPerf = curPerf;
+    if (activeHoldoffRemainingMsAt(curPerf) <= 0) {
+      stopHoldoffCountdownTimer();
+      return;
+    }
+    if (holdoffCountdownTimer === null) {
+      holdoffCountdownTimer = setIntervalFn(() => {
+        if (disposed) {
+          stopHoldoffCountdownTimer();
+          return;
+        }
+        const tickPerf = perfNow();
+        holdoffTickPerf = tickPerf;
+        if (activeHoldoffRemainingMsAt(tickPerf) <= 0) {
+          stopHoldoffCountdownTimer();
+        }
+      }, SIGNING_COUNTDOWN_TICK_MS);
+    }
+  }
+
+  function scheduleStatusRetry(sysid?: number): void {
+    if (disposed || typeof client.getStatus !== "function") {
+      return;
+    }
+    const scope = statusScopeKey(sysid);
+    clearStatusRetryTimerForScope(scope);
+    const timer = setTimeout(() => {
+      statusRetryTimersByScope.delete(scope);
+      if (disposed) {
+        return;
+      }
+      if (
+        sysid !== undefined &&
+        activeSysId !== null &&
+        activeSysId !== sysid
+      ) {
+        return;
+      }
+      const targetSysId = sysid ?? activeSysId ?? undefined;
+      void startSigningStatusRead(targetSysId);
+    }, SIGNING_STATUS_RETRY_MS);
+    statusRetryTimersByScope.set(scope, timer);
+  }
+
+  function isSigningStatusPendingForActive(): boolean {
+    if (typeof client.getStatus !== "function") {
+      return false;
+    }
+    if (!signingStatusKnown) {
+      return true;
+    }
+    if (!signingActive || activeSysId === null) {
+      return false;
+    }
+    return !vehicleSigningStatusBySysId.has(activeSysId);
+  }
+
+  function computeSigningMotionGateReason(): SigningMotionGateReason | null {
+    if (typeof client.getStatus !== "function") {
+      return null;
+    }
+    if (!signingStatusKnown) {
+      return "status_pending";
+    }
+    if (!signingActive || activeSysId === null) {
+      return null;
+    }
+    const entry = vehicleSigningStatusBySysId.get(activeSysId);
+    if (!entry) {
+      return "status_pending";
+    }
+    if (activeHoldoffRemainingMsAt(holdoffTickPerf) > 0) {
+      return "warmup_holdoff";
+    }
+    if (!entry.clockSyncLocked || !activeClockSyncLocked) {
+      return "clock_sync_unlocked";
+    }
+    return null;
+  }
+
+  function signingMotionGateMessage(
+    sysid: number,
+    reason: SigningMotionGateReason,
+  ): string {
+    switch (reason) {
+      case "status_pending":
+        return `UXS #${sysid} awaiting current signing warmup status (Hold Position and Disarm remain available)`;
+      case "warmup_holdoff": {
+        const remSec = (activeHoldoffRemainingMsAt(perfNow()) / 1000).toFixed(
+          1,
+        );
+        return `UXS #${sysid} signed post-connect warmup active (${remSec}s remaining; Hold Position and Disarm remain available)`;
+      }
+      case "clock_sync_unlocked":
+        return `UXS #${sysid} clock sync is unlocked — signed start, mode, and velocity commands are blocked (Hold Position and Disarm remain available)`;
+    }
+  }
+
+  function isValidControlStatusVehicle(
+    v: unknown,
+  ): v is ControlVehicleStatusWire {
+    if (!isRecord(v)) {
+      return false;
+    }
+    return (
+      typeof v.sysid === "number" &&
+      Number.isInteger(v.sysid) &&
+      v.sysid >= 1 &&
+      v.sysid <= 254 &&
+      typeof v.clock_sync_locked === "boolean" &&
+      typeof v.link_lost === "boolean" &&
+      typeof v.holdoff_remaining_ms === "number" &&
+      Number.isFinite(v.holdoff_remaining_ms) &&
+      v.holdoff_remaining_ms >= 0
+    );
+  }
+
+  async function startSigningStatusRead(sysid?: number): Promise<void> {
+    if (disposed || typeof client.getStatus !== "function") {
+      return;
+    }
+    const scope = statusScopeKey(sysid);
+    const epoch = hostSessionEpoch;
+    const gen = statusGenByScope.get(scope) ?? 0;
+    if (statusInFlightGenByScope.get(scope) === gen) {
+      return;
+    }
+    clearStatusRetryTimerForScope(scope);
+    statusInFlightGenByScope.set(scope, gen);
+
+    let resp: ControlResponse<ControlStatusWireResult>;
+    try {
+      resp = await client.getStatus(sysid);
+    } catch {
+      if (
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        statusInFlightGenByScope.get(scope) === gen
+      ) {
+        statusInFlightGenByScope.delete(scope);
+      }
+      if (
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        (signingActive || !signingStatusKnown) &&
+        (sysid === undefined || activeSysId === sysid)
+      ) {
+        if (sysid !== undefined) {
+          vehicleSigningStatusBySysId.delete(sysid);
+        }
+        scheduleStatusRetry(sysid);
+      }
+      return;
+    }
+
+    if (disposed || epoch !== hostSessionEpoch) {
+      return;
+    }
+    const wasActiveInFlight = statusInFlightGenByScope.get(scope) === gen;
+    if (wasActiveInFlight) {
+      statusInFlightGenByScope.delete(scope);
+    }
+    const currentGen = statusGenByScope.get(scope) ?? 0;
+    if (gen !== currentGen) {
+      if (
+        wasActiveInFlight &&
+        sysid !== undefined &&
+        activeSysId === sysid &&
+        (signingActive || !signingStatusKnown) &&
+        !telemetryStore.getLinkState(sysid)?.linkLost &&
+        !statusInFlightGenByScope.has(sysid) &&
+        !statusRetryTimersByScope.has(sysid)
+      ) {
+        void startSigningStatusRead(sysid);
+      }
+      return;
+    }
+
+    if (!resp.ok) {
+      if (sysid !== undefined) {
+        vehicleSigningStatusBySysId.delete(sysid);
+      }
+      if (
+        (signingActive || !signingStatusKnown) &&
+        (sysid === undefined || activeSysId === sysid)
+      ) {
+        scheduleStatusRetry(sysid);
+      }
+      return;
+    }
+    const rawResult = resp.result as unknown;
+    if (
+      !isRecord(rawResult) ||
+      typeof rawResult.signing_active !== "boolean" ||
+      !Array.isArray(rawResult.vehicles)
+    ) {
+      if (sysid !== undefined) {
+        vehicleSigningStatusBySysId.delete(sysid);
+      }
+      if (sysid === undefined || activeSysId === sysid) {
+        scheduleStatusRetry(sysid);
+      }
+      return;
+    }
+
+    const receivedAtPerf = perfNow();
+    const nextSigningActive = rawResult.signing_active;
+    if (!nextSigningActive) {
+      signingStatusKnown = true;
+      signingActive = false;
+      vehicleSigningStatusBySysId.clear();
+      statusInFlightGenByScope.clear();
+      clearAllStatusRetryTimers();
+      stopHoldoffCountdownTimer();
+      return;
+    }
+
+    signingStatusKnown = true;
+    signingActive = true;
+
+    // An unfiltered startup/global read only establishes host signing_active without
+    // overwriting or clearing per-vehicle status entries or pending requests.
+    if (sysid === undefined) {
+      let sawMalformed = false;
+      for (const rawVehicle of rawResult.vehicles) {
+        if (!isValidControlStatusVehicle(rawVehicle)) {
+          sawMalformed = true;
+        }
+      }
+      if (sawMalformed) {
+        scheduleStatusRetry(undefined);
+        return;
+      }
+      if (
+        activeSysId !== null &&
+        !vehicleSigningStatusBySysId.has(activeSysId) &&
+        !statusInFlightGenByScope.has(activeSysId) &&
+        !statusRetryTimersByScope.has(activeSysId) &&
+        !telemetryStore.getLinkState(activeSysId)?.linkLost
+      ) {
+        void startSigningStatusRead(activeSysId);
+      }
+      return;
+    }
+
+    let matchedVehicle: ControlVehicleStatusWire | null = null;
+    for (const rawVehicle of rawResult.vehicles) {
+      if (!isValidControlStatusVehicle(rawVehicle)) {
+        continue;
+      }
+      if (rawVehicle.sysid === sysid) {
+        matchedVehicle = rawVehicle;
+        break;
+      }
+    }
+
+    if (!matchedVehicle) {
+      vehicleSigningStatusBySysId.delete(sysid);
+      if (activeSysId === sysid) {
+        scheduleStatusRetry(sysid);
+      }
+      syncHoldoffCountdownTimer();
+      return;
+    }
+
+    const hostClockLocked =
+      matchedVehicle.clock_sync_locked && !matchedVehicle.link_lost;
+    vehicleSigningStatusBySysId.set(sysid, {
+      holdoffDeadlinePerf: receivedAtPerf + matchedVehicle.holdoff_remaining_ms,
+      clockSyncLocked: hostClockLocked,
+    });
+    if (
+      !hostClockLocked &&
+      !matchedVehicle.link_lost &&
+      activeSysId === sysid
+    ) {
+      scheduleStatusRetry(sysid);
+    }
+    syncHoldoffCountdownTimer();
+  }
+
+  async function refreshSigningStatus(sysid?: number): Promise<void> {
+    if (disposed || typeof client.getStatus !== "function") {
+      return;
+    }
+    const scope = statusScopeKey(sysid);
+    clearStatusRetryTimerForScope(scope);
+    bumpStatusGeneration(scope);
+    await startSigningStatusRead(sysid);
+  }
+
+  function invalidateSigningStatusForSysId(
+    sysid: number,
+    clearInFlight = false,
+  ): void {
+    if (typeof client.getStatus !== "function") {
+      return;
+    }
+    clearStatusRetryTimerForScope(sysid);
+    vehicleSigningStatusBySysId.delete(sysid);
+    bumpStatusGeneration(sysid);
+    if (clearInFlight) {
+      statusInFlightGenByScope.delete(sysid);
+    }
+  }
+
+  function resetHostSigningSession(refetchSysId?: number): void {
+    if (typeof client.getStatus !== "function") {
+      return;
+    }
+    hostSessionEpoch += 1;
+    clearAllStatusRetryTimers();
+    statusInFlightGenByScope.clear();
+    statusGenByScope.clear();
+    stopHoldoffCountdownTimer();
+    signingStatusKnown = false;
+    signingActive = false;
+    vehicleSigningStatusBySysId.clear();
+    if (refetchSysId !== undefined) {
+      void startSigningStatusRead(refetchSysId);
+    } else {
+      void startSigningStatusRead();
+    }
+  }
+
+  if (typeof client.getStatus === "function") {
+    void startSigningStatusRead();
+  }
+
+  const unsubscribeFeedReset =
+    telemetryStore.onFeedReset?.(() => {
+      resetHostSigningSession(activeSysId ?? undefined);
+    }) ?? null;
+
   const unsubscribeTransitions =
     telemetryStore.onTransitionEvent?.((ev) => {
+      // Update signing state first without returning early so base preemption
+      // handlers run unchanged for every event on signed and unsigned links.
+      if (typeof client.getStatus === "function") {
+        if (ev.kind === "link_lost") {
+          invalidateSigningStatusForSysId(ev.sysid, true);
+        } else if (ev.kind === "link_restored") {
+          invalidateSigningStatusForSysId(ev.sysid, false);
+          if (signingActive || !signingStatusKnown) {
+            void startSigningStatusRead(ev.sysid);
+          }
+        } else if (!ev.flags.clock_sync_locked) {
+          const existing = vehicleSigningStatusBySysId.get(ev.sysid);
+          if (existing !== undefined) {
+            vehicleSigningStatusBySysId.set(ev.sysid, {
+              holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
+              clockSyncLocked: false,
+            });
+          }
+          bumpStatusGeneration(ev.sysid);
+          if (
+            activeSysId === ev.sysid &&
+            signingActive &&
+            !statusInFlightGenByScope.has(ev.sysid) &&
+            !statusRetryTimersByScope.has(ev.sysid)
+          ) {
+            scheduleStatusRetry(ev.sysid);
+          }
+        }
+      }
+      if (activeSysId === ev.sysid) {
+        const liveSafety = resolveActiveSafety(ev.sysid);
+        activeClockSyncLocked = liveSafety
+          ? liveSafety.clockSyncLocked
+          : ev.flags.clock_sync_locked;
+      }
+
       if (ev.kind === "link_lost") {
         applyPreemptionEdge(
           ev.sysid,
@@ -1547,6 +2109,16 @@ export function createActuationController(
           ev.authority !== "companion-teleop")
       ) {
         clearEngagedSessionLocal();
+      }
+
+      if (engagedSysId === ev.sysid && signingActive) {
+        if (ev.kind === "link_restored") {
+          lastError = signingMotionGateMessage(ev.sysid, "status_pending");
+          void disengageTeleop({ sendZero: true });
+        } else if (!ev.flags.clock_sync_locked) {
+          lastError = `UXS #${ev.sysid} clock sync unlocked — teleop disengaged`;
+          void disengageTeleop({ sendZero: true });
+        }
       }
     }) ?? null;
 
@@ -1675,7 +2247,19 @@ export function createActuationController(
     );
 
     untrack(() => {
-      if (activeSysId !== vehicle.sysid) {
+      const prevSysId = activeSysId;
+      const sysIdChanged = activeSysId !== vehicle.sysid;
+      const telemetryReconnected =
+        telemetryStore.reconnectCount !== lastTelemetryReconnectCount;
+      const skgReconnected =
+        lastSkgStatus !== "connected" && skgStore.status === "connected";
+      const linkRestoredEdge =
+        !sysIdChanged && lastActiveLinkLost && !safety.linkLost;
+      lastTelemetryReconnectCount = telemetryStore.reconnectCount;
+      lastSkgStatus = skgStore.status;
+      lastActiveLinkLost = safety.linkLost;
+
+      if (sysIdChanged) {
         const prevEngaged = engagedSysId;
         activeSysId = vehicle.sysid;
         lastError = null;
@@ -1684,7 +2268,47 @@ export function createActuationController(
         }
       }
       activeEntityId = vehicle.id;
+      activeClockSyncLocked = safety.clockSyncLocked;
       syncActiveAttitudeState(vehicle.sysid, safety.hasAttitude, true);
+
+      if (typeof client.getStatus === "function") {
+        const entry = vehicleSigningStatusBySysId.get(vehicle.sysid);
+        const hasOutstanding =
+          statusInFlightGenByScope.has(vehicle.sysid) ||
+          statusRetryTimersByScope.has(vehicle.sysid);
+        if (telemetryReconnected || skgReconnected) {
+          resetHostSigningSession(vehicle.sysid);
+        } else if (sysIdChanged || prevSysId === null) {
+          invalidateSigningStatusForSysId(vehicle.sysid, false);
+          if (!safety.linkLost && (signingActive || !signingStatusKnown)) {
+            void startSigningStatusRead(vehicle.sysid);
+          } else {
+            syncHoldoffCountdownTimer();
+          }
+        } else if (linkRestoredEdge) {
+          // If onTransitionEvent(link_restored) already invalidated the entry
+          // and started a read or retry, do not bump generation or supersede it.
+          if (entry !== undefined || !hasOutstanding) {
+            invalidateSigningStatusForSysId(vehicle.sysid, false);
+            if (signingActive || !signingStatusKnown) {
+              void startSigningStatusRead(vehicle.sysid);
+            } else {
+              syncHoldoffCountdownTimer();
+            }
+          } else {
+            syncHoldoffCountdownTimer();
+          }
+        } else if (
+          signingActive &&
+          !safety.linkLost &&
+          !hasOutstanding &&
+          (!entry || !entry.clockSyncLocked)
+        ) {
+          void startSigningStatusRead(vehicle.sysid);
+        } else {
+          syncHoldoffCountdownTimer();
+        }
+      }
 
       if (safety.authority === "direct-crsf-override") {
         applyPreemptionEdge(
@@ -1714,12 +2338,20 @@ export function createActuationController(
       } else if (engagedSysId === vehicle.sysid && !safety.fresh) {
         lastError = `UXS #${vehicle.sysid} telemetry is stale (${safety.statusLabel}) — teleop disengaged`;
         void disengageTeleop({ sendZero: true });
-      } else if (
-        engagedSysId === vehicle.sysid &&
-        leaseAccepted &&
-        !hasSessionOrRenewalWindow()
-      ) {
-        expireConfirmedLeaseLocal(vehicle.sysid);
+      } else if (engagedSysId === vehicle.sysid) {
+        const reconcileGateReason = computeSigningMotionGateReasonForSysId(
+          vehicle.sysid,
+          safety,
+        );
+        if (reconcileGateReason !== null) {
+          lastError = signingMotionGateMessage(
+            vehicle.sysid,
+            reconcileGateReason,
+          );
+          void disengageTeleop({ sendZero: true });
+        } else if (leaseAccepted && !hasSessionOrRenewalWindow()) {
+          expireConfirmedLeaseLocal(vehicle.sysid);
+        }
       }
     });
 
@@ -1745,6 +2377,11 @@ export function createActuationController(
             : !safety?.armed
               ? `UXS #${vehicle.sysid} must be ARMED before engaging velocity teleop`
               : `UXS #${vehicle.sysid} authority is ${safety?.authority ?? vehicle.authority} (companion-teleop required)`;
+      return false;
+    }
+    const gateReason = computeSigningMotionGateReason();
+    if (gateReason !== null) {
+      lastError = signingMotionGateMessage(vehicle.sysid, gateReason);
       return false;
     }
 
@@ -1952,6 +2589,29 @@ export function createActuationController(
     reconcileVehicle(vehicle, freshnessContext);
 
     if (
+      action === "arm" ||
+      action === "mode-teleop" ||
+      action === "mode-autonomous"
+    ) {
+      const gateReason = computeSigningMotionGateReason();
+      if (gateReason !== null) {
+        const message = signingMotionGateMessage(vehicle.sysid, gateReason);
+        lastError = message;
+        return {
+          ok: false,
+          error: {
+            code:
+              gateReason === "clock_sync_unlocked"
+                ? "clock_sync_unlocked"
+                : "signing_holdoff_active",
+            message,
+            status: 409,
+          },
+        };
+      }
+    }
+
+    if (
       engagedSysId === vehicle.sysid &&
       (action === "disarm" ||
         action === "hold-position" ||
@@ -2128,6 +2788,18 @@ export function createActuationController(
     get hasAttitude() {
       return activeHasAttitude;
     },
+    get signingActive() {
+      return signingActive;
+    },
+    get signingStatusPending() {
+      return isSigningStatusPendingForActive();
+    },
+    get signingHoldoffRemainingMs() {
+      return activeHoldoffRemainingMsAt(holdoffTickPerf);
+    },
+    get signingMotionGateReason() {
+      return computeSigningMotionGateReason();
+    },
     get frame() {
       return frame;
     },
@@ -2194,14 +2866,20 @@ export function createActuationController(
     handlePadKeyUp,
     handleFocusLoss,
     sendDiscreteCommand,
+    refreshSigningStatus,
     clearError() {
       lastError = null;
     },
     dispose() {
+      disposed = true;
+      stopHoldoffCountdownTimer();
+      clearAllStatusRetryTimers();
+      statusInFlightGenByScope.clear();
       const prevSysId = engagedSysId;
       const prevSession = engagedSession ?? undefined;
       const stopSeq = prevSession !== undefined ? teleopSeq + 1 : undefined;
       clearEngagedSessionLocal();
+      unsubscribeFeedReset?.();
       unsubscribeTransitions?.();
       unsubscribeKinematics?.();
       if (prevSysId !== null) {
