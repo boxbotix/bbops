@@ -694,63 +694,11 @@ export function extractLatestVehicleCommand(
   return best;
 }
 
-function hasValidObsRev(ev: TransitionEvent): boolean {
-  return (
-    typeof ev.authority_incarnation === "string" &&
-    ev.authority_incarnation.length > 0 &&
-    typeof ev.observation_rev === "number" &&
-    Number.isFinite(ev.observation_rev) &&
-    ev.observation_rev > 0
-  );
-}
-
-function isControlEventNewerOrEqual(
-  cand: TransitionEvent,
-  current: TransitionEvent,
-): boolean {
-  if (
-    hasValidObsRev(cand) &&
-    hasValidObsRev(current) &&
-    cand.authority_incarnation === current.authority_incarnation
-  ) {
-    if (cand.observation_rev! !== current.observation_rev!) {
-      return cand.observation_rev! > current.observation_rev!;
-    }
-    return cand.timestamp >= current.timestamp;
-  }
-  return cand.timestamp >= current.timestamp;
-}
-
-function effectiveEventTimestampMs(
-  events: readonly TransitionEvent[],
-  target: TransitionEvent,
-): number {
-  let maxMs = target.timestamp;
-  if (!hasValidObsRev(target)) {
-    return maxMs;
-  }
-  for (let i = 0; i < events.length; i += 1) {
-    const ev = events[i];
-    if (!ev || ev.sysid !== target.sysid || !hasValidObsRev(ev)) {
-      continue;
-    }
-    if (
-      ev.authority_incarnation === target.authority_incarnation &&
-      ev.observation_rev! <= target.observation_rev! &&
-      ev.timestamp > maxMs
-    ) {
-      maxMs = ev.timestamp;
-    }
-  }
-  return maxMs;
-}
-
 function findLatestControlTransitionEvent(
   events: readonly TransitionEvent[],
   sysid: number,
 ): TransitionEvent | null {
-  let latest: TransitionEvent | null = null;
-  for (let i = 0; i < events.length; i += 1) {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i];
     if (!ev || ev.sysid !== sysid) {
       continue;
@@ -761,12 +709,10 @@ function findLatestControlTransitionEvent(
       ev.kind === "link_lost" ||
       ev.kind === "link_restored"
     ) {
-      if (latest === null || isControlEventNewerOrEqual(ev, latest)) {
-        latest = ev;
-      }
+      return ev;
     }
   }
-  return latest;
+  return null;
 }
 
 export function resolveLiveActuationSafety(
@@ -807,13 +753,9 @@ export function resolveLiveActuationSafety(
   const fallbackObsMs = fallbackObsIso
     ? Date.parse(fallbackObsIso)
     : Number.NaN;
-  const latestEvObsMs =
-    latestEv !== null
-      ? effectiveEventTimestampMs(telemetryStore.events, latestEv)
-      : Number.NaN;
   const useEventOverlay =
     latestEv !== null &&
-    (Number.isNaN(skgStateMs) || latestEvObsMs >= skgStateMs);
+    (Number.isNaN(skgStateMs) || latestEv.timestamp >= skgStateMs);
   const stateObservedMs = useEventOverlay
     ? latestEv.timestamp
     : Number.isFinite(fallbackObsMs)
@@ -839,15 +781,9 @@ export function resolveLiveActuationSafety(
       : undefined;
 
   const armed = useEventOverlay ? latestEv.armed : vehicle.armed;
-  const restoredWithoutHeartbeat =
-    useEventOverlay &&
-    latestEv.kind === "link_restored" &&
-    latestEv.msg_id !== 0;
-  const clockSyncLocked = restoredWithoutHeartbeat
-    ? false
-    : useEventOverlay
-      ? latestEv.flags.clock_sync_locked
-      : vehicle.healthFlags.clock_sync_locked;
+  const clockSyncLocked = useEventOverlay
+    ? latestEv.flags.clock_sync_locked
+    : vehicle.healthFlags.clock_sync_locked;
   const authority = useEventOverlay ? latestEv.authority : vehicle.authority;
   const companionMode = useEventOverlay
     ? latestEv.companion_mode
@@ -988,16 +924,14 @@ export function createActuationController(
   let signingActive = $state(false);
   let signingStatusKnown = $state(typeof client.getStatus !== "function");
   let holdoffTickPerf = $state(perfNow());
-  const holdoffDeadlinePerfBySysId = new SvelteMap<number, number>();
-  const statusKnownSysIds = new SvelteSet<number>();
-  const statusPendingSysIds = new SvelteSet<number>();
-  const unconfirmedClockSysIds = new SvelteSet<number>();
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const hostConfirmedClockLockMsBySysId = new Map<number, number>();
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const lastConfirmedLockedPerfBySysId = new Map<number, number>();
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const lastSeenLockedSkgStateMsBySysId = new Map<number, number>();
+  interface VehicleSigningStatusEntry {
+    readonly holdoffDeadlinePerf: number;
+    readonly clockSyncLocked: boolean;
+  }
+  const vehicleSigningStatusBySysId = new SvelteMap<
+    number,
+    VehicleSigningStatusEntry
+  >();
   let holdoffCountdownTimer: ReturnType<typeof setInterval> | null = null;
   type StatusScopeKey = number | "global";
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -1006,7 +940,9 @@ export function createActuationController(
     ReturnType<typeof setTimeout>
   >();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const statusFetchSeqByScope = new Map<StatusScopeKey, number>();
+  const statusGenByScope = new Map<StatusScopeKey, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const statusInFlightGenByScope = new Map<StatusScopeKey, number>();
   let hostSessionEpoch = 0;
   let lastTelemetryReconnectCount = telemetryStore.reconnectCount;
   let lastSkgStatus = skgStore.status;
@@ -1379,8 +1315,8 @@ export function createActuationController(
       liveSafety,
     );
     if (gateReason !== null) {
-      if (activeSysId === sysid && gateReason === "clock_sync_unlocked") {
-        activeClockSyncLocked = false;
+      if (activeSysId === sysid) {
+        activeClockSyncLocked = liveSafety.clockSyncLocked;
       }
       lastError = signingMotionGateMessage(sysid, gateReason);
       void disengageTeleop({ sendZero: true });
@@ -1716,37 +1652,10 @@ export function createActuationController(
     statusRetryTimersByScope.clear();
   }
 
-  function isEffectiveClockSyncLocked(
-    sysid: number,
-    safety: LiveActuationSafety | null,
-  ): boolean {
-    if (unconfirmedClockSysIds.has(sysid)) {
-      return false;
-    }
-    if (!safety) {
-      return activeSysId === sysid ? activeClockSyncLocked : false;
-    }
-    if (safety.clockSyncLocked) {
-      return true;
-    }
-    // If a non-heartbeat link_restored event still overlays an older SKG snapshot,
-    // allow an authoritative host GET /control/status clock_sync_locked=true sampled
-    // at or after that restoration to confirm lock without overriding any newer unlock.
-    const latestEv = findLatestControlTransitionEvent(
-      telemetryStore.events,
-      sysid,
-    );
-    const hostConfirmedMs = hostConfirmedClockLockMsBySysId.get(sysid);
-    if (
-      latestEv !== null &&
-      latestEv.kind === "link_restored" &&
-      latestEv.msg_id !== 0 &&
-      hostConfirmedMs !== undefined &&
-      hostConfirmedMs >= latestEv.timestamp
-    ) {
-      return true;
-    }
-    return false;
+  function bumpStatusGeneration(scope: StatusScopeKey): number {
+    const next = (statusGenByScope.get(scope) ?? 0) + 1;
+    statusGenByScope.set(scope, next);
+    return next;
   }
 
   function computeSigningMotionGateReasonForSysId(
@@ -1762,54 +1671,33 @@ export function createActuationController(
     if (!signingActive) {
       return null;
     }
-    if (statusPendingSysIds.has(sysid) || !statusKnownSysIds.has(sysid)) {
+    const entry = vehicleSigningStatusBySysId.get(sysid);
+    if (!entry) {
       return "status_pending";
     }
-    const deadline = holdoffDeadlinePerfBySysId.get(sysid);
-    if (
-      deadline !== undefined &&
-      Math.max(0, Math.ceil(deadline - perfNow())) > 0
-    ) {
+    if (Math.max(0, Math.ceil(entry.holdoffDeadlinePerf - perfNow())) > 0) {
       return "warmup_holdoff";
     }
-    if (!isEffectiveClockSyncLocked(sysid, liveSafety)) {
+    const liveClockLocked = liveSafety
+      ? liveSafety.clockSyncLocked
+      : activeSysId === sysid
+        ? activeClockSyncLocked
+        : false;
+    if (!entry.clockSyncLocked || !liveClockLocked) {
       return "clock_sync_unlocked";
     }
     return null;
-  }
-
-  function isTransitionEventCurrent(ev: TransitionEvent): boolean {
-    const latestEv = findLatestControlTransitionEvent(
-      telemetryStore.events,
-      ev.sysid,
-    );
-    if (latestEv !== null && !isControlEventNewerOrEqual(ev, latestEv)) {
-      return false;
-    }
-    const vehicle = resolveLiveVehicleForSysId(ev.sysid);
-    if (vehicle) {
-      const skgStateMs = vehicle.stateObservedAt
-        ? Date.parse(vehicle.stateObservedAt)
-        : Number.NaN;
-      if (Number.isFinite(skgStateMs)) {
-        const effMs = effectiveEventTimestampMs(telemetryStore.events, ev);
-        if (effMs < skgStateMs) {
-          return false;
-        }
-      }
-    }
-    return true;
   }
 
   function activeHoldoffRemainingMsAt(nowPerf: number): number {
     if (!signingActive || activeSysId === null) {
       return 0;
     }
-    const deadline = holdoffDeadlinePerfBySysId.get(activeSysId);
-    if (deadline === undefined) {
+    const entry = vehicleSigningStatusBySysId.get(activeSysId);
+    if (!entry) {
       return 0;
     }
-    return Math.max(0, Math.ceil(deadline - nowPerf));
+    return Math.max(0, Math.ceil(entry.holdoffDeadlinePerf - nowPerf));
   }
 
   function syncHoldoffCountdownTimer(): void {
@@ -1857,7 +1745,7 @@ export function createActuationController(
         return;
       }
       const targetSysId = sysid ?? activeSysId ?? undefined;
-      void refreshSigningStatus(targetSysId);
+      void startSigningStatusRead(targetSysId);
     }, SIGNING_STATUS_RETRY_MS);
     statusRetryTimersByScope.set(scope, timer);
   }
@@ -1872,10 +1760,7 @@ export function createActuationController(
     if (!signingActive || activeSysId === null) {
       return false;
     }
-    return (
-      statusPendingSysIds.has(activeSysId) ||
-      !statusKnownSysIds.has(activeSysId)
-    );
+    return !vehicleSigningStatusBySysId.has(activeSysId);
   }
 
   function computeSigningMotionGateReason(): SigningMotionGateReason | null {
@@ -1888,13 +1773,14 @@ export function createActuationController(
     if (!signingActive || activeSysId === null) {
       return null;
     }
-    if (isSigningStatusPendingForActive()) {
+    const entry = vehicleSigningStatusBySysId.get(activeSysId);
+    if (!entry) {
       return "status_pending";
     }
     if (activeHoldoffRemainingMsAt(holdoffTickPerf) > 0) {
       return "warmup_holdoff";
     }
-    if (unconfirmedClockSysIds.has(activeSysId) || !activeClockSyncLocked) {
+    if (!entry.clockSyncLocked || !activeClockSyncLocked) {
       return "clock_sync_unlocked";
     }
     return null;
@@ -1937,28 +1823,71 @@ export function createActuationController(
     );
   }
 
-  async function refreshSigningStatus(sysid?: number): Promise<void> {
+  async function startSigningStatusRead(sysid?: number): Promise<void> {
     if (disposed || typeof client.getStatus !== "function") {
       return;
     }
     const scope = statusScopeKey(sysid);
-    clearStatusRetryTimerForScope(scope);
     const epoch = hostSessionEpoch;
-    const reqStartedPerf = perfNow();
-    const seq = (statusFetchSeqByScope.get(scope) ?? 0) + 1;
-    statusFetchSeqByScope.set(scope, seq);
-    if (sysid !== undefined && (signingActive || !signingStatusKnown)) {
-      statusPendingSysIds.add(sysid);
-    }
-    const resp = await client.getStatus(sysid);
-    if (
-      disposed ||
-      epoch !== hostSessionEpoch ||
-      seq < (statusFetchSeqByScope.get(scope) ?? 0)
-    ) {
+    const gen = statusGenByScope.get(scope) ?? 0;
+    if (statusInFlightGenByScope.get(scope) === gen) {
       return;
     }
+    clearStatusRetryTimerForScope(scope);
+    statusInFlightGenByScope.set(scope, gen);
+
+    let resp: ControlResponse<ControlStatusWireResult>;
+    try {
+      resp = await client.getStatus(sysid);
+    } catch {
+      if (
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        statusInFlightGenByScope.get(scope) === gen
+      ) {
+        statusInFlightGenByScope.delete(scope);
+      }
+      if (
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        (signingActive || !signingStatusKnown) &&
+        (sysid === undefined || activeSysId === sysid)
+      ) {
+        if (sysid !== undefined) {
+          vehicleSigningStatusBySysId.delete(sysid);
+        }
+        scheduleStatusRetry(sysid);
+      }
+      return;
+    }
+
+    if (disposed || epoch !== hostSessionEpoch) {
+      return;
+    }
+    const wasActiveInFlight = statusInFlightGenByScope.get(scope) === gen;
+    if (wasActiveInFlight) {
+      statusInFlightGenByScope.delete(scope);
+    }
+    const currentGen = statusGenByScope.get(scope) ?? 0;
+    if (gen !== currentGen) {
+      if (
+        wasActiveInFlight &&
+        sysid !== undefined &&
+        activeSysId === sysid &&
+        (signingActive || !signingStatusKnown) &&
+        !telemetryStore.getLinkState(sysid)?.linkLost &&
+        !statusInFlightGenByScope.has(sysid) &&
+        !statusRetryTimersByScope.has(sysid)
+      ) {
+        void startSigningStatusRead(sysid);
+      }
+      return;
+    }
+
     if (!resp.ok) {
+      if (sysid !== undefined) {
+        vehicleSigningStatusBySysId.delete(sysid);
+      }
       if (
         (signingActive || !signingStatusKnown) &&
         (sysid === undefined || activeSysId === sysid)
@@ -1974,8 +1903,7 @@ export function createActuationController(
       !Array.isArray(rawResult.vehicles)
     ) {
       if (sysid !== undefined) {
-        statusKnownSysIds.delete(sysid);
-        statusPendingSysIds.add(sysid);
+        vehicleSigningStatusBySysId.delete(sysid);
       }
       if (sysid === undefined || activeSysId === sysid) {
         scheduleStatusRetry(sysid);
@@ -1984,20 +1912,12 @@ export function createActuationController(
     }
 
     const receivedAtPerf = perfNow();
-    const serverNowMs =
-      typeof rawResult.server_now_ms === "number" &&
-      Number.isFinite(rawResult.server_now_ms)
-        ? rawResult.server_now_ms
-        : null;
     const nextSigningActive = rawResult.signing_active;
     if (!nextSigningActive) {
       signingStatusKnown = true;
       signingActive = false;
-      statusPendingSysIds.clear();
-      statusKnownSysIds.clear();
-      holdoffDeadlinePerfBySysId.clear();
-      unconfirmedClockSysIds.clear();
-      hostConfirmedClockLockMsBySysId.clear();
+      vehicleSigningStatusBySysId.clear();
+      statusInFlightGenByScope.clear();
       clearAllStatusRetryTimers();
       stopHoldoffCountdownTimer();
       return;
@@ -2007,7 +1927,7 @@ export function createActuationController(
     signingActive = true;
 
     // An unfiltered startup/global read only establishes host signing_active without
-    // overwriting or clearing per-vehicle holdoff deadlines or pending requests.
+    // overwriting or clearing per-vehicle status entries or pending requests.
     if (sysid === undefined) {
       let sawMalformed = false;
       for (const rawVehicle of rawResult.vehicles) {
@@ -2021,88 +1941,74 @@ export function createActuationController(
       }
       if (
         activeSysId !== null &&
-        !statusKnownSysIds.has(activeSysId) &&
-        !statusPendingSysIds.has(activeSysId)
+        !vehicleSigningStatusBySysId.has(activeSysId) &&
+        !statusInFlightGenByScope.has(activeSysId) &&
+        !statusRetryTimersByScope.has(activeSysId) &&
+        !telemetryStore.getLinkState(activeSysId)?.linkLost
       ) {
-        void refreshSigningStatus(activeSysId);
+        void startSigningStatusRead(activeSysId);
       }
       return;
     }
 
-    let matchedRequested = false;
+    let matchedVehicle: ControlVehicleStatusWire | null = null;
     for (const rawVehicle of rawResult.vehicles) {
       if (!isValidControlStatusVehicle(rawVehicle)) {
         continue;
       }
-      if (rawVehicle.sysid !== sysid) {
-        continue;
-      }
-      matchedRequested = true;
-      holdoffDeadlinePerfBySysId.set(
-        rawVehicle.sysid,
-        receivedAtPerf + rawVehicle.holdoff_remaining_ms,
-      );
-      statusKnownSysIds.add(rawVehicle.sysid);
-      statusPendingSysIds.delete(rawVehicle.sysid);
-      if (rawVehicle.clock_sync_locked) {
-        unconfirmedClockSysIds.delete(rawVehicle.sysid);
-        hostConfirmedClockLockMsBySysId.set(
-          rawVehicle.sysid,
-          serverNowMs ?? now(),
-        );
-        if (activeSysId === rawVehicle.sysid) {
-          const liveSafety = resolveActiveSafety(rawVehicle.sysid);
-          activeClockSyncLocked = isEffectiveClockSyncLocked(
-            rawVehicle.sysid,
-            liveSafety,
-          );
-        }
-      } else if (!rawVehicle.link_lost) {
-        // Guard against a delayed HTTP status response sampled before a newer
-        // confirmed locked heartbeat or fleet snapshot arrived.
-        const liveSafety = resolveActiveSafety(rawVehicle.sysid);
-        const newerLockedSinceReq =
-          (lastConfirmedLockedPerfBySysId.get(rawVehicle.sysid) ?? -Infinity) >
-          reqStartedPerf;
-        const newerLockedByWall =
-          serverNowMs !== null &&
-          liveSafety !== null &&
-          liveSafety.clockSyncLocked &&
-          liveSafety.stateObservedMs !== null &&
-          liveSafety.stateObservedMs > serverNowMs;
-        if (!newerLockedSinceReq && !newerLockedByWall) {
-          unconfirmedClockSysIds.add(rawVehicle.sysid);
-          if (activeSysId === rawVehicle.sysid) {
-            activeClockSyncLocked = false;
-          }
-        }
+      if (rawVehicle.sysid === sysid) {
+        matchedVehicle = rawVehicle;
+        break;
       }
     }
 
-    if (!matchedRequested) {
-      statusKnownSysIds.delete(sysid);
-      statusPendingSysIds.add(sysid);
+    if (!matchedVehicle) {
+      vehicleSigningStatusBySysId.delete(sysid);
       if (activeSysId === sysid) {
         scheduleStatusRetry(sysid);
       }
-    } else if (activeSysId === sysid && unconfirmedClockSysIds.has(sysid)) {
-      // Keep the selected vehicle's status refresh alive until the host confirms
-      // a current-link locked heartbeat (including when heartbeat flags are unchanged).
+      syncHoldoffCountdownTimer();
+      return;
+    }
+
+    const hostClockLocked =
+      matchedVehicle.clock_sync_locked && !matchedVehicle.link_lost;
+    vehicleSigningStatusBySysId.set(sysid, {
+      holdoffDeadlinePerf: receivedAtPerf + matchedVehicle.holdoff_remaining_ms,
+      clockSyncLocked: hostClockLocked,
+    });
+    if (
+      !hostClockLocked &&
+      !matchedVehicle.link_lost &&
+      activeSysId === sysid
+    ) {
       scheduleStatusRetry(sysid);
     }
     syncHoldoffCountdownTimer();
   }
 
-  function invalidateSigningStatusForSysId(sysid: number): void {
+  async function refreshSigningStatus(sysid?: number): Promise<void> {
+    if (disposed || typeof client.getStatus !== "function") {
+      return;
+    }
+    const scope = statusScopeKey(sysid);
+    clearStatusRetryTimerForScope(scope);
+    bumpStatusGeneration(scope);
+    await startSigningStatusRead(sysid);
+  }
+
+  function invalidateSigningStatusForSysId(
+    sysid: number,
+    clearInFlight = false,
+  ): void {
     if (typeof client.getStatus !== "function") {
       return;
     }
     clearStatusRetryTimerForScope(sysid);
-    statusKnownSysIds.delete(sysid);
-    holdoffDeadlinePerfBySysId.delete(sysid);
-    hostConfirmedClockLockMsBySysId.delete(sysid);
-    if (signingActive || !signingStatusKnown) {
-      statusPendingSysIds.add(sysid);
+    vehicleSigningStatusBySysId.delete(sysid);
+    bumpStatusGeneration(sysid);
+    if (clearInFlight) {
+      statusInFlightGenByScope.delete(sysid);
     }
   }
 
@@ -2112,26 +2018,21 @@ export function createActuationController(
     }
     hostSessionEpoch += 1;
     clearAllStatusRetryTimers();
+    statusInFlightGenByScope.clear();
+    statusGenByScope.clear();
     stopHoldoffCountdownTimer();
     signingStatusKnown = false;
     signingActive = false;
-    statusKnownSysIds.clear();
-    statusPendingSysIds.clear();
-    holdoffDeadlinePerfBySysId.clear();
-    unconfirmedClockSysIds.clear();
-    hostConfirmedClockLockMsBySysId.clear();
-    lastConfirmedLockedPerfBySysId.clear();
-    lastSeenLockedSkgStateMsBySysId.clear();
+    vehicleSigningStatusBySysId.clear();
     if (refetchSysId !== undefined) {
-      statusPendingSysIds.add(refetchSysId);
-      void refreshSigningStatus(refetchSysId);
+      void startSigningStatusRead(refetchSysId);
     } else {
-      void refreshSigningStatus();
+      void startSigningStatusRead();
     }
   }
 
   if (typeof client.getStatus === "function") {
-    void refreshSigningStatus();
+    void startSigningStatusRead();
   }
 
   const unsubscribeFeedReset =
@@ -2141,47 +2042,49 @@ export function createActuationController(
 
   const unsubscribeTransitions =
     telemetryStore.onTransitionEvent?.((ev) => {
-      if (!isTransitionEventCurrent(ev)) {
-        return;
+      // Update signing state first without returning early so base preemption
+      // handlers run unchanged for every event on signed and unsigned links.
+      if (typeof client.getStatus === "function") {
+        if (ev.kind === "link_lost") {
+          invalidateSigningStatusForSysId(ev.sysid, true);
+        } else if (ev.kind === "link_restored") {
+          invalidateSigningStatusForSysId(ev.sysid, false);
+          if (signingActive || !signingStatusKnown) {
+            void startSigningStatusRead(ev.sysid);
+          }
+        } else if (!ev.flags.clock_sync_locked) {
+          const existing = vehicleSigningStatusBySysId.get(ev.sysid);
+          if (existing !== undefined) {
+            vehicleSigningStatusBySysId.set(ev.sysid, {
+              holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
+              clockSyncLocked: false,
+            });
+          }
+          bumpStatusGeneration(ev.sysid);
+          if (
+            activeSysId === ev.sysid &&
+            signingActive &&
+            !statusInFlightGenByScope.has(ev.sysid) &&
+            !statusRetryTimersByScope.has(ev.sysid)
+          ) {
+            scheduleStatusRetry(ev.sysid);
+          }
+        }
       }
+      if (activeSysId === ev.sysid) {
+        const liveSafety = resolveActiveSafety(ev.sysid);
+        activeClockSyncLocked = liveSafety
+          ? liveSafety.clockSyncLocked
+          : ev.flags.clock_sync_locked;
+      }
+
       if (ev.kind === "link_lost") {
         applyPreemptionEdge(
           ev.sysid,
           "link-lost",
           `UXS #${ev.sysid} link lost — teleop disengaged`,
         );
-        unconfirmedClockSysIds.delete(ev.sysid);
-        invalidateSigningStatusForSysId(ev.sysid);
         return;
-      }
-      if (ev.kind === "link_restored") {
-        if (ev.msg_id !== 0) {
-          unconfirmedClockSysIds.add(ev.sysid);
-        } else if (ev.flags.clock_sync_locked) {
-          unconfirmedClockSysIds.delete(ev.sysid);
-          lastConfirmedLockedPerfBySysId.set(ev.sysid, perfNow());
-        }
-        invalidateSigningStatusForSysId(ev.sysid);
-        if (typeof client.getStatus === "function") {
-          void refreshSigningStatus(ev.sysid);
-        }
-      } else if (ev.kind === "heartbeat_edge" && ev.msg_id === 0) {
-        unconfirmedClockSysIds.delete(ev.sysid);
-        if (ev.flags.clock_sync_locked) {
-          lastConfirmedLockedPerfBySysId.set(ev.sysid, perfNow());
-        }
-      }
-
-      const liveSafety = resolveActiveSafety(ev.sysid);
-      const resolvedClockLocked = liveSafety
-        ? isEffectiveClockSyncLocked(ev.sysid, liveSafety)
-        : !unconfirmedClockSysIds.has(ev.sysid) && ev.flags.clock_sync_locked;
-      if (activeSysId === ev.sysid) {
-        activeClockSyncLocked = resolvedClockLocked;
-      }
-      if (engagedSysId === ev.sysid && signingActive && !resolvedClockLocked) {
-        lastError = `UXS #${ev.sysid} clock sync unlocked — teleop disengaged`;
-        void disengageTeleop({ sendZero: true });
       }
       if (ev.authority === "direct-crsf-override") {
         applyPreemptionEdge(
@@ -2206,6 +2109,16 @@ export function createActuationController(
           ev.authority !== "companion-teleop")
       ) {
         clearEngagedSessionLocal();
+      }
+
+      if (engagedSysId === ev.sysid && signingActive) {
+        if (ev.kind === "link_restored") {
+          lastError = signingMotionGateMessage(ev.sysid, "status_pending");
+          void disengageTeleop({ sendZero: true });
+        } else if (!ev.flags.clock_sync_locked) {
+          lastError = `UXS #${ev.sysid} clock sync unlocked — teleop disengaged`;
+          void disengageTeleop({ sendZero: true });
+        }
       }
     }) ?? null;
 
@@ -2355,47 +2268,45 @@ export function createActuationController(
         }
       }
       activeEntityId = vehicle.id;
-      const skgObsMs = vehicle.stateObservedAt
-        ? Date.parse(vehicle.stateObservedAt)
-        : Number.NaN;
-      if (
-        vehicle.healthFlags.clock_sync_locked &&
-        Number.isFinite(skgObsMs) &&
-        skgObsMs >
-          (lastSeenLockedSkgStateMsBySysId.get(vehicle.sysid) ?? -Infinity)
-      ) {
-        lastSeenLockedSkgStateMsBySysId.set(vehicle.sysid, skgObsMs);
-        lastConfirmedLockedPerfBySysId.set(vehicle.sysid, perfNow());
-      }
-      activeClockSyncLocked = isEffectiveClockSyncLocked(vehicle.sysid, safety);
+      activeClockSyncLocked = safety.clockSyncLocked;
       syncActiveAttitudeState(vehicle.sysid, safety.hasAttitude, true);
 
       if (typeof client.getStatus === "function") {
+        const entry = vehicleSigningStatusBySysId.get(vehicle.sysid);
+        const hasOutstanding =
+          statusInFlightGenByScope.has(vehicle.sysid) ||
+          statusRetryTimersByScope.has(vehicle.sysid);
         if (telemetryReconnected || skgReconnected) {
           resetHostSigningSession(vehicle.sysid);
-        } else {
-          const needsAdmissionFetch =
-            signingActive &&
-            !statusKnownSysIds.has(vehicle.sysid) &&
-            !statusPendingSysIds.has(vehicle.sysid);
-          const needsUnconfirmedPoll =
-            signingActive &&
-            unconfirmedClockSysIds.has(vehicle.sysid) &&
-            !statusRetryTimersByScope.has(vehicle.sysid);
-          if (
-            sysIdChanged ||
-            prevSysId === null ||
-            linkRestoredEdge ||
-            needsAdmissionFetch ||
-            needsUnconfirmedPoll
-          ) {
-            if (linkRestoredEdge) {
-              invalidateSigningStatusForSysId(vehicle.sysid);
-            }
-            void refreshSigningStatus(vehicle.sysid);
+        } else if (sysIdChanged || prevSysId === null) {
+          invalidateSigningStatusForSysId(vehicle.sysid, false);
+          if (!safety.linkLost && (signingActive || !signingStatusKnown)) {
+            void startSigningStatusRead(vehicle.sysid);
           } else {
             syncHoldoffCountdownTimer();
           }
+        } else if (linkRestoredEdge) {
+          // If onTransitionEvent(link_restored) already invalidated the entry
+          // and started a read or retry, do not bump generation or supersede it.
+          if (entry !== undefined || !hasOutstanding) {
+            invalidateSigningStatusForSysId(vehicle.sysid, false);
+            if (signingActive || !signingStatusKnown) {
+              void startSigningStatusRead(vehicle.sysid);
+            } else {
+              syncHoldoffCountdownTimer();
+            }
+          } else {
+            syncHoldoffCountdownTimer();
+          }
+        } else if (
+          signingActive &&
+          !safety.linkLost &&
+          !hasOutstanding &&
+          (!entry || !entry.clockSyncLocked)
+        ) {
+          void startSigningStatusRead(vehicle.sysid);
+        } else {
+          syncHoldoffCountdownTimer();
         }
       }
 
@@ -2963,6 +2874,7 @@ export function createActuationController(
       disposed = true;
       stopHoldoffCountdownTimer();
       clearAllStatusRetryTimers();
+      statusInFlightGenByScope.clear();
       const prevSysId = engagedSysId;
       const prevSession = engagedSession ?? undefined;
       const stopSeq = prevSession !== undefined ? teleopSeq + 1 : undefined;
