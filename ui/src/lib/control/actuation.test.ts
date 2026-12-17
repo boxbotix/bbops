@@ -9545,4 +9545,375 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       }
     },
   );
+
+  // spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+  // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
+  it("aborts in-flight non-stop teleop fetches synchronously before stop=true across disengage, scoped disengage, preemption, clock unlock, lease expiry, and dispose without aborting stop requests", async () => {
+    // 1) createControlClient forwards an explicit AbortSignal to fetchImpl and omits it when absent.
+    const seenFetchSignals: Array<AbortSignal | undefined> = [];
+    const httpClient = createControlClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: (async (_input, init) => {
+        seenFetchSignals.push(init?.signal ?? undefined);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sysid: 1, lease_active: true, expires_ms: 1000 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    const probeController = new AbortController();
+    await httpClient.submitTeleop(
+      { sysid: 1, frame: "local-ned", vx: 1, vy: 0, vz: 0, yaw_rate: 0 },
+      { signal: probeController.signal },
+    );
+    await httpClient.submitTeleop({
+      sysid: 1,
+      frame: "local-ned",
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      yaw_rate: 0,
+      stop: true,
+    });
+    expect(seenFetchSignals).toEqual([probeController.signal, undefined]);
+
+    // 2) Controller aborts the active session's non-stop signal BEFORE sending stop=true on every path.
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-17T07:00:00.000Z");
+    let perfMs = 90_000;
+    vi.setSystemTime(nowMs);
+
+    const telemetryStore = createTelemetryStore({ now: () => nowMs });
+    const skgStore = createSkgStore({ now: () => nowMs });
+
+    interface RecordedTeleopCall {
+      readonly req: ControlTeleopRequest;
+      readonly signal: AbortSignal | undefined;
+      readonly prevNudgeAbortedBeforeStop: boolean | null;
+    }
+    const calls: RecordedTeleopCall[] = [];
+    let lastNonStopSignal: AbortSignal | undefined;
+    let holdNextNudge = false;
+
+    const putVehicle = (rev: number, tsMs: number): void => {
+      const obsIso = new Date(tsMs).toISOString();
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: "boxbotix.bbops.robotics.uxs.vehicle.1",
+          revision: rev,
+          payload: buildVehicleStoredPayload(
+            1,
+            {
+              "uxs.domain.kind": "rover",
+              "uxs.authority.state": "companion-teleop",
+              "uxs.mode.companion": "teleop-velocity",
+              "uxs.link.tier": "direct-bench",
+              "uxs.health.armed": true,
+              "uxs.health.flags": {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+            },
+            {
+              org: "boxbotix",
+              platform: "bbops",
+              observedAt: obsIso,
+              updatedAt: obsIso,
+            },
+          ),
+        }),
+      );
+    };
+
+    const makeCtx = () => ({
+      telemetryStatus: "connected" as const,
+      skgStatus: "connected" as const,
+      skgSynced: true,
+      nowMs,
+    });
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => nowMs,
+      perfNow: () => perfMs,
+      client: {
+        async submitCommand() {
+          throw new Error("unused");
+        },
+        submitTeleop(req, opts) {
+          const signal = opts?.signal;
+          const prevNudgeAbortedBeforeStop = req.stop
+            ? Boolean(lastNonStopSignal?.aborted)
+            : null;
+          calls.push({ req, signal, prevNudgeAbortedBeforeStop });
+          if (!req.stop) {
+            lastNonStopSignal = signal;
+          }
+          if (!req.engage && !req.stop && holdNextNudge) {
+            holdNextNudge = false;
+            return new Promise((resolve) => {
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  resolve({
+                    ok: false,
+                    error: {
+                      code: "network_error",
+                      message: "aborted",
+                      status: 0,
+                    },
+                  });
+                },
+                { once: true },
+              );
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              lease_active: !req.stop,
+              expires_ms: nowMs + 240,
+            },
+          });
+        },
+        getStatus() {
+          return Promise.resolve({
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [
+                {
+                  sysid: 1,
+                  signing_active: true,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 0,
+                },
+              ],
+            },
+          });
+        },
+      },
+    });
+
+    const getV1 = () => skgStore.commandableVehicles[0]!;
+    putVehicle(1, nowMs);
+    skgStore.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES" }),
+    );
+    let skgRev = 1;
+    const engageAndStartInFlightNudge = async (): Promise<AbortSignal> => {
+      skgRev += 1;
+      putVehicle(skgRev, nowMs);
+      controller.reconcileVehicle(getV1(), makeCtx());
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(await controller.engageTeleop(getV1(), makeCtx())).toBe(true);
+      holdNextNudge = true;
+      perfMs += 50;
+      nowMs += 50;
+      vi.setSystemTime(nowMs);
+      vi.advanceTimersByTime(50);
+      await Promise.resolve();
+      expect(lastNonStopSignal).toBeDefined();
+      expect(lastNonStopSignal!.aborted).toBe(false);
+      return lastNonStopSignal!;
+    };
+
+    try {
+      // Path A: explicit disengageTeleop() aborts in-flight nudge BEFORE sending stop=true (with no signal).
+      const sigA = await engageAndStartInFlightNudge();
+      await controller.disengageTeleop({ sendZero: true });
+      expect(sigA.aborted).toBe(true);
+      const stopA = calls.at(-1)!;
+      expect(stopA.req.stop).toBe(true);
+      expect(stopA.signal).toBeUndefined();
+      expect(stopA.prevNudgeAbortedBeforeStop).toBe(true);
+      expect(controller.lastError).toBeNull();
+
+      // Path B: explicit scoped disengageTeleop({ session }) allocates a fresh non-aborted signal on re-engage and aborts before stop=true.
+      const sigB = await engageAndStartInFlightNudge();
+      expect(sigB).not.toBe(sigA);
+      const sessionB = controller.engagedSession!;
+      await controller.disengageTeleop({
+        sendZero: true,
+        sysid: 1,
+        session: sessionB,
+      });
+      expect(sigB.aborted).toBe(true);
+      const stopB = calls.at(-1)!;
+      expect(stopB.req.stop).toBe(true);
+      expect(stopB.signal).toBeUndefined();
+      expect(stopB.prevNudgeAbortedBeforeStop).toBe(true);
+
+      // Path C: P1 hardware preemption aborts in-flight non-stop nudge synchronously.
+      const sigC = await engageAndStartInFlightNudge();
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: getV1().id,
+            domain: "rover",
+            seq: 10,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "direct-crsf-override",
+            companion_mode: "hold-position",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs + 10,
+          },
+        }),
+      );
+      expect(sigC.aborted).toBe(true);
+      expect(controller.engaged).toBe(false);
+
+      // Restore P2 before Path D.
+      nowMs += 20;
+      perfMs += 20;
+      vi.setSystemTime(nowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: getV1().id,
+            domain: "rover",
+            seq: 11,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs,
+          },
+        }),
+      );
+
+      // Path D: signed clock_sync_locked drop aborts in-flight nudge BEFORE sending stop=true.
+      const sigD = await engageAndStartInFlightNudge();
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: getV1().id,
+            domain: "rover",
+            seq: 12,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs + 10,
+          },
+        }),
+      );
+      await Promise.resolve();
+      expect(sigD.aborted).toBe(true);
+      const stopD = calls.at(-1)!;
+      expect(stopD.req.stop).toBe(true);
+      expect(stopD.signal).toBeUndefined();
+      expect(stopD.prevNudgeAbortedBeforeStop).toBe(true);
+
+      // Restore clock_sync_locked before Path E.
+      nowMs += 20;
+      perfMs += 20;
+      vi.setSystemTime(nowMs);
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          payload: {
+            sysid: 1,
+            entity_id: getV1().id,
+            domain: "rover",
+            seq: 13,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["health_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      await controller.refreshSigningStatus(1);
+      await Promise.resolve();
+
+      // Path E: lease expiry (expireConfirmedLeaseLocal) aborts in-flight renewal.
+      const sigE = await engageAndStartInFlightNudge();
+      perfMs += 300;
+      nowMs += 300;
+      vi.setSystemTime(nowMs);
+      vi.advanceTimersByTime(300);
+      await Promise.resolve();
+      expect(sigE.aborted).toBe(true);
+      expect(controller.engaged).toBe(false);
+
+      // Path F: dispose() while engaged aborts in-flight nudge BEFORE sending stop=true.
+      const sigF = await engageAndStartInFlightNudge();
+      controller.dispose();
+      expect(sigF.aborted).toBe(true);
+      const stopF = calls.at(-1)!;
+      expect(stopF.req.stop).toBe(true);
+      expect(stopF.signal).toBeUndefined();
+      expect(stopF.prevNudgeAbortedBeforeStop).toBe(true);
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
 });

@@ -3,11 +3,38 @@
 
 import { expect, test } from "./fixtures";
 
+// File-scoped timeout covers both Before Hooks (context + e2eharness -signing boot)
+// and the real 5-second post-restoration warmup + ~4-second link_lost staleness
+// detection + signed actuation journey on loaded Linux SwiftShader CI runners.
+test.describe.configure({ timeout: 120_000 });
+
 // spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
 test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejection, immediate Hold Position during warmup, clock-sync gate, and post-warmup signed actuation", async ({
   signingStack,
 }) => {
   const { page, info, pageErrors, consoleErrors } = signingStack;
+  const inFlightTeleopRequests = new Set<unknown>();
+  const isTeleopPost = (req: { method(): string; url(): string }): boolean => {
+    if (req.method() !== "POST") {
+      return false;
+    }
+    try {
+      return new URL(req.url()).pathname === "/control/teleop";
+    } catch {
+      return false;
+    }
+  };
+  page.on("request", (req) => {
+    if (isTeleopPost(req)) {
+      inFlightTeleopRequests.add(req);
+    }
+  });
+  page.on("requestfinished", (req) => {
+    inFlightTeleopRequests.delete(req);
+  });
+  page.on("requestfailed", (req) => {
+    inFlightTeleopRequests.delete(req);
+  });
 
   await page.goto(info.baseURL, { waitUntil: "domcontentloaded" });
 
@@ -168,11 +195,38 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     .toBeGreaterThanOrEqual(1);
   await page.keyboard.up("w");
 
-  // Disengage cleanly and confirm zero console/page errors.
+  // Disengage cleanly, wait for the stop=true HTTP 200 response plus any in-flight
+  // /control/teleop requests and browser diagnostic events to settle, and confirm
+  // unfiltered zero console/page errors.
+  const stopResponsePromise = page.waitForResponse(
+    (res) => {
+      if (!isTeleopPost(res.request())) {
+        return false;
+      }
+      const raw = res.request().postData();
+      if (!raw) {
+        return false;
+      }
+      try {
+        return (JSON.parse(raw) as { stop?: boolean }).stop === true;
+      } catch {
+        return false;
+      }
+    },
+    { timeout: 10_000 },
+  );
   await engageBtn.click();
   await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
     timeout: 10_000,
   });
+  const stopResponse = await stopResponsePromise;
+  expect(stopResponse.status()).toBe(200);
+  await expect
+    .poll(() => inFlightTeleopRequests.size, { timeout: 5_000 })
+    .toBe(0);
+  await page.evaluate(
+    () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+  );
 
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);

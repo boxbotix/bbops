@@ -9,7 +9,12 @@ import {
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { test as base, expect, type Page } from "@playwright/test";
+import {
+  test as base,
+  expect,
+  type Page,
+  type TestInfo,
+} from "@playwright/test";
 import { repoRoot, uiRoot } from "./paths";
 
 export interface StackVehicles {
@@ -250,6 +255,7 @@ class HarnessProcess {
 
 async function runWithStackFixture(
   page: Page,
+  testInfo: TestInfo,
   extraFlags: readonly string[],
   use: (fixture: CopStackFixture) => Promise<void>,
 ): Promise<void> {
@@ -335,6 +341,16 @@ async function runWithStackFixture(
       },
     });
   } finally {
+    // On passing tests, unload the active MapLibre/WebGL2 page before stopping
+    // the Go backend so WS1/WS2/SSE reconnect timers and SwiftShader canvases
+    // tear down cleanly instead of spinning against a closed localhost server.
+    // On failure, leave the page intact so Playwright captures screenshots,
+    // error-context, and trace artifacts.
+    if (testInfo.status === testInfo.expectedStatus) {
+      await page
+        .goto("about:blank", { timeout: 5_000, waitUntil: "commit" })
+        .catch(() => undefined);
+    }
     await harness.stop();
   }
 }
@@ -345,17 +361,17 @@ export const test = base.extend<{
   benchGate4Stack: CopStackFixture;
   signingStack: CopStackFixture;
 }>({
-  copStack: async ({ page }, use) => {
-    await runWithStackFixture(page, [], use);
+  copStack: async ({ page }, use, testInfo) => {
+    await runWithStackFixture(page, testInfo, [], use);
   },
-  copStackCustomTiles: async ({ page }, use) => {
-    await runWithStackFixture(page, ["-seed-demo-tiles"], use);
+  copStackCustomTiles: async ({ page }, use, testInfo) => {
+    await runWithStackFixture(page, testInfo, ["-seed-demo-tiles"], use);
   },
-  benchGate4Stack: async ({ page }, use) => {
-    await runWithStackFixture(page, ["-bench-gate4"], use);
+  benchGate4Stack: async ({ page }, use, testInfo) => {
+    await runWithStackFixture(page, testInfo, ["-bench-gate4"], use);
   },
-  signingStack: async ({ page }, use) => {
-    await runWithStackFixture(page, ["-signing"], use);
+  signingStack: async ({ page }, use, testInfo) => {
+    await runWithStackFixture(page, testInfo, ["-signing"], use);
   },
 });
 
