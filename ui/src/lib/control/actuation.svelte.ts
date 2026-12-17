@@ -157,6 +157,7 @@ export interface ControlClient {
   ): Promise<ControlResponse<ControlCommandWireResult>>;
   submitTeleop(
     req: ControlTeleopRequest,
+    options?: { readonly signal?: AbortSignal },
   ): Promise<ControlResponse<ControlTeleopWireResult>>;
   getStatus?(sysid?: number): Promise<ControlResponse<ControlStatusWireResult>>;
 }
@@ -379,6 +380,7 @@ async function postControlJson<T>(
   fetchImpl: typeof fetch,
   url: string,
   payload: unknown,
+  signal?: AbortSignal,
 ): Promise<ControlResponse<T>> {
   let resp: Response;
   try {
@@ -388,6 +390,7 @@ async function postControlJson<T>(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
+      ...(signal !== undefined ? { signal } : {}),
     });
   } catch (err) {
     return {
@@ -444,11 +447,12 @@ export function createControlClient(
         req,
       );
     },
-    submitTeleop(req) {
+    submitTeleop(req, options) {
       return postControlJson<ControlTeleopWireResult>(
         fetchImpl,
         `${baseUrl}${CONTROL_TELEOP_PATH}`,
         req,
+        options?.signal,
       );
     },
     getStatus(sysid) {
@@ -1129,7 +1133,17 @@ export function createActuationController(
     }
   }
 
+  let sessionAbortController: AbortController | null = null;
+
+  function abortSessionRequests(): void {
+    if (sessionAbortController !== null) {
+      sessionAbortController.abort();
+      sessionAbortController = null;
+    }
+  }
+
   function clearEngagedSessionLocal(): void {
+    abortSessionRequests();
     stopTeleopTimer();
     engagedSysId = null;
     engagedEntityId = null;
@@ -1403,36 +1417,40 @@ export function createActuationController(
       inFlightRenewals = [...inFlightRenewals, { seq, sentPerf }];
       scheduleLeaseExpiryTimer(sysid, session);
     }
+    const signal = sessionAbortController?.signal;
     return client
-      .submitTeleop({
-        sysid,
-        session,
-        seq,
-        frame: effectiveFrame,
-        vx: currentAxes.vx,
-        vy: currentAxes.vy,
-        vz: currentAxes.vz,
-        yaw_rate: currentAxes.yawRate,
-        engage: engageFlag || undefined,
-        ...(engageFlag &&
-        engageMeta?.observedMs !== null &&
-        engageMeta?.observedMs !== undefined
-          ? { observed_ms: Math.trunc(engageMeta.observedMs) }
-          : {}),
-        ...(engageFlag &&
-        engageMeta?.observationRev !== undefined &&
-        engageMeta.observationRev > 0
-          ? { observation_rev: engageMeta.observationRev }
-          : {}),
-        ...(engageFlag &&
-        engageMeta?.authorityIncarnation !== undefined &&
-        engageMeta.authorityIncarnation.length > 0
-          ? { authority_incarnation: engageMeta.authorityIncarnation }
-          : {}),
-        ...(engageFlag && engageMeta?.authorityEpoch !== undefined
-          ? { authority_epoch: engageMeta.authorityEpoch }
-          : {}),
-      })
+      .submitTeleop(
+        {
+          sysid,
+          session,
+          seq,
+          frame: effectiveFrame,
+          vx: currentAxes.vx,
+          vy: currentAxes.vy,
+          vz: currentAxes.vz,
+          yaw_rate: currentAxes.yawRate,
+          engage: engageFlag || undefined,
+          ...(engageFlag &&
+          engageMeta?.observedMs !== null &&
+          engageMeta?.observedMs !== undefined
+            ? { observed_ms: Math.trunc(engageMeta.observedMs) }
+            : {}),
+          ...(engageFlag &&
+          engageMeta?.observationRev !== undefined &&
+          engageMeta.observationRev > 0
+            ? { observation_rev: engageMeta.observationRev }
+            : {}),
+          ...(engageFlag &&
+          engageMeta?.authorityIncarnation !== undefined &&
+          engageMeta.authorityIncarnation.length > 0
+            ? { authority_incarnation: engageMeta.authorityIncarnation }
+            : {}),
+          ...(engageFlag && engageMeta?.authorityEpoch !== undefined
+            ? { authority_epoch: engageMeta.authorityEpoch }
+            : {}),
+        },
+        signal !== undefined ? { signal } : undefined,
+      )
       .then(
         (res) => {
           onSettledBeforeFollowup?.();
@@ -2385,7 +2403,10 @@ export function createActuationController(
       return false;
     }
 
+    abortSessionRequests();
     stopTeleopTimer();
+    sessionAbortController =
+      typeof AbortController === "function" ? new AbortController() : null;
     lastError = null;
     preemptBySysId.delete(vehicle.sysid);
     engageCounter += 1;

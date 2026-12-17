@@ -31,7 +31,6 @@ export default defineConfig({
         "--ignore-gpu-blocklist",
         "--use-gl=angle",
         "--use-angle=swiftshader",
-        "--disable-dev-shm-usage",
       ],
     },
   },
