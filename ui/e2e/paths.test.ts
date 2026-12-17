@@ -56,4 +56,10 @@ describe("resolvePlaywrightOutputDir", () => {
       }
     }
   });
+
+  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+  it("disables /dev/shm usage in headless Chromium launch args for Linux CI SwiftShader stability", () => {
+    const args = playwrightConfig.use?.launchOptions?.args ?? [];
+    expect(args).toContain("--disable-dev-shm-usage");
+  });
 });

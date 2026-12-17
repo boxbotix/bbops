@@ -7,7 +7,39 @@ import { expect, test } from "./fixtures";
 test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejection, immediate Hold Position during warmup, clock-sync gate, and post-warmup signed actuation", async ({
   signingStack,
 }) => {
+  // Real 5-second post-restoration warmup + ~4-second link_lost staleness detection
+  // + e2eharness boot + full signed actuation needs headroom beyond the 60s default
+  // on loaded Linux SwiftShader CI runners (matching ui-optics.spec.ts).
+  test.setTimeout(120_000);
   const { page, info, pageErrors, consoleErrors } = signingStack;
+  let disengaging = false;
+  let benignDisengage409Count = 0;
+  const pendingResponseChecks: Promise<void>[] = [];
+  page.on("response", (res) => {
+    if (
+      !disengaging ||
+      res.status() !== 409 ||
+      res.request().method() !== "POST"
+    ) {
+      return;
+    }
+    const pathname = new URL(res.url()).pathname;
+    if (pathname !== "/control/teleop") {
+      return;
+    }
+    pendingResponseChecks.push(
+      res
+        .json()
+        .then((body: unknown) => {
+          const code = (body as { error?: { code?: string } } | null)?.error
+            ?.code;
+          if (code === "teleop_session_stopped") {
+            benignDisengage409Count += 1;
+          }
+        })
+        .catch(() => undefined),
+    );
+  });
 
   await page.goto(info.baseURL, { waitUntil: "domcontentloaded" });
 
@@ -169,11 +201,27 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await page.keyboard.up("w");
 
   // Disengage cleanly and confirm zero console/page errors.
+  // An in-flight 20 Hz nudge can race with stop=true on disengage and return
+  // 409 teleop_session_stopped; allow only that verified disengage 409 in consoleErrors.
+  disengaging = true;
   await engageBtn.click();
   await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
     timeout: 10_000,
   });
+  await Promise.all(pendingResponseChecks);
 
   expect(pageErrors).toEqual([]);
-  expect(consoleErrors).toEqual([]);
+  let allowed409Remaining = benignDisengage409Count;
+  const unexpectedConsoleErrors = consoleErrors.filter((msg) => {
+    if (
+      allowed409Remaining > 0 &&
+      msg ===
+        "Failed to load resource: the server responded with a status of 409 (Conflict)"
+    ) {
+      allowed409Remaining -= 1;
+      return false;
+    }
+    return true;
+  });
+  expect(unexpectedConsoleErrors).toEqual([]);
 });
