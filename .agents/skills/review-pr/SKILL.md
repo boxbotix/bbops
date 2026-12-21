@@ -7,7 +7,7 @@ description: >-
 
 <!-- SPDX-License-Identifier: MIT
 Copyright (c) 2026 C360Studio
-Adapted from C360Studio/ateam .agents/skills/review-pr/SKILL.md @ 579e7ef5f6899730d4d20e67ccfb70eb9132208a. -->
+Adapted from C360Studio/ateam .agents/skills/review-pr/SKILL.md @ 10189c915957c8b76cc56c43c6f37f22ce745014. -->
 
 # Review a Pull Request
 
@@ -23,7 +23,7 @@ Read the PR description and the issue it closes or addresses. State the problem 
 
 ## 3. Review
 
-Check out the PR head detached at `.worktrees/<agent>-review-pr-<n>` (`git worktree add --detach .worktrees/<agent>-review-pr-<n> <head-sha>`), never in the author's worktree. When a host launch already started you in that checkout at the head, use it. Read the complete base-to-head diff and the callers, tests, fixtures, and configuration it touches. Compare it with your approach: a difference is a finding only when the PR's choice is worse. Pragmatic, idiomatic, simple yet thorough code beats complex or clever code (the Ponytail ladder). For each finding, try to refute it, then report the failure mechanism, location, minimal correction, and how to verify. On a code PR, run `task verify` in the checkout and record the result verbatim. A fresh checkout has no installed packages, so before `task verify`, run `npm ci` in each package directory whose tests `test:spec` scans (`npm ci --prefix ui` in ateam).
+Check out the PR head detached at `.worktrees/<agent>-review-pr-<n>` (`git worktree add --detach .worktrees/<agent>-review-pr-<n> <head-sha>`), never in the author's worktree. When a host launch already started you in that checkout at the head, use it. Read the complete base-to-head diff and the callers, tests, fixtures, and configuration it touches. Compare it with your approach: a difference is a finding only when the PR's choice is worse. Pragmatic, idiomatic, simple yet thorough code beats complex or clever code (the Ponytail ladder). For each finding, try to refute it, then report the failure mechanism, location, minimal correction, and how to verify. On a code PR, run `task verify` in the checkout and record the result verbatim. A fresh checkout has no installed packages, so before `task verify`, run `npm ci` in each package directory whose tests `test:spec` scans (`npm --prefix ui ci` in bbops; the repository root in ateam).
 
 ## 4. Post the Record
 

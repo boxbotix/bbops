@@ -87,7 +87,7 @@ tasks:
     desc: "Validate OpenSpec changes/specs strictly and fail on a Hold: written outside every task"
     cmds:
       - openspec validate --all --strict --no-interactive
-      - ateam state spec-check
+      - "ateam state spec-check {{.CLI_ARGS}}"
 
   spec:queue:
     desc: Show each in-flight OpenSpec change with its holds and blocking conditions
@@ -97,12 +97,12 @@ tasks:
   test:spec:
     desc: Check deterministic Go, Vitest, and Playwright E2E test-to-spec citations
     cmds:
-      - ateam test-spec
+      - "ateam test-spec {{.CLI_ARGS}}"
 
   doctor:
     desc: Check ateam version pin, multi-agent parity, MCP schema budget, and hook latency
     cmds:
-      - ateam doctor --check
+      - "ateam doctor --check {{.CLI_ARGS}}"
 
   merge:check:
     desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"
