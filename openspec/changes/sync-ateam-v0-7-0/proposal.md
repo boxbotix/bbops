@@ -10,7 +10,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (modifies gate file `Taskfile.yml` and updates `openspec/specs/review-workflow/spec.md`).
 Issue: #124
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-21) sha256:e39187b5ee37
 
 ## Why
 
