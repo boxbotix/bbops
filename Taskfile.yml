@@ -1,3 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 C360Studio
+# Copyright (c) 2026 boxbotix
+# Adapted from C360Studio/ateam Taskfile.yml @ 10189c915957c8b76cc56c43c6f37f22ce745014
+# (`spec:check` `{{.CLI_ARGS}}` flag forwarding at line 47, applied locally to `test:spec` and `doctor`;
+# upstream lines 77 and 30 omit flag forwarding), `merge:check` `--required-checks` flag from
+# C360Studio/ateam @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e, and `merge:check` target structure
+# from boxbotix/bbstack Taskfile.yml @ 4bdd0e4caf1ae78b9ac880c72a500dfe964359d0.
 version: "3"
 
 vars:

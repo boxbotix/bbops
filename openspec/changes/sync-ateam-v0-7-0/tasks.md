@@ -15,6 +15,8 @@
   Premises: `.agents/protocol.md:1-77`, `AGENTS.md:1-81`, `CLAUDE.md:1-3`, `.agents/rules-index.md:1-47`. Acceptance: `AGENTS.md` stays strictly `<24,000` bytes with matching `8 / 5 / 12` rule row counts in `.agents/rules-index.md` and `CLAUDE.md` importing only `@AGENTS.md`.
 - [x] 2.5 Update `40`-char commit SHA provenance headers on modified files and `THIRD_PARTY_NOTICES` to `10189c915957c8b76cc56c43c6f37f22ce745014`, keeping unmodified upstream files on their existing SHAs, and pass full `task verify`.
   Premises: `THIRD_PARTY_NOTICES:5-9`. Acceptance: modified files and `THIRD_PARTY_NOTICES` cite `10189c915957c8b76cc56c43c6f37f22ce745014` (`v0.7.0`), unmodified files retain prior SHAs, and `task verify` + `ateam doctor --check` pass on a clean tree with zero violations and zero model-tier warnings.
+- [x] 2.6 Add MIT SPDX and copyright provenance header to `Taskfile.yml` matching `THIRD_PARTY_NOTICES` (`C360Studio/ateam` `Taskfile.yml:47` @ `10189c915957c8b76cc56c43c6f37f22ce745014` applied locally to `test:spec` and `doctor`, preserving `4f2e32488e37c788b3aaa726339f2d57aa3ac45e` and `boxbotix/bbstack @ 4bdd0e4caf1ae78b9ac880c72a500dfe964359d0` `merge:check` credits) per round-1 review finding.
+  Premises: `Taskfile.yml:1-9,90,100,105`, `THIRD_PARTY_NOTICES:7,15-16`, `PROVENANCE.md:33`. Acceptance: `Taskfile.yml` carries the matching SPDX/SHA provenance header, `task spec:check -- --base origin/main`, `task test:spec -- --base origin/main`, `task doctor -- --models=false`, and `task verify` exit 0.
 
 ## Close
 
