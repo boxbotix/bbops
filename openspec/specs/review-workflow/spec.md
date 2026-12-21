@@ -17,11 +17,15 @@ The GitHub workflow SHALL reserve the exact required check name for a full revie
 - **THEN** the workflow runs the full merge check with its required name and reports its actual result
 
 ### Requirement: Hold-my-beer judge delegation preserves owner-only gate approvals
-When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec-check` SHALL accept an OpenSpec proposal whose `Judged-by:` line carries the current `ateam state spec-queue` digest while `Approved-by:` is empty, and coordinated runs MAY route eligible non-gate rulings to an independent cross-provider judge with one judged continuation per pull request. Gate-file pull requests, unopted gate-file proposals, fourth rejections, and releases SHALL require direct owner approval.
+When `.agents/review-policy.json` sets `"hold_my_beer": true`, `ateam state spec-check` SHALL accept an OpenSpec proposal whose `Judged-by:` line carries the current `ateam state spec-queue` digest while `Approved-by:` is empty, and coordinated runs MAY route clean non-gate rulings to an independent cross-provider judge (`Yes`, `No`, or wording-only `Yes, with these edits`, one judged continuation per PR). Gate-file PRs and proposals, fourth rejections, and releases SHALL require owner approval.
 
 #### Scenario: Proposal judged under hold-my-beer mode
-- **WHEN** `.agents/review-policy.json` sets `"hold_my_beer": true` and a proposal carries `Judged-by:` with the current `ateam state spec-queue` digest covering `proposal.md`, `design.md`, and any `specs/*/spec.md` deltas and no open approval task block
+- **WHEN** `"hold_my_beer": true` is active, `ateam state spec-check` prints no error or warning on the change, and `Judged-by:` carries the current `ateam state spec-queue` digest (written directly on `Yes` or after the same judge checks exact old/new wording pairs on `Ruling: Yes, with these edits`) with the approval hold removed
 - **THEN** `ateam state spec-check` accepts the change without requiring `Approved-by:` to be filled
+
+#### Scenario: Later judge round evaluates requested edits without blocking on unintroduced points
+- **WHEN** an earlier judge ruling on the same change required revisions and a subsequent judge evaluates the updated OpenSpec documents
+- **THEN** the judge verifies each required revision first and blocks on a new point only when the edit introduced it or a real input reaches it, listing any other point under `Non-blocking:` without preventing a `Yes`
 
 #### Scenario: Gate-file edit still stops for the owner
 - **WHEN** a pull request modifies `.agents/review-policy.json`, `.github/workflows/`, `.agents/hosts/`, or `Taskfile.yml` while `"hold_my_beer": true` is active
