@@ -1,3 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 C360Studio
+# Copyright (c) 2026 boxbotix
+# Adapted from C360Studio/ateam Taskfile.yml @ 10189c915957c8b76cc56c43c6f37f22ce745014
+# (`spec:check` `{{.CLI_ARGS}}` flag forwarding at line 47, applied locally to `test:spec` and `doctor`;
+# upstream lines 77 and 30 omit flag forwarding), `merge:check` `--required-checks` flag from
+# C360Studio/ateam @ 4f2e32488e37c788b3aaa726339f2d57aa3ac45e, and `merge:check` target structure
+# from boxbotix/bbstack Taskfile.yml @ 4bdd0e4caf1ae78b9ac880c72a500dfe964359d0.
 version: "3"
 
 vars:
@@ -87,7 +95,7 @@ tasks:
     desc: "Validate OpenSpec changes/specs strictly and fail on a Hold: written outside every task"
     cmds:
       - openspec validate --all --strict --no-interactive
-      - ateam state spec-check
+      - "ateam state spec-check {{.CLI_ARGS}}"
 
   spec:queue:
     desc: Show each in-flight OpenSpec change with its holds and blocking conditions
@@ -97,12 +105,12 @@ tasks:
   test:spec:
     desc: Check deterministic Go, Vitest, and Playwright E2E test-to-spec citations
     cmds:
-      - ateam test-spec
+      - "ateam test-spec {{.CLI_ARGS}}"
 
   doctor:
     desc: Check ateam version pin, multi-agent parity, MCP schema budget, and hook latency
     cmds:
-      - ateam doctor --check
+      - "ateam doctor --check {{.CLI_ARGS}}"
 
   merge:check:
     desc: "Check the main ruleset, the PR's review record and open class:flake issues (task merge:check -- <pr>)"

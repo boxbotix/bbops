@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT
 Copyright (c) 2026 C360Studio
-Adapted from C360Studio/ateam .agents/rules-index.md @ 579e7ef5f6899730d4d20e67ccfb70eb9132208a. -->
+Adapted from C360Studio/ateam .agents/rules-index.md @ 10189c915957c8b76cc56c43c6f37f22ce745014. -->
 
 # Rules Enforcement Index
 
@@ -27,7 +27,7 @@ Mirror of the rule tables in `AGENTS.md`; `ateam doctor --check` fails when the 
 | `verify` | Canonical skills in `.agents/skills/*/SKILL.md` have matching thin adapters in `.claude/skills/` and `.gemini/commands/` | `ateam doctor` |
 | `verify` | Hook configs in `.claude/settings.json`, `.codex/hooks.json`, `.gemini/settings.json`, and `.agents/hooks.json` map native events to `ateam hook`; with `ATEAM_HOOK_SCOPE=user`, `ateam doctor` also accepts one complete local or user-scope file (`.claude/settings.local.json`, `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`) and names the file under `hook_sources` | `ateam doctor` |
 | `verify` | `ateam mcp` exposes only the 2 multiplexed tools (`ateam_state`, `ateam_task`) with `<300` total schema tokens | `ateam doctor` |
-| `verify` | `ateam hook` executes normalized lifecycle events in `<10ms` target budget (`doctor` warns `>10ms`, fails `--check` `>100ms`) with zero external runtime dependencies | `ateam doctor` |
+| `verify` | `ateam hook` executes normalized lifecycle events in `<10ms` target budget (`doctor` warns `>10ms` and never fails `--check` on it) with zero external runtime dependencies | `ateam doctor` |
 
 ## 3. State, OpenSpec, Forge (GitHub/Gitea), and Definition of Done
 
