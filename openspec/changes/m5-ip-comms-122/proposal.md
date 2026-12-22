@@ -12,6 +12,7 @@ Track: design (updates two capabilities under `openspec/specs/` — `uxs-control
 Issue: #122
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:9188b0ae4aea
 
 ## Why
 
