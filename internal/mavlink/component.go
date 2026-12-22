@@ -20,7 +20,15 @@ import (
 	"github.com/c360studio/semengine/types"
 )
 
-const udpReadBufferBytes = 2048
+const (
+	udpReadBufferBytes = 2048
+
+	// DSCPEF is the RFC 3246 Expedited Forwarding DSCP codepoint (46 / 0x2E) used to
+	// prioritize outbound MAVLink v2 UDP C2 and heartbeat datagrams in router queues.
+	DSCPEF = 0x2E
+	// TOSEF is the 8-bit IPv4 IP_TOS / IPv6 IPV6_TCLASS octet for DSCPEF with ECN 0b00 (0xB8).
+	TOSEF = DSCPEF << 2
+)
 
 // Component is the SemEngine `input` LifecycleComponent ("mavlink-udp") that binds
 // a local MAVLink v2 UDP socket and routes `0xB1` vehicle telemetry across the
@@ -60,6 +68,7 @@ type Component struct {
 	beforeIngestFrame func(frame mavcodec.Frame)
 	afterSilenceEval  func(ev TransitionEvent)
 	beforeSignedWrite func(frame mavcodec.Frame, raw []byte)
+	setsockoptIntFn   func(fd, level, opt, value int) error
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
@@ -436,11 +445,14 @@ func (c *Component) start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("mavlink: listen UDP %q: %w", addrStr, err)
 	}
+	var boundAddr netip.Addr
 	c.conn.Store(conn)
 	if localUDP, ok := conn.LocalAddr().(*net.UDPAddr); ok {
 		ap := localUDP.AddrPort()
+		boundAddr = ap.Addr()
 		c.boundAddr.Store(&ap)
 	}
+	configureUDPSocketDSCPEF(conn, boundAddr, c.logger, c.setsockoptIntFn)
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	c.runMu.Lock()

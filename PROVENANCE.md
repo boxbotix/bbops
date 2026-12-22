@@ -26,6 +26,8 @@ Reading, searching, fetching, translating, refactoring, or pasting code or diale
 * `cleanflight/cleanflight` (GPLv3)
 * `ardupilotmega.xml` (ArduPilot vendor MAVLink dialect — prohibited across all codecs, vocabularies, and UI stores)
 
+**Node router platform components:** Router operating-system packages (including the GPL-2.0 `batman-adv` kernel module) are deployed unmodified on the node mesh router and are never read into, copied into, or linked with this workspace.
+
 ## 2. Mandatory Rules for Human & AI Contributors
 1. **Workspace & Agent Context Isolation:** NEVER open Tier 3 repositories in the same workspace, fetch their files, or pass snippets from them into an LLM/agent session working on `bbops`.
 2. **Pure `common.xml` (`0xB1` Edge Contract) Boundary:** All vehicle telemetry and actuation at the `bbops` edge adapter MUST use standard MIT `minimal.xml` + `common.xml` messages under the `bbstack` `0xB1` contract. Vendor-specific `ardupilotmega.xml` messages and enums are banned.
