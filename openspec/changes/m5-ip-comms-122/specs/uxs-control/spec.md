@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
-`internal/mavlink` and `internal/control` SHALL pin each `0xB1` vehicle peer's `netip.AddrPort` (`sysid 1..=254`, `compid = 1`, gated by `allowed_peers`) on `#0 HEARTBEAT` admission until `link_lost`, attempt each applicable `DSCP EF` (`0x2E` / TOS `0xB8`) option once on the MAVLink UDP socket at startup (warning per refusal without failing), send `#0`, `#76`, and `#84` strictly to that peer, emit `1 Hz` GCS `#0 HEARTBEAT` while active, and decode `#77 COMMAND_ACK`.
+`internal/mavlink` and `internal/control` SHALL pin each `0xB1` peer `netip.AddrPort` (`sysid 1..=254`, `compid = 1`, `allowed_peers`-gated) on `#0 HEARTBEAT` until `link_lost`, attempt each applicable `DSCP EF` (`0x2E` / TOS `0xB8`) option once at UDP startup (warning per refusal without failing), send `#0`, `#76`, and `#84` frames strictly to that pinned peer, emit `1 Hz` GCS `#0 HEARTBEAT` (`MAV_TYPE_GCS = 6`, `sysid = 255`) while active, and decode `#77 COMMAND_ACK` from the pinned peer.
 
 #### Scenario: Spoofed UDP sender claiming an admitted sysid cannot redirect outbound actuation
 - **WHEN** `sysid = 1` is admitted from peer endpoint `A` (`0xB1` `#0 HEARTBEAT`) and while `sysid = 1` remains live (`!linkLost`), a second UDP socket `B != A` sends a valid `0xB1` packet claiming `sysid = 1`, followed by an operator `#76` or `#84` transmission
