@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -29,6 +30,7 @@ import (
 	"github.com/c360studio/semengine/graph"
 	"github.com/c360studio/semengine/vocabulary"
 	"github.com/gorilla/websocket"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
@@ -668,6 +670,324 @@ func TestSoakAccountingBoundaryAndAvailabilityHelpers(t *testing.T) {
 	}
 }
 
+type boundedEntityBucket interface {
+	Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error)
+	Keys(ctx context.Context, opts ...jetstream.WatchOpt) ([]string, error)
+	Status(ctx context.Context) (jetstream.KeyValueStatus, error)
+}
+
+// verifyBoundedEntityStates validates single-revision (History: 1) ENTITY_STATES boundedness
+// without relying on a single racy Keys(ctx) snapshot to return all len(expectedIDs) subjects
+// under 100 Put/s churn:
+//   - nats.go KeyValue.Keys(ctx) opens an ephemeral ordered WatchAll(IgnoreDeletes, MetaOnly)
+//     consumer and stops when received >= initPending || delta == 0 (jetstream/kv.go:1326); a
+//     concurrent Put on an already-delivered subject under History: 1 compaction delivers that
+//     subject twice, hitting initPending after len(expectedIDs)-1 distinct keys before
+//     slices.Compact deduplicates the slice.
+//   - nats-server fileStore.StoreMsg increments fs.state.Msgs before briefly releasing fs.mu in
+//     firstSeqForSubj prior to removeMsgViaLimits (nats-server/v2/server/filestore.go:5437-5459,5908),
+//     so Status(ctx) can momentarily sample Values() == len(expectedIDs)+1 mid-Put; bounded
+//     re-reads distinguish a transient in-flight overwrite from an actual History or key leak.
+func verifyBoundedEntityStates(
+	ctx context.Context,
+	bucket boundedEntityBucket,
+	expectedIDs []string,
+) (int, jetstream.KeyValueStatus, error) {
+	if len(expectedIDs) == 0 {
+		return 0, nil, errors.New("ENTITY_STATES expectedIDs must not be empty")
+	}
+	expectedSet := make(map[string]struct{}, len(expectedIDs))
+	for _, id := range expectedIDs {
+		if _, dup := expectedSet[id]; dup {
+			return 0, nil, fmt.Errorf("ENTITY_STATES duplicate expected entity ID %q", id)
+		}
+		expectedSet[id] = struct{}{}
+	}
+	wantCount := len(expectedIDs)
+
+	const (
+		maxStatusCompactionPolls = 10
+		statusCompactionPollWait = 5 * time.Millisecond
+	)
+	st, err := bucket.Status(ctx)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ENTITY_STATES Status: %w", err)
+	}
+	if st.History() != 1 {
+		return 0, nil, fmt.Errorf("ENTITY_STATES History = %d, want 1", st.History())
+	}
+	for poll := 0; st.Values() > uint64(wantCount) && poll < maxStatusCompactionPolls; poll++ {
+		select {
+		case <-ctx.Done():
+			return 0, nil, fmt.Errorf("ENTITY_STATES Status settle: %w", ctx.Err())
+		case <-time.After(statusCompactionPollWait):
+		}
+		st, err = bucket.Status(ctx)
+		if err != nil {
+			return 0, nil, fmt.Errorf("ENTITY_STATES Status: %w", err)
+		}
+		if st.History() != 1 {
+			return 0, nil, fmt.Errorf("ENTITY_STATES History = %d, want 1", st.History())
+		}
+	}
+	if st.Values() == 0 || st.Values() > uint64(wantCount) {
+		return 0, nil, fmt.Errorf("ENTITY_STATES Values = %d, want 1..%d", st.Values(), wantCount)
+	}
+
+	verifiedCount := 0
+	for _, id := range expectedIDs {
+		entry, gErr := bucket.Get(ctx, id)
+		if gErr != nil {
+			return 0, nil, fmt.Errorf("ENTITY_STATES Get(%q): %w", id, gErr)
+		}
+		if entry == nil || len(entry.Value()) == 0 {
+			return 0, nil, fmt.Errorf("ENTITY_STATES Get(%q) returned empty value", id)
+		}
+		verifiedCount++
+	}
+
+	keys, err := bucket.Keys(ctx)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ENTITY_STATES Keys: %w", err)
+	}
+	if len(keys) == 0 || len(keys) > wantCount {
+		return 0, nil, fmt.Errorf("ENTITY_STATES key count = %d, want 1..%d", len(keys), wantCount)
+	}
+	for _, k := range keys {
+		if _, ok := expectedSet[k]; !ok {
+			return 0, nil, fmt.Errorf("ENTITY_STATES unexpected key %q (returned %d keys, expected %d)", k, len(keys), wantCount)
+		}
+	}
+
+	return verifiedCount, st, nil
+}
+
+type fakeBoundedKVEntry struct {
+	jetstream.KeyValueEntry
+	key string
+	val []byte
+}
+
+func (e fakeBoundedKVEntry) Key() string   { return e.key }
+func (e fakeBoundedKVEntry) Value() []byte { return e.val }
+
+type fakeBoundedKVStatus struct {
+	jetstream.KeyValueStatus
+	history int64
+	values  uint64
+	bytes   uint64
+}
+
+func (s fakeBoundedKVStatus) History() int64 { return s.history }
+func (s fakeBoundedKVStatus) Values() uint64 { return s.values }
+func (s fakeBoundedKVStatus) Bytes() uint64  { return s.bytes }
+
+type fakeBoundedEntityBucket struct {
+	entries    map[string][]byte
+	keys       []string
+	keysErr    error
+	statuses   []fakeBoundedKVStatus
+	statusErr  error
+	statusCall int
+}
+
+func (b *fakeBoundedEntityBucket) Get(_ context.Context, key string) (jetstream.KeyValueEntry, error) {
+	val, ok := b.entries[key]
+	if !ok {
+		return nil, jetstream.ErrKeyNotFound
+	}
+	return fakeBoundedKVEntry{key: key, val: val}, nil
+}
+
+func (b *fakeBoundedEntityBucket) Keys(_ context.Context, _ ...jetstream.WatchOpt) ([]string, error) {
+	if b.keysErr != nil {
+		return nil, b.keysErr
+	}
+	return b.keys, nil
+}
+
+func (b *fakeBoundedEntityBucket) Status(_ context.Context) (jetstream.KeyValueStatus, error) {
+	b.statusCall++
+	if b.statusErr != nil {
+		return nil, b.statusErr
+	}
+	idx := b.statusCall - 1
+	if idx >= len(b.statuses) {
+		idx = len(b.statuses) - 1
+	}
+	return b.statuses[idx], nil
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestVerifyBoundedEntityStatesCompactionAndBounds(t *testing.T) {
+	ctx := context.Background()
+	expectedIDs := []string{
+		"c360.ops.uxs.mavlink.vehicle.001",
+		"c360.ops.uxs.mavlink.vehicle.002",
+		"c360.ops.uxs.mavlink.vehicle.003",
+		"c360.ops.uxs.mavlink.vehicle.004",
+		"c360.ops.uxs.mavlink.vehicle.005",
+		"c360.ops.uxs.mavlink.vehicle.006",
+		"c360.ops.uxs.mavlink.vehicle.007",
+		"c360.ops.uxs.mavlink.vehicle.008",
+		"c360.ops.uxs.mavlink.vehicle.009",
+		"c360.ops.uxs.mavlink.vehicle.010",
+		"c360.ops.uxs.mavlink.vehicle.011",
+		"c360.ops.uxs.mavlink.vehicle.012",
+		"c360.ops.uxs.mavlink.vehicle.013",
+		"c360.ops.uxs.mavlink.vehicle.014",
+		"c360.ops.uxs.mavlink.vehicle.015",
+		"c360.ops.uxs.mavlink.vehicle.016",
+		"c360.ops.uxs.mavlink.vehicle.017",
+		"c360.ops.uxs.mavlink.vehicle.018",
+		"c360.ops.uxs.mavlink.vehicle.019",
+		"c360.ops.uxs.mavlink.vehicle.020",
+	}
+	makeEntries := func() map[string][]byte {
+		m := make(map[string][]byte, len(expectedIDs))
+		for _, id := range expectedIDs {
+			m[id] = []byte(`{"id":"` + id + `"}`)
+		}
+		return m
+	}
+
+	// 1. Partial 19-of-20 Keys(ctx) compaction snapshot passes when all 20 resolve via Get(ctx, id)
+	// and Status reports History == 1, Values <= 20.
+	partialBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     append([]string(nil), expectedIDs[:19]...),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20, bytes: 108856}},
+	}
+	gotCount, gotStatus, err := verifyBoundedEntityStates(ctx, partialBucket, expectedIDs)
+	if err != nil {
+		t.Fatalf("19-of-20 compaction snapshot failed unexpectedly: %v", err)
+	}
+	if gotCount != 20 || gotStatus.Values() != 20 || gotStatus.History() != 1 || partialBucket.statusCall != 1 {
+		t.Fatalf("19-of-20 snapshot = (count=%d, values=%d, history=%d, statusCalls=%d), want (20, 20, 1, 1)",
+			gotCount, gotStatus.Values(), gotStatus.History(), partialBucket.statusCall)
+	}
+
+	// 2. Transient mid-Put fileStore Values() == 21 settling to 20 passes on re-read.
+	transientBucket := &fakeBoundedEntityBucket{
+		entries: makeEntries(),
+		keys:    append([]string(nil), expectedIDs...),
+		statuses: []fakeBoundedKVStatus{
+			{history: 1, values: 21, bytes: 114000},
+			{history: 1, values: 20, bytes: 108856},
+		},
+	}
+	gotCount, gotStatus, err = verifyBoundedEntityStates(ctx, transientBucket, expectedIDs)
+	if err != nil {
+		t.Fatalf("transient Values=21->20 failed unexpectedly: %v", err)
+	}
+	if gotCount != 20 || gotStatus.Values() != 20 || transientBucket.statusCall != 2 {
+		t.Fatalf("transient settle = (count=%d, values=%d, statusCalls=%d), want (20, 20, 2)",
+			gotCount, gotStatus.Values(), transientBucket.statusCall)
+	}
+
+	// 3. Persistent Values() > 20 fails closed after settle polls.
+	overValuesBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     append([]string(nil), expectedIDs...),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 21, bytes: 114000}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, overValuesBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "Values = 21, want 1..20") {
+		t.Fatalf("persistent Values=21 err = %v, want Values = 21, want 1..20", err)
+	}
+
+	// 4. Values() == 0 fails closed immediately without polling.
+	zeroValuesBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     append([]string(nil), expectedIDs...),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 0}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, zeroValuesBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "Values = 0, want 1..20") || zeroValuesBucket.statusCall != 1 {
+		t.Fatalf("Values=0 err = %v (statusCalls=%d), want Values = 0, want 1..20 (statusCalls=1)", err, zeroValuesBucket.statusCall)
+	}
+
+	// 5. History != 1 fails closed immediately without polling.
+	badHistoryBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     append([]string(nil), expectedIDs...),
+		statuses: []fakeBoundedKVStatus{{history: 2, values: 21}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, badHistoryBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "History = 2, want 1") || badHistoryBucket.statusCall != 1 {
+		t.Fatalf("History=2 err = %v (statusCalls=%d), want History = 2, want 1 (statusCalls=1)", err, badHistoryBucket.statusCall)
+	}
+
+	// 6. Missing expected vehicle key in Get(ctx, id) fails closed even if Values <= 20 and Keys has 19 valid keys.
+	missingEntries := makeEntries()
+	delete(missingEntries, "c360.ops.uxs.mavlink.vehicle.014")
+	missingKeyBucket := &fakeBoundedEntityBucket{
+		entries:  missingEntries,
+		keys:     append([]string(nil), expectedIDs[:13]...),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 19}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, missingKeyBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), `"c360.ops.uxs.mavlink.vehicle.014"`) {
+		t.Fatalf("missing vehicle.014 err = %v, want missing vehicle.014 failure", err)
+	}
+
+	// 7. Empty payload returned by Get(ctx, id) fails closed.
+	emptyValEntries := makeEntries()
+	emptyValEntries["c360.ops.uxs.mavlink.vehicle.007"] = nil
+	emptyValBucket := &fakeBoundedEntityBucket{
+		entries:  emptyValEntries,
+		keys:     append([]string(nil), expectedIDs...),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, emptyValBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), `Get("c360.ops.uxs.mavlink.vehicle.007") returned empty value`) {
+		t.Fatalf("empty value err = %v, want empty value failure", err)
+	}
+
+	// 8. Unexpected key in Keys(ctx) fails closed even when len(keys) == 20 == len(expectedIDs).
+	rogueKeys := append([]string(nil), expectedIDs[:19]...)
+	rogueKeys = append(rogueKeys, "c360.ops.uxs.mavlink.vehicle.099")
+	rogueKeyBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     rogueKeys,
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, rogueKeyBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), `unexpected key "c360.ops.uxs.mavlink.vehicle.099"`) {
+		t.Fatalf("rogue key err = %v, want unexpected key vehicle.099 failure", err)
+	}
+
+	// 9. Empty or over-limit Keys(ctx) slice and Status/Keys errors fail closed.
+	emptyKeysBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     []string{},
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, emptyKeysBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "key count = 0, want 1..20") {
+		t.Fatalf("empty keys err = %v, want key count = 0, want 1..20", err)
+	}
+	overKeysBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keys:     append(append([]string(nil), expectedIDs...), expectedIDs[0]),
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, overKeysBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "key count = 21, want 1..20") {
+		t.Fatalf("over keys err = %v, want key count = 21, want 1..20", err)
+	}
+	statusErrBucket := &fakeBoundedEntityBucket{statusErr: errors.New("status boom")}
+	if _, _, err := verifyBoundedEntityStates(ctx, statusErrBucket, expectedIDs); err == nil || !strings.Contains(err.Error(), "status boom") {
+		t.Fatalf("status error err = %v, want status boom", err)
+	}
+	keysErrBucket := &fakeBoundedEntityBucket{
+		entries:  makeEntries(),
+		keysErr:  jetstream.ErrNoKeysFound,
+		statuses: []fakeBoundedKVStatus{{history: 1, values: 20}},
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, keysErrBucket, expectedIDs); err == nil || !errors.Is(err, jetstream.ErrNoKeysFound) {
+		t.Fatalf("keys error err = %v, want ErrNoKeysFound", err)
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, partialBucket, nil); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+		t.Fatalf("empty expectedIDs err = %v, want must not be empty", err)
+	}
+	if _, _, err := verifyBoundedEntityStates(ctx, partialBucket, []string{"v1", "v1"}); err == nil || !strings.Contains(err.Error(), `duplicate expected entity ID "v1"`) {
+		t.Fatalf("duplicate expectedIDs err = %v, want duplicate failure", err)
+	}
+}
+
 type soakReport struct {
 	RecordedAtUTC                  string   `json:"recorded_at_utc"`
 	GOOS                           string   `json:"goos"`
@@ -897,24 +1217,13 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 	phase1Dur := soakDuration / 2
 	phase2Dur := soakDuration - phase1Dur
 
-	checkBoundedEntities := func(phase string) {
-		keys, kErr := entityBucket.Keys(ctx)
-		if kErr != nil {
-			t.Fatalf("%s: ENTITY_STATES Keys: %v", phase, kErr)
+	checkBoundedEntities := func(phase string) (int, jetstream.KeyValueStatus) {
+		t.Helper()
+		verifiedCount, st, bErr := verifyBoundedEntityStates(ctx, entityBucket, entityIDs)
+		if bErr != nil {
+			t.Fatalf("%s: %v", phase, bErr)
 		}
-		if len(keys) != vehicleCount {
-			t.Fatalf("%s: ENTITY_STATES key count = %d, want strictly %d", phase, len(keys), vehicleCount)
-		}
-		st, sErr := entityBucket.Status(ctx)
-		if sErr != nil {
-			t.Fatalf("%s: ENTITY_STATES Status: %v", phase, sErr)
-		}
-		if st.History() != 1 {
-			t.Fatalf("%s: ENTITY_STATES History = %d, want 1", phase, st.History())
-		}
-		if st.Values() != vehicleCount {
-			t.Fatalf("%s: ENTITY_STATES Values = %d, want strictly %d", phase, st.Values(), vehicleCount)
-		}
+		return verifiedCount, st
 	}
 
 	phase1Start := time.Now()
@@ -927,13 +1236,13 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 			phase1Timer.Stop()
 			t.Fatalf("context canceled during phase 1: %v", ctx.Err())
 		case <-sampleTicker.C:
-			checkBoundedEntities("phase1-1hz")
+			_, _ = checkBoundedEntities("phase1-1hz")
 		case <-phase1Timer.C:
 			done = true
 		}
 	}
 	actualPhase1 := time.Since(phase1Start)
-	checkBoundedEntities("phase1-end")
+	_, _ = checkBoundedEntities("phase1-end")
 
 	if err := rt.MAVLinkIngest().SetSKGHz(5.0); err != nil {
 		t.Fatalf("SetSKGHz(5.0): %v", err)
@@ -947,7 +1256,7 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 			phase2Timer.Stop()
 			t.Fatalf("context canceled during phase 2: %v", ctx.Err())
 		case <-sampleTicker.C:
-			checkBoundedEntities("phase2-5hz")
+			_, _ = checkBoundedEntities("phase2-5hz")
 		case <-phase2Timer.C:
 			done = true
 		}
@@ -986,15 +1295,7 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 	}
 	kernelDelta, kernelAvail := computeKernelUDPDropsDelta(beforeKernelDrops, beforeKernelOK, afterKernelDrops, afterKernelOK)
 
-	checkBoundedEntities("final")
-	finalKeys, err := entityBucket.Keys(ctx)
-	if err != nil {
-		t.Fatalf("final ENTITY_STATES Keys: %v", err)
-	}
-	finalStatus, err := entityBucket.Status(ctx)
-	if err != nil {
-		t.Fatalf("final ENTITY_STATES Status: %v", err)
-	}
+	finalKeyCount, finalStatus := checkBoundedEntities("final")
 
 	rewrites := 0
 	for key, wantRev := range initialPredRevs {
@@ -1073,7 +1374,7 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 		WS2BytesTotal:                  ws2BytesDelta,
 		WS2BytesPerSec:                 float64(ws2BytesDelta) / elapsedSec,
 		WS2Disconnects:                 ws2Disc,
-		EntityStatesKeys:               len(finalKeys),
+		EntityStatesKeys:               finalKeyCount,
 		EntityStatesValues:             finalStatus.Values(),
 		EntityStatesBytes:              finalStatus.Bytes(),
 		EntityStatesHistory:            finalStatus.History(),
