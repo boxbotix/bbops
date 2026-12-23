@@ -72,7 +72,7 @@ export interface AuthorityBadgeView {
 
 export interface LinkTierBadgeView {
   readonly tier: LinkTier;
-  readonly label: "SITL" | "Bench" | "HaLow 30Hz" | "LoRa 1Hz";
+  readonly label: "SITL" | "Bench" | "HaLow 30Hz" | "Supervisory";
 }
 
 export interface ArmedBadgeView {
@@ -246,7 +246,7 @@ export function formatLinkTierBadge(tier: LinkTier): LinkTierBadgeView {
     case "mesh-high-rate":
       return { tier, label: "HaLow 30Hz" };
     case "mesh-supervisory":
-      return { tier, label: "LoRa 1Hz" };
+      return { tier, label: "Supervisory" };
   }
 }
 
