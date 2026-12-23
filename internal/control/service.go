@@ -78,17 +78,14 @@ type StationIdentitySource interface {
 // VehicleControlStatus reports authoritative host-computed signing holdoff and clock-lock
 // status for a single admitted `(endpoint, sysid)` vehicle.
 type VehicleControlStatus struct {
-	VehicleID            string `json:"vehicle_id,omitempty"`
-	EntityID             string `json:"entity_id,omitempty"`
-	Endpoint             string `json:"endpoint,omitempty"`
-	SysID                uint8  `json:"sysid"`
-	SigningActive        bool   `json:"signing_active"`
-	ClockSyncLocked      bool   `json:"clock_sync_locked"`
-	LinkLost             bool   `json:"link_lost"`
-	HoldoffRemainingMs   int64  `json:"holdoff_remaining_ms"`
-	AuthorityIncarnation string `json:"authority_incarnation,omitempty"`
-	AuthorityEpoch       uint64 `json:"authority_epoch,omitempty"`
-	ObservationRev       uint64 `json:"observation_rev,omitempty"`
+	VehicleID          string `json:"vehicle_id,omitempty"`
+	EntityID           string `json:"entity_id,omitempty"`
+	Endpoint           string `json:"endpoint,omitempty"`
+	SysID              uint8  `json:"sysid"`
+	SigningActive      bool   `json:"signing_active"`
+	ClockSyncLocked    bool   `json:"clock_sync_locked"`
+	LinkLost           bool   `json:"link_lost"`
+	HoldoffRemainingMs int64  `json:"holdoff_remaining_ms"`
 }
 
 // StatusResult is the JSON payload returned by GET /control/status.
@@ -690,7 +687,6 @@ type Service struct {
 	expiringKeys            map[string]bool
 	gcsSendingKeys          map[string]bool
 	sessionGen              map[string]uint64
-	maxRetiredGen           uint64
 	retiredGenRing          [mavlink.MaxVehicleSessions]retiredControlSession
 	retiredGenIdx           int
 	authEpoch               map[string]uint64
@@ -1250,19 +1246,6 @@ func (s *Service) acquireEgressGate(vkey string) func() {
 	}
 }
 
-func (s *Service) hasRetiredSessionLocked(vkey string) bool {
-	if vkey == "" {
-		return false
-	}
-	for i := range s.retiredGenRing {
-		e := s.retiredGenRing[i]
-		if e.gen > 0 && e.key == vkey {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) isRetiredSessionLocked(vkey string, sessionGen uint64) bool {
 	if vkey == "" || sessionGen == 0 {
 		return false
@@ -1368,9 +1351,6 @@ func (s *Service) retireTransientVehicleStateLocked(vkey string, maxGen uint64) 
 		return
 	}
 	if maxGen > 0 {
-		if maxGen > s.maxRetiredGen {
-			s.maxRetiredGen = maxGen
-		}
 		s.retiredGenRing[s.retiredGenIdx] = retiredControlSession{key: vkey, gen: maxGen}
 		s.retiredGenIdx = (s.retiredGenIdx + 1) % len(s.retiredGenRing)
 	}
@@ -2511,17 +2491,14 @@ func (s *Service) buildVehicleControlStatus(target mavlink.ActuationTarget, now 
 		}
 	}
 	return VehicleControlStatus{
-		VehicleID:            vkey,
-		EntityID:             entityID,
-		Endpoint:             endpoint,
-		SysID:                target.SysID,
-		SigningActive:        target.SigningActive,
-		ClockSyncLocked:      target.ClockSyncLocked,
-		LinkLost:             target.LinkLost,
-		HoldoffRemainingMs:   signingHoldoffRemainingMs(target, now),
-		AuthorityIncarnation: target.AuthorityIncarnation,
-		AuthorityEpoch:       target.AuthorityEpoch,
-		ObservationRev:       target.ObservationRev,
+		VehicleID:          vkey,
+		EntityID:           entityID,
+		Endpoint:           endpoint,
+		SysID:              target.SysID,
+		SigningActive:      target.SigningActive,
+		ClockSyncLocked:    target.ClockSyncLocked,
+		LinkLost:           target.LinkLost,
+		HoldoffRemainingMs: signingHoldoffRemainingMs(target, now),
 	}
 }
 
@@ -2915,10 +2892,6 @@ func (s *Service) validateEngageObservationLocked(vkey string, sysid uint8, sess
 	hasResolver := s.hasObservationResolver()
 	useObsRev := hasResolver && ok && target.ObservationRev > 0
 	hasObsInput := req.ObservationRev > 0 || req.ObservedMs > 0
-	requiresAdmissionEvidence := (ok && target.PostEviction) || s.hasRetiredSessionLocked(vkey)
-	if requiresAdmissionEvidence && req.AuthorityIncarnation == "" && (!useObsRev || req.ObservationRev == 0) {
-		return 0, useObsRev, rejectNotEngaged(fmt.Sprintf("vehicle sysid %d teleop engage after session eviction requires current authority_incarnation or observation_rev", sysid))
-	}
 	var reqObsRev uint64
 	if useObsRev && hasObsInput {
 		resolvedRev, _, matched := s.resolveTargetObservation(vkey, sysid, req.ObservationRev, req.AuthorityEpoch, req.ObservedMs)
@@ -2939,6 +2912,14 @@ func (s *Service) validateEngageObservationLocked(vkey string, sysid uint8, sess
 			return 0, true, rejectNotEngaged(fmt.Sprintf("vehicle sysid %d teleop observation does not match current vehicle state", sysid))
 		}
 		reqObsRev = resolvedRev
+	}
+	if ok && target.PostEviction {
+		hasIncarnationEvidence := curInc != "" && req.AuthorityIncarnation == curInc
+		hasObsRevEvidence := useObsRev && req.ObservationRev > 0 && reqObsRev > 0
+		hasObsMsEvidence := useObsRev && req.ObservedMs > 0 && reqObsRev > 0 && req.ObservedMs > target.EvictedHbObsFloorMs
+		if !hasIncarnationEvidence && !hasObsRevEvidence && !hasObsMsEvidence {
+			return 0, useObsRev, rejectNotEngaged(fmt.Sprintf("vehicle sysid %d teleop engage after session eviction requires current authority_incarnation, observation_rev, or post-eviction observed_ms", sysid))
+		}
 	}
 
 	if st != nil {

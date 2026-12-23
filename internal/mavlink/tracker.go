@@ -61,26 +61,23 @@ const (
 // TelemetryFrame is the compact Lane 1 kinematic JSON payload published uncoalesced
 // (`at-most-once` core NATS) onto `bbops.telemetry.<vkey>` for WebSocket #1 (`D2 Option A`).
 type TelemetryFrame struct {
-	SysID                uint8      `json:"sysid"`
-	VehicleKey           string     `json:"vehicle_key,omitempty"`
-	Endpoint             string     `json:"endpoint,omitempty"`
-	Domain               string     `json:"domain"`
-	Seq                  uint8      `json:"seq"`
-	MsgID                uint32     `json:"msg_id"`
-	QuatWXYZ             [4]float64 `json:"quat_wxyz"`
-	HasAttitude          bool       `json:"has_attitude"`
-	BodyRates            [3]float64 `json:"body_rates"`
-	NEDXYZ               [3]float64 `json:"ned_xyz"`
-	HasLocalPos          bool       `json:"has_local_pos"`
-	NEDVel               [3]float64 `json:"ned_vel"`
-	LatLonAlt            [3]float64 `json:"lat_lon_alt"`
-	HasGlobalPos         bool       `json:"has_global_pos"`
-	HdgDeg               float64    `json:"hdg_deg"`
-	HasHeading           bool       `json:"has_heading"`
-	AuthorityIncarnation string     `json:"authority_incarnation,omitempty"`
-	AuthorityEpoch       uint64     `json:"authority_epoch,omitempty"`
-	ObservationRev       uint64     `json:"observation_rev,omitempty"`
-	Timestamp            int64      `json:"timestamp"`
+	SysID        uint8      `json:"sysid"`
+	VehicleKey   string     `json:"vehicle_key,omitempty"`
+	Endpoint     string     `json:"endpoint,omitempty"`
+	Domain       string     `json:"domain"`
+	Seq          uint8      `json:"seq"`
+	MsgID        uint32     `json:"msg_id"`
+	QuatWXYZ     [4]float64 `json:"quat_wxyz"`
+	HasAttitude  bool       `json:"has_attitude"`
+	BodyRates    [3]float64 `json:"body_rates"`
+	NEDXYZ       [3]float64 `json:"ned_xyz"`
+	HasLocalPos  bool       `json:"has_local_pos"`
+	NEDVel       [3]float64 `json:"ned_vel"`
+	LatLonAlt    [3]float64 `json:"lat_lon_alt"`
+	HasGlobalPos bool       `json:"has_global_pos"`
+	HdgDeg       float64    `json:"hdg_deg"`
+	HasHeading   bool       `json:"has_heading"`
+	Timestamp    int64      `json:"timestamp"`
 }
 
 // StatusTextEvent carries #253 STATUSTEXT metadata inside a Lane 3 TransitionEvent.
@@ -148,6 +145,7 @@ type ActuationTarget struct {
 	VehicleKey                string
 	SessionGen                uint64
 	PostEviction              bool
+	EvictedHbObsFloorMs       int64
 	SysID                     uint8
 	EntityID                  string
 	PeerAddr                  netip.AddrPort
@@ -267,6 +265,8 @@ type vehicleSession struct {
 	vkey                            string
 	sessionGen                      uint64
 	postEviction                    bool
+	evictedHbObsFloorMs             int64
+	maxHbObsMs                      int64
 	incarnation                     string
 	snap                            uxsvocab.VehicleSnapshot
 	rev                             uint64
@@ -862,6 +862,12 @@ func (s *vehicleSession) evaluateCommandAckSeq(seq uint8, msg mavcodec.CommandAc
 	return pos, false, false, true, dup, false
 }
 
+func (s *vehicleSession) recordHeartbeatObsMs(hbMs int64) {
+	if hbMs > s.maxHbObsMs {
+		s.maxHbObsMs = hbMs
+	}
+}
+
 func (s *vehicleSession) recordAuthorityObservation(rev uint64, wallUTC time.Time) {
 	ms := wallUTC.UnixMilli()
 	s.obsRev = rev
@@ -991,54 +997,12 @@ type Tracker struct {
 	gcsSysID           atomic.Uint32
 	onEvict            atomic.Pointer[func(EvictedSession)]
 
-	mu             sync.RWMutex
-	nextSessionGen uint64
-	nextObsRev     uint64
-	evictionCount  uint64
-	evictedKeyBits [4096]uint64
-	sessions       map[string]*vehicleSession
-}
-
-func evictedKeyBitPositions(vkey string) [4]uint32 {
-	const offset64 = uint64(14695981039346656037)
-	const prime64 = uint64(1099511628211)
-	h := offset64
-	for i := 0; i < len(vkey); i++ {
-		h ^= uint64(vkey[i])
-		h *= prime64
-	}
-	var pos [4]uint32
-	z := h
-	for i := range pos {
-		z += 0x9e3779b97f4a7c15
-		x := z
-		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
-		x = (x ^ (x >> 27)) * 0x94d049bb133111eb
-		x = x ^ (x >> 31)
-		pos[i] = uint32(x & ((4096 * 64) - 1))
-	}
-	return pos
-}
-
-func (t *Tracker) markEvictedKeyLocked(vkey string) {
-	if vkey == "" {
-		return
-	}
-	for _, bit := range evictedKeyBitPositions(vkey) {
-		t.evictedKeyBits[bit>>6] |= 1 << (bit & 63)
-	}
-}
-
-func (t *Tracker) mayHaveBeenEvictedLocked(vkey string) bool {
-	if vkey == "" || t.evictionCount == 0 {
-		return false
-	}
-	for _, bit := range evictedKeyBitPositions(vkey) {
-		if (t.evictedKeyBits[bit>>6] & (1 << (bit & 63))) == 0 {
-			return false
-		}
-	}
-	return true
+	mu                sync.RWMutex
+	nextSessionGen    uint64
+	nextObsRev        uint64
+	evictionCount     uint64
+	maxEvictedHbObsMs int64
+	sessions          map[string]*vehicleSession
 }
 
 func (t *Tracker) allocateObsRevLocked() uint64 {
@@ -1314,6 +1278,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	nextKey := hbStateKeyOf(next)
 	sess.recordHbSlot(seq, hbOrder, nextKey)
 	sess.recordLinkHbHistory(seq, nextKey)
+	sess.recordHeartbeatObsMs(wallUTC.UnixMilli())
 	sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 	sessInc := t.sessionIncarnation(sess)
 
@@ -1398,6 +1363,7 @@ func (t *Tracker) applyUncorroboratedPreemptLocked(
 	}
 	sess.snapHbOrder = 0
 	sess.snapHbReceiptSeq = receiptSeq
+	sess.recordHeartbeatObsMs(wallUTC.UnixMilli())
 	sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 	if len(reasons) == 0 {
 		return nil, false
@@ -1499,6 +1465,7 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 						if wasUnconfirmed {
 							sess.snap.HeartbeatObservedUnixNs = appliedNext.HeartbeatObservedUnixNs
 							sess.snap.ObservedAt = appliedNext.ObservedAt
+							sess.recordHeartbeatObsMs(gapHbWall.UnixMilli())
 							sess.rev++
 							return nil, true
 						}
@@ -1580,7 +1547,9 @@ func (t *Tracker) evictOldestLinkLostLocked() (*EvictedSession, bool) {
 	if victim == nil {
 		return nil, false
 	}
-	t.markEvictedKeyLocked(victimKey)
+	if victim.maxHbObsMs > t.maxEvictedHbObsMs {
+		t.maxEvictedHbObsMs = victim.maxHbObsMs
+	}
 	delete(t.sessions, victimKey)
 	t.evictionCount++
 	return &EvictedSession{
@@ -1652,15 +1621,17 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		}
 		t.nextSessionGen++
 		gen := t.nextSessionGen
-		postEviction := t.mayHaveBeenEvictedLocked(vkey)
+		postEviction := t.evictionCount > 0
+		evictedHbFloorMs := t.maxEvictedHbObsMs
 		sessInc := t.incarnation
-		if t.evictionCount > 0 || postEviction {
+		if postEviction {
 			sessInc = fmt.Sprintf("%s:g%d", t.incarnation, gen)
 		}
 		newSess := &vehicleSession{
 			vkey:                   vkey,
 			sessionGen:             gen,
 			postEviction:           postEviction,
+			evictedHbObsFloorMs:    evictedHbFloorMs,
 			incarnation:            sessInc,
 			snap:                   *snap,
 			rev:                    1,
@@ -1679,6 +1650,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		newSess.recordHbSlot(seq, 1, initKey)
 		newSess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 		newSess.recordLinkHbHistory(seq, initKey)
+		newSess.recordHeartbeatObsMs(wallUTC.UnixMilli())
 		newSess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 		t.sessions[vkey] = newSess
 		t.mu.Unlock()
@@ -1827,6 +1799,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		if reason := nonTeleopUncertainReason(next); reason != "" {
 			sess.setTeleopUncertain(reason, next, 1)
 		}
+		sess.recordHeartbeatObsMs(wallUTC.UnixMilli())
 		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 		holdEvents = append(holdEvents, newLinkTransitionEvent(sess.vkey, sess.sessionGen, restoredSnap, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		return IngestOutcome{
@@ -2490,26 +2463,23 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 
 func buildTelemetryFrame(sess *vehicleSession, seq uint8, msgID uint32, now time.Time) TelemetryFrame {
 	return TelemetryFrame{
-		SysID:                sess.snap.SysID,
-		VehicleKey:           sess.vkey,
-		Endpoint:             sess.snap.Endpoint,
-		Domain:               sess.snap.Domain,
-		Seq:                  seq,
-		MsgID:                msgID,
-		QuatWXYZ:             sess.snap.Quaternion,
-		HasAttitude:          sess.hasAttitude,
-		BodyRates:            sess.snap.BodyRates,
-		NEDXYZ:               sess.snap.NED,
-		HasLocalPos:          sess.hasLocalPos,
-		NEDVel:               [3]float64{sess.snap.Vx, sess.snap.Vy, sess.snap.Vz},
-		LatLonAlt:            [3]float64{sess.snap.Latitude, sess.snap.Longitude, sess.snap.Altitude},
-		HasGlobalPos:         sess.hasGlobalPos,
-		HdgDeg:               sess.snap.HeadingDeg,
-		HasHeading:           sess.hasHeading,
-		AuthorityIncarnation: sess.incarnation,
-		AuthorityEpoch:       sess.authorityEpoch,
-		ObservationRev:       sess.obsRev,
-		Timestamp:            now.UnixMilli(),
+		SysID:        sess.snap.SysID,
+		VehicleKey:   sess.vkey,
+		Endpoint:     sess.snap.Endpoint,
+		Domain:       sess.snap.Domain,
+		Seq:          seq,
+		MsgID:        msgID,
+		QuatWXYZ:     sess.snap.Quaternion,
+		HasAttitude:  sess.hasAttitude,
+		BodyRates:    sess.snap.BodyRates,
+		NEDXYZ:       sess.snap.NED,
+		HasLocalPos:  sess.hasLocalPos,
+		NEDVel:       [3]float64{sess.snap.Vx, sess.snap.Vy, sess.snap.Vz},
+		LatLonAlt:    [3]float64{sess.snap.Latitude, sess.snap.Longitude, sess.snap.Altitude},
+		HasGlobalPos: sess.hasGlobalPos,
+		HdgDeg:       sess.snap.HeadingDeg,
+		HasHeading:   sess.hasHeading,
+		Timestamp:    now.UnixMilli(),
 	}
 }
 
@@ -2906,6 +2876,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		VehicleKey:                sess.vkey,
 		SessionGen:                sess.sessionGen,
 		PostEviction:              sess.postEviction,
+		EvictedHbObsFloorMs:       sess.evictedHbObsFloorMs,
 		SysID:                     sysid,
 		EntityID:                  sess.snap.EntityID(),
 		Domain:                    sess.snap.Domain,

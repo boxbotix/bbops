@@ -70,9 +70,6 @@ export interface VehicleKinematics {
   global_pos_observed_at_ms?: number | null;
   hdg_deg: number;
   has_heading: boolean;
-  authority_incarnation?: string;
-  authority_epoch?: number;
-  observation_rev?: number;
   timestamp: number;
   receivedAtMs: number;
 }
@@ -327,41 +324,6 @@ function parseTelemetryPayload(
     typeof payload.has_heading === "boolean"
       ? payload.has_heading || hasAttitude
       : hasAttitude || payload.hdg_deg !== 0;
-  let authorityIncarnation: string | undefined;
-  if (
-    payload.authority_incarnation !== undefined &&
-    payload.authority_incarnation !== null &&
-    payload.authority_incarnation !== ""
-  ) {
-    if (typeof payload.authority_incarnation !== "string") {
-      return null;
-    }
-    authorityIncarnation = payload.authority_incarnation;
-  }
-  let authorityEpoch: number | undefined;
-  if (
-    payload.authority_epoch !== undefined &&
-    payload.authority_epoch !== null
-  ) {
-    if (!isNonNegativeInt(payload.authority_epoch)) {
-      return null;
-    }
-    if (payload.authority_epoch > 0) {
-      authorityEpoch = payload.authority_epoch;
-    }
-  }
-  let observationRev: number | undefined;
-  if (
-    payload.observation_rev !== undefined &&
-    payload.observation_rev !== null
-  ) {
-    if (!isNonNegativeInt(payload.observation_rev)) {
-      return null;
-    }
-    if (payload.observation_rev > 0) {
-      observationRev = payload.observation_rev;
-    }
-  }
   return {
     ...(expectedHasEndpoint ? { vehicle_key: expectedKey } : {}),
     ...(expectedEndpoint !== undefined ? { endpoint: expectedEndpoint } : {}),
@@ -383,15 +345,6 @@ function parseTelemetryPayload(
     global_pos_observed_at_ms: globalPosObservedAtMs,
     hdg_deg: payload.hdg_deg,
     has_heading: hasHeading,
-    ...(authorityIncarnation !== undefined
-      ? { authority_incarnation: authorityIncarnation }
-      : {}),
-    ...(authorityEpoch !== undefined
-      ? { authority_epoch: authorityEpoch }
-      : {}),
-    ...(observationRev !== undefined
-      ? { observation_rev: observationRev }
-      : {}),
     timestamp: payload.timestamp,
     receivedAtMs,
   };
@@ -431,21 +384,6 @@ function overwriteKinematicsInPlace(
   target.global_pos_observed_at_ms = next.global_pos_observed_at_ms;
   target.hdg_deg = next.hdg_deg;
   target.has_heading = next.has_heading;
-  if (next.authority_incarnation !== undefined) {
-    target.authority_incarnation = next.authority_incarnation;
-  } else {
-    delete target.authority_incarnation;
-  }
-  if (next.authority_epoch !== undefined) {
-    target.authority_epoch = next.authority_epoch;
-  } else {
-    delete target.authority_epoch;
-  }
-  if (next.observation_rev !== undefined) {
-    target.observation_rev = next.observation_rev;
-  } else {
-    delete target.observation_rev;
-  }
   target.timestamp = next.timestamp;
   target.receivedAtMs = next.receivedAtMs;
 }

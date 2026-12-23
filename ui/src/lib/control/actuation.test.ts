@@ -10484,7 +10484,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
   });
 
   // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
-  it("engages re-admitted vehicles without any Lane 3 transition using current admission evidence from GET /control/status or Lane 1 kinematics", async () => {
+  it("engages re-admitted SKG-only vehicle synchronously on one click with zero status requests and succeeds again after 257 unchanged heartbeats", async () => {
     vi.useFakeTimers();
     let nowMs = Date.parse("2026-12-23T15:00:00.000Z");
     let perfMs = 5_000;
@@ -10511,20 +10511,33 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
 
     const key0 = "v4-127-0-0-1-p30000-s1";
     const entity0 = `boxbotix.bbops.robotics.uxs.vehicle.${key0}`;
-    let serverIncarnation = "t-host:g514";
-    let serverEpoch = 1;
-    let serverObsRev = 1026;
-    let signingActiveOnHost = false;
+    const evictedHbObsFloorMs = nowMs - 4_000;
+    const serverIncarnation = "t-host:g514";
+    const serverEpoch = 1;
+    // Host-faithful 256-entry observation ring for re-admitted post-eviction session.
+    const obsHistory: Array<{ rev: number; epoch: number; obsMs: number }> = [];
+    let nextServerRev = 1026;
+    const recordServerHeartbeat = (hbMs: number) => {
+      obsHistory.push({ rev: nextServerRev, epoch: serverEpoch, obsMs: hbMs });
+      nextServerRev += 1;
+      while (obsHistory.length > 256) {
+        obsHistory.shift();
+      }
+    };
+    recordServerHeartbeat(nowMs);
+
+    let statusRequests = 0;
     const teleopBodies: Array<Record<string, unknown>> = [];
 
     const fetchStub: typeof fetch = (async (input, init) => {
       const url = String(input);
       if (url.includes("/control/status")) {
+        statusRequests += 1;
         return new Response(
           JSON.stringify({
             ok: true,
             result: {
-              signing_active: signingActiveOnHost,
+              signing_active: false,
               holdoff_ms: 5000,
               server_now_ms: nowMs,
               vehicles: [
@@ -10533,13 +10546,10 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
                   entity_id: entity0,
                   endpoint: "127.0.0.1:30000",
                   sysid: 1,
-                  signing_active: signingActiveOnHost,
+                  signing_active: false,
                   clock_sync_locked: true,
                   link_lost: false,
                   holdoff_remaining_ms: 0,
-                  authority_incarnation: serverIncarnation,
-                  authority_epoch: serverEpoch,
-                  observation_rev: serverObsRev,
                 },
               ],
             },
@@ -10561,23 +10571,89 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
-      // Mirror post-eviction server requirement: engage MUST supply current authority_incarnation or observation_rev!
-      if (
-        body.engage === true &&
-        body.authority_incarnation !== serverIncarnation &&
-        body.observation_rev !== serverObsRev
-      ) {
-        return new Response(
-          JSON.stringify({
-            ok: false,
-            error: {
-              code: "teleop_not_engaged",
-              message:
-                "post-eviction engage requires current authority_incarnation or observation_rev",
-            },
-          }),
-          { status: 409, headers: { "Content-Type": "application/json" } },
-        );
+      if (body.engage === true) {
+        const reqInc =
+          typeof body.authority_incarnation === "string"
+            ? body.authority_incarnation
+            : "";
+        const reqEpoch =
+          typeof body.authority_epoch === "number" ? body.authority_epoch : 0;
+        const reqRev =
+          typeof body.observation_rev === "number" ? body.observation_rev : 0;
+        const reqMs =
+          typeof body.observed_ms === "number" ? body.observed_ms : 0;
+
+        if (reqInc !== "" && reqInc !== serverIncarnation) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: "teleop_not_engaged",
+                message: "authority_incarnation mismatch",
+              },
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        let resolvedRev = 0;
+        if (reqRev > 0 || reqMs > 0) {
+          const matched =
+            reqRev > 0
+              ? obsHistory.find(
+                  (e) =>
+                    e.rev === reqRev &&
+                    (reqEpoch === 0 || e.epoch === reqEpoch) &&
+                    (reqMs <= 0 || e.obsMs === reqMs),
+                )
+              : obsHistory.find(
+                  (e) =>
+                    e.obsMs === reqMs &&
+                    (reqEpoch === 0 || e.epoch === reqEpoch),
+                );
+          if (!matched) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                error: {
+                  code: "teleop_not_engaged",
+                  message:
+                    "teleop observation does not match current 256-entry session history",
+                },
+              }),
+              { status: 409, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          resolvedRev = matched.rev;
+        }
+        if (reqEpoch > 0 && reqEpoch !== serverEpoch) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: "teleop_not_engaged",
+                message: "authority_epoch mismatch",
+              },
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        const hasIncEvidence = reqInc === serverIncarnation;
+        const hasRevEvidence = reqRev > 0 && resolvedRev > 0;
+        const hasMsEvidence =
+          reqMs > 0 && resolvedRev > 0 && reqMs > evictedHbObsFloorMs;
+        if (!hasIncEvidence && !hasRevEvidence && !hasMsEvidence) {
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: "teleop_not_engaged",
+                message:
+                  "post-eviction engage requires matching authority_incarnation, observation_rev, or post-eviction observed_ms",
+              },
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } },
+          );
+        }
       }
       return new Response(
         JSON.stringify({
@@ -10605,9 +10681,10 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       perfNow: () => perfMs,
     });
 
-    const host = document.createElement("div");
-    document.body.appendChild(host);
-    // Ingest ONLY an SKG snapshot (zero Lane 3 TransitionEvent and zero Lane 1 kinematics!) for re-admitted key0.
+    // Settle the single unfiltered startup GET /control/status read before selecting any vehicle.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statusRequests).toBe(1);
+
     const putVehicleSnapshot = (isoNow: string, rev: number) => {
       const snap = buildVehicleStoredPayload(
         1,
@@ -10637,6 +10714,8 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     };
     putVehicleSnapshot(new Date(nowMs).toISOString(), 2);
 
+    const host = document.createElement("div");
+    document.body.appendChild(host);
     const mounted = mount(ControlPanel, {
       target: host,
       props: {
@@ -10656,38 +10735,514 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
-      // 1) Unsigned re-admitted vehicle with SKG snapshot ONLY (no TransitionEvent, no Lane 1 kinematics):
+      const statusBeforeFirstClick = statusRequests;
       const veh0 = skgStore.getCommandableVehicle(entity0)!;
-      const engagedUnsigned = await controller.engageTeleop(veh0);
-      expect(engagedUnsigned).toBe(true);
+
+      // 1) Re-admitted vehicle, SKG row only, no transition: one click engages synchronously, with ZERO status requests!
+      const teleopBeforeFirstClick = teleopBodies.length;
+      const engagePromise1 = controller.engageTeleop(veh0);
+      // Synchronous dispatch: POST /control/teleop is already in flight before any microtask turn!
+      expect(teleopBodies).toHaveLength(teleopBeforeFirstClick + 1);
+      expect(await engagePromise1).toBe(true);
       expect(controller.engaged).toBe(true);
+      expect(controller.engagedVehicleKey).toBe(key0);
+      expect(statusRequests).toBe(statusBeforeFirstClick);
+      expect(teleopBodies.at(-1)).toEqual({
+        sysid: 1,
+        vehicle_id: key0,
+        session: expect.any(String),
+        seq: 1,
+        frame: "local-ned",
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw_rate: 0,
+        engage: true,
+        observed_ms: nowMs,
+      });
+
+      // 2) Disengage, advance 257 unchanged heartbeats (aging rev 1026 out of the 256-entry ring), update SKG snapshot, and engage again!
+      await controller.disengageTeleop({ sendZero: true });
+      for (let i = 1; i <= 257; i += 1) {
+        nowMs += 1_000;
+        perfMs += 1_000;
+        recordServerHeartbeat(nowMs);
+      }
+      putVehicleSnapshot(new Date(nowMs).toISOString(), 3);
+      flushSync();
+
+      const statusBeforeSecondClick = statusRequests;
+      const teleopBeforeSecondClick = teleopBodies.length;
+      const engagePromise2 = controller.engageTeleop(
+        skgStore.getCommandableVehicle(entity0)!,
+      );
+      expect(teleopBodies).toHaveLength(teleopBeforeSecondClick + 1);
+      expect(await engagePromise2).toBe(true);
+      expect(controller.engaged).toBe(true);
+      expect(controller.engagedVehicleKey).toBe(key0);
+      expect(statusRequests).toBe(statusBeforeSecondClick);
       expect(teleopBodies.at(-1)).toMatchObject({
         vehicle_id: key0,
         engage: true,
-        authority_incarnation: "t-host:g514",
-        authority_epoch: 1,
-        observation_rev: 1026,
+        observed_ms: nowMs,
       });
+      expect(teleopBodies.at(-1)).not.toHaveProperty("observation_rev");
+    } finally {
+      unmount(mounted);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
 
-      // Simulate link_lost + eviction + second re-admission (gen=1025) on signed link without a new TransitionEvent on re-admission:
-      await controller.disengageTeleop({ sendZero: true });
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("cancels in-flight click engage on override-then-recovery and on window blur with zero further engage requests until a fresh click", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-23T15:30:00.000Z");
+    let perfMs = 8_000;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws/telemetry",
+      now: () => nowMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws/skg",
+      now: () => nowMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+
+    const key0 = "v4-127-0-0-1-p30010-s1";
+    const entity0 = `boxbotix.bbops.robotics.uxs.vehicle.${key0}`;
+    let pauseEngagePost = false;
+    const pausedEngage: { release: (() => void) | null } = { release: null };
+    const flushPausedEngage = () => {
+      const fn = pausedEngage.release;
+      pausedEngage.release = null;
+      fn?.();
+    };
+    let engagePosts = 0;
+
+    const fetchStub: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("/control/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              signing_active: false,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (body.stop === true) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sysid: 1, vehicle_id: key0, lease_active: false },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (body.engage === true) {
+        engagePosts += 1;
+        if (pauseEngagePost) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () =>
+              reject(new DOMException("Aborted", "AbortError"));
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            pausedEngage.release = () => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            };
+          });
+        }
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            sysid: 1,
+            vehicle_id: key0,
+            lease_active: true,
+            expires_ms: nowMs + 240,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client: createControlClient({
+        baseUrl: "http://127.0.0.1:8080",
+        fetchImpl: fetchStub,
+      }),
+      now: () => nowMs,
+      perfNow: () => perfMs,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: entity0,
+        revision: 2,
+        payload: buildVehicleStoredPayload(
+          1,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.mode.companion": "teleop-velocity",
+            "uxs.link.tier": "sitl-local",
+            "uxs.health.armed": true,
+          },
+          {
+            org: "boxbotix",
+            platform: "bbops",
+            endpoint: "127.0.0.1:30010",
+            observedAt: new Date(nowMs).toISOString(),
+          },
+        ),
+      }),
+    );
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const mounted = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getCommandableVehicle(entity0)!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => nowMs,
+      },
+    });
+
+    const emitAuthorityEdge = (
+      seq: number,
+      authority: "direct-crsf-override" | "companion-teleop",
+      prevAuthority: "companion-teleop" | "direct-crsf-override",
+      epoch: number,
+      rev: number,
+      ts: number,
+    ) => {
       ws1Rig.latest.serverMessage(
         JSON.stringify({
           type: "data",
           subject: `bbops.telemetry.events.${key0}`,
-          timestamp: nowMs + 50,
+          timestamp: ts,
           payload: {
             vehicle_key: key0,
-            endpoint: "127.0.0.1:30000",
+            endpoint: "127.0.0.1:30010",
+            sysid: 1,
+            entity_id: entity0,
+            domain: "quadcopter",
+            seq,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority,
+            prev_authority: prevAuthority,
+            authority_incarnation: "t-host:g514",
+            authority_epoch: epoch,
+            observation_rev: rev,
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+
+    try {
+      flushSync();
+      await tick();
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+
+      // Case 1: Click Engage, then direct-crsf-override followed by companion-teleop recovery while click is in flight.
+      pauseEngagePost = true;
+      const pendingClick1 = controller.engageTeleop(
+        skgStore.getCommandableVehicle(entity0)!,
+      );
+      expect(engagePosts).toBe(1);
+
+      nowMs += 20;
+      perfMs += 20;
+      emitAuthorityEdge(
+        2,
+        "direct-crsf-override",
+        "companion-teleop",
+        2,
+        1027,
+        nowMs,
+      );
+      nowMs += 20;
+      perfMs += 20;
+      emitAuthorityEdge(
+        3,
+        "companion-teleop",
+        "direct-crsf-override",
+        3,
+        1028,
+        nowMs,
+      );
+      flushPausedEngage();
+      expect(await pendingClick1).toBe(false);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(controller.engaged).toBe(false);
+      expect(controller.preemptionLatch?.source).toBe("direct-crsf-override");
+      // Zero further engage requests until a fresh click!
+      expect(engagePosts).toBe(1);
+
+      pauseEngagePost = false;
+      expect(
+        await controller.engageTeleop(skgStore.getCommandableVehicle(entity0)!),
+      ).toBe(true);
+      expect(engagePosts).toBe(2);
+      expect(controller.engaged).toBe(true);
+      expect(controller.preemptionLatch).toBeNull();
+      await controller.disengageTeleop({ sendZero: true });
+
+      // Case 2: Click Engage, then window blur while click is in flight -> zero further engage requests until a fresh click!
+      pauseEngagePost = true;
+      const pendingClick2 = controller.engageTeleop(
+        skgStore.getCommandableVehicle(entity0)!,
+      );
+      expect(engagePosts).toBe(3);
+      window.dispatchEvent(new Event("blur"));
+      flushPausedEngage();
+      expect(await pendingClick2).toBe(false);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(controller.engaged).toBe(false);
+      expect(engagePosts).toBe(3);
+
+      pauseEngagePost = false;
+      expect(
+        await controller.engageTeleop(skgStore.getCommandableVehicle(entity0)!),
+      ).toBe(true);
+      expect(engagePosts).toBe(4);
+      expect(controller.engaged).toBe(true);
+    } finally {
+      unmount(mounted);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("keeps panel preempted on direct-crsf-override and preserves mcu-failsafe and supervisory edges across newer Lane 1 kinematics frames", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-23T15:45:00.000Z");
+    const perfMs = 9_000;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws/telemetry",
+      now: () => nowMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws/skg",
+      now: () => nowMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+
+    const key0 = "v4-127-0-0-1-p30020-s1";
+    const entity0 = `boxbotix.bbops.robotics.uxs.vehicle.${key0}`;
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: entity0,
+        revision: 2,
+        payload: buildVehicleStoredPayload(
+          1,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.mode.companion": "teleop-velocity",
+            "uxs.link.tier": "sitl-local",
+            "uxs.health.armed": true,
+          },
+          {
+            org: "boxbotix",
+            platform: "bbops",
+            endpoint: "127.0.0.1:30020",
+            observedAt: new Date(nowMs).toISOString(),
+          },
+        ),
+      }),
+    );
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client: {
+        async getStatus() {
+          return {
+            ok: true,
+            result: {
+              signing_active: false,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [],
+            },
+          };
+        },
+        async submitCommand(req) {
+          return {
+            ok: true,
+            result: {
+              command_id: "boxbotix.bbops.robotics.uxs.command.s1t1nbootc1",
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              cmd_id: 17,
+              action: req.action,
+              phase: "confirmed",
+              ack_result: 0,
+              detail: "ok",
+              issued_ms: nowMs,
+            },
+          };
+        },
+        async submitTeleop(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              lease_active: !req.stop,
+              expires_ms: nowMs + 240,
+            },
+          };
+        },
+      },
+      now: () => nowMs,
+      perfNow: () => perfMs,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const mounted = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getCommandableVehicle(entity0)!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => nowMs,
+      },
+    });
+
+    const sendNewerLane1Frame = (seq: number, revOnWire: number) => {
+      nowMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key0}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30020",
+            sysid: 1,
+            domain: "quadcopter",
+            seq,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, -2],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.77, -122.41, 20],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            authority_incarnation: "t-host:g514",
+            authority_epoch: 2,
+            observation_rev: revOnWire,
+            timestamp: nowMs,
+          },
+        }),
+      );
+    };
+
+    try {
+      flushSync();
+      await tick();
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+
+      // 1) Direct-CRSF override at rev 1027 followed by newer Lane 1 kinematics at rev 1028 -> panel stays preempted!
+      nowMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key0}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30020",
             sysid: 1,
             entity_id: entity0,
             domain: "quadcopter",
             seq: 2,
             msg_id: 0,
-            kind: "link_lost",
-            reasons: ["silence_timeout"],
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
             armed: true,
-            authority: "companion-teleop",
+            authority: "direct-crsf-override",
+            prev_authority: "companion-teleop",
             authority_incarnation: "t-host:g514",
             authority_epoch: 2,
             observation_rev: 1027,
@@ -10700,96 +11255,134 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               companion_trunk_healthy: true,
             },
             failsafes: 0,
-            timestamp: nowMs + 50,
-          },
-        }),
-      );
-
-      // Churn 4 other link_lost peers so key0 is genuinely evicted from telemetryStore + controller!
-      for (let p = 30001; p <= 30004; p += 1) {
-        const otherKey = `v4-127-0-0-1-p${p}-s1`;
-        ws1Rig.latest.serverMessage(
-          JSON.stringify({
-            type: "data",
-            subject: `bbops.telemetry.events.${otherKey}`,
-            timestamp: nowMs + 60 + p - 30000,
-            payload: {
-              vehicle_key: otherKey,
-              endpoint: `127.0.0.1:${p}`,
-              sysid: 1,
-              entity_id: `boxbotix.bbops.robotics.uxs.vehicle.${otherKey}`,
-              domain: "quadcopter",
-              seq: 1,
-              msg_id: 0,
-              kind: "link_lost",
-              reasons: ["silence_timeout"],
-              armed: false,
-              authority: "companion-autonomous",
-              companion_mode: "hold-position",
-              link_tier: "sitl-local",
-              flags: {
-                clock_sync_locked: true,
-                teleop_deadman_clamped: false,
-                crsf_link_healthy: true,
-                companion_trunk_healthy: true,
-              },
-              failsafes: 0,
-              timestamp: nowMs + 60 + p - 30000,
-            },
-          }),
-        );
-      }
-      expect(telemetryStore.getLinkState(key0)).toBeUndefined();
-
-      // Re-admit at gen=1025 with wall clock rolled back below key0's old link_lost timestamp (still in events ring!),
-      // delivering Lane 1 kinematics carrying new observation_rev=2050 (no TransitionEvent!).
-      signingActiveOnHost = true;
-      serverIncarnation = "t-host:g1025";
-      serverEpoch = 1;
-      serverObsRev = 2050;
-      nowMs += 40; // < nowMs + 50 of old link_lost event!
-      putVehicleSnapshot(new Date(nowMs).toISOString(), 3);
-      ws1Rig.latest.serverMessage(
-        JSON.stringify({
-          type: "data",
-          subject: `bbops.telemetry.${key0}`,
-          timestamp: nowMs,
-          payload: {
-            vehicle_key: key0,
-            endpoint: "127.0.0.1:30000",
-            sysid: 1,
-            domain: "quadcopter",
-            seq: 1,
-            msg_id: 31,
-            quat_wxyz: [1, 0, 0, 0],
-            has_attitude: true,
-            body_rates: [0, 0, 0],
-            ned_xyz: [0, 0, 0],
-            has_local_pos: false,
-            ned_vel: [0, 0, 0],
-            lat_lon_alt: [0, 0, 0],
-            has_global_pos: false,
-            hdg_deg: 0,
-            has_heading: true,
-            authority_incarnation: "t-host:g1025",
-            authority_epoch: 1,
-            observation_rev: 2050,
             timestamp: nowMs,
           },
         }),
       );
-      await controller.refreshSigningStatus(key0);
-      const engagedReadmit = await controller.engageTeleop(
-        skgStore.getCommandableVehicle(entity0)!,
+      sendNewerLane1Frame(3, 1028);
+      flushSync();
+
+      const vehAfterOverride = skgStore.getCommandableVehicle(entity0)!;
+      const safetyOverride = resolveLiveActuationSafety(
+        vehAfterOverride,
+        telemetryStore,
+        skgStore,
+        { nowMs },
+        nowMs,
       );
-      expect(engagedReadmit).toBe(true);
-      expect(teleopBodies.at(-1)).toMatchObject({
-        vehicle_id: key0,
-        engage: true,
-        authority_incarnation: "t-host:g1025",
-        authority_epoch: 1,
-        observation_rev: 2050,
-      });
+      expect(safetyOverride.authority).toBe("direct-crsf-override");
+      expect(safetyOverride.isHardwarePreempted).toBe(true);
+      expect(safetyOverride.canEngageTeleop).toBe(false);
+      expect(controller.preemptionLatch?.source).toBe("direct-crsf-override");
+      const engageBtn = host.querySelector(
+        '[data-testid="teleop-engage-btn"]',
+      ) as HTMLButtonElement | null;
+      expect(engageBtn).not.toBeNull();
+      expect(engageBtn?.disabled).toBe(true);
+      expect(
+        host.querySelector('[data-testid="control-preemption-banner"]'),
+      ).not.toBeNull();
+      expect(await controller.engageTeleop(vehAfterOverride)).toBe(false);
+
+      // 2) MCU failsafe edge followed by newer Lane 1 kinematics -> stays mcu-failsafe!
+      nowMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key0}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30020",
+            sysid: 1,
+            entity_id: entity0,
+            domain: "quadcopter",
+            seq: 4,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "mcu-failsafe",
+            prev_authority: "direct-crsf-override",
+            authority_incarnation: "t-host:g514",
+            authority_epoch: 3,
+            observation_rev: 1029,
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 1,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      sendNewerLane1Frame(5, 1030);
+      flushSync();
+
+      const safetyFailsafe = resolveLiveActuationSafety(
+        skgStore.getCommandableVehicle(entity0)!,
+        telemetryStore,
+        skgStore,
+        { nowMs },
+        nowMs,
+      );
+      expect(safetyFailsafe.authority).toBe("mcu-failsafe");
+      expect(safetyFailsafe.isHardwarePreempted).toBe(true);
+      expect(safetyFailsafe.canEngageTeleop).toBe(false);
+
+      // 3) Supervisory link-tier edge followed by newer Lane 1 kinematics -> stays mesh-supervisory!
+      nowMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key0}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30020",
+            sysid: 1,
+            entity_id: entity0,
+            domain: "quadcopter",
+            seq: 6,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["link_tier_changed", "authority_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            prev_authority: "mcu-failsafe",
+            authority_incarnation: "t-host:g514",
+            authority_epoch: 4,
+            observation_rev: 1031,
+            companion_mode: "teleop-velocity",
+            link_tier: "mesh-supervisory",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 1,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      sendNewerLane1Frame(7, 1032);
+      flushSync();
+
+      const safetySupervisory = resolveLiveActuationSafety(
+        skgStore.getCommandableVehicle(entity0)!,
+        telemetryStore,
+        skgStore,
+        { nowMs },
+        nowMs,
+      );
+      expect(safetySupervisory.linkTier).toBe("mesh-supervisory");
+      expect(safetySupervisory.isSupervisoryOnly).toBe(true);
+      expect(safetySupervisory.canEngageTeleop).toBe(false);
     } finally {
       unmount(mounted);
       host.remove();
@@ -10882,9 +11475,6 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
                     clock_sync_locked: true,
                     link_lost: false,
                     holdoff_remaining_ms: 0,
-                    authority_incarnation: "t-pinned:g1",
-                    authority_epoch: 1,
-                    observation_rev: 1,
                   },
                 ],
               },
@@ -11164,9 +11754,6 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             has_global_pos: true,
             hdg_deg: 0,
             has_heading: true,
-            authority_incarnation: "t-churn:g1540",
-            authority_epoch: 1,
-            observation_rev: 4000,
             timestamp: nowMs,
           },
         }),
@@ -11196,9 +11783,6 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               clock_sync_locked: true,
               link_lost: false,
               holdoff_remaining_ms: 0,
-              authority_incarnation: "t-churn:g1",
-              authority_epoch: 1,
-              observation_rev: 2,
             },
           ],
         },
@@ -11223,9 +11807,6 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               clock_sync_locked: true,
               link_lost: false,
               holdoff_remaining_ms: 4800,
-              authority_incarnation: "t-churn:g1540",
-              authority_epoch: 1,
-              observation_rev: 4000,
             },
           ],
         },

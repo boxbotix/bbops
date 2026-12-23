@@ -144,9 +144,6 @@ export interface ControlVehicleStatusWire {
   readonly clock_sync_locked: boolean;
   readonly link_lost: boolean;
   readonly holdoff_remaining_ms: number;
-  readonly authority_incarnation?: string;
-  readonly authority_epoch?: number;
-  readonly observation_rev?: number;
 }
 
 export interface ControlStatusWireResult {
@@ -217,7 +214,6 @@ export interface LiveActuationSafety {
   readonly statusLabel: string;
   readonly stateObservedMs: number | null;
   readonly observationRev?: number;
-  readonly observationRevMatchesObservedMs?: boolean;
   readonly authorityIncarnation?: string;
   readonly authorityEpoch?: number;
   readonly isSupervisoryOnly: boolean;
@@ -908,9 +904,8 @@ export function resolveLiveActuationSafety(
     skgSynced: freshnessContext?.skgSynced ?? skgStore.synced,
     nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
   });
-  const fastKin = telemetryStore.getKinematics(lookupKey);
   const pose = resolveLiveVehiclePose(vehicle, {
-    fast: fastKin,
+    fast: telemetryStore.getKinematics(lookupKey),
     telemetryLink: linkState,
     telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
     skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
@@ -930,61 +925,31 @@ export function resolveLiveActuationSafety(
   const fallbackObsMs = fallbackObsIso
     ? Date.parse(fallbackObsIso)
     : Number.NaN;
-  const fastNewerThanEvent =
-    !linkState?.linkLost &&
-    fastKin?.observation_rev !== undefined &&
-    fastKin.observation_rev > 0 &&
-    latestEv !== null &&
-    latestEv.observation_rev !== undefined &&
-    fastKin.observation_rev > latestEv.observation_rev;
   const useEventOverlay =
     latestEv !== null &&
-    !fastNewerThanEvent &&
     (Number.isNaN(skgStateMs) || latestEv.timestamp >= skgStateMs);
   const stateObservedMs = useEventOverlay
     ? latestEv.timestamp
     : Number.isFinite(fallbackObsMs)
       ? fallbackObsMs
       : null;
-  const useFastEvidence =
-    !linkState?.linkLost &&
-    fastKin !== undefined &&
-    (fastNewerThanEvent ||
-      !useEventOverlay ||
-      (fastKin.observation_rev ?? 0) > (latestEv?.observation_rev ?? 0));
   const authorityIncarnation =
     useEventOverlay &&
-    !fastNewerThanEvent &&
     latestEv.authority_incarnation !== undefined &&
     latestEv.authority_incarnation.length > 0
       ? latestEv.authority_incarnation
-      : useFastEvidence &&
-          fastKin.authority_incarnation !== undefined &&
-          fastKin.authority_incarnation.length > 0
-        ? fastKin.authority_incarnation
-        : undefined;
+      : undefined;
   const authorityEpoch =
     useEventOverlay &&
-    !fastNewerThanEvent &&
     latestEv.authority_epoch !== undefined &&
     latestEv.authority_epoch > 0
       ? latestEv.authority_epoch
-      : useFastEvidence &&
-          fastKin.authority_epoch !== undefined &&
-          fastKin.authority_epoch > 0
-        ? fastKin.authority_epoch
-        : undefined;
-  const obsRevFromEventOverlay =
+      : undefined;
+  const observationRev =
     useEventOverlay &&
-    !fastNewerThanEvent &&
     latestEv.observation_rev !== undefined &&
-    latestEv.observation_rev > 0;
-  const observationRev = obsRevFromEventOverlay
-    ? latestEv.observation_rev
-    : useFastEvidence &&
-        fastKin.observation_rev !== undefined &&
-        fastKin.observation_rev > 0
-      ? fastKin.observation_rev
+    latestEv.observation_rev > 0
+      ? latestEv.observation_rev
       : undefined;
 
   const armed = useEventOverlay ? latestEv.armed : vehicle.armed;
@@ -1040,12 +1005,7 @@ export function resolveLiveActuationSafety(
     fresh: freshness.fresh,
     statusLabel: freshness.statusLabel,
     stateObservedMs,
-    ...(observationRev !== undefined
-      ? {
-          observationRev,
-          observationRevMatchesObservedMs: obsRevFromEventOverlay,
-        }
-      : {}),
+    ...(observationRev !== undefined ? { observationRev } : {}),
     ...(authorityIncarnation !== undefined ? { authorityIncarnation } : {}),
     ...(authorityEpoch !== undefined ? { authorityEpoch } : {}),
     isSupervisoryOnly,
@@ -1142,19 +1102,9 @@ export function createActuationController(
     readonly holdoffDeadlinePerf: number;
     readonly clockSyncLocked: boolean;
   }
-  interface VehicleAdmissionEvidenceEntry {
-    readonly fetched: boolean;
-    readonly authorityIncarnation?: string;
-    readonly authorityEpoch?: number;
-    readonly observationRev?: number;
-  }
   const vehicleSigningStatusByKey = new SvelteMap<
     string,
     VehicleSigningStatusEntry
-  >();
-  const vehicleAdmissionEvidenceByKey = new SvelteMap<
-    string,
-    VehicleAdmissionEvidenceEntry
   >();
   let holdoffCountdownTimer: ReturnType<typeof setInterval> | null = null;
   type StatusScopeKey = string;
@@ -1167,10 +1117,7 @@ export function createActuationController(
   const statusGenByScope = new Map<StatusScopeKey, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const statusInFlightGenByScope = new Map<StatusScopeKey, number>();
-  // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const statusInFlightPromiseByScope = new Map<StatusScopeKey, Promise<void>>();
   let statusFenceCounter = 1;
-  let disengageCounter = 0;
   let hostSessionEpoch = 0;
   let lastTelemetryReconnectCount = telemetryStore.reconnectCount;
   let lastSkgStatus = skgStore.status;
@@ -1418,7 +1365,6 @@ export function createActuationController(
   }
 
   function clearEngagedSessionLocal(): void {
-    disengageCounter += 1;
     abortSessionRequests();
     stopTeleopTimer();
     engagedSysId = null;
@@ -2028,36 +1974,7 @@ export function createActuationController(
     statusFenceCounter += 1;
     clearStatusRetryTimerForScope(scope);
     statusInFlightGenByScope.delete(scope);
-    statusInFlightPromiseByScope.delete(scope);
     statusGenByScope.delete(scope);
-  }
-
-  function extractStatusAdmissionEvidence(
-    v: ControlVehicleStatusWire,
-  ): VehicleAdmissionEvidenceEntry {
-    const inc =
-      typeof v.authority_incarnation === "string" &&
-      v.authority_incarnation.length > 0
-        ? v.authority_incarnation
-        : undefined;
-    const epoch =
-      typeof v.authority_epoch === "number" &&
-      Number.isInteger(v.authority_epoch) &&
-      v.authority_epoch > 0
-        ? v.authority_epoch
-        : undefined;
-    const rev =
-      typeof v.observation_rev === "number" &&
-      Number.isInteger(v.observation_rev) &&
-      v.observation_rev > 0
-        ? v.observation_rev
-        : undefined;
-    return {
-      fetched: true,
-      ...(inc !== undefined ? { authorityIncarnation: inc } : {}),
-      ...(epoch !== undefined ? { authorityEpoch: epoch } : {}),
-      ...(rev !== undefined ? { observationRev: rev } : {}),
-    };
   }
 
   function matchStatusVehicleForKey(
@@ -2296,213 +2213,176 @@ export function createActuationController(
     const epoch = hostSessionEpoch;
     const gen = allocateOrReadStatusGeneration(scope);
     if (statusInFlightGenByScope.get(scope) === gen) {
-      const existingPromise = statusInFlightPromiseByScope.get(scope);
-      if (existingPromise !== undefined) {
-        await existingPromise;
-      }
       return;
     }
     clearStatusRetryTimerForScope(scope);
     statusInFlightGenByScope.set(scope, gen);
 
-    const runPromise = (async (): Promise<void> => {
-      let resp: ControlResponse<ControlStatusWireResult>;
-      try {
-        resp =
-          reqVehicleId !== undefined
-            ? await client.getStatus!(reqSysId, reqVehicleId)
-            : await client.getStatus!(reqSysId);
-      } catch {
-        if (
-          !disposed &&
-          epoch === hostSessionEpoch &&
-          statusInFlightGenByScope.get(scope) === gen
-        ) {
-          statusInFlightGenByScope.delete(scope);
-          statusInFlightPromiseByScope.delete(scope);
-        }
-        if (
-          !disposed &&
-          epoch === hostSessionEpoch &&
-          (signingActive || !signingStatusKnown) &&
-          (vkey === undefined || activeVehicleKey === vkey)
-        ) {
-          if (vkey !== undefined) {
-            vehicleSigningStatusByKey.delete(vkey);
-          }
-          scheduleStatusRetry(vkey);
-        }
-        return;
-      }
-
-      if (disposed || epoch !== hostSessionEpoch) {
-        return;
-      }
-      const wasActiveInFlight = statusInFlightGenByScope.get(scope) === gen;
-      if (wasActiveInFlight) {
+    let resp: ControlResponse<ControlStatusWireResult>;
+    try {
+      resp =
+        reqVehicleId !== undefined
+          ? await client.getStatus!(reqSysId, reqVehicleId)
+          : await client.getStatus!(reqSysId);
+    } catch {
+      if (
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        statusInFlightGenByScope.get(scope) === gen
+      ) {
         statusInFlightGenByScope.delete(scope);
-        statusInFlightPromiseByScope.delete(scope);
       }
-      const currentGen = statusGenByScope.get(scope);
-      if (currentGen === undefined || gen !== currentGen) {
-        if (
-          wasActiveInFlight &&
-          vkey !== undefined &&
-          reqSysId !== undefined &&
-          activeVehicleKey === vkey &&
-          (signingActive || !signingStatusKnown) &&
-          !telemetryStore.getLinkState(
-            telemetryLookupKeyFromParts(vkey, reqSysId),
-          )?.linkLost &&
-          !statusInFlightGenByScope.has(scope) &&
-          !statusRetryTimersByScope.has(scope)
-        ) {
-          void startSigningStatusRead(vkey);
-        }
-        return;
-      }
-
-      if (!resp.ok) {
-        if (vkey !== undefined) {
-          vehicleSigningStatusByKey.delete(vkey);
-          vehicleAdmissionEvidenceByKey.set(vkey, { fetched: true });
-        }
-        if (
-          (signingActive || !signingStatusKnown) &&
-          (vkey === undefined || activeVehicleKey === vkey)
-        ) {
-          scheduleStatusRetry(vkey);
-        }
-        return;
-      }
-      const rawResult = resp.result as unknown;
       if (
-        !isRecord(rawResult) ||
-        typeof rawResult.signing_active !== "boolean" ||
-        !Array.isArray(rawResult.vehicles)
+        !disposed &&
+        epoch === hostSessionEpoch &&
+        (signingActive || !signingStatusKnown) &&
+        (vkey === undefined || activeVehicleKey === vkey)
       ) {
         if (vkey !== undefined) {
           vehicleSigningStatusByKey.delete(vkey);
         }
-        if (vkey === undefined || activeVehicleKey === vkey) {
-          scheduleStatusRetry(vkey);
-        }
-        return;
+        scheduleStatusRetry(vkey);
       }
+      return;
+    }
 
-      const validVehicles: ControlVehicleStatusWire[] = [];
-      let sawMalformed = false;
-      for (const rawVehicle of rawResult.vehicles) {
-        if (isValidControlStatusVehicle(rawVehicle)) {
-          validVehicles.push(rawVehicle);
-        } else {
-          sawMalformed = true;
-        }
+    if (disposed || epoch !== hostSessionEpoch) {
+      return;
+    }
+    const wasActiveInFlight = statusInFlightGenByScope.get(scope) === gen;
+    if (wasActiveInFlight) {
+      statusInFlightGenByScope.delete(scope);
+    }
+    const currentGen = statusGenByScope.get(scope);
+    if (currentGen === undefined || gen !== currentGen) {
+      if (
+        wasActiveInFlight &&
+        vkey !== undefined &&
+        reqSysId !== undefined &&
+        activeVehicleKey === vkey &&
+        (signingActive || !signingStatusKnown) &&
+        !telemetryStore.getLinkState(
+          telemetryLookupKeyFromParts(vkey, reqSysId),
+        )?.linkLost &&
+        !statusInFlightGenByScope.has(scope) &&
+        !statusRetryTimersByScope.has(scope)
+      ) {
+        void startSigningStatusRead(vkey);
       }
+      return;
+    }
 
+    if (!resp.ok) {
       if (vkey !== undefined) {
-        const matched = matchStatusVehicleForKey(validVehicles, vkey, reqSysId);
-        if (matched && !matched.link_lost) {
-          vehicleAdmissionEvidenceByKey.set(
-            vkey,
-            extractStatusAdmissionEvidence(matched),
-          );
-        } else {
-          vehicleAdmissionEvidenceByKey.set(vkey, { fetched: true });
-        }
-      } else if (
-        !sawMalformed &&
-        activeVehicleKey !== null &&
-        activeSysId !== null &&
-        !vehicleAdmissionEvidenceByKey.has(activeVehicleKey)
-      ) {
-        const matchedActive = matchStatusVehicleForKey(
-          validVehicles,
-          activeVehicleKey,
-          activeSysId,
-        );
-        if (matchedActive && !matchedActive.link_lost) {
-          vehicleAdmissionEvidenceByKey.set(
-            activeVehicleKey,
-            extractStatusAdmissionEvidence(matchedActive),
-          );
-        }
-      }
-
-      const receivedAtPerf = perfNow();
-      const nextSigningActive = rawResult.signing_active;
-      if (!nextSigningActive) {
-        signingStatusKnown = true;
-        signingActive = false;
-        vehicleSigningStatusByKey.clear();
-        clearAllStatusRetryTimers();
-        stopHoldoffCountdownTimer();
-        if (vkey !== undefined && activeVehicleKey !== vkey) {
-          statusGenByScope.delete(scope);
-        }
-        return;
-      }
-
-      signingStatusKnown = true;
-      signingActive = true;
-
-      // An unfiltered startup/global read only establishes host signing_active without
-      // overwriting or clearing per-vehicle status entries or pending requests.
-      if (vkey === undefined) {
-        if (sawMalformed) {
-          scheduleStatusRetry(undefined);
-          return;
-        }
-        if (
-          activeVehicleKey !== null &&
-          activeSysId !== null &&
-          !vehicleSigningStatusByKey.has(activeVehicleKey) &&
-          !statusInFlightGenByScope.has(statusScopeKey(activeVehicleKey)) &&
-          !statusRetryTimersByScope.has(statusScopeKey(activeVehicleKey)) &&
-          !telemetryStore.getLinkState(
-            telemetryLookupKeyFromParts(activeVehicleKey, activeSysId),
-          )?.linkLost
-        ) {
-          void startSigningStatusRead(activeVehicleKey);
-        }
-        return;
-      }
-
-      const matchedVehicle = matchStatusVehicleForKey(
-        validVehicles,
-        vkey,
-        reqSysId,
-      );
-
-      if (!matchedVehicle) {
         vehicleSigningStatusByKey.delete(vkey);
-        if (activeVehicleKey === vkey) {
-          scheduleStatusRetry(vkey);
-        } else {
-          statusGenByScope.delete(scope);
-        }
-        syncHoldoffCountdownTimer();
-        return;
       }
-
-      const hostClockLocked =
-        matchedVehicle.clock_sync_locked && !matchedVehicle.link_lost;
-      vehicleSigningStatusByKey.set(vkey, {
-        holdoffDeadlinePerf:
-          receivedAtPerf + matchedVehicle.holdoff_remaining_ms,
-        clockSyncLocked: hostClockLocked,
-      });
       if (
-        !hostClockLocked &&
-        !matchedVehicle.link_lost &&
-        activeVehicleKey === vkey
+        (signingActive || !signingStatusKnown) &&
+        (vkey === undefined || activeVehicleKey === vkey)
       ) {
         scheduleStatusRetry(vkey);
       }
+      return;
+    }
+    const rawResult = resp.result as unknown;
+    if (
+      !isRecord(rawResult) ||
+      typeof rawResult.signing_active !== "boolean" ||
+      !Array.isArray(rawResult.vehicles)
+    ) {
+      if (vkey !== undefined) {
+        vehicleSigningStatusByKey.delete(vkey);
+      }
+      if (vkey === undefined || activeVehicleKey === vkey) {
+        scheduleStatusRetry(vkey);
+      }
+      return;
+    }
+
+    const receivedAtPerf = perfNow();
+    const nextSigningActive = rawResult.signing_active;
+    if (!nextSigningActive) {
+      signingStatusKnown = true;
+      signingActive = false;
+      vehicleSigningStatusByKey.clear();
+      statusInFlightGenByScope.clear();
+      clearAllStatusRetryTimers();
+      stopHoldoffCountdownTimer();
+      if (vkey !== undefined && activeVehicleKey !== vkey) {
+        statusGenByScope.delete(scope);
+      }
+      return;
+    }
+
+    signingStatusKnown = true;
+    signingActive = true;
+
+    // An unfiltered startup/global read only establishes host signing_active without
+    // overwriting or clearing per-vehicle status entries or pending requests.
+    if (vkey === undefined) {
+      let sawMalformed = false;
+      for (const rawVehicle of rawResult.vehicles) {
+        if (!isValidControlStatusVehicle(rawVehicle)) {
+          sawMalformed = true;
+        }
+      }
+      if (sawMalformed) {
+        scheduleStatusRetry(undefined);
+        return;
+      }
+      if (
+        activeVehicleKey !== null &&
+        activeSysId !== null &&
+        !vehicleSigningStatusByKey.has(activeVehicleKey) &&
+        !statusInFlightGenByScope.has(statusScopeKey(activeVehicleKey)) &&
+        !statusRetryTimersByScope.has(statusScopeKey(activeVehicleKey)) &&
+        !telemetryStore.getLinkState(
+          telemetryLookupKeyFromParts(activeVehicleKey, activeSysId),
+        )?.linkLost
+      ) {
+        void startSigningStatusRead(activeVehicleKey);
+      }
+      return;
+    }
+
+    const validVehicles: ControlVehicleStatusWire[] = [];
+    for (const rawVehicle of rawResult.vehicles) {
+      if (isValidControlStatusVehicle(rawVehicle)) {
+        validVehicles.push(rawVehicle);
+      }
+    }
+
+    const matchedVehicle = matchStatusVehicleForKey(
+      validVehicles,
+      vkey,
+      reqSysId,
+    );
+
+    if (!matchedVehicle) {
+      vehicleSigningStatusByKey.delete(vkey);
+      if (activeVehicleKey === vkey) {
+        scheduleStatusRetry(vkey);
+      } else {
+        statusGenByScope.delete(scope);
+      }
       syncHoldoffCountdownTimer();
-    })();
-    statusInFlightPromiseByScope.set(scope, runPromise);
-    await runPromise;
+      return;
+    }
+
+    const hostClockLocked =
+      matchedVehicle.clock_sync_locked && !matchedVehicle.link_lost;
+    vehicleSigningStatusByKey.set(vkey, {
+      holdoffDeadlinePerf: receivedAtPerf + matchedVehicle.holdoff_remaining_ms,
+      clockSyncLocked: hostClockLocked,
+    });
+    if (
+      !hostClockLocked &&
+      !matchedVehicle.link_lost &&
+      activeVehicleKey === vkey
+    ) {
+      scheduleStatusRetry(vkey);
+    }
+    syncHoldoffCountdownTimer();
   }
 
   async function refreshSigningStatus(
@@ -2522,7 +2402,6 @@ export function createActuationController(
     vkey: string,
     clearInFlight = false,
   ): void {
-    vehicleAdmissionEvidenceByKey.delete(vkey);
     if (typeof client.getStatus !== "function") {
       return;
     }
@@ -2549,7 +2428,6 @@ export function createActuationController(
     const scope = statusScopeKey(evictedKey);
     retireStatusScope(scope);
     vehicleSigningStatusByKey.delete(evictedKey);
-    vehicleAdmissionEvidenceByKey.delete(evictedKey);
     preemptByKey.delete(evictedKey);
     if (!inFlightSubmits.some((entry) => entry.vkey === evictedKey)) {
       optimisticByKey.delete(evictedKey);
@@ -2559,7 +2437,6 @@ export function createActuationController(
   }
 
   function resetHostSigningSession(refetchKey?: string): void {
-    vehicleAdmissionEvidenceByKey.clear();
     if (typeof client.getStatus !== "function") {
       return;
     }
@@ -2567,7 +2444,6 @@ export function createActuationController(
     statusFenceCounter += 1;
     clearAllStatusRetryTimers();
     statusInFlightGenByScope.clear();
-    statusInFlightPromiseByScope.clear();
     statusGenByScope.clear();
     stopHoldoffCountdownTimer();
     signingStatusKnown = false;
@@ -3007,69 +2883,14 @@ export function createActuationController(
       return false;
     }
 
-    let engageObsRev = safety.observationRev;
-    let engageObsRevMatchesMs = safety.observationRevMatchesObservedMs === true;
-    let engageIncarnation = safety.authorityIncarnation;
-    let engageEpoch = safety.authorityEpoch;
-    const applyCachedAdmissionEvidence = (
-      cached: VehicleAdmissionEvidenceEntry | undefined,
-    ): void => {
-      if (!cached) {
-        return;
-      }
-      const cachedNewer =
-        cached.observationRev !== undefined &&
-        (engageObsRev === undefined || cached.observationRev > engageObsRev);
-      if (engageIncarnation === undefined || cachedNewer) {
-        if (cached.authorityIncarnation !== undefined) {
-          engageIncarnation = cached.authorityIncarnation;
-        }
-        if (cached.authorityEpoch !== undefined) {
-          engageEpoch = cached.authorityEpoch;
-        }
-        if (cached.observationRev !== undefined) {
-          if (cached.observationRev !== engageObsRev) {
-            engageObsRevMatchesMs = false;
-          }
-          engageObsRev = cached.observationRev;
-        }
-      }
-    };
-    applyCachedAdmissionEvidence(vehicleAdmissionEvidenceByKey.get(vkey));
-
-    engageCounter += 1;
-    const thisEngageId = engageCounter;
-    const startDisengageSeq = disengageCounter;
-    if (
-      engageIncarnation === undefined &&
-      engageObsRev === undefined &&
-      typeof client.getStatus === "function" &&
-      !vehicleAdmissionEvidenceByKey.get(vkey)?.fetched
-    ) {
-      await startSigningStatusRead(vkey);
-      if (
-        disposed ||
-        engageCounter !== thisEngageId ||
-        disengageCounter !== startDisengageSeq ||
-        activeVehicleKey !== vkey
-      ) {
-        return false;
-      }
-      const postStatusGate = computeSigningMotionGateReason();
-      if (postStatusGate !== null) {
-        lastError = signingMotionGateMessage(vehicle.sysid, postStatusGate);
-        return false;
-      }
-      applyCachedAdmissionEvidence(vehicleAdmissionEvidenceByKey.get(vkey));
-    }
-
     abortSessionRequests();
     stopTeleopTimer();
     sessionAbortController =
       typeof AbortController === "function" ? new AbortController() : null;
     lastError = null;
     preemptByKey.delete(vkey);
-    const session = `s${vehicle.sysid}-e${thisEngageId}-${now()}`;
+    engageCounter += 1;
+    const session = `s${vehicle.sysid}-e${engageCounter}-${now()}`;
     activeSysId = vehicle.sysid;
     activeVehicleKey = vkey;
     activeEntityId = vehicle.id;
@@ -3086,15 +2907,11 @@ export function createActuationController(
     pointerReleaseRequiredAfterFallback = false;
     resetStickState();
 
-    const engageObservedMs =
-      engageObsRev === undefined || engageObsRevMatchesMs
-        ? safety.stateObservedMs
-        : null;
     const ok = await dispatchTeleopNudge(vkey, vehicle.sysid, true, {
-      observedMs: engageObservedMs,
-      observationRev: engageObsRev,
-      authorityIncarnation: engageIncarnation,
-      authorityEpoch: engageEpoch,
+      observedMs: safety.stateObservedMs,
+      observationRev: safety.observationRev,
+      authorityIncarnation: safety.authorityIncarnation,
+      authorityEpoch: safety.authorityEpoch,
     });
     if (!ok || engagedVehicleKey !== vkey || engagedSession !== session) {
       if (engagedVehicleKey === vkey && engagedSession === session) {
@@ -3603,7 +3420,6 @@ export function createActuationController(
       stopHoldoffCountdownTimer();
       clearAllStatusRetryTimers();
       statusInFlightGenByScope.clear();
-      statusInFlightPromiseByScope.clear();
       const prevKey = engagedVehicleKey;
       const prevSysId = engagedSysId;
       const prevSession = engagedSession ?? undefined;
