@@ -23,7 +23,11 @@ import {
   makeTriple,
 } from "../stores/test-helpers";
 import { createViewportStore } from "../stores/viewport.svelte";
-import type { ControlAuthority, LinkTier } from "../uxs";
+import {
+  type ControlAuthority,
+  type LinkTier,
+  MAX_TRACKED_VEHICLE_KEYS,
+} from "../uxs";
 import { handleViewportHotkey } from "../viewport/hotkeys";
 import {
   COMMIT_UNKNOWN_BANNER_TEXT,
@@ -10229,8 +10233,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     try {
       flushSync();
       await tick();
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
       const panelEl = host.querySelector('[data-testid="control-panel"]');
@@ -10257,8 +10260,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       viewportStore.selectEntity(payloadB.id);
       flushSync();
       await tick();
-      await Promise.resolve();
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
       expect(controller.activeVehicleKey).toBe(keyB);
@@ -10477,6 +10479,765 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       controller.dispose();
       telemetryStore.disconnect();
       skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("engages re-admitted vehicles without any Lane 3 transition using current admission evidence from GET /control/status or Lane 1 kinematics", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-23T15:00:00.000Z");
+    let perfMs = 5_000;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws/telemetry",
+      maxVehicles: 4,
+      now: () => nowMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws/skg",
+      now: () => nowMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+
+    const key0 = "v4-127-0-0-1-p30000-s1";
+    const entity0 = `boxbotix.bbops.robotics.uxs.vehicle.${key0}`;
+    let serverIncarnation = "t-host:g514";
+    let serverEpoch = 1;
+    let serverObsRev = 1026;
+    let signingActiveOnHost = false;
+    const teleopBodies: Array<Record<string, unknown>> = [];
+
+    const fetchStub: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes("/control/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              signing_active: signingActiveOnHost,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [
+                {
+                  vehicle_id: key0,
+                  entity_id: entity0,
+                  endpoint: "127.0.0.1:30000",
+                  sysid: 1,
+                  signing_active: signingActiveOnHost,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 0,
+                  authority_incarnation: serverIncarnation,
+                  authority_epoch: serverEpoch,
+                  observation_rev: serverObsRev,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      teleopBodies.push(body);
+      if (body.stop === true) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { sysid: 1, vehicle_id: key0, lease_active: false },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      // Mirror post-eviction server requirement: engage MUST supply current authority_incarnation or observation_rev!
+      if (
+        body.engage === true &&
+        body.authority_incarnation !== serverIncarnation &&
+        body.observation_rev !== serverObsRev
+      ) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "teleop_not_engaged",
+              message:
+                "post-eviction engage requires current authority_incarnation or observation_rev",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            sysid: 1,
+            vehicle_id: key0,
+            lease_active: true,
+            expires_ms: nowMs + 240,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const client = createControlClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: fetchStub,
+    });
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+      perfNow: () => perfMs,
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    // Ingest ONLY an SKG snapshot (zero Lane 3 TransitionEvent and zero Lane 1 kinematics!) for re-admitted key0.
+    const putVehicleSnapshot = (isoNow: string, rev: number) => {
+      const snap = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+        },
+        {
+          org: "boxbotix",
+          platform: "bbops",
+          endpoint: "127.0.0.1:30000",
+          observedAt: isoNow,
+        },
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: entity0,
+          revision: rev,
+          payload: snap,
+        }),
+      );
+    };
+    putVehicleSnapshot(new Date(nowMs).toISOString(), 2);
+
+    const mounted = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getCommandableVehicle(entity0)!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => nowMs,
+      },
+    });
+
+    try {
+      flushSync();
+      await tick();
+      await vi.advanceTimersByTimeAsync(0);
+      flushSync();
+
+      // 1) Unsigned re-admitted vehicle with SKG snapshot ONLY (no TransitionEvent, no Lane 1 kinematics):
+      const veh0 = skgStore.getCommandableVehicle(entity0)!;
+      const engagedUnsigned = await controller.engageTeleop(veh0);
+      expect(engagedUnsigned).toBe(true);
+      expect(controller.engaged).toBe(true);
+      expect(teleopBodies.at(-1)).toMatchObject({
+        vehicle_id: key0,
+        engage: true,
+        authority_incarnation: "t-host:g514",
+        authority_epoch: 1,
+        observation_rev: 1026,
+      });
+
+      // Simulate link_lost + eviction + second re-admission (gen=1025) on signed link without a new TransitionEvent on re-admission:
+      await controller.disengageTeleop({ sendZero: true });
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key0}`,
+          timestamp: nowMs + 50,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30000",
+            sysid: 1,
+            entity_id: entity0,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 0,
+            kind: "link_lost",
+            reasons: ["silence_timeout"],
+            armed: true,
+            authority: "companion-teleop",
+            authority_incarnation: "t-host:g514",
+            authority_epoch: 2,
+            observation_rev: 1027,
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs + 50,
+          },
+        }),
+      );
+
+      // Churn 4 other link_lost peers so key0 is genuinely evicted from telemetryStore + controller!
+      for (let p = 30001; p <= 30004; p += 1) {
+        const otherKey = `v4-127-0-0-1-p${p}-s1`;
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.events.${otherKey}`,
+            timestamp: nowMs + 60 + p - 30000,
+            payload: {
+              vehicle_key: otherKey,
+              endpoint: `127.0.0.1:${p}`,
+              sysid: 1,
+              entity_id: `boxbotix.bbops.robotics.uxs.vehicle.${otherKey}`,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 0,
+              kind: "link_lost",
+              reasons: ["silence_timeout"],
+              armed: false,
+              authority: "companion-autonomous",
+              companion_mode: "hold-position",
+              link_tier: "sitl-local",
+              flags: {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+              failsafes: 0,
+              timestamp: nowMs + 60 + p - 30000,
+            },
+          }),
+        );
+      }
+      expect(telemetryStore.getLinkState(key0)).toBeUndefined();
+
+      // Re-admit at gen=1025 with wall clock rolled back below key0's old link_lost timestamp (still in events ring!),
+      // delivering Lane 1 kinematics carrying new observation_rev=2050 (no TransitionEvent!).
+      signingActiveOnHost = true;
+      serverIncarnation = "t-host:g1025";
+      serverEpoch = 1;
+      serverObsRev = 2050;
+      nowMs += 40; // < nowMs + 50 of old link_lost event!
+      putVehicleSnapshot(new Date(nowMs).toISOString(), 3);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key0}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key0,
+            endpoint: "127.0.0.1:30000",
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: false,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [0, 0, 0],
+            has_global_pos: false,
+            hdg_deg: 0,
+            has_heading: true,
+            authority_incarnation: "t-host:g1025",
+            authority_epoch: 1,
+            observation_rev: 2050,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      await controller.refreshSigningStatus(key0);
+      const engagedReadmit = await controller.engageTeleop(
+        skgStore.getCommandableVehicle(entity0)!,
+      );
+      expect(engagedReadmit).toBe(true);
+      expect(teleopBodies.at(-1)).toMatchObject({
+        vehicle_id: key0,
+        engage: true,
+        authority_incarnation: "t-host:g1025",
+        authority_epoch: 1,
+        observation_rev: 2050,
+      });
+    } finally {
+      unmount(mounted);
+      host.remove();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("retires inactive controller preemption, status, and optimistic maps across 1,536-port churn and fences late pre-eviction status replies across re-admission while preserving active control and durable graph rows", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = Date.parse("2026-12-23T16:00:00.000Z");
+      let perfMs = 10_000;
+      const ws1Rig = new MockWebSocketRig();
+      const ws2Rig = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        url: "ws://127.0.0.1:8081/ws/telemetry",
+        now: () => nowMs,
+        createSocket: ws1Rig.createSocket,
+      });
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8082/ws/skg",
+        now: () => nowMs,
+        createSocket: ws2Rig.createSocket,
+      });
+      const traceBook = new TelemetryTraceBook();
+      const detachTrace = traceBook.attach(telemetryStore);
+
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1Rig.latest.serverOpen();
+      ws2Rig.latest.serverOpen();
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const pinnedKey = "v4-127-0-0-1-p14561-s1";
+      const pinnedEntity = `boxbotix.bbops.robotics.uxs.vehicle.${pinnedKey}`;
+      const churn0Key = "v4-127-0-0-1-p20000-s1";
+      const churn0Entity = `boxbotix.bbops.robotics.uxs.vehicle.${churn0Key}`;
+      const durableCmdChurn0 =
+        "boxbotix.bbops.robotics.uxs.command.s1t500nbootc1";
+
+      let delayedChurn0StatusResolve:
+        ((resp: ControlResponse<ControlStatusWireResult>) => void) | null =
+        null;
+      let postReadmitChurn0StatusResolve:
+        ((resp: ControlResponse<ControlStatusWireResult>) => void) | null =
+        null;
+      let churn0StatusCallCount = 0;
+
+      const controller = createActuationController({
+        telemetryStore,
+        skgStore,
+        now: () => nowMs,
+        perfNow: () => perfMs,
+        client: {
+          async getStatus(sysid, vehicleId) {
+            if (vehicleId === churn0Key) {
+              churn0StatusCallCount += 1;
+              if (churn0StatusCallCount === 1) {
+                return await new Promise((resolve) => {
+                  delayedChurn0StatusResolve = resolve;
+                });
+              }
+              return await new Promise((resolve) => {
+                postReadmitChurn0StatusResolve = resolve;
+              });
+            }
+            return {
+              ok: true,
+              result: {
+                signing_active: true,
+                holdoff_ms: 5000,
+                server_now_ms: nowMs,
+                vehicles: [
+                  {
+                    vehicle_id: pinnedKey,
+                    entity_id: pinnedEntity,
+                    endpoint: "127.0.0.1:14561",
+                    sysid: 1,
+                    signing_active: true,
+                    clock_sync_locked: true,
+                    link_lost: false,
+                    holdoff_remaining_ms: 0,
+                    authority_incarnation: "t-pinned:g1",
+                    authority_epoch: 1,
+                    observation_rev: 1,
+                  },
+                ],
+              },
+            };
+          },
+          async submitCommand(req) {
+            return {
+              ok: true,
+              result: {
+                command_id: "boxbotix.bbops.robotics.uxs.command.s1t400nbootc9",
+                sysid: req.sysid,
+                vehicle_id: req.vehicle_id,
+                cmd_id: 17,
+                action: req.action,
+                phase: "pending",
+                ack_result: -1,
+                detail: "optimistic-churn0",
+                issued_ms: nowMs,
+              },
+            };
+          },
+          async submitTeleop(req) {
+            return {
+              ok: true,
+              result: {
+                sysid: req.sysid,
+                vehicle_id: req.vehicle_id,
+                lease_active: !req.stop,
+                expires_ms: nowMs + 240,
+              },
+            };
+          },
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const putVehicle = (entityId: string, endpoint: string, rev: number) => {
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: entityId,
+            revision: rev,
+            payload: buildVehicleStoredPayload(
+              1,
+              {
+                "uxs.domain.kind": "quadcopter",
+                "uxs.authority.state": "companion-teleop",
+                "uxs.mode.companion": "teleop-velocity",
+                "uxs.link.tier": "sitl-local",
+                "uxs.health.armed": true,
+              },
+              {
+                org: "boxbotix",
+                platform: "bbops",
+                endpoint,
+                observedAt: new Date(nowMs).toISOString(),
+              },
+            ),
+          }),
+        );
+      };
+
+      // Ingest pinnedA, churn0, and a durable uxs.command graph row for churn0.
+      putVehicle(pinnedEntity, "127.0.0.1:14561", 2);
+      putVehicle(churn0Entity, "127.0.0.1:20000", 3);
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: durableCmdChurn0,
+          revision: 4,
+          payload: {
+            id: durableCmdChurn0,
+            updated_at: new Date(nowMs).toISOString(),
+            triples: [
+              makeTriple(durableCmdChurn0, "uxs.command.sysid", 1),
+              makeTriple(durableCmdChurn0, "uxs.command.target", churn0Entity),
+              makeTriple(
+                durableCmdChurn0,
+                "uxs.command.peer",
+                "127.0.0.1:20000",
+              ),
+              makeTriple(durableCmdChurn0, "uxs.command.cmdid", 17),
+              makeTriple(
+                durableCmdChurn0,
+                "uxs.command.action",
+                "hold-position",
+              ),
+              makeTriple(durableCmdChurn0, "uxs.command.phase", "confirmed"),
+              makeTriple(durableCmdChurn0, "uxs.command.ackresult", 0),
+              makeTriple(
+                durableCmdChurn0,
+                "uxs.command.detail",
+                "durable-churn0",
+              ),
+              makeTriple(durableCmdChurn0, "uxs.command.issuedms", nowMs - 10),
+              makeTriple(durableCmdChurn0, "uxs.command.updatedms", nowMs - 5),
+            ],
+          },
+        }),
+      );
+
+      // Start an outstanding /control/status read AND an optimistic discrete command on churn0 BEFORE switching to pinnedA!
+      controller.reconcileVehicle(skgStore.getCommandableVehicle(churn0Entity));
+      await Promise.resolve();
+      expect(delayedChurn0StatusResolve).not.toBeNull();
+      await controller.sendDiscreteCommand(
+        skgStore.getCommandableVehicle(churn0Entity),
+        "hold-position",
+      );
+      expect(controller.trackedOptimisticCount).toBe(1);
+
+      // Switch to pinnedA and engage active teleop control!
+      controller.reconcileVehicle(skgStore.getCommandableVehicle(pinnedEntity));
+      await controller.refreshSigningStatus(pinnedKey);
+      const engagedPinned = await controller.engageTeleop(
+        skgStore.getCommandableVehicle(pinnedEntity),
+      );
+      expect(engagedPinned).toBe(true);
+      expect(controller.engaged).toBe(true);
+
+      const pushPinnedKinematics = (seq: number) => {
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.${pinnedKey}`,
+            timestamp: nowMs,
+            payload: {
+              vehicle_key: pinnedKey,
+              endpoint: "127.0.0.1:14561",
+              sysid: 1,
+              domain: "quadcopter",
+              seq: seq % 256,
+              msg_id: 31,
+              quat_wxyz: [1, 0, 0, 0],
+              has_attitude: true,
+              body_rates: [0, 0, 0],
+              ned_xyz: [1, 2, -3],
+              has_local_pos: true,
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [37.77, -122.41, 20],
+              has_global_pos: true,
+              hdg_deg: 0,
+              has_heading: true,
+              timestamp: nowMs,
+            },
+          }),
+        );
+      };
+      pushPinnedKinematics(1);
+
+      // Churn 1,536 ephemeral ports (20000..21535): direct-crsf-override heartbeat_edge then link_lost on each!
+      const totalChurn = MAX_TRACKED_VEHICLE_KEYS * 3;
+      for (let i = 0; i < totalChurn; i += 1) {
+        const port = 20_000 + i;
+        const cKey = `v4-127-0-0-1-p${port}-s1`;
+        const cEntity = `boxbotix.bbops.robotics.uxs.vehicle.${cKey}`;
+        nowMs += 2;
+        perfMs += 2;
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.events.${cKey}`,
+            timestamp: nowMs,
+            payload: {
+              vehicle_key: cKey,
+              endpoint: `127.0.0.1:${port}`,
+              sysid: 1,
+              entity_id: cEntity,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 0,
+              kind: "heartbeat_edge",
+              reasons: ["authority_changed"],
+              armed: true,
+              authority: "direct-crsf-override",
+              prev_authority: "companion-teleop",
+              companion_mode: "teleop-velocity",
+              link_tier: "sitl-local",
+              flags: {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+              failsafes: 0,
+              timestamp: nowMs,
+            },
+          }),
+        );
+        nowMs += 2;
+        perfMs += 2;
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.events.${cKey}`,
+            timestamp: nowMs,
+            payload: {
+              vehicle_key: cKey,
+              endpoint: `127.0.0.1:${port}`,
+              sysid: 1,
+              entity_id: cEntity,
+              domain: "quadcopter",
+              seq: 2,
+              msg_id: 0,
+              kind: "link_lost",
+              reasons: ["silence_timeout"],
+              armed: true,
+              authority: "direct-crsf-override",
+              companion_mode: "teleop-velocity",
+              link_tier: "sitl-local",
+              flags: {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+              failsafes: 0,
+              timestamp: nowMs,
+            },
+          }),
+        );
+        if (i % 16 === 0) {
+          pushPinnedKinematics(i / 16 + 2);
+          putVehicle(pinnedEntity, "127.0.0.1:14561", 10 + i);
+          await vi.advanceTimersByTimeAsync(40);
+        }
+      }
+
+      // 1) All telemetry, trace, preemption, status, and optimistic maps stayed strictly bounded!
+      expect(telemetryStore.malformedFrameCount).toBe(0);
+      expect(telemetryStore.trackedLinkCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+      expect(traceBook.trackedVehicleCount).toBeLessThanOrEqual(
+        MAX_TRACKED_VEHICLE_KEYS,
+      );
+      expect(controller.trackedPreemptionCount).toBeLessThanOrEqual(
+        MAX_TRACKED_VEHICLE_KEYS,
+      );
+      expect(controller.trackedStatusScopeCount).toBeLessThanOrEqual(
+        MAX_TRACKED_VEHICLE_KEYS + 1,
+      );
+      // Evicted churn0's transient optimistic entry was retired!
+      expect(controller.trackedOptimisticCount).toBe(0);
+
+      // 2) Active teleop control on pinnedA remained completely undisturbed across 1,536 evictions!
+      expect(controller.engaged).toBe(true);
+      expect(controller.engagedVehicleKey).toBe(pinnedKey);
+
+      // 3) Re-admit churn0 (port 20000) and deliver the LATE pre-eviction /control/status response
+      //    (which reported holdoff_remaining_ms: 0, clock_sync_locked: true BEFORE eviction):
+      //    it MUST be fenced so it CANNOT bypass the re-admitted session's 4,800ms warmup holdoff,
+      //    while durable ENTITY_STATES command row durableCmdChurn0 remains projected!
+      nowMs += 10;
+      perfMs += 10;
+      putVehicle(churn0Entity, "127.0.0.1:20000", 5000);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${churn0Key}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: churn0Key,
+            endpoint: "127.0.0.1:20000",
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, -5],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.77, -122.41, 20],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            authority_incarnation: "t-churn:g1540",
+            authority_epoch: 1,
+            observation_rev: 4000,
+            timestamp: nowMs,
+          },
+        }),
+      );
+
+      // Switch selection to re-admitted churn0 (post-readmission /control/status is now in flight -> status_pending),
+      // THEN deliver the LATE pre-eviction status reply (holdoff_remaining_ms: 0, clock_sync_locked: true):
+      // it MUST be fenced so churn0 stays status_pending until the post-readmission reply lands warmup_holdoff!
+      controller.reconcileVehicle(skgStore.getCommandableVehicle(churn0Entity));
+      expect(controller.latestCommand?.id).toBe(durableCmdChurn0);
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+      expect(postReadmitChurn0StatusResolve).not.toBeNull();
+
+      delayedChurn0StatusResolve!({
+        ok: true,
+        result: {
+          signing_active: true,
+          holdoff_ms: 5000,
+          server_now_ms: nowMs - 5000,
+          vehicles: [
+            {
+              vehicle_id: churn0Key,
+              entity_id: churn0Entity,
+              endpoint: "127.0.0.1:20000",
+              sysid: 1,
+              signing_active: true,
+              clock_sync_locked: true,
+              link_lost: false,
+              holdoff_remaining_ms: 0,
+              authority_incarnation: "t-churn:g1",
+              authority_epoch: 1,
+              observation_rev: 2,
+            },
+          ],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      // Late pre-eviction reply MUST NOT clear status_pending!
+      expect(controller.signingMotionGateReason).toBe("status_pending");
+
+      postReadmitChurn0StatusResolve!({
+        ok: true,
+        result: {
+          signing_active: true,
+          holdoff_ms: 5000,
+          server_now_ms: nowMs,
+          vehicles: [
+            {
+              vehicle_id: churn0Key,
+              entity_id: churn0Entity,
+              endpoint: "127.0.0.1:20000",
+              sysid: 1,
+              signing_active: true,
+              clock_sync_locked: true,
+              link_lost: false,
+              holdoff_remaining_ms: 4800,
+              authority_incarnation: "t-churn:g1540",
+              authority_epoch: 1,
+              observation_rev: 4000,
+            },
+          ],
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(controller.signingMotionGateReason).toBe("warmup_holdoff");
+
+      detachTrace();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    } finally {
       vi.useRealTimers();
     }
   });

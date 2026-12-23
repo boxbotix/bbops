@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15316,7 +15317,29 @@ func TestEndpointKeyedMultiVehicleSameSysIDIsolationAndEviction(t *testing.T) {
 			t.Fatalf("re-admitted peer0 SessionGen = %d, want > %d", tgtRe.SessionGen, gen1)
 		}
 
-		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{VehicleID: vkey0, Session: "fresh-gen", Seq: 1, Vx: 1.0, Engage: true}); err != nil {
+		// Fresh never-evicted peer512 still accepts an observation-less fresh engage ("preserve fresh caller compatibility").
+		vkey512, _ := uxsvocab.FormatVehicleKey(peer512, 1)
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peer512, now), now)
+		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{VehicleID: vkey512, Session: "fresh-peer512", Seq: 1, Vx: 1.0, Engage: true}); err != nil {
+			t.Fatalf("fresh never-evicted peer512 SubmitTeleop failed: %v", err)
+		}
+
+		// Re-admitted peer0 rejects unverified observation-less engage and succeeds with current admission evidence.
+		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{VehicleID: vkey0, Session: "unverified-readmit", Seq: 1, Vx: 1.0, Engage: true}); err == nil {
+			t.Fatal("expected unverified observation-less engage on re-admitted peer0 to fail closed")
+		}
+		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID:            vkey0,
+			Session:              "fresh-gen",
+			Seq:                  1,
+			Vx:                   1.0,
+			Engage:               true,
+			AuthorityIncarnation: tgtRe.AuthorityIncarnation,
+			ObservationRev:       tgtRe.ObservationRev,
+		}); err != nil {
 			t.Fatalf("re-admitted peer0 SubmitTeleop failed: %v", err)
 		}
 		if !svc.HasActiveLeaseByKey(vkey0) {
@@ -15752,6 +15775,396 @@ func TestRound1PerSessionEgressEvictionReplayStopBoundsAndAmbiguousStatus(t *tes
 		// Explicit endpoint vehicle_id -> 200 with exact single vehicle!
 		if code, env := callStatus("?vehicle_id=" + key1A + "&sysid=1"); code != http.StatusOK || !env.OK || env.Result == nil || len(env.Result.Vehicles) != 1 || env.Result.Vehicles[0].VehicleID != key1A {
 			t.Fatalf("explicit vehicle_id status = (%d, %+v), want 200 for %s", code, env, key1A)
+		}
+	})
+}
+
+type interceptKeyedTargetSource struct {
+	KeyedTargetSource
+	onLookupByKey func(key string, tgt mavlink.ActuationTarget, ok bool)
+}
+
+func (s *interceptKeyedTargetSource) ActuationTargetByKey(keyOrEntityID string) (mavlink.ActuationTarget, bool) {
+	tgt, ok := s.KeyedTargetSource.ActuationTargetByKey(keyOrEntityID)
+	if s.onLookupByKey != nil {
+		s.onLookupByKey(keyOrEntityID, tgt, ok)
+	}
+	return tgt, ok
+}
+
+func (s *interceptKeyedTargetSource) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	if r, ok := s.KeyedTargetSource.(ObservationResolver); ok {
+		return r.ResolveObservation(sysid, obsRev, authorityEpoch, observedMs)
+	}
+	return 0, false
+}
+
+func (s *interceptKeyedTargetSource) ResolveObservationByKey(keyOrEntityID string, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	if kr, ok := s.KeyedTargetSource.(KeyedObservationResolver); ok {
+		return kr.ResolveObservationByKey(keyOrEntityID, obsRev, authorityEpoch, observedMs)
+	}
+	return 0, false
+}
+
+func (s *interceptKeyedTargetSource) SigningActive() bool {
+	if ss, ok := s.KeyedTargetSource.(SigningStatusSource); ok {
+		return ss.SigningActive()
+	}
+	return false
+}
+
+func (s *interceptKeyedTargetSource) ActuationTargets() []mavlink.ActuationTarget {
+	if ss, ok := s.KeyedTargetSource.(SigningStatusSource); ok {
+		return ss.ActuationTargets()
+	}
+	return nil
+}
+
+// spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
+// spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
+// spec: uxs-control / Signing 5-second post-connect and link-restoration holdoff and clock_sync_locked actuation gate
+func TestRound2ReadmissionEvidenceRingTurnoverAndPausedEngageOrStopFencing(t *testing.T) {
+	t.Run("status_admission_evidence_and_1024_churn_rollback_fence", func(t *testing.T) {
+		ctx := context.Background()
+		tr, err := mavlink.NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker: %v", err)
+		}
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		wallOrigin := time.Date(2026, 12, 23, 14, 0, 0, 0, time.UTC)
+		wallNow := wallOrigin
+		monoNow := wallOrigin
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  tr,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return wallNow },
+			MonoNow:  func() time.Time { return monoNow },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		peer0 := netip.MustParseAddrPort("127.0.0.1:30000")
+		vkey0, _ := uxsvocab.FormatVehicleKey(peer0, 1)
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, wallNow, monoNow), wallNow)
+		tgtGen1, ok := tr.ActuationTargetByKey(vkey0)
+		if !ok || tgtGen1.SessionGen != 1 || tgtGen1.PostEviction {
+			t.Fatalf("gen=1 target = %+v (ok=%v), want SessionGen=1 PostEviction=false", tgtGen1, ok)
+		}
+		origObsMs := tgtGen1.HeartbeatObservedUnixNs / int64(time.Millisecond)
+
+		// Initial gen=1 engage with no observation fields ("prior") and timestamp-only ("prior-ts") both work on fresh admission.
+		if res, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "prior", Seq: 1, Vx: 1.0, Engage: true,
+		}); err != nil || !res.LeaseActive {
+			t.Fatalf("gen=1 bare engage = (%+v, %v), want active lease", res, err)
+		}
+		if res, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "prior-ts", Seq: 1, Vx: 1.0, Engage: true, ObservedMs: origObsMs,
+		}); err != nil || !res.LeaseActive {
+			t.Fatalf("gen=1 timestamp-only engage = (%+v, %v), want active lease", res, err)
+		}
+
+		// Wave 1: fill 30001..30511, mark all 512 silent.
+		for i := 1; i < mavlink.MaxVehicleSessions; i++ {
+			p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(30000+i))
+			deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), p, wallNow, monoNow), wallNow)
+		}
+		monoNow = monoNow.Add(3200 * time.Millisecond)
+		wallNow = wallNow.Add(3200 * time.Millisecond)
+		for _, ev := range tr.EvaluateSilence(monoNow) {
+			svc.OnTransitionEvent(ev)
+		}
+
+		// Wave 2: replace ALL 512 slots with 30512..31023 (evicting 30000..30511 = 512 evictions),
+		// then mark 30512..31023 silent and evict another 512 with 31024..31535 (1,024 total evictions -> full retirement-ring turnover!).
+		monoNow = monoNow.Add(10 * time.Millisecond)
+		wallNow = wallNow.Add(10 * time.Millisecond)
+		for i := 0; i < mavlink.MaxVehicleSessions; i++ {
+			p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(30512+i))
+			deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), p, wallNow, monoNow), wallNow)
+		}
+		monoNow = monoNow.Add(3200 * time.Millisecond)
+		wallNow = wallNow.Add(3200 * time.Millisecond)
+		for _, ev := range tr.EvaluateSilence(monoNow) {
+			svc.OnTransitionEvent(ev)
+		}
+		monoNow = monoNow.Add(10 * time.Millisecond)
+		wallNow = wallNow.Add(10 * time.Millisecond)
+		for i := 0; i < mavlink.MaxVehicleSessions-1; i++ {
+			p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(31024+i))
+			deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), p, wallNow, monoNow), wallNow)
+		}
+
+		// Roll wall clock BACK to exact wallOrigin (origObsMs) while monotonic time advances, and re-admit 30000 (no transition emitted!).
+		monoNow = monoNow.Add(10 * time.Millisecond)
+		wallNow = wallOrigin
+		readmitOut := tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, wallNow, monoNow)
+		if len(readmitOut.Events) != 0 {
+			t.Fatalf("expected admission to emit 0 TransitionEvents, got %d", len(readmitOut.Events))
+		}
+		deliverTrackerOutcome(svc, readmitOut, wallNow)
+
+		tgtReadmit, ok := tr.ActuationTargetByKey(vkey0)
+		if !ok || tgtReadmit.SessionGen < 1025 || !tgtReadmit.PostEviction {
+			t.Fatalf("re-admitted target = %+v (ok=%v), want SessionGen>=1025 PostEviction=true", tgtReadmit, ok)
+		}
+		if gotMs := tgtReadmit.HeartbeatObservedUnixNs / int64(time.Millisecond); gotMs != origObsMs {
+			t.Fatalf("rolled-back HeartbeatObservedMs = %d, want %d", gotMs, origObsMs)
+		}
+
+		framesBefore := len(sender.snapshot())
+
+		// 1) Repeating bare observation-less `{vehicle_id, session:"prior", seq:1, engage:true, vx:1}` MUST fail with 0 frames!
+		if res, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "prior", Seq: 1, Vx: 1.0, Engage: true,
+		}); err == nil {
+			t.Fatalf("stale observation-less engage unexpectedly succeeded after ring turnover: %+v", res)
+		}
+		// 2) Repeating timestamp-only `{..., observed_ms: origObsMs}` under wall-clock rollback MUST fail with 0 frames!
+		if res, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "prior-ts", Seq: 1, Vx: 1.0, Engage: true, ObservedMs: origObsMs,
+		}); err == nil {
+			t.Fatalf("stale timestamp-only engage unexpectedly succeeded after ring turnover + clock rollback: %+v", res)
+		}
+		if got := len(sender.snapshot()) - framesBefore; got != 0 {
+			t.Fatalf("stale re-admission engages emitted %d frames, want 0", got)
+		}
+
+		// 3) Browser reads GET /control/status?vehicle_id=<vkey0>&sysid=1 (no transition needed!) and engages + renews cleanly!
+		statusReq := httptest.NewRequest(http.MethodGet, StatusFrontDoorPath+"?vehicle_id="+vkey0+"&sysid=1", nil)
+		statusRec := httptest.NewRecorder()
+		svc.ServeStatus(statusRec, statusReq)
+		var statusEnv Envelope[StatusResult]
+		if err := json.Unmarshal(statusRec.Body.Bytes(), &statusEnv); err != nil || !statusEnv.OK || statusEnv.Result == nil || len(statusEnv.Result.Vehicles) != 1 {
+			t.Fatalf("GET /control/status = (%d, %+v, err=%v), want 200 with 1 vehicle", statusRec.Code, statusEnv, err)
+		}
+		vStatus := statusEnv.Result.Vehicles[0]
+		if vStatus.AuthorityIncarnation == "" || vStatus.ObservationRev == 0 {
+			t.Fatalf("VehicleControlStatus missing admission evidence: %+v", vStatus)
+		}
+
+		freshEngage, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID:            vkey0,
+			SysID:                1,
+			Session:              "browser-fresh",
+			Seq:                  1,
+			Vx:                   1.3,
+			Engage:               true,
+			ObservedMs:           origObsMs,
+			AuthorityIncarnation: vStatus.AuthorityIncarnation,
+			AuthorityEpoch:       vStatus.AuthorityEpoch,
+			ObservationRev:       vStatus.ObservationRev,
+		})
+		if err != nil || !freshEngage.LeaseActive {
+			t.Fatalf("fresh engage with status admission evidence = (%+v, %v), want active lease", freshEngage, err)
+		}
+		if renewRes, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "browser-fresh", Seq: 2, Vx: 1.4,
+		}); err != nil || !renewRes.LeaseActive {
+			t.Fatalf("continued renewal on replacement lease = (%+v, %v), want active lease", renewRes, err)
+		}
+	})
+
+	t.Run("paused_gen1_engage_and_paused_eviction_gap_stop_leave_replacement_lease_intact", func(t *testing.T) {
+		ctx := context.Background()
+		tr, err := mavlink.NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker: %v", err)
+		}
+		intercept := &interceptKeyedTargetSource{KeyedTargetSource: tr}
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		nowMu := sync.Mutex{}
+		nowVal := time.Date(2026, 12, 23, 15, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return nowVal
+		}
+		addNow := func(d time.Duration) time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			nowVal = nowVal.Add(d)
+			return nowVal
+		}
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  intercept,
+			Sender:   sender,
+			Store:    store,
+			Now:      getNow,
+			MonoNow:  getNow,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		peer0 := netip.MustParseAddrPort("127.0.0.1:30000")
+		vkey0, _ := uxsvocab.FormatVehicleKey(peer0, 1)
+		t0 := getNow()
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, t0, t0), t0)
+
+		// 1) Pause a generation-1 Engage inside its initial GCS #0 HEARTBEAT send!
+		gcsPaused := make(chan struct{})
+		releaseGCS := make(chan struct{})
+		var pauseGCS atomic.Bool
+		pauseGCS.Store(true)
+		sender.mu.Lock()
+		sender.onSend = func(frame mavcodec.Frame, peer netip.AddrPort) error {
+			if _, isHB := frame.Message.(mavcodec.Heartbeat); isHB && peer == peer0 {
+				if pauseGCS.CompareAndSwap(true, false) {
+					close(gcsPaused)
+					<-releaseGCS
+				}
+			}
+			return nil
+		}
+		sender.mu.Unlock()
+
+		oldEngageDone := make(chan error, 1)
+		go func() {
+			_, err := svc.SubmitTeleop(ctx, TeleopRequest{
+				VehicleID: vkey0, SysID: 1, Session: "gen1-delayed", Seq: 1, Vx: 1.0, Engage: true,
+			})
+			oldEngageDone <- err
+		}()
+		select {
+		case <-gcsPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for gen=1 initial GCS heartbeat send")
+		}
+
+		// Evict 30000 (gen=1) into the eviction gap!
+		for i := 1; i < mavlink.MaxVehicleSessions; i++ {
+			p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(30000+i))
+			cur := getNow()
+			deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), p, cur, cur), cur)
+		}
+		tSilent := addNow(3200 * time.Millisecond)
+		for _, ev := range tr.EvaluateSilence(tSilent) {
+			svc.OnTransitionEvent(ev)
+		}
+		tEvict := addNow(10 * time.Millisecond)
+		peer512 := netip.MustParseAddrPort("127.0.0.1:30512")
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer512, tEvict, tEvict), tEvict)
+
+		// 2) While 30000 is absent in the eviction gap, start a sessionless Stop and pause right after keyed lookup returns !ok!
+		stopLookupPaused := make(chan struct{})
+		releaseStopLookup := make(chan struct{})
+		var pauseActive atomic.Bool
+		pauseActive.Store(true)
+		intercept.onLookupByKey = func(key string, _ mavlink.ActuationTarget, ok bool) {
+			if key == vkey0 && !ok && pauseActive.CompareAndSwap(true, false) {
+				close(stopLookupPaused)
+				<-releaseStopLookup
+			}
+		}
+
+		delayedStopDone := make(chan error, 1)
+		go func() {
+			_, err := svc.SubmitTeleop(ctx, TeleopRequest{
+				VehicleID: vkey0, Stop: true,
+			})
+			delayedStopDone <- err
+		}()
+		select {
+		case <-stopLookupPaused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for eviction-gap Stop lookup barrier")
+		}
+
+		// Re-admit 30000 (gen=514) and engage a fresh session with current evidence!
+		tReadmit := addNow(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, tReadmit, tReadmit), tReadmit)
+		tgt514, ok := tr.ActuationTargetByKey(vkey0)
+		if !ok || tgt514.SessionGen != 514 {
+			t.Fatalf("re-admitted target = %+v (ok=%v), want SessionGen=514", tgt514, ok)
+		}
+		if res, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID:            vkey0,
+			SysID:                1,
+			Session:              "fresh-514",
+			Seq:                  1,
+			Vx:                   1.2,
+			Engage:               true,
+			AuthorityIncarnation: tgt514.AuthorityIncarnation,
+			AuthorityEpoch:       tgt514.AuthorityEpoch,
+			ObservationRev:       tgt514.ObservationRev,
+		}); err != nil || !res.LeaseActive {
+			t.Fatalf("fresh-514 engage = (%+v, %v), want active lease", res, err)
+		}
+
+		count84ForPeer0 := func() int {
+			n := 0
+			for _, rec := range sender.snapshot() {
+				if _, is84 := rec.frame.Message.(mavcodec.SetPositionTargetLocalNED); is84 && rec.peer == peer0 {
+					n++
+				}
+			}
+			return n
+		}
+		beforeResume84 := count84ForPeer0()
+
+		// Resume the eviction-gap sessionless Stop -> MUST finish locally with 0 #84 frames and leave fresh-514 active!
+		close(releaseStopLookup)
+		if stopErr := <-delayedStopDone; stopErr != nil {
+			t.Fatalf("eviction-gap delayed Stop returned error: %v", stopErr)
+		}
+		if got84 := count84ForPeer0() - beforeResume84; got84 != 0 {
+			t.Fatalf("eviction-gap delayed Stop emitted %d #84 frames, want 0", got84)
+		}
+		if !svc.HasActiveLeaseByKey(vkey0) {
+			t.Fatal("eviction-gap delayed Stop cancelled replacement gen=514 lease")
+		}
+
+		// Now ingest an uncorroborated disarmed heartbeat at sequence 90 on gen=514 (setting TeleopUncertain=true while lease stays active),
+		// then resume the paused gen=1 Engage -> MUST fail before uncertain-target cleanup, emitting 0 #84 frames and leaving fresh-514 active!
+		tGap := addNow(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 90, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionAutonomous, mavcodec.LinkTierSITLLocal), peer0, tGap, tGap), tGap)
+		tgtUncertain, _ := tr.ActuationTargetByKey(vkey0)
+		if !tgtUncertain.TeleopUncertain {
+			t.Fatalf("expected TeleopUncertain after uncorroborated seq=90 disarmed HB, got %+v", tgtUncertain)
+		}
+		if !svc.HasActiveLeaseByKey(vkey0) {
+			t.Fatal("expected replacement lease to remain active while seq=90 gap is uncorroborated")
+		}
+
+		close(releaseGCS)
+		if oldErr := <-oldEngageDone; oldErr == nil {
+			t.Fatal("expected resumed gen=1 Engage to fail after eviction/re-admission")
+		}
+		if got84 := count84ForPeer0() - beforeResume84; got84 != 0 {
+			t.Fatalf("resumed gen=1 Engage emitted %d #84 frames (zero or motion), want 0", got84)
+		}
+		if !svc.HasActiveLeaseByKey(vkey0) {
+			t.Fatal("resumed gen=1 Engage cancelled replacement gen=514 lease during TeleopUncertain")
+		}
+		svc.mu.Lock()
+		pollutedStopHistory := svc.stoppedSessions[vkey0].contains("gen1-delayed")
+		svc.mu.Unlock()
+		if pollutedStopHistory {
+			t.Fatal("resumed gen=1 Engage polluted replacement gen=514 stoppedSessions history")
+		}
+
+		// Advance confirmed stream order past the uncorroborated seq=90 gap (#31 at seq=50 then armed companion-teleop #0 at seq=95)
+		// so TeleopUncertain clears and fresh-514 continues renewing cleanly!
+		tCorrob1 := addNow(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(mavcodec.Frame{
+			Sequence: 50, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peer0, tCorrob1, tCorrob1), tCorrob1)
+		tCorrob2 := addNow(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrameWithClock(makeHBWithDomainAndTier(t, 1, 95, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, tCorrob2, tCorrob2), tCorrob2)
+		if renewRes, err := svc.SubmitTeleop(ctx, TeleopRequest{
+			VehicleID: vkey0, SysID: 1, Session: "fresh-514", Seq: 2, Vx: 1.5,
+		}); err != nil || !renewRes.LeaseActive {
+			t.Fatalf("continued renewal of fresh-514 after stale engage/stop barriers = (%+v, %v), want active lease", renewRes, err)
 		}
 	})
 }

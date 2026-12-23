@@ -78,14 +78,17 @@ type StationIdentitySource interface {
 // VehicleControlStatus reports authoritative host-computed signing holdoff and clock-lock
 // status for a single admitted `(endpoint, sysid)` vehicle.
 type VehicleControlStatus struct {
-	VehicleID          string `json:"vehicle_id,omitempty"`
-	EntityID           string `json:"entity_id,omitempty"`
-	Endpoint           string `json:"endpoint,omitempty"`
-	SysID              uint8  `json:"sysid"`
-	SigningActive      bool   `json:"signing_active"`
-	ClockSyncLocked    bool   `json:"clock_sync_locked"`
-	LinkLost           bool   `json:"link_lost"`
-	HoldoffRemainingMs int64  `json:"holdoff_remaining_ms"`
+	VehicleID            string `json:"vehicle_id,omitempty"`
+	EntityID             string `json:"entity_id,omitempty"`
+	Endpoint             string `json:"endpoint,omitempty"`
+	SysID                uint8  `json:"sysid"`
+	SigningActive        bool   `json:"signing_active"`
+	ClockSyncLocked      bool   `json:"clock_sync_locked"`
+	LinkLost             bool   `json:"link_lost"`
+	HoldoffRemainingMs   int64  `json:"holdoff_remaining_ms"`
+	AuthorityIncarnation string `json:"authority_incarnation,omitempty"`
+	AuthorityEpoch       uint64 `json:"authority_epoch,omitempty"`
+	ObservationRev       uint64 `json:"observation_rev,omitempty"`
 }
 
 // StatusResult is the JSON payload returned by GET /control/status.
@@ -687,6 +690,7 @@ type Service struct {
 	expiringKeys            map[string]bool
 	gcsSendingKeys          map[string]bool
 	sessionGen              map[string]uint64
+	maxRetiredGen           uint64
 	retiredGenRing          [mavlink.MaxVehicleSessions]retiredControlSession
 	retiredGenIdx           int
 	authEpoch               map[string]uint64
@@ -1278,6 +1282,71 @@ func (s *Service) isRetiredSessionLocked(vkey string, sessionGen uint64) bool {
 	return false
 }
 
+func (s *Service) isSessionGenRetiredLocked(vkey string, sessionGen uint64, liveTarget mavlink.ActuationTarget, liveOK bool) bool {
+	if vkey == "" || sessionGen == 0 {
+		return false
+	}
+	if s.isRetiredSessionLocked(vkey, sessionGen) {
+		return true
+	}
+	if _, isKeyed := s.targets.(KeyedTargetSource); isKeyed {
+		if _, _, err := uxsvocab.ParseEndpointVehicleKey(vkey); err == nil {
+			if !liveOK || (liveTarget.SessionGen > 0 && liveTarget.SessionGen != sessionGen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) capturePreStopLease(rawVehicleID string, rawSysID uint8) (hadLease bool, leaseKey string, leaseGen uint64, leaseSession string) {
+	trimmedID := strings.TrimSpace(rawVehicleID)
+	var explicitKey string
+	sysid := rawSysID
+	if trimmedID != "" {
+		var (
+			parsed   uxsvocab.VehicleIdentity
+			parseErr error
+		)
+		if strings.Contains(trimmedID, ".") {
+			parsed, parseErr = uxsvocab.ParseVehicleEntityID(trimmedID)
+		} else {
+			parsed, parseErr = uxsvocab.ParseVehicleKey(trimmedID)
+		}
+		if parseErr != nil {
+			return false, "", 0, ""
+		}
+		sysid = parsed.SysID
+		if parsed.HasEndpoint {
+			explicitKey = parsed.Key
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if explicitKey != "" {
+		if l, ok := s.leases[explicitKey]; ok {
+			return true, explicitKey, l.sessionGen, l.session
+		}
+		return false, explicitKey, 0, ""
+	}
+	if !isValidVehicleSysID(sysid) {
+		return false, "", 0, ""
+	}
+	count := 0
+	for k, l := range s.leases {
+		if l.sysid == sysid {
+			leaseKey = k
+			leaseGen = l.sessionGen
+			leaseSession = l.session
+			count++
+		}
+	}
+	if count == 1 {
+		return true, leaseKey, leaseGen, leaseSession
+	}
+	return false, "", 0, ""
+}
+
 func (s *Service) observeSessionGenLocked(vkey string, sessionGen uint64) {
 	if vkey == "" || sessionGen == 0 {
 		return
@@ -1299,6 +1368,9 @@ func (s *Service) retireTransientVehicleStateLocked(vkey string, maxGen uint64) 
 		return
 	}
 	if maxGen > 0 {
+		if maxGen > s.maxRetiredGen {
+			s.maxRetiredGen = maxGen
+		}
 		s.retiredGenRing[s.retiredGenIdx] = retiredControlSession{key: vkey, gen: maxGen}
 		s.retiredGenIdx = (s.retiredGenIdx + 1) % len(s.retiredGenRing)
 	}
@@ -2439,14 +2511,17 @@ func (s *Service) buildVehicleControlStatus(target mavlink.ActuationTarget, now 
 		}
 	}
 	return VehicleControlStatus{
-		VehicleID:          vkey,
-		EntityID:           entityID,
-		Endpoint:           endpoint,
-		SysID:              target.SysID,
-		SigningActive:      target.SigningActive,
-		ClockSyncLocked:    target.ClockSyncLocked,
-		LinkLost:           target.LinkLost,
-		HoldoffRemainingMs: signingHoldoffRemainingMs(target, now),
+		VehicleID:            vkey,
+		EntityID:             entityID,
+		Endpoint:             endpoint,
+		SysID:                target.SysID,
+		SigningActive:        target.SigningActive,
+		ClockSyncLocked:      target.ClockSyncLocked,
+		LinkLost:             target.LinkLost,
+		HoldoffRemainingMs:   signingHoldoffRemainingMs(target, now),
+		AuthorityIncarnation: target.AuthorityIncarnation,
+		AuthorityEpoch:       target.AuthorityEpoch,
+		ObservationRev:       target.ObservationRev,
 	}
 }
 
@@ -2840,8 +2915,9 @@ func (s *Service) validateEngageObservationLocked(vkey string, sysid uint8, sess
 	hasResolver := s.hasObservationResolver()
 	useObsRev := hasResolver && ok && target.ObservationRev > 0
 	hasObsInput := req.ObservationRev > 0 || req.ObservedMs > 0
-	if curInc != "" && req.AuthorityIncarnation == "" && (hasObsInput || req.AuthorityEpoch > 0) && s.hasRetiredSessionLocked(vkey) {
-		return 0, useObsRev, rejectNotEngaged(fmt.Sprintf("vehicle sysid %d teleop engage after session eviction requires current authority_incarnation", sysid))
+	requiresAdmissionEvidence := (ok && target.PostEviction) || s.hasRetiredSessionLocked(vkey)
+	if requiresAdmissionEvidence && req.AuthorityIncarnation == "" && (!useObsRev || req.ObservationRev == 0) {
+		return 0, useObsRev, rejectNotEngaged(fmt.Sprintf("vehicle sysid %d teleop engage after session eviction requires current authority_incarnation or observation_rev", sysid))
 	}
 	var reqObsRev uint64
 	if useObsRev && hasObsInput {
@@ -3042,15 +3118,16 @@ func (s *Service) revokeUncertainLease(vkey string, sysid uint8, session string,
 	releaseEgress := s.acquireEgressGate(vkey)
 	defer releaseEgress()
 
+	liveTarget, liveOK := s.lookupTargetForVehicleKey(vkey, sysid)
 	var zeroPeer netip.AddrPort
 	var zeroFrame uint8
+	var zeroGen uint64
 	var shouldZero bool
 	s.mu.Lock()
-	if fallbackTarget.SessionGen > 0 && s.isRetiredSessionLocked(vkey, fallbackTarget.SessionGen) {
+	if fallbackTarget.SessionGen > 0 && s.isSessionGenRetiredLocked(vkey, fallbackTarget.SessionGen, liveTarget, liveOK) {
 		s.mu.Unlock()
 		return
 	}
-	liveTarget, liveOK := s.lookupTargetForVehicleKey(vkey, sysid)
 	if liveOK && fallbackTarget.SessionGen > 0 && liveTarget.SessionGen != 0 && liveTarget.SessionGen != fallbackTarget.SessionGen {
 		s.mu.Unlock()
 		return
@@ -3061,20 +3138,21 @@ func (s *Service) revokeUncertainLease(vkey string, sysid uint8, session string,
 	}
 	liveErr := validateTeleopTarget(sysid, checkFrame, liveTarget, liveOK)
 	if prev, had := s.leases[vkey]; had &&
-		(fallbackTarget.SessionGen == 0 || prev.sessionGen == 0 || prev.sessionGen == fallbackTarget.SessionGen) {
+		(fallbackTarget.SessionGen == 0 || (prev.sessionGen == fallbackTarget.SessionGen)) {
 		sameSession := (session != "" && prev.session == session) || (session == "" && prev.session == "")
 		newerObs := (fallbackTarget.ObservationRev > 0 && prev.engagedObsRev > fallbackTarget.ObservationRev) ||
 			(fallbackTarget.HeartbeatObservedUnixNs > 0 && prev.engagedObsMs > fallbackTarget.HeartbeatObservedUnixNs/int64(time.Millisecond))
 		if liveErr != nil || (!engage && sameSession && !newerObs) {
 			zeroPeer = prev.peer
 			zeroFrame = prev.coordFrame
+			zeroGen = prev.sessionGen
 			s.recordStoppedSessionLocked(vkey, prev.session)
 			delete(s.leases, vkey)
 			s.authEpoch[vkey]++
 			shouldZero = true
 		}
 	}
-	if session != "" && (liveOK || fallbackTarget.SessionGen == 0 || !s.isRetiredSessionLocked(vkey, fallbackTarget.SessionGen)) {
+	if session != "" && (fallbackTarget.SessionGen == 0 || !s.isSessionGenRetiredLocked(vkey, fallbackTarget.SessionGen, liveTarget, liveOK)) && liveOK {
 		s.recordStoppedSessionLocked(vkey, session)
 	}
 	s.mu.Unlock()
@@ -3084,7 +3162,9 @@ func (s *Service) revokeUncertainLease(vkey string, sysid uint8, session string,
 		if !liveOK {
 			target = fallbackTarget
 		}
-		if !target.LinkLost && target.PeerAddr.IsValid() &&
+		if (zeroGen == 0 || target.SessionGen == 0 || target.SessionGen == zeroGen) &&
+			(fallbackTarget.SessionGen == 0 || target.SessionGen == 0 || target.SessionGen == fallbackTarget.SessionGen) &&
+			!target.LinkLost && target.PeerAddr.IsValid() &&
 			target.PeerAddr == zeroPeer &&
 			target.LinkTier != uxsvocab.LinkTierMeshSupervisory &&
 			target.Authority == uxsvocab.AuthorityCompanionTeleop &&
@@ -3120,6 +3200,16 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	}
 	session := strings.TrimSpace(req.Session)
 
+	var (
+		hadPreStopLease  bool
+		preStopLeaseKey  string
+		preStopLeaseGen  uint64
+		preStopLeaseSess string
+	)
+	if req.Stop {
+		hadPreStopLease, preStopLeaseKey, preStopLeaseGen, preStopLeaseSess = s.capturePreStopLease(req.VehicleID, req.SysID)
+	}
+
 	vkey, sysid, initialTarget, ok, err := s.resolveNewRequestTarget(req.VehicleID, req.SysID, req.Stop)
 	if err != nil {
 		return TeleopResult{}, err
@@ -3127,15 +3217,30 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	req.SysID = sysid
 
 	if req.Stop {
+		hadPreLeaseForKey := hadPreStopLease && (preStopLeaseKey == "" || preStopLeaseKey == vkey)
+		if !ok && !hadPreLeaseForKey {
+			return TeleopResult{
+				VehicleID:   vkey,
+				SysID:       sysid,
+				LeaseActive: false,
+			}, nil
+		}
+		expectedGen := initialTarget.SessionGen
+		if expectedGen == 0 && hadPreLeaseForKey {
+			expectedGen = preStopLeaseGen
+		}
+
 		var releasePeer netip.AddrPort
 		var releaseFrame uint8
+		var releaseGen uint64
 		var shouldZero bool
 
 		releaseEgress := s.acquireEgressGate(vkey)
 		defer releaseEgress()
 
+		curTarget, curOK := s.lookupPinnedRequestTarget(vkey, sysid)
 		s.mu.Lock()
-		if ok && initialTarget.SessionGen > 0 && s.isRetiredSessionLocked(vkey, initialTarget.SessionGen) {
+		if expectedGen > 0 && s.isSessionGenRetiredLocked(vkey, expectedGen, curTarget, curOK) {
 			s.mu.Unlock()
 			return TeleopResult{
 				VehicleID:   vkey,
@@ -3143,43 +3248,75 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 				LeaseActive: false,
 			}, nil
 		}
-		if ok && initialTarget.SessionGen > 0 {
-			s.observeSessionGenLocked(vkey, initialTarget.SessionGen)
-		}
 		prev, hadLease := s.leases[vkey]
-		genMatches := !ok || initialTarget.SessionGen == 0 || !hadLease || prev.sessionGen == 0 || prev.sessionGen == initialTarget.SessionGen
-		if ok || (hadLease && genMatches) {
+		if !curOK && !hadLease {
+			s.mu.Unlock()
+			return TeleopResult{
+				VehicleID:   vkey,
+				SysID:       sysid,
+				LeaseActive: false,
+			}, nil
+		}
+		if !ok && hadLease {
+			if !hadPreLeaseForKey ||
+				(prev.sessionGen > 0 && prev.sessionGen != preStopLeaseGen) ||
+				prev.session != preStopLeaseSess {
+				s.mu.Unlock()
+				return TeleopResult{
+					VehicleID:   vkey,
+					SysID:       sysid,
+					LeaseActive: false,
+				}, nil
+			}
+		}
+		if hadLease && expectedGen > 0 && prev.sessionGen > 0 && prev.sessionGen != expectedGen {
+			s.mu.Unlock()
+			return TeleopResult{
+				VehicleID:   vkey,
+				SysID:       sysid,
+				LeaseActive: false,
+			}, nil
+		}
+		if curOK && curTarget.SessionGen > 0 {
+			s.observeSessionGenLocked(vkey, curTarget.SessionGen)
+		}
+		if curOK || hadLease {
 			s.recordStoppedSessionLocked(vkey, session)
 		}
-		if hadLease && genMatches && (session == "" || prev.session == "" || prev.session == session) {
+		if hadLease && (session == "" || prev.session == "" || prev.session == session) {
 			delete(s.leases, vkey)
 			s.authEpoch[vkey]++
 			releaseFrame = prev.coordFrame
 			releasePeer = prev.peer
+			releaseGen = prev.sessionGen
 			shouldZero = true
 		}
 		s.mu.Unlock()
 
 		var stopEntityID, stopEndpoint string
-		if ok {
+		if curOK {
+			stopEntityID = curTarget.EntityID
+			if curTarget.PeerAddr.IsValid() {
+				stopEndpoint = normalizeControlPeer(curTarget.PeerAddr).String()
+			}
+		} else if ok {
 			stopEntityID = initialTarget.EntityID
 			if initialTarget.PeerAddr.IsValid() {
 				stopEndpoint = normalizeControlPeer(initialTarget.PeerAddr).String()
 			}
 		}
-		if shouldZero {
-			if target, tOK := s.lookupTargetForVehicleKey(vkey, sysid); tOK &&
-				(initialTarget.SessionGen == 0 || target.SessionGen == 0 || target.SessionGen == initialTarget.SessionGen) &&
-				!target.LinkLost && target.PeerAddr.IsValid() &&
-				target.PeerAddr == releasePeer &&
-				target.LinkTier != uxsvocab.LinkTierMeshSupervisory &&
-				target.Authority == uxsvocab.AuthorityCompanionTeleop &&
-				target.TeleopUncertainReason != "authority_preempted" &&
-				target.TeleopUncertainReason != "supervisory_link_only" {
-				stopEntityID = target.EntityID
-				stopEndpoint = normalizeControlPeer(target.PeerAddr).String()
-				_ = s.sendZeroVelocity(sysid, releaseFrame, target.PeerAddr, s.nowFn())
-			}
+		if shouldZero && curOK &&
+			(expectedGen == 0 || curTarget.SessionGen == 0 || curTarget.SessionGen == expectedGen) &&
+			(releaseGen == 0 || curTarget.SessionGen == 0 || curTarget.SessionGen == releaseGen) &&
+			!curTarget.LinkLost && curTarget.PeerAddr.IsValid() &&
+			curTarget.PeerAddr == releasePeer &&
+			curTarget.LinkTier != uxsvocab.LinkTierMeshSupervisory &&
+			curTarget.Authority == uxsvocab.AuthorityCompanionTeleop &&
+			curTarget.TeleopUncertainReason != "authority_preempted" &&
+			curTarget.TeleopUncertainReason != "supervisory_link_only" {
+			stopEntityID = curTarget.EntityID
+			stopEndpoint = normalizeControlPeer(curTarget.PeerAddr).String()
+			_ = s.sendZeroVelocity(sysid, releaseFrame, curTarget.PeerAddr, s.nowFn())
 		}
 		return TeleopResult{
 			VehicleID:   vkey,
@@ -3251,11 +3388,40 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 	releaseEgress := s.acquireEgressGate(vkey)
 	defer releaseEgress()
 
+	curTarget, curOK := s.lookupPinnedRequestTarget(vkey, sysid)
 	s.mu.Lock()
 	now = s.nowFn()
-	if prev := s.leases[vkey]; prev != nil && !now.Before(prev.expiresAt) {
+	if initialTarget.SessionGen > 0 {
+		if s.isSessionGenRetiredLocked(vkey, initialTarget.SessionGen, curTarget, curOK) {
+			s.mu.Unlock()
+			return TeleopResult{}, &ControlError{
+				Status:  http.StatusNotFound,
+				Code:    "vehicle_not_admitted",
+				Message: fmt.Sprintf("vehicle sysid %d session was evicted", sysid),
+			}
+		}
+		if !curOK || curTarget.SessionGen != initialTarget.SessionGen || curTarget.PeerAddr != initialTarget.PeerAddr {
+			s.mu.Unlock()
+			return TeleopResult{}, &ControlError{
+				Status:  http.StatusConflict,
+				Code:    "vehicle_peer_changed",
+				Message: fmt.Sprintf("vehicle sysid %d pinned peer changed prior to transmit", sysid),
+			}
+		}
+		s.observeSessionGenLocked(vkey, curTarget.SessionGen)
+	} else if curOK && curTarget.SessionGen > 0 {
+		if s.isSessionGenRetiredLocked(vkey, curTarget.SessionGen, curTarget, curOK) {
+			curOK = false
+			curTarget = mavlink.ActuationTarget{}
+		} else {
+			s.observeSessionGenLocked(vkey, curTarget.SessionGen)
+		}
+	}
+	if prev := s.leases[vkey]; prev != nil && !now.Before(prev.expiresAt) &&
+		(initialTarget.SessionGen == 0 || prev.sessionGen == 0 || prev.sessionGen == initialTarget.SessionGen) {
 		expPeer := prev.peer
 		expFrame := prev.coordFrame
+		expGen := prev.sessionGen
 		s.recordStoppedSessionLocked(vkey, prev.session)
 		delete(s.leases, vkey)
 		s.authEpoch[vkey]++
@@ -3264,6 +3430,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 		}
 		s.mu.Unlock()
 		if target, tOK := s.lookupTargetForVehicleKey(vkey, sysid); tOK &&
+			(expGen == 0 || target.SessionGen == 0 || target.SessionGen == expGen) &&
 			!target.LinkLost && target.PeerAddr.IsValid() &&
 			target.PeerAddr == expPeer &&
 			target.LinkTier != uxsvocab.LinkTierMeshSupervisory &&
@@ -3272,27 +3439,30 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 			target.TeleopUncertainReason != "supervisory_link_only" {
 			_ = s.sendZeroVelocity(sysid, expFrame, target.PeerAddr, now)
 		}
+		curTarget, curOK = s.lookupPinnedRequestTarget(vkey, sysid)
 		s.mu.Lock()
 		now = s.nowFn()
-	}
-	expiresAt := now.Add(s.teleopTTL)
-	curTarget, curOK := s.lookupPinnedRequestTarget(vkey, sysid)
-	if curOK && curTarget.SessionGen > 0 {
-		if s.isRetiredSessionLocked(vkey, curTarget.SessionGen) {
-			curOK = false
-			curTarget = mavlink.ActuationTarget{}
-		} else {
-			s.observeSessionGenLocked(vkey, curTarget.SessionGen)
+		if initialTarget.SessionGen > 0 && s.isSessionGenRetiredLocked(vkey, initialTarget.SessionGen, curTarget, curOK) {
+			s.mu.Unlock()
+			return TeleopResult{}, &ControlError{
+				Status:  http.StatusNotFound,
+				Code:    "vehicle_not_admitted",
+				Message: fmt.Sprintf("vehicle sysid %d session was evicted", sysid),
+			}
 		}
 	}
+	expiresAt := now.Add(s.teleopTTL)
 	if err := validateTeleopTargetAt(sysid, coordFrame, nonZeroVelocity, curTarget, curOK, s.monoNowFn()); err != nil {
 		var zeroPeer netip.AddrPort
 		var zeroFrame uint8
+		var zeroGen uint64
 		var shouldZero bool
 		if curOK && curTarget.TeleopUncertain {
-			if prev, had := s.leases[vkey]; had {
+			if prev, had := s.leases[vkey]; had &&
+				(initialTarget.SessionGen == 0 || prev.sessionGen == 0 || prev.sessionGen == initialTarget.SessionGen) {
 				zeroPeer = prev.peer
 				zeroFrame = prev.coordFrame
+				zeroGen = prev.sessionGen
 				s.recordStoppedSessionLocked(vkey, prev.session)
 				delete(s.leases, vkey)
 				s.authEpoch[vkey]++
@@ -3304,6 +3474,7 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 		}
 		s.mu.Unlock()
 		if shouldZero &&
+			(zeroGen == 0 || curTarget.SessionGen == 0 || curTarget.SessionGen == zeroGen) &&
 			!curTarget.LinkLost && curTarget.PeerAddr.IsValid() &&
 			curTarget.PeerAddr == zeroPeer &&
 			curTarget.LinkTier != uxsvocab.LinkTierMeshSupervisory &&
@@ -3389,8 +3560,9 @@ func (s *Service) SubmitTeleop(_ context.Context, req TeleopRequest) (TeleopResu
 		}
 	}
 
+	postSendTarget, postSendOK := s.lookupPinnedRequestTarget(vkey, sysid)
 	s.mu.Lock()
-	if sendSessionGen > 0 && s.isRetiredSessionLocked(vkey, sendSessionGen) {
+	if sendSessionGen > 0 && s.isSessionGenRetiredLocked(vkey, sendSessionGen, postSendTarget, postSendOK) {
 		s.mu.Unlock()
 		return TeleopResult{
 			VehicleID:   vkey,
@@ -3661,6 +3833,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	defer releaseEgress()
 
 	postCreateMs := s.nowFn().UTC().UnixMilli()
+	sendTarget, sendOK := s.lookupPinnedRequestTarget(vkey, sysid)
 	s.mu.Lock()
 	curMeta := s.persistedAckMeta[entityID]
 	curMeta.sysid = sysid
@@ -3670,9 +3843,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	}
 	s.persistedAckMeta[entityID] = curMeta
 	sendMonoNow := s.monoNowFn()
-	sendTarget, sendOK := s.lookupPinnedRequestTarget(vkey, sysid)
-	if sendOK && sendTarget.SessionGen > 0 {
-		if s.isRetiredSessionLocked(vkey, sendTarget.SessionGen) {
+	if initialTarget.SessionGen > 0 && s.isSessionGenRetiredLocked(vkey, initialTarget.SessionGen, sendTarget, sendOK) {
+		sendOK = false
+		sendTarget = mavlink.ActuationTarget{}
+	} else if sendOK && sendTarget.SessionGen > 0 {
+		if s.isSessionGenRetiredLocked(vkey, sendTarget.SessionGen, sendTarget, sendOK) {
 			sendOK = false
 			sendTarget = mavlink.ActuationTarget{}
 		} else {
@@ -4560,8 +4735,6 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 	if isValidVehicleSysID(ev.SysID) {
 		releaseEgress = s.acquireEgressGate(vkey)
 	}
-	s.mu.Lock()
-	wroteAny := false
 	var (
 		targetForObs   mavlink.ActuationTarget
 		targetForObsOK bool
@@ -4571,12 +4744,14 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 	} else {
 		targetForObs, targetForObsOK = s.targets.ActuationTarget(ev.SysID)
 	}
+	s.mu.Lock()
+	wroteAny := false
 	evGen := ev.SessionGen
 	if evGen == 0 && targetForObsOK {
 		evGen = targetForObs.SessionGen
 	}
 	if evGen > 0 {
-		if s.isRetiredSessionLocked(vkey, evGen) {
+		if s.isSessionGenRetiredLocked(vkey, evGen, targetForObs, targetForObsOK) {
 			s.mu.Unlock()
 			if releaseEgress != nil {
 				releaseEgress()
@@ -4828,9 +5003,21 @@ func (s *Service) expireVehicleLease(vkey string, expectedGen uint64, now time.T
 	var expPeer netip.AddrPort
 	var expFrame uint8
 	var expSysID uint8
+	var expGen uint64
 	var shouldZero bool
+	var (
+		liveTarget mavlink.ActuationTarget
+		liveOK     bool
+	)
+	if _, _, err := uxsvocab.ParseEndpointVehicleKey(vkey); err == nil {
+		var lookupSysID uint8
+		if parsed, parseErr := uxsvocab.ParseVehicleKey(vkey); parseErr == nil {
+			lookupSysID = parsed.SysID
+		}
+		liveTarget, liveOK = s.lookupTargetForVehicleKey(vkey, lookupSysID)
+	}
 	s.mu.Lock()
-	if expectedGen > 0 && s.isRetiredSessionLocked(vkey, expectedGen) {
+	if expectedGen > 0 && s.isSessionGenRetiredLocked(vkey, expectedGen, liveTarget, liveOK) {
 		s.mu.Unlock()
 		return
 	}
@@ -4839,6 +5026,7 @@ func (s *Service) expireVehicleLease(vkey string, expectedGen uint64, now time.T
 		expPeer = lease.peer
 		expFrame = lease.coordFrame
 		expSysID = lease.sysid
+		expGen = lease.sessionGen
 		s.recordStoppedSessionLocked(vkey, lease.session)
 		delete(s.leases, vkey)
 		s.authEpoch[vkey]++
@@ -4847,16 +5035,14 @@ func (s *Service) expireVehicleLease(vkey string, expectedGen uint64, now time.T
 	s.mu.Unlock()
 
 	if shouldZero {
-		var (
-			target mavlink.ActuationTarget
-			ok     bool
-		)
-		if _, _, err := uxsvocab.ParseEndpointVehicleKey(vkey); err == nil {
-			target, ok = s.lookupTargetForVehicleKey(vkey, expSysID)
-		} else {
+		target := liveTarget
+		ok := liveOK
+		if _, _, err := uxsvocab.ParseEndpointVehicleKey(vkey); err != nil {
 			target, ok = s.targets.ActuationTarget(expSysID)
 		}
 		if ok &&
+			(expGen == 0 || target.SessionGen == 0 || target.SessionGen == expGen) &&
+			(expectedGen == 0 || target.SessionGen == 0 || target.SessionGen == expectedGen) &&
 			!target.LinkLost && target.PeerAddr.IsValid() &&
 			target.PeerAddr == expPeer &&
 			target.LinkTier != uxsvocab.LinkTierMeshSupervisory &&

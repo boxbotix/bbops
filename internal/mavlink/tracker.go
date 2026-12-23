@@ -61,23 +61,26 @@ const (
 // TelemetryFrame is the compact Lane 1 kinematic JSON payload published uncoalesced
 // (`at-most-once` core NATS) onto `bbops.telemetry.<vkey>` for WebSocket #1 (`D2 Option A`).
 type TelemetryFrame struct {
-	SysID        uint8      `json:"sysid"`
-	VehicleKey   string     `json:"vehicle_key,omitempty"`
-	Endpoint     string     `json:"endpoint,omitempty"`
-	Domain       string     `json:"domain"`
-	Seq          uint8      `json:"seq"`
-	MsgID        uint32     `json:"msg_id"`
-	QuatWXYZ     [4]float64 `json:"quat_wxyz"`
-	HasAttitude  bool       `json:"has_attitude"`
-	BodyRates    [3]float64 `json:"body_rates"`
-	NEDXYZ       [3]float64 `json:"ned_xyz"`
-	HasLocalPos  bool       `json:"has_local_pos"`
-	NEDVel       [3]float64 `json:"ned_vel"`
-	LatLonAlt    [3]float64 `json:"lat_lon_alt"`
-	HasGlobalPos bool       `json:"has_global_pos"`
-	HdgDeg       float64    `json:"hdg_deg"`
-	HasHeading   bool       `json:"has_heading"`
-	Timestamp    int64      `json:"timestamp"`
+	SysID                uint8      `json:"sysid"`
+	VehicleKey           string     `json:"vehicle_key,omitempty"`
+	Endpoint             string     `json:"endpoint,omitempty"`
+	Domain               string     `json:"domain"`
+	Seq                  uint8      `json:"seq"`
+	MsgID                uint32     `json:"msg_id"`
+	QuatWXYZ             [4]float64 `json:"quat_wxyz"`
+	HasAttitude          bool       `json:"has_attitude"`
+	BodyRates            [3]float64 `json:"body_rates"`
+	NEDXYZ               [3]float64 `json:"ned_xyz"`
+	HasLocalPos          bool       `json:"has_local_pos"`
+	NEDVel               [3]float64 `json:"ned_vel"`
+	LatLonAlt            [3]float64 `json:"lat_lon_alt"`
+	HasGlobalPos         bool       `json:"has_global_pos"`
+	HdgDeg               float64    `json:"hdg_deg"`
+	HasHeading           bool       `json:"has_heading"`
+	AuthorityIncarnation string     `json:"authority_incarnation,omitempty"`
+	AuthorityEpoch       uint64     `json:"authority_epoch,omitempty"`
+	ObservationRev       uint64     `json:"observation_rev,omitempty"`
+	Timestamp            int64      `json:"timestamp"`
 }
 
 // StatusTextEvent carries #253 STATUSTEXT metadata inside a Lane 3 TransitionEvent.
@@ -144,6 +147,7 @@ type EvictedSession struct {
 type ActuationTarget struct {
 	VehicleKey                string
 	SessionGen                uint64
+	PostEviction              bool
 	SysID                     uint8
 	EntityID                  string
 	PeerAddr                  netip.AddrPort
@@ -262,6 +266,7 @@ const (
 type vehicleSession struct {
 	vkey                            string
 	sessionGen                      uint64
+	postEviction                    bool
 	incarnation                     string
 	snap                            uxsvocab.VehicleSnapshot
 	rev                             uint64
@@ -990,7 +995,50 @@ type Tracker struct {
 	nextSessionGen uint64
 	nextObsRev     uint64
 	evictionCount  uint64
+	evictedKeyBits [4096]uint64
 	sessions       map[string]*vehicleSession
+}
+
+func evictedKeyBitPositions(vkey string) [4]uint32 {
+	const offset64 = uint64(14695981039346656037)
+	const prime64 = uint64(1099511628211)
+	h := offset64
+	for i := 0; i < len(vkey); i++ {
+		h ^= uint64(vkey[i])
+		h *= prime64
+	}
+	var pos [4]uint32
+	z := h
+	for i := range pos {
+		z += 0x9e3779b97f4a7c15
+		x := z
+		x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+		x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+		x = x ^ (x >> 31)
+		pos[i] = uint32(x & ((4096 * 64) - 1))
+	}
+	return pos
+}
+
+func (t *Tracker) markEvictedKeyLocked(vkey string) {
+	if vkey == "" {
+		return
+	}
+	for _, bit := range evictedKeyBitPositions(vkey) {
+		t.evictedKeyBits[bit>>6] |= 1 << (bit & 63)
+	}
+}
+
+func (t *Tracker) mayHaveBeenEvictedLocked(vkey string) bool {
+	if vkey == "" || t.evictionCount == 0 {
+		return false
+	}
+	for _, bit := range evictedKeyBitPositions(vkey) {
+		if (t.evictedKeyBits[bit>>6] & (1 << (bit & 63))) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *Tracker) allocateObsRevLocked() uint64 {
@@ -1532,6 +1580,7 @@ func (t *Tracker) evictOldestLinkLostLocked() (*EvictedSession, bool) {
 	if victim == nil {
 		return nil, false
 	}
+	t.markEvictedKeyLocked(victimKey)
 	delete(t.sessions, victimKey)
 	t.evictionCount++
 	return &EvictedSession{
@@ -1603,13 +1652,15 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		}
 		t.nextSessionGen++
 		gen := t.nextSessionGen
+		postEviction := t.mayHaveBeenEvictedLocked(vkey)
 		sessInc := t.incarnation
-		if t.evictionCount > 0 {
+		if t.evictionCount > 0 || postEviction {
 			sessInc = fmt.Sprintf("%s:g%d", t.incarnation, gen)
 		}
 		newSess := &vehicleSession{
 			vkey:                   vkey,
 			sessionGen:             gen,
+			postEviction:           postEviction,
 			incarnation:            sessInc,
 			snap:                   *snap,
 			rev:                    1,
@@ -2439,23 +2490,26 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 
 func buildTelemetryFrame(sess *vehicleSession, seq uint8, msgID uint32, now time.Time) TelemetryFrame {
 	return TelemetryFrame{
-		SysID:        sess.snap.SysID,
-		VehicleKey:   sess.vkey,
-		Endpoint:     sess.snap.Endpoint,
-		Domain:       sess.snap.Domain,
-		Seq:          seq,
-		MsgID:        msgID,
-		QuatWXYZ:     sess.snap.Quaternion,
-		HasAttitude:  sess.hasAttitude,
-		BodyRates:    sess.snap.BodyRates,
-		NEDXYZ:       sess.snap.NED,
-		HasLocalPos:  sess.hasLocalPos,
-		NEDVel:       [3]float64{sess.snap.Vx, sess.snap.Vy, sess.snap.Vz},
-		LatLonAlt:    [3]float64{sess.snap.Latitude, sess.snap.Longitude, sess.snap.Altitude},
-		HasGlobalPos: sess.hasGlobalPos,
-		HdgDeg:       sess.snap.HeadingDeg,
-		HasHeading:   sess.hasHeading,
-		Timestamp:    now.UnixMilli(),
+		SysID:                sess.snap.SysID,
+		VehicleKey:           sess.vkey,
+		Endpoint:             sess.snap.Endpoint,
+		Domain:               sess.snap.Domain,
+		Seq:                  seq,
+		MsgID:                msgID,
+		QuatWXYZ:             sess.snap.Quaternion,
+		HasAttitude:          sess.hasAttitude,
+		BodyRates:            sess.snap.BodyRates,
+		NEDXYZ:               sess.snap.NED,
+		HasLocalPos:          sess.hasLocalPos,
+		NEDVel:               [3]float64{sess.snap.Vx, sess.snap.Vy, sess.snap.Vz},
+		LatLonAlt:            [3]float64{sess.snap.Latitude, sess.snap.Longitude, sess.snap.Altitude},
+		HasGlobalPos:         sess.hasGlobalPos,
+		HdgDeg:               sess.snap.HeadingDeg,
+		HasHeading:           sess.hasHeading,
+		AuthorityIncarnation: sess.incarnation,
+		AuthorityEpoch:       sess.authorityEpoch,
+		ObservationRev:       sess.obsRev,
+		Timestamp:            now.UnixMilli(),
 	}
 }
 
@@ -2851,6 +2905,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 	return ActuationTarget{
 		VehicleKey:                sess.vkey,
 		SessionGen:                sess.sessionGen,
+		PostEviction:              sess.postEviction,
 		SysID:                     sysid,
 		EntityID:                  sess.snap.EntityID(),
 		Domain:                    sess.snap.Domain,
