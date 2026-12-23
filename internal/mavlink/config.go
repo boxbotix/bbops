@@ -35,7 +35,7 @@ const (
 	// DefaultLinkTimeoutMs is the default per-sysid silence timeout (3000 ms = 3x 1 Hz HEARTBEAT)
 	// for sitl-local, direct-bench, and mesh-high-rate links.
 	DefaultLinkTimeoutMs = 3000
-	// DefaultSupervisoryTimeoutMs is the default per-sysid silence timeout (10000 ms = 2x 0.2 Hz LoRa)
+	// DefaultSupervisoryTimeoutMs is the default per-sysid silence timeout (10000 ms = 2x 0.2 Hz supervisory cadence)
 	// for mesh-supervisory links.
 	DefaultSupervisoryTimeoutMs = 10000
 	// MinLinkTimeoutMs is the minimum configurable per-sysid silence timeout (200 ms = 1 / MaxSKGHz).

@@ -231,10 +231,22 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       severity: "error",
     });
 
-    expect(formatLinkTierBadge("sitl-local").label).toBe("SITL");
-    expect(formatLinkTierBadge("direct-bench").label).toBe("Bench");
-    expect(formatLinkTierBadge("mesh-high-rate").label).toBe("HaLow 30Hz");
-    expect(formatLinkTierBadge("mesh-supervisory").label).toBe("LoRa 1Hz");
+    expect(formatLinkTierBadge("sitl-local")).toEqual({
+      tier: "sitl-local",
+      label: "SITL",
+    });
+    expect(formatLinkTierBadge("direct-bench")).toEqual({
+      tier: "direct-bench",
+      label: "Bench",
+    });
+    expect(formatLinkTierBadge("mesh-high-rate")).toEqual({
+      tier: "mesh-high-rate",
+      label: "HaLow 30Hz",
+    });
+    expect(formatLinkTierBadge("mesh-supervisory")).toEqual({
+      tier: "mesh-supervisory",
+      label: "Supervisory",
+    });
 
     expect(formatArmedBadge(false)).toEqual({
       armed: false,

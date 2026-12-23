@@ -96,7 +96,7 @@ const (
 	LinkTierDirectBench = "direct-bench"
 	// LinkTierMeshHighRate indicates Wi-Fi/HaLow high-rate mesh link (10-30 Hz teleop).
 	LinkTierMeshHighRate = "mesh-high-rate"
-	// LinkTierMeshSupervisory indicates US915 LoRa 1 Hz supervisory-only mesh link.
+	// LinkTierMeshSupervisory indicates 1 Hz supervisory-only link tier.
 	LinkTierMeshSupervisory = "mesh-supervisory"
 )
 

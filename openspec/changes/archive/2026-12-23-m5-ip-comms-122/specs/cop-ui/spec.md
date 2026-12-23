@@ -1,0 +1,13 @@
+## MODIFIED Requirements
+
+### Requirement: Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+`ui/src/lib/hud/`, `VehicleHud.svelte`, and `AuthorityBanner.svelte` SHALL extract ZYX (`3-2-1`, NED-to-FRD) roll, pitch, and yaw from `quat_wxyz` for the artificial horizon and heading tape with groundspeed, vertical speed, and `LinkTier` badge (`SITL`, `Bench`, `HaLow 30Hz`, `Supervisory`), render high-contrast 4-state `ControlAuthority` (`P1`–`P4`), `armed`, and MCU/trunk health strip with reserved safety colors exclusively for controllable UXS vehicles, and isolate external contacts.
+
+#### Scenario: Quaternion attitude extraction and authority/health badges map 0xB1 vehicle state deterministically
+- **WHEN** the HUD view-model evaluates unit quaternions (including level, banked/pitched, and near-`+/-90 deg` pitch gimbal-lock inputs) and maps all 4 `ControlAuthority` states (`P1 DirectCrsfOverride`, `P2 CompanionTeleop`, `P3 CompanionAutonomous`, `P4 McuFailsafe`), 4 `LinkTier` tiers (`sitl-local`, `direct-bench`, `mesh-high-rate`, `mesh-supervisory`), `armed` states, and `HealthFlags` / `sysStatus` counters (`loop_dt_us`, `max_loop_dt_us`, `rtt_us`, `failsafes`, `crc_errors`, `clock_sync_locked`, `teleop_deadman_clamped`, `crsf_link_healthy`, `companion_trunk_healthy`)
+- **THEN** roll, pitch, and `[0, 360)` yaw for the artificial horizon and heading tape alongside groundspeed and vertical speed match the ZYX NED-to-FRD reference equations without `NaN` at pitch singularities
+- **AND** high-contrast `P1`–`P4` `ControlAuthority` (`P1 DirectCrsfOverride`, `P2 CompanionTeleop`, `P3 CompanionAutonomous`, `P4 McuFailsafe`), active `LinkTier` badge (`SITL`, `Bench`, `HaLow 30Hz`, `Supervisory`), `armed` status, deadman-clamp, and MCU/trunk health strip indicators render using reserved safety colors and severities exclusively for controllable UXS vehicles while preserving all four `0xB1` `LinkTier` wire enum values unchanged
+
+#### Scenario: Selecting an external COP contact displays unknown-preserving provenance without vehicle authority affordances
+- **WHEN** the operator selects an `ExternalContactEntityState` (with partial or unknown `source`, `observedAt`, `receivedAt`, `expiresAt`, `uncertaintyMeters`, and `feedStatus`) instead of a `VehicleEntityState`
+- **THEN** the workspace presents an isolated external-contact view (`source`, freshness timestamps, `uncertaintyMeters`, `feedStatus`) preserving unknown fields as `"unknown"`/`null` and omits all UXS `ControlAuthority`, `armed`, and vehicle control or actuation affordances
