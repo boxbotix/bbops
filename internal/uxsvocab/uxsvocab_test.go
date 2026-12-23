@@ -3,6 +3,7 @@ package uxsvocab
 import (
 	"encoding/json"
 	"math"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -822,4 +823,301 @@ func TestVehicleSnapshotJSONVectorDimensionsViaRegisteredDecoder(t *testing.T) {
 			}
 		}
 	}
+}
+
+// spec: mavlink-ingest / UXS consumer vocabulary pack and ADR-102 vehicle entity identity
+func TestVehicleKeyAndEndpointEntityID(t *testing.T) {
+	v4Peer := netip.MustParseAddrPort("127.0.0.1:14561")
+	v4MappedAddr := netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1})
+	v4MappedPeer := netip.AddrPortFrom(v4MappedAddr, 14561)
+	v6LoopPeer := netip.MustParseAddrPort("[::1]:14562")
+	v6ZonePeer := netip.MustParseAddrPort("[fe80::1234:abcd%en0]:14563")
+	maxZone := strings.Repeat("z", MaxIPv6ZoneBytes)
+	v6MaxZonePeer := netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone(maxZone), 65535)
+
+	k4, err := FormatVehicleKey(v4Peer, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(v4Peer): %v", err)
+	}
+	if k4 != "v4-127-0-0-1-p14561-s1" {
+		t.Fatalf("k4 = %q, want v4-127-0-0-1-p14561-s1", k4)
+	}
+	k4Mapped, err := FormatVehicleKey(v4MappedPeer, 1)
+	if err != nil || k4Mapped != k4 {
+		t.Fatalf("FormatVehicleKey(v4MappedPeer) = (%q, %v), want (%q, nil)", k4Mapped, err, k4)
+	}
+
+	k6, err := FormatVehicleKey(v6LoopPeer, 254)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(v6LoopPeer): %v", err)
+	}
+	if k6 != "v6-00000000000000000000000000000001-p14562-s254" {
+		t.Fatalf("k6 = %q", k6)
+	}
+
+	k6Zone, err := FormatVehicleKey(v6ZonePeer, 7)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(v6ZonePeer): %v", err)
+	}
+	if k6Zone != "v6-fe80000000000000000000001234abcd-z656e30-p14563-s7" {
+		t.Fatalf("k6Zone = %q", k6Zone)
+	}
+
+	k6MaxZone, err := FormatVehicleKey(v6MaxZonePeer, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(v6MaxZonePeer): %v", err)
+	}
+
+	for _, tc := range []struct {
+		key      string
+		wantPeer netip.AddrPort
+		wantSys  uint8
+	}{
+		{key: k4, wantPeer: v4Peer, wantSys: 1},
+		{key: k6, wantPeer: v6LoopPeer, wantSys: 254},
+		{key: k6Zone, wantPeer: v6ZonePeer, wantSys: 7},
+		{key: k6MaxZone, wantPeer: v6MaxZonePeer, wantSys: 1},
+	} {
+		parsed, pErr := ParseVehicleKey(tc.key)
+		if pErr != nil {
+			t.Fatalf("ParseVehicleKey(%q): %v", tc.key, pErr)
+		}
+		if !parsed.HasEndpoint || parsed.Endpoint != tc.wantPeer || parsed.SysID != tc.wantSys || parsed.Key != tc.key {
+			t.Fatalf("ParseVehicleKey(%q) = %+v, want peer=%v sysid=%d", tc.key, parsed, tc.wantPeer, tc.wantSys)
+		}
+		ep, sys, epErr := ParseEndpointVehicleKey(tc.key)
+		if epErr != nil || ep != tc.wantPeer || sys != tc.wantSys {
+			t.Fatalf("ParseEndpointVehicleKey(%q) = (%v, %d, %v)", tc.key, ep, sys, epErr)
+		}
+		eid, idErr := VehicleEntityIDForEndpoint("boxbotix", "bbops", tc.wantPeer, tc.wantSys)
+		if idErr != nil {
+			t.Fatalf("VehicleEntityIDForEndpoint(%q): %v", tc.key, idErr)
+		}
+		if err := semtypes.ValidateEntityID(eid); err != nil {
+			t.Fatalf("ValidateEntityID(%q): %v", eid, err)
+		}
+		parsedEID, eidErr := ParseVehicleEntityID(eid)
+		if eidErr != nil {
+			t.Fatalf("ParseVehicleEntityID(%q): %v", eid, eidErr)
+		}
+		if parsedEID.Org != "boxbotix" || parsedEID.Platform != "bbops" || !parsedEID.HasEndpoint || parsedEID.Endpoint != tc.wantPeer || parsedEID.SysID != tc.wantSys || parsedEID.Key != tc.key {
+			t.Fatalf("ParseVehicleEntityID(%q) = %+v", eid, parsedEID)
+		}
+	}
+
+	// Legacy bare sysid parses via ParseVehicleKey and ParseVehicleEntityID, but fails ParseEndpointVehicleKey.
+	legacyKey, err := ParseVehicleKey("42")
+	if err != nil || legacyKey.HasEndpoint || legacyKey.SysID != 42 || legacyKey.Key != "42" {
+		t.Fatalf("ParseVehicleKey(42) = (%+v, %v)", legacyKey, err)
+	}
+	if _, _, err := ParseEndpointVehicleKey("42"); err == nil {
+		t.Fatal("ParseEndpointVehicleKey(42) succeeded, want error")
+	}
+	legacyEID, err := ParseVehicleEntityID("boxbotix.bbops.robotics.uxs.vehicle.42")
+	if err != nil || legacyEID.HasEndpoint || legacyEID.SysID != 42 || legacyEID.Org != "boxbotix" || legacyEID.Platform != "bbops" {
+		t.Fatalf("ParseVehicleEntityID(legacy) = (%+v, %v)", legacyEID, err)
+	}
+
+	invalidPeers := []struct {
+		name  string
+		peer  netip.AddrPort
+		sysid uint8
+	}{
+		{name: "zero AddrPort", peer: netip.AddrPort{}, sysid: 1},
+		{name: "port 0", peer: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), 0), sysid: 1},
+		{name: "unspecified v4", peer: netip.MustParseAddrPort("0.0.0.0:14550"), sysid: 1},
+		{name: "unspecified v6", peer: netip.MustParseAddrPort("[::]:14550"), sysid: 1},
+		{name: "unspecified 4in6", peer: netip.AddrPortFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0}), 14550), sysid: 1},
+		{name: "4in6 with zone", peer: netip.AddrPortFrom(v4MappedAddr.WithZone("en0"), 14550), sysid: 1},
+		{name: "v6 zone > 32B", peer: netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone(strings.Repeat("a", MaxIPv6ZoneBytes+1)), 14550), sysid: 1},
+		{name: "v6 zone with percent", peer: netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone("en%0"), 14550), sysid: 1},
+		{name: "v6 zone with bracket", peer: netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone("en]0"), 14550), sysid: 1},
+		{name: "v6 zone with space", peer: netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone("en 0"), 14550), sysid: 1},
+		{name: "sysid 0", peer: v4Peer, sysid: 0},
+		{name: "sysid 255", peer: v4Peer, sysid: 255},
+	}
+	for _, tc := range invalidPeers {
+		if got, fErr := FormatVehicleKey(tc.peer, tc.sysid); fErr == nil {
+			t.Fatalf("%s: FormatVehicleKey succeeded with %q", tc.name, got)
+		}
+	}
+
+	invalidKeys := []string{
+		"",
+		"0",
+		"255",
+		"01",
+		"-1",
+		"v4-0-0-0-0-p14550-s1",
+		"v4-127-0-0-01-p14550-s1",
+		"v4-256-0-0-1-p14550-s1",
+		"v4-127-0-0-1-p0-s1",
+		"v4-127-0-0-1-p01455-s1",
+		"v4-127-0-0-1-p65536-s1",
+		"v4-127-0-0-1-p14550-s0",
+		"v4-127-0-0-1-p14550-s255",
+		"v4-127-0-0-1-p14550-s01",
+		"v4-127-0-0-1-14550-s1",
+		"v4-127-0-0-1-p14550-1",
+		"v4-127-0-0-1-p14550-s1-extra",
+		"v6-00000000000000000000000000000000-p14550-s1",
+		"v6-00000000000000000000ffff7f000001-p14550-s1",
+		"v6-FE80000000000000000000001234ABCD-p14550-s1",
+		"v6-fe80-p14550-s1",
+		"v6-fe80000000000000000000001234abcd-z-p14550-s1",
+		"v6-fe80000000000000000000001234abcd-z656E30-p14550-s1",
+		"v6-fe80000000000000000000001234abcd-z25-p14550-s1",
+		"v6-fe80000000000000000000001234abcd-z" + strings.Repeat("61", MaxIPv6ZoneBytes+1) + "-p14550-s1",
+	}
+	for _, bad := range invalidKeys {
+		if got, pErr := ParseVehicleKey(bad); pErr == nil {
+			t.Fatalf("ParseVehicleKey(%q) succeeded: %+v", bad, got)
+		}
+	}
+
+	// Reject >256-byte endpoint entity ID and non-vehicle 6-part entity IDs.
+	longOrg := strings.Repeat("a", 240)
+	if got, lErr := VehicleEntityIDForEndpoint(longOrg, "bbops", v4Peer, 1); lErr == nil {
+		t.Fatalf("oversized VehicleEntityIDForEndpoint succeeded: %q", got)
+	}
+	if _, pErr := ParseVehicleEntityID("boxbotix.bbops.situational.cop.contact.alpha-1"); pErr == nil {
+		t.Fatal("ParseVehicleEntityID accepted external cop contact")
+	}
+	if _, pErr := ParseVehicleEntityID(strings.Repeat("a", 257)); pErr == nil {
+		t.Fatal("ParseVehicleEntityID accepted >256-byte string")
+	}
+}
+
+// spec: mavlink-ingest / Constant-predicate Graphable vehicle snapshot payload
+func TestVehicleSnapshotEndpointEntityIDAndConstantPredicates(t *testing.T) {
+	peer := netip.MustParseAddrPort("127.0.0.1:14561")
+	snap, err := NewVehicleSnapshotForEndpoint("boxbotix", "bbops", peer, 1, DomainQuadcopter)
+	if err != nil {
+		t.Fatalf("NewVehicleSnapshotForEndpoint: %v", err)
+	}
+	if err := snap.Validate(); err != nil {
+		t.Fatalf("snap.Validate: %v", err)
+	}
+	wantID := "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1"
+	if got := snap.EntityID(); got != wantID {
+		t.Fatalf("snap.EntityID() = %q, want %q", got, wantID)
+	}
+	triples := snap.Triples()
+	wantOrder := SnapshotPredicates()
+	if len(triples) != len(wantOrder) {
+		t.Fatalf("len(triples) = %d, want %d", len(triples), len(wantOrder))
+	}
+	for i, tr := range triples {
+		if tr.Subject != wantID || tr.Predicate != wantOrder[i] {
+			t.Fatalf("triple[%d] = (%q, %q), want (%q, %q)", i, tr.Subject, tr.Predicate, wantID, wantOrder[i])
+		}
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded VehicleSnapshot
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded.Endpoint != "127.0.0.1:14561" || decoded.EntityID() != wantID {
+		t.Fatalf("decoded endpoint/entityID = (%q, %q)", decoded.Endpoint, decoded.EntityID())
+	}
+
+	for _, badEndpoint := range []string{
+		" 127.0.0.1:14561",
+		"127.0.0.1:14561 ",
+		"not-an-endpoint",
+		"0.0.0.0:14561",
+		"[::]:14561",
+		"127.0.0.1:0",
+	} {
+		bad := *snap
+		bad.Endpoint = badEndpoint
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("Validate(%q) succeeded, want error", badEndpoint)
+		}
+		if got := bad.EntityID(); got != "" {
+			t.Fatalf("EntityID(%q) = %q, want empty", badEndpoint, got)
+		}
+	}
+}
+
+// spec: mavlink-ingest / UXS consumer vocabulary pack and ADR-102 vehicle entity identity
+func FuzzFormatParseVehicleKey(f *testing.F) {
+	f.Add(true, []byte{127, 0, 0, 1}, "", uint16(14550), uint8(1), "v4-127-0-0-1-p14550-s1")
+	f.Add(false, []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, "en0", uint16(14561), uint8(254), "v6-fe800000000000000000000000000001-z656e30-p14561-s254")
+	f.Add(false, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2}, "", uint16(14550), uint8(7), "v6-00000000000000000000ffff0a000002-p14550-s7")
+	f.Add(true, []byte{0, 0, 0, 0}, "", uint16(0), uint8(0), "42")
+
+	f.Fuzz(func(t *testing.T, useV4 bool, addrBytes []byte, zone string, port uint16, sysid uint8, rawKey string) {
+		var addr netip.Addr
+		if useV4 {
+			if len(addrBytes) >= 4 {
+				var b4 [4]byte
+				copy(b4[:], addrBytes[:4])
+				addr = netip.AddrFrom4(b4)
+				if zone != "" {
+					addr = addr.WithZone(zone)
+				}
+			}
+		} else if len(addrBytes) >= 16 {
+			var b16 [16]byte
+			copy(b16[:], addrBytes[:16])
+			addr = netip.AddrFrom16(b16)
+			if zone != "" {
+				addr = addr.WithZone(zone)
+			}
+		}
+		if addr.IsValid() {
+			peer := netip.AddrPortFrom(addr, port)
+			key, err := FormatVehicleKey(peer, sysid)
+			norm, normErr := NormalizeVehicleEndpoint(peer)
+			sysErr := ValidateSysID(sysid)
+			wantOK := normErr == nil && sysErr == nil
+			if wantOK && err != nil {
+				t.Fatalf("FormatVehicleKey(%v, %d) failed unexpectedly: %v", peer, sysid, err)
+			}
+			if !wantOK && err == nil {
+				t.Fatalf("FormatVehicleKey(%v, %d) succeeded with %q, want error", peer, sysid, key)
+			}
+			if err == nil {
+				parsed, pErr := ParseVehicleKey(key)
+				if pErr != nil {
+					t.Fatalf("ParseVehicleKey(%q) failed after FormatVehicleKey: %v", key, pErr)
+				}
+				if !parsed.HasEndpoint || parsed.Endpoint != norm || parsed.SysID != sysid || parsed.Key != key {
+					t.Fatalf("round-trip mismatch for %q: got %+v, want peer=%v sysid=%d", key, parsed, norm, sysid)
+				}
+				// String endpoint serialization must also round-trip through netip.ParseAddrPort.
+				reparsedAP, apErr := netip.ParseAddrPort(norm.String())
+				if apErr != nil || reparsedAP != norm {
+					t.Fatalf("netip.ParseAddrPort(%q) = (%v, %v), want %v", norm.String(), reparsedAP, apErr, norm)
+				}
+				eid, eidErr := VehicleEntityIDForEndpoint("boxbotix", "bbops", peer, sysid)
+				if eidErr != nil {
+					t.Fatalf("VehicleEntityIDForEndpoint(%v, %d): %v", peer, sysid, eidErr)
+				}
+				parsedEID, peErr := ParseVehicleEntityID(eid)
+				if peErr != nil || parsedEID.Endpoint != norm || parsedEID.SysID != sysid || parsedEID.Key != key {
+					t.Fatalf("ParseVehicleEntityID(%q) = (%+v, %v)", eid, parsedEID, peErr)
+				}
+			}
+		}
+
+		if parsedRaw, err := ParseVehicleKey(rawKey); err == nil {
+			if parsedRaw.HasEndpoint {
+				reformatted, fErr := FormatVehicleKey(parsedRaw.Endpoint, parsedRaw.SysID)
+				if fErr != nil || reformatted != rawKey {
+					t.Fatalf("non-bijective ParseVehicleKey(%q) -> FormatVehicleKey = (%q, %v)", rawKey, reformatted, fErr)
+				}
+			} else {
+				wantLegacy := slices.Contains([]uint8{parsedRaw.SysID}, parsedRaw.SysID)
+				if !wantLegacy || parsedRaw.SysID < MinSysID || parsedRaw.SysID > MaxSysID {
+					t.Fatalf("invalid legacy ParseVehicleKey(%q) = %+v", rawKey, parsedRaw)
+				}
+			}
+		}
+	})
 }

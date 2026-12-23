@@ -59,9 +59,11 @@ const (
 )
 
 // TelemetryFrame is the compact Lane 1 kinematic JSON payload published uncoalesced
-// (`at-most-once` core NATS) onto `bbops.telemetry.<sysid>` for WebSocket #1 (`D2 Option A`).
+// (`at-most-once` core NATS) onto `bbops.telemetry.<vkey>` for WebSocket #1 (`D2 Option A`).
 type TelemetryFrame struct {
 	SysID        uint8      `json:"sysid"`
+	VehicleKey   string     `json:"vehicle_key,omitempty"`
+	Endpoint     string     `json:"endpoint,omitempty"`
 	Domain       string     `json:"domain"`
 	Seq          uint8      `json:"seq"`
 	MsgID        uint32     `json:"msg_id"`
@@ -87,11 +89,14 @@ type StatusTextEvent struct {
 }
 
 // TransitionEvent is the Lane 3 edge payload published immediately onto
-// `bbops.telemetry.events.<sysid>` whenever consecutive HEARTBEAT fields flip,
-// #1 SYS_STATUS failsafes increment, #253 STATUSTEXT arrives, or per-sysid link
+// `bbops.telemetry.events.<vkey>` whenever consecutive HEARTBEAT fields flip,
+// #1 SYS_STATUS failsafes increment, #253 STATUSTEXT arrives, or per-session link
 // freshness crosses silence/restoration boundaries (`link_lost` / `link_restored`).
 type TransitionEvent struct {
 	SysID                uint8                `json:"sysid"`
+	VehicleKey           string               `json:"vehicle_key,omitempty"`
+	Endpoint             string               `json:"endpoint,omitempty"`
+	SessionGen           uint64               `json:"session_gen,omitempty"`
 	EntityID             string               `json:"entity_id"`
 	Domain               string               `json:"domain"`
 	Seq                  uint8                `json:"seq"`
@@ -113,17 +118,32 @@ type TransitionEvent struct {
 }
 
 // SnapshotBatchItem pairs a serialized BaseMessage(VehicleSnapshot) with its
-// monotonic per-sysid state revision so confirmed revisions are not redundantly
-// re-upserted while silent or unchanged.
+// canonical vehicle key, monotonic session generation, and per-session state revision
+// so confirmed revisions are not redundantly re-upserted while silent or unchanged,
+// and evicted sessions start fresh upon re-admission.
 type SnapshotBatchItem struct {
-	SysID   uint8
-	Rev     uint64
-	Payload []byte
+	VehicleKey string
+	SysID      uint8
+	SessionGen uint64
+	Rev        uint64
+	Payload    []byte
 }
 
-// ActuationTarget captures the pinned UDP endpoint and safety state of an
-// admitted UXS vehicle atomically under the Tracker lock (`OQ1 Option A`).
+// EvictedSession records the identity and generation of a silent `linkLost` session
+// evicted when Tracker reaches MaxVehicleSessions.
+type EvictedSession struct {
+	VehicleKey string
+	SysID      uint8
+	EntityID   string
+	PeerAddr   netip.AddrPort
+	SessionGen uint64
+}
+
+// ActuationTarget captures the pinned endpoint and safety state of an
+// admitted `(endpoint, sysid)` UXS vehicle atomically under the Tracker lock.
 type ActuationTarget struct {
+	VehicleKey                string
+	SessionGen                uint64
 	SysID                     uint8
 	EntityID                  string
 	PeerAddr                  netip.AddrPort
@@ -159,11 +179,14 @@ type ActuationTarget struct {
 }
 
 // IngestOutcome describes the deterministic side-effects produced by processing
-// one inbound UDP datagram in Tracker.IngestDatagram.
+// one inbound datagram in Tracker.IngestDatagram.
 type IngestOutcome struct {
 	Accepted      bool
 	CountedError  bool
 	SysID         uint8
+	VehicleKey    string
+	SessionGen    uint64
+	Evicted       *EvictedSession
 	Telemetry     *TelemetryFrame
 	Events        []TransitionEvent
 	CommandAck    *mavcodec.CommandAck
@@ -237,6 +260,8 @@ const (
 )
 
 type vehicleSession struct {
+	vkey                            string
+	sessionGen                      uint64
 	snap                            uxsvocab.VehicleSnapshot
 	rev                             uint64
 	authorityEpoch                  uint64
@@ -921,9 +946,12 @@ func monoOrEpoch(ts time.Time) time.Time {
 	return ts
 }
 
-func newLinkTransitionEvent(snap uxsvocab.VehicleSnapshot, incarnation string, authorityEpoch, obsRev uint64, seq uint8, msgID uint32, kind, reason string, ts time.Time) TransitionEvent {
+func newLinkTransitionEvent(vkey string, sessionGen uint64, snap uxsvocab.VehicleSnapshot, incarnation string, authorityEpoch, obsRev uint64, seq uint8, msgID uint32, kind, reason string, ts time.Time) TransitionEvent {
 	return TransitionEvent{
 		SysID:                snap.SysID,
+		VehicleKey:           vkey,
+		Endpoint:             snap.Endpoint,
+		SessionGen:           sessionGen,
 		EntityID:             snap.EntityID(),
 		Domain:               snap.Domain,
 		Seq:                  seq,
@@ -943,9 +971,9 @@ func newLinkTransitionEvent(snap uxsvocab.VehicleSnapshot, incarnation string, a
 	}
 }
 
-// Tracker maintains per-sysid (1..=254, compid == 1) vehicle state, pinned peer
-// UDP endpoints (`OQ1 Option A`), link-loss freshness, packet sanitization,
-// `#77 COMMAND_ACK` correlation, and 3-lane split decisions.
+// Tracker maintains per-(endpoint, sysid) (`sysid 1..=254`, `compid == 1`) vehicle state,
+// bounded session capacity (`MaxVehicleSessions = 512`), link-loss freshness, packet sanitization,
+// `#77 COMMAND_ACK` correlation against configurable `gcs_sysid`, and 3-lane split decisions.
 type Tracker struct {
 	org                string
 	platform           string
@@ -954,9 +982,40 @@ type Tracker struct {
 	supervisoryTimeout time.Duration
 	allowedPeers       []netip.Prefix
 	signingActive      atomic.Bool
+	gcsSysID           atomic.Uint32
+	onEvict            atomic.Pointer[func(EvictedSession)]
 
-	mu       sync.RWMutex
-	sessions map[uint8]*vehicleSession
+	mu             sync.RWMutex
+	nextSessionGen uint64
+	sessions       map[string]*vehicleSession
+}
+
+// SetGCSSysID updates the effective station GCS system ID (`1..=255`, default `255`)
+// used to match inbound `#77 COMMAND_ACK` TargetSystem headers.
+func (t *Tracker) SetGCSSysID(sysid uint8) error {
+	if int(sysid) < MinGCSSysID || int(sysid) > MaxGCSSysID {
+		return fmt.Errorf("mavlink: gcs_sysid %d out of range [%d, %d]", sysid, MinGCSSysID, MaxGCSSysID)
+	}
+	t.gcsSysID.Store(uint32(sysid))
+	return nil
+}
+
+// GCSSysID returns the effective station GCS system ID (`1..=255`, default `255`).
+func (t *Tracker) GCSSysID() uint8 {
+	if v := t.gcsSysID.Load(); v >= MinGCSSysID && v <= MaxGCSSysID {
+		return uint8(v)
+	}
+	return DefaultGCSSysID
+}
+
+// SetOnEvict registers an optional callback invoked outside Tracker's lock whenever
+// an oldest `linkLost` session is evicted at MaxVehicleSessions capacity.
+func (t *Tracker) SetOnEvict(fn func(EvictedSession)) {
+	if fn == nil {
+		t.onEvict.Store(nil)
+		return
+	}
+	t.onEvict.Store(&fn)
 }
 
 // SetSigningActive marks whether MAVLink v2 message signing is active on the tracker's link.
@@ -1018,15 +1077,17 @@ func NewTrackerWithOptions(
 			prefixes[i] = netip.PrefixFrom(unmapped, bits).Masked()
 		}
 	}
-	return &Tracker{
+	tr := &Tracker{
 		org:                org,
 		platform:           platform,
 		incarnation:        newTrackerIncarnation(),
 		linkTimeout:        linkTimeout,
 		supervisoryTimeout: supervisoryTimeout,
 		allowedPeers:       prefixes,
-		sessions:           make(map[uint8]*vehicleSession),
-	}, nil
+		sessions:           make(map[string]*vehicleSession),
+	}
+	tr.gcsSysID.Store(uint32(DefaultGCSSysID))
+	return tr, nil
 }
 
 func (t *Tracker) peerAllowed(peer netip.AddrPort) bool {
@@ -1195,7 +1256,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	var events []TransitionEvent
 	urgent := wasUnconfirmed
 	if wasLost {
-		events = append(events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		urgent = true
 	}
 	if len(reasons) > 0 {
@@ -1205,6 +1266,9 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 		}
 		events = append(events, TransitionEvent{
 			SysID:                sysid,
+			VehicleKey:           sess.vkey,
+			Endpoint:             next.Endpoint,
+			SessionGen:           sess.sessionGen,
 			EntityID:             next.EntityID(),
 			Domain:               next.Domain,
 			Seq:                  seq,
@@ -1280,6 +1344,9 @@ func (t *Tracker) applyUncorroboratedPreemptLocked(
 	}
 	return []TransitionEvent{{
 		SysID:                sysid,
+		VehicleKey:           sess.vkey,
+		Endpoint:             effectiveNext.Endpoint,
+		SessionGen:           sess.sessionGen,
 		EntityID:             effectiveNext.EntityID(),
 		Domain:               effectiveNext.Domain,
 		Seq:                  seq,
@@ -1415,8 +1482,53 @@ func (t *Tracker) resolvePendingGapBeforePacketLocked(sess *vehicleSession, sysi
 	return nil, false
 }
 
-func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
+func (t *Tracker) resolveInboundPeerKey(peer netip.AddrPort, sysid uint8) (netip.AddrPort, string, bool) {
 	if !t.peerAllowed(peer) {
+		return netip.AddrPort{}, "", false
+	}
+	normPeer, err := uxsvocab.NormalizeVehicleEndpoint(peer)
+	if err != nil {
+		return netip.AddrPort{}, "", false
+	}
+	vkey, err := uxsvocab.FormatVehicleKey(normPeer, sysid)
+	if err != nil {
+		return netip.AddrPort{}, "", false
+	}
+	return normPeer, vkey, true
+}
+
+func (t *Tracker) evictOldestLinkLostLocked() (*EvictedSession, bool) {
+	var (
+		victimKey string
+		victim    *vehicleSession
+	)
+	for k, s := range t.sessions {
+		if !s.linkLost {
+			continue
+		}
+		if victim == nil ||
+			s.lastPacketAt.Before(victim.lastPacketAt) ||
+			(s.lastPacketAt.Equal(victim.lastPacketAt) && s.sessionGen < victim.sessionGen) {
+			victimKey = k
+			victim = s
+		}
+	}
+	if victim == nil {
+		return nil, false
+	}
+	delete(t.sessions, victimKey)
+	return &EvictedSession{
+		VehicleKey: victimKey,
+		SysID:      victim.snap.SysID,
+		EntityID:   victim.snap.EntityID(),
+		PeerAddr:   victim.peerAddr,
+		SessionGen: victim.sessionGen,
+	}, true
+}
+
+func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
 	domainStr, err := vh.Custom.Domain.VocabString()
@@ -1435,15 +1547,14 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 	if err != nil {
 		return IngestOutcome{CountedError: true}
 	}
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
-		snap, initErr := uxsvocab.NewVehicleSnapshot(t.org, t.platform, sysid, domainStr)
+		snap, initErr := uxsvocab.NewVehicleSnapshotForEndpoint(t.org, t.platform, normPeer, sysid, domainStr)
 		if initErr != nil {
+			t.mu.Unlock()
 			return IngestOutcome{CountedError: true}
 		}
 		obsNs := unixNanoOrZero(wallUTC)
@@ -1461,9 +1572,23 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		snap.HeadingObservedUnixNs = obsNs
 		snap.ObservedAt = wallUTC
 		if valErr := snap.Validate(); valErr != nil {
+			t.mu.Unlock()
 			return IngestOutcome{CountedError: true}
 		}
+		var evicted *EvictedSession
+		if len(t.sessions) >= MaxVehicleSessions {
+			var okEvict bool
+			evicted, okEvict = t.evictOldestLinkLostLocked()
+			if !okEvict {
+				t.mu.Unlock()
+				return IngestOutcome{CountedError: true}
+			}
+		}
+		t.nextSessionGen++
+		gen := t.nextSessionGen
 		newSess := &vehicleSession{
+			vkey:                   vkey,
+			sessionGen:             gen,
 			snap:                   *snap,
 			rev:                    1,
 			authorityEpoch:         1,
@@ -1482,12 +1607,23 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		newSess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 		newSess.recordLinkHbHistory(seq, initKey)
 		newSess.recordAuthorityObservation(wallUTC)
-		t.sessions[sysid] = newSess
+		t.sessions[vkey] = newSess
+		t.mu.Unlock()
+
+		if evicted != nil {
+			if ptr := t.onEvict.Load(); ptr != nil && *ptr != nil {
+				(*ptr)(*evicted)
+			}
+		}
 		return IngestOutcome{
-			Accepted: true,
-			SysID:    sysid,
+			Accepted:   true,
+			SysID:      sysid,
+			VehicleKey: vkey,
+			SessionGen: gen,
+			Evicted:    evicted,
 		}
 	}
+	defer t.mu.Unlock()
 
 	if !sess.linkLost && !matchesPinnedPeer(sess, normPeer) {
 		return IngestOutcome{CountedError: true}
@@ -1507,8 +1643,10 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		if !sess.lastHbMonoAt.IsZero() && monoSample.Before(sess.lastHbMonoAt) {
 			sess.recordUnconfirmedLinkHbObservation(seq, normPeer, candKey, 0, false)
 			return IngestOutcome{
-				Accepted: true,
-				SysID:    sysid,
+				Accepted:   true,
+				SysID:      sysid,
+				VehicleKey: vkey,
+				SessionGen: sess.sessionGen,
 			}
 		}
 		gapEvents, gapUrgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
@@ -1519,6 +1657,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			return IngestOutcome{
 				Accepted:      true,
 				SysID:         sysid,
+				VehicleKey:    vkey,
+				SessionGen:    sess.sessionGen,
 				Events:        gapEvents,
 				UrgentSKGSync: gapUrgent,
 			}
@@ -1561,6 +1701,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			return IngestOutcome{
 				Accepted:      true,
 				SysID:         sysid,
+				VehicleKey:    vkey,
+				SessionGen:    sess.sessionGen,
 				Events:        append(gapEvents, preemptEvents...),
 				UrgentSKGSync: gapUrgent || preemptUrgent,
 			}
@@ -1587,12 +1729,14 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		var holdEvents []TransitionEvent
 		if isPreemptAuthority(next.Authority) {
 			preemptEvents, _ := t.applyUncorroboratedPreemptLocked(sess, sysid, seq, prev, next, 1, receiptSeq, true, wallUTC, monoSample)
-			restoreEv := newLinkTransitionEvent(sess.snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC)
+			restoreEv := newLinkTransitionEvent(sess.vkey, sess.sessionGen, sess.snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC)
 			holdEvents = append(holdEvents, restoreEv)
 			holdEvents = append(holdEvents, preemptEvents...)
 			return IngestOutcome{
 				Accepted:      true,
 				SysID:         sysid,
+				VehicleKey:    vkey,
+				SessionGen:    sess.sessionGen,
 				Events:        holdEvents,
 				UrgentSKGSync: true,
 			}
@@ -1611,10 +1755,12 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			sess.setTeleopUncertain(reason, next, 1)
 		}
 		sess.recordAuthorityObservation(wallUTC)
-		holdEvents = append(holdEvents, newLinkTransitionEvent(restoredSnap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
+		holdEvents = append(holdEvents, newLinkTransitionEvent(sess.vkey, sess.sessionGen, restoredSnap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		return IngestOutcome{
 			Accepted:      true,
 			SysID:         sysid,
+			VehicleKey:    vkey,
+			SessionGen:    sess.sessionGen,
 			Events:        holdEvents,
 			UrgentSKGSync: true,
 		}
@@ -1632,6 +1778,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			return IngestOutcome{
 				Accepted:      true,
 				SysID:         sysid,
+				VehicleKey:    vkey,
+				SessionGen:    sess.sessionGen,
 				Events:        append(gapEvents, preemptEvents...),
 				UrgentSKGSync: gapUrgent || preemptUrgent,
 			}
@@ -1652,6 +1800,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		return IngestOutcome{
 			Accepted:      true,
 			SysID:         sysid,
+			VehicleKey:    vkey,
+			SessionGen:    sess.sessionGen,
 			Events:        gapEvents,
 			UrgentSKGSync: gapUrgent,
 		}
@@ -1669,6 +1819,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			return IngestOutcome{
 				Accepted:      true,
 				SysID:         sysid,
+				VehicleKey:    vkey,
+				SessionGen:    sess.sessionGen,
 				Events:        append(gapEvents, preemptEvents...),
 				UrgentSKGSync: gapUrgent || preemptUrgent,
 			}
@@ -1693,6 +1845,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		return IngestOutcome{
 			Accepted:      true,
 			SysID:         sysid,
+			VehicleKey:    vkey,
+			SessionGen:    sess.sessionGen,
 			Events:        gapEvents,
 			UrgentSKGSync: gapUrgent,
 		}
@@ -1703,6 +1857,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 	return IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Events:        append(gapEvents, hbEvents...),
 		UrgentSKGSync: gapUrgent || hbUrgent,
 	}
@@ -1740,15 +1896,15 @@ func diffHeartbeatReasons(prev, next uxsvocab.VehicleSnapshot) []string {
 }
 
 func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -1781,7 +1937,7 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	sess.snap = next
 	sess.hasSysStatus = true
 	sess.rev++
-	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, peer, wallUTC, monoSample)
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, normPeer, wallUTC, monoSample)
 	failsafeInc := hadSysStatus && next.Failsafes > prevFailsafes
 	if wasLost || failsafeInc {
 		sess.recordAuthorityObservation(wallUTC)
@@ -1790,16 +1946,21 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	out := IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Events:        gapEvents,
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
-		out.Events = append(out.Events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDSysStatus, EventKindLinkRestored, "link_restored", wallUTC))
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDSysStatus, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	if failsafeInc {
 		out.Events = append(out.Events, TransitionEvent{
 			SysID:                sysid,
+			VehicleKey:           sess.vkey,
+			Endpoint:             next.Endpoint,
+			SessionGen:           sess.sessionGen,
 			EntityID:             next.EntityID(),
 			Domain:               next.Domain,
 			Seq:                  seq,
@@ -1823,7 +1984,8 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 }
 
 func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.AttitudeQuaternion, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
 	rawQ := [4]float64{float64(msg.Q1), float64(msg.Q2), float64(msg.Q3), float64(msg.Q4)}
@@ -1850,12 +2012,11 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 		rawQ[3] * invNorm,
 	}
 	hdgDeg := QuaternionYawDeg(unitQ)
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -1894,20 +2055,23 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 	out := IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Telemetry:     &tf,
 		Events:        gapEvents,
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
 		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDAttitudeQuaternion, EventKindLinkRestored, "link_restored", wallUTC))
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDAttitudeQuaternion, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
 }
 
 func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPositionNED, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
 	ned := [3]float64{float64(msg.X), float64(msg.Y), float64(msg.Z)}
@@ -1917,12 +2081,11 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 			return IngestOutcome{CountedError: true}
 		}
 	}
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -1959,20 +2122,23 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 	out := IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Telemetry:     &tf,
 		Events:        gapEvents,
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
 		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDLocalPositionNED, EventKindLinkRestored, "link_restored", wallUTC))
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDLocalPositionNED, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
 }
 
 func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPositionInt, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
 	if msg.Lat < minLatDegE7 || msg.Lat > maxLatDegE7 {
@@ -1988,12 +2154,11 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 	lat := float64(msg.Lat) / 1e7
 	lon := float64(msg.Lon) / 1e7
 	alt := float64(msg.Alt) / 1000.0
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -2044,31 +2209,33 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 	out := IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Telemetry:     &tf,
 		Events:        gapEvents,
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
 		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDGlobalPositionInt, EventKindLinkRestored, "link_restored", wallUTC))
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDGlobalPositionInt, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
 }
 
 func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
-	if msg.TargetSystem != 0 && msg.TargetSystem != mavcodec.GCSSystemID {
+	if msg.TargetSystem != 0 && msg.TargetSystem != t.GCSSysID() {
 		return IngestOutcome{}
 	}
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -2104,12 +2271,14 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 		recordAckSlot = true
 		ackUncertain = false
 		sess.recordAuthorityObservation(wallUTC)
-		events = append(events, newLinkTransitionEvent(next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDCommandAck, EventKindLinkRestored, "link_restored", wallUTC))
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDCommandAck, EventKindLinkRestored, "link_restored", wallUTC))
 	}
 	if isDupAck {
 		return IngestOutcome{
 			Accepted:      true,
 			SysID:         sysid,
+			VehicleKey:    vkey,
+			SessionGen:    sess.sessionGen,
 			Events:        events,
 			UrgentSKGSync: urgent,
 		}
@@ -2153,6 +2322,8 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 	return IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Events:        events,
 		CommandAck:    &ackCopy,
 		CommandAckSeq: seq,
@@ -2161,15 +2332,15 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 }
 
 func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
-	if !t.peerAllowed(peer) {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
 		return IngestOutcome{CountedError: true}
 	}
-	normPeer := normalizeAddrPort(peer)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	sess, exists := t.sessions[sysid]
+	sess, exists := t.sessions[vkey]
 	if !exists {
 		return IngestOutcome{}
 	}
@@ -2199,12 +2370,15 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDStatusText, normPeer, wallUTC, monoSample)
 	if wasLost {
 		sess.recordAuthorityObservation(wallUTC)
-		events = append(events, newLinkTransitionEvent(snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDStatusText, EventKindLinkRestored, "link_restored", wallUTC))
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDStatusText, EventKindLinkRestored, "link_restored", wallUTC))
 	}
 
 	cleanText := strings.TrimRight(msg.Text, "\x00")
 	events = append(events, TransitionEvent{
 		SysID:                sysid,
+		VehicleKey:           sess.vkey,
+		Endpoint:             snap.Endpoint,
+		SessionGen:           sess.sessionGen,
 		EntityID:             snap.EntityID(),
 		Domain:               snap.Domain,
 		Seq:                  seq,
@@ -2232,6 +2406,8 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 	return IngestOutcome{
 		Accepted:      true,
 		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
 		Events:        events,
 		UrgentSKGSync: urgent,
 	}
@@ -2240,6 +2416,8 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 func buildTelemetryFrame(sess *vehicleSession, seq uint8, msgID uint32, now time.Time) TelemetryFrame {
 	return TelemetryFrame{
 		SysID:        sess.snap.SysID,
+		VehicleKey:   sess.vkey,
+		Endpoint:     sess.snap.Endpoint,
 		Domain:       sess.snap.Domain,
 		Seq:          seq,
 		MsgID:        msgID,
@@ -2273,11 +2451,90 @@ func QuaternionYawDeg(unitWXYZ [4]float64) float64 {
 	return deg
 }
 
-// Snapshot returns a value copy of the current VehicleSnapshot for sysid if admitted.
+func normalizeLookupVehicleKey(keyOrEntityID string) (uxsvocab.VehicleIdentity, bool) {
+	trimmed := strings.TrimSpace(keyOrEntityID)
+	if trimmed == "" {
+		return uxsvocab.VehicleIdentity{}, false
+	}
+	if strings.Contains(trimmed, ".") {
+		id, err := uxsvocab.ParseVehicleEntityID(trimmed)
+		if err != nil {
+			return uxsvocab.VehicleIdentity{}, false
+		}
+		return id, true
+	}
+	id, err := uxsvocab.ParseVehicleKey(trimmed)
+	if err != nil {
+		return uxsvocab.VehicleIdentity{}, false
+	}
+	return id, true
+}
+
+func (t *Tracker) uniqueSessionForSysIDLocked(sysid uint8) (*vehicleSession, bool) {
+	var found *vehicleSession
+	for _, s := range t.sessions {
+		if s.snap.SysID != sysid {
+			continue
+		}
+		if found != nil {
+			return nil, false
+		}
+		found = s
+	}
+	if found == nil {
+		return nil, false
+	}
+	return found, true
+}
+
+func (t *Tracker) resolveSessionByKeyLocked(keyOrEntityID string) (*vehicleSession, bool) {
+	id, ok := normalizeLookupVehicleKey(keyOrEntityID)
+	if !ok {
+		return nil, false
+	}
+	if id.HasEndpoint {
+		sess, exists := t.sessions[id.Key]
+		return sess, exists
+	}
+	return t.uniqueSessionForSysIDLocked(id.SysID)
+}
+
+// ActiveSessionGen returns the currently admitted `SessionGen` for canonical vehicleKey.
+func (t *Tracker) ActiveSessionGen(vehicleKey string) (uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.sessions[vehicleKey]
+	if !ok {
+		return 0, false
+	}
+	return sess.sessionGen, true
+}
+
+// SessionCount returns the total number of currently tracked `(endpoint, sysid)` sessions.
+func (t *Tracker) SessionCount() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.sessions)
+}
+
+// SnapshotByKey returns a value copy of the current VehicleSnapshot for a canonical `<vkey>`
+// (or 6-part entity ID) if admitted.
+func (t *Tracker) SnapshotByKey(keyOrEntityID string) (uxsvocab.VehicleSnapshot, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.resolveSessionByKeyLocked(keyOrEntityID)
+	if !ok {
+		return uxsvocab.VehicleSnapshot{}, false
+	}
+	return sess.snap, true
+}
+
+// Snapshot returns a value copy of the current VehicleSnapshot when exactly one
+// admitted session matches sysid (failing closed when zero or >= 2 sessions share sysid).
 func (t *Tracker) Snapshot(sysid uint8) (uxsvocab.VehicleSnapshot, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	if !ok {
 		return uxsvocab.VehicleSnapshot{}, false
 	}
@@ -2285,12 +2542,12 @@ func (t *Tracker) Snapshot(sysid uint8) (uxsvocab.VehicleSnapshot, bool) {
 }
 
 // ShareSnapshot returns a value copy of the current VehicleSnapshot and the
-// active link-tier freshness timeout (LinkTimeout or SupervisoryTimeout) for
-// sysid, if admitted.
+// active link-tier freshness timeout (LinkTimeout or SupervisoryTimeout) when
+// exactly one admitted session matches sysid (failing closed when >= 2 share sysid).
 func (t *Tracker) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	if !ok {
 		return uxsvocab.VehicleSnapshot{}, 0, false
 	}
@@ -2304,39 +2561,59 @@ func (t *Tracker) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Dur
 func (t *Tracker) lastPacketSample(sysid uint8) (time.Time, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	if !ok {
 		return time.Time{}, false
 	}
 	return sess.lastPacketAt, true
 }
 
-// IsLinkLost reports whether an admitted sysid is currently marked link-lost.
+// IsLinkLostByKey reports whether an admitted vehicle key (or 6-part entity ID) is marked link-lost.
+func (t *Tracker) IsLinkLostByKey(keyOrEntityID string) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.resolveSessionByKeyLocked(keyOrEntityID)
+	return ok && sess.linkLost
+}
+
+// IsLinkLost reports whether a unique admitted session for sysid is currently marked link-lost.
 func (t *Tracker) IsLinkLost(sysid uint8) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	return ok && sess.linkLost
 }
 
 // EvaluateSilence inspects all admitted sessions against their LinkTier silence
-// threshold (`OQ1 Option A`) at now, preserving any Go monotonic clock reading on now
-// for elapsed-time comparisons while converting separately to UTC for published
-// timestamps, and returning one `link_lost` TransitionEvent per newly crossed session
-// in ascending sysid order without mutating VehicleSnapshot timestamps (`OQ2 Option A`).
+// threshold at now, preserving any Go monotonic clock reading on now for elapsed-time
+// comparisons while converting separately to UTC for published timestamps, and returning
+// one `link_lost` TransitionEvent per newly crossed session in `(SysID, VehicleKey)` order.
 func (t *Tracker) EvaluateSilence(now time.Time) []TransitionEvent {
 	return t.evaluateSilenceAt(observedUTC(now), monoOrEpoch(now))
 }
 
-func (t *Tracker) admittedSysIDs() []uint8 {
+func (t *Tracker) admittedVehicleKeys() []string {
 	t.mu.RLock()
-	out := make([]uint8, 0, len(t.sessions))
-	for sysid := range t.sessions {
-		out = append(out, sysid)
+	out := make([]string, 0, len(t.sessions))
+	for vkey := range t.sessions {
+		out = append(out, vkey)
 	}
 	t.mu.RUnlock()
 	slices.Sort(out)
 	return out
+}
+
+func (t *Tracker) evaluateSilenceKeyAt(vkey string, wallUTC, monoSample time.Time) (TransitionEvent, bool) {
+	wUTC := observedUTC(wallUTC)
+	mSample := monoOrEpoch(monoSample)
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sess, ok := t.sessions[vkey]
+	if !ok {
+		return TransitionEvent{}, false
+	}
+	return t.evaluateSessionSilence(sess, wUTC, mSample)
 }
 
 func (t *Tracker) evaluateSilenceSysIDAt(sysid uint8, wallUTC, monoSample time.Time) (TransitionEvent, bool) {
@@ -2345,7 +2622,7 @@ func (t *Tracker) evaluateSilenceSysIDAt(sysid uint8, wallUTC, monoSample time.T
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	if !ok {
 		return TransitionEvent{}, false
 	}
@@ -2363,7 +2640,10 @@ func (t *Tracker) evaluateSilenceAt(wallUTC, monoSample time.Time) []TransitionE
 		}
 	}
 	slices.SortFunc(events, func(a, b TransitionEvent) int {
-		return int(a.SysID) - int(b.SysID)
+		if c := int(a.SysID) - int(b.SysID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.VehicleKey, b.VehicleKey)
 	})
 	return events
 }
@@ -2402,6 +2682,8 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	sess.seenSeqOrder = [256]uint64{}
 	sess.recordAuthorityObservation(wallUTC)
 	return newLinkTransitionEvent(
+		sess.vkey,
+		sess.sessionGen,
 		sess.snap,
 		t.incarnation,
 		sess.authorityEpoch,
@@ -2414,56 +2696,125 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	), true
 }
 
-// PeerAddr returns the latest validated UDP endpoint recorded for an admitted sysid.
-func (t *Tracker) PeerAddr(sysid uint8) (netip.AddrPort, bool) {
+// PeerAddrByKey returns the pinned endpoint recorded for an admitted `<vkey>` or 6-part entity ID.
+func (t *Tracker) PeerAddrByKey(keyOrEntityID string) (netip.AddrPort, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.resolveSessionByKeyLocked(keyOrEntityID)
 	if !ok || !sess.peerAddr.IsValid() {
 		return netip.AddrPort{}, false
 	}
 	return sess.peerAddr, true
 }
 
-// Peers returns a snapshot map of all admitted sysids that have a recorded UDP peer endpoint.
-func (t *Tracker) Peers() map[uint8]netip.AddrPort {
+// PeerAddr returns the pinned endpoint when exactly one admitted session matches sysid.
+func (t *Tracker) PeerAddr(sysid uint8) (netip.AddrPort, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	out := make(map[uint8]netip.AddrPort, len(t.sessions))
-	for sysid, sess := range t.sessions {
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
+	if !ok || !sess.peerAddr.IsValid() {
+		return netip.AddrPort{}, false
+	}
+	return sess.peerAddr, true
+}
+
+// PeersByKey returns a snapshot map of all admitted vehicle keys to their pinned peer endpoints.
+func (t *Tracker) PeersByKey() map[string]netip.AddrPort {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make(map[string]netip.AddrPort, len(t.sessions))
+	for vkey, sess := range t.sessions {
 		if sess.peerAddr.IsValid() {
-			out[sysid] = sess.peerAddr
+			out[vkey] = sess.peerAddr
 		}
 	}
 	return out
 }
 
-// ActuationTarget returns the pinned UDP endpoint and current safety snapshot
-// for sysid atomically under the Tracker lock (`OQ1 Option A`).
+// Peers returns a snapshot map of unambiguous single-session sysids to their pinned peer endpoints.
+func (t *Tracker) Peers() map[uint8]netip.AddrPort {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make(map[uint8]netip.AddrPort, len(t.sessions))
+	ambiguous := make(map[uint8]bool)
+	for _, sess := range t.sessions {
+		if !sess.peerAddr.IsValid() {
+			continue
+		}
+		sysid := sess.snap.SysID
+		if ambiguous[sysid] {
+			continue
+		}
+		if _, exists := out[sysid]; exists {
+			delete(out, sysid)
+			ambiguous[sysid] = true
+			continue
+		}
+		out[sysid] = sess.peerAddr
+	}
+	return out
+}
+
+// ActuationTargetByKey returns the pinned endpoint and current safety snapshot
+// for a canonical `<vkey>` or 6-part entity ID atomically under the Tracker lock.
+// When keyOrEntityID is a bare `<sysid>`, it resolves only if exactly one session matches.
+func (t *Tracker) ActuationTargetByKey(keyOrEntityID string) (ActuationTarget, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.resolveSessionByKeyLocked(keyOrEntityID)
+	if !ok || !sess.peerAddr.IsValid() {
+		return ActuationTarget{}, false
+	}
+	return t.buildActuationTargetLocked(sess.snap.SysID, sess), true
+}
+
+// ActuationTargetsForSysID returns all currently admitted sessions' ActuationTarget
+// records matching sysid in canonical VehicleKey order.
+func (t *Tracker) ActuationTargetsForSysID(sysid uint8) []ActuationTarget {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var out []ActuationTarget
+	for _, sess := range t.sessions {
+		if sess.snap.SysID != sysid || !sess.peerAddr.IsValid() {
+			continue
+		}
+		out = append(out, t.buildActuationTargetLocked(sysid, sess))
+	}
+	slices.SortFunc(out, func(a, b ActuationTarget) int {
+		return strings.Compare(a.VehicleKey, b.VehicleKey)
+	})
+	return out
+}
+
+// ActuationTarget returns the pinned endpoint and current safety snapshot when
+// exactly one admitted session matches sysid (failing closed when zero or >= 2 share sysid).
 func (t *Tracker) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
 	if !ok || !sess.peerAddr.IsValid() {
 		return ActuationTarget{}, false
 	}
 	return t.buildActuationTargetLocked(sysid, sess), true
 }
 
-// ActuationTargets returns a deterministic sysid-ordered snapshot of all admitted
-// vehicles' ActuationTarget records under the Tracker lock.
+// ActuationTargets returns a deterministic `(SysID, VehicleKey)`-ordered snapshot of
+// all admitted vehicles' ActuationTarget records under the Tracker lock.
 func (t *Tracker) ActuationTargets() []ActuationTarget {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	out := make([]ActuationTarget, 0, len(t.sessions))
-	for sysid, sess := range t.sessions {
+	for _, sess := range t.sessions {
 		if !sess.peerAddr.IsValid() {
 			continue
 		}
-		out = append(out, t.buildActuationTargetLocked(sysid, sess))
+		out = append(out, t.buildActuationTargetLocked(sess.snap.SysID, sess))
 	}
 	slices.SortFunc(out, func(a, b ActuationTarget) int {
-		return int(a.SysID) - int(b.SysID)
+		if c := int(a.SysID) - int(b.SysID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.VehicleKey, b.VehicleKey)
 	})
 	return out
 }
@@ -2474,6 +2825,8 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		uncertainTier = sess.uncertainLinkTier
 	}
 	return ActuationTarget{
+		VehicleKey:                sess.vkey,
+		SessionGen:                sess.sessionGen,
 		SysID:                     sysid,
 		EntityID:                  sess.snap.EntityID(),
 		Domain:                    sess.snap.Domain,
@@ -2493,7 +2846,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		LatestHeartbeatReceiptRev: sess.hbReceiptSeq,
 		LinkEpoch:                 sess.linkEpoch,
 		PacketOrder:               sess.seqStreamPos,
-		LastAckOrder:              sess.lastAckOrder,
+		LastAckOrder:              uint64(sess.lastAckOrder),
 		LastAckSeq:                sess.lastAckSeq,
 		LastAckUncertain:          sess.lastAckUncertain,
 		CompanionMode:             sess.snap.CompanionMode,
@@ -2509,16 +2862,8 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 	}
 }
 
-// ResolveObservation resolves an inbound operator observation (optional obsRev,
-// authorityEpoch, and UTC observedMs) to the matching host-monotonic observation
-// revision recorded for sysid. Timestamp-only lookups (obsRev == 0) whose
-// observedMs was shared across an authority-epoch boundary are rejected as
-// ambiguous so re-engagement requires an explicit current observation revision.
-func (t *Tracker) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	sess, ok := t.sessions[sysid]
-	if !ok || sess.obsRev == 0 {
+func resolveSessionObservation(sess *vehicleSession, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	if sess == nil || sess.obsRev == 0 {
 		return 0, false
 	}
 	if obsRev > sess.obsRev {
@@ -2572,21 +2917,53 @@ func (t *Tracker) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64,
 	return 0, false
 }
 
-// BuildPeriodicBatch marshals BaseMessage(VehicleSnapshot) items at flush time in ascending
-// sysid order for admitted sessions whose revision exceeds confirmedRevs[sysid] (`OQ3 Option A`).
-func (t *Tracker) BuildPeriodicBatch(confirmedRevs map[uint8]uint64) ([]SnapshotBatchItem, error) {
+// ResolveObservationByKey resolves an inbound operator observation for a canonical
+// `<vkey>` or 6-part entity ID.
+func (t *Tracker) ResolveObservationByKey(keyOrEntityID string, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.resolveSessionByKeyLocked(keyOrEntityID)
+	if !ok {
+		return 0, false
+	}
+	return resolveSessionObservation(sess, obsRev, authorityEpoch, observedMs)
+}
+
+// ResolveObservation resolves an inbound operator observation when exactly one
+// admitted session matches sysid (failing closed when zero or >= 2 sessions share sysid).
+func (t *Tracker) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
+	if !ok {
+		return 0, false
+	}
+	return resolveSessionObservation(sess, obsRev, authorityEpoch, observedMs)
+}
+
+// BuildPeriodicBatch marshals BaseMessage(VehicleSnapshot) items at flush time in
+// deterministic `(SysID, VehicleKey)` order for admitted sessions whose `(SessionGen, Rev)`
+// is newer than confirmedRevs[vehicleKey].
+func (t *Tracker) BuildPeriodicBatch(confirmedRevs map[string]ConfirmedRevision) ([]SnapshotBatchItem, error) {
 	type captured struct {
+		vkey string
+		gen  uint64
 		snap uxsvocab.VehicleSnapshot
 		rev  uint64
 	}
 
 	t.mu.RLock()
 	snaps := make([]captured, 0, len(t.sessions))
-	for sysid, sess := range t.sessions {
-		if sess.rev <= confirmedRevs[sysid] {
+	for vkey, sess := range t.sessions {
+		if conf, ok := confirmedRevs[vkey]; ok && conf.SessionGen == sess.sessionGen && sess.rev <= conf.Rev {
 			continue
 		}
-		snaps = append(snaps, captured{snap: sess.snap, rev: sess.rev})
+		snaps = append(snaps, captured{
+			vkey: vkey,
+			gen:  sess.sessionGen,
+			snap: sess.snap,
+			rev:  sess.rev,
+		})
 	}
 	t.mu.RUnlock()
 
@@ -2594,7 +2971,10 @@ func (t *Tracker) BuildPeriodicBatch(confirmedRevs map[uint8]uint64) ([]Snapshot
 		return nil, nil
 	}
 	slices.SortFunc(snaps, func(a, b captured) int {
-		return int(a.snap.SysID) - int(b.snap.SysID)
+		if c := int(a.snap.SysID) - int(b.snap.SysID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.vkey, b.vkey)
 	})
 
 	items := make([]SnapshotBatchItem, 0, len(snaps))
@@ -2604,36 +2984,52 @@ func (t *Tracker) BuildPeriodicBatch(confirmedRevs map[uint8]uint64) ([]Snapshot
 			return nil, err
 		}
 		items = append(items, SnapshotBatchItem{
-			SysID:   c.snap.SysID,
-			Rev:     c.rev,
-			Payload: raw,
+			VehicleKey: c.vkey,
+			SysID:      c.snap.SysID,
+			SessionGen: c.gen,
+			Rev:        c.rev,
+			Payload:    raw,
 		})
 	}
 	return items, nil
 }
 
 // BuildUrgentBatch marshals BaseMessage(VehicleSnapshot) items for the requested
-// sysids in ascending sysid order, skipping any sysid not currently admitted.
-func (t *Tracker) BuildUrgentBatch(sysids []uint8) ([]SnapshotBatchItem, error) {
-	if len(sysids) == 0 {
+// canonical vehicle keys in `(SysID, VehicleKey)` order, skipping unadmitted keys.
+func (t *Tracker) BuildUrgentBatch(keys []string) ([]SnapshotBatchItem, error) {
+	if len(keys) == 0 {
 		return nil, nil
 	}
-	sorted := slices.Clone(sysids)
+	sorted := slices.Clone(keys)
 	slices.Sort(sorted)
 	sorted = slices.Compact(sorted)
 
 	type captured struct {
+		vkey string
+		gen  uint64
 		snap uxsvocab.VehicleSnapshot
 		rev  uint64
 	}
 	t.mu.RLock()
 	snaps := make([]captured, 0, len(sorted))
-	for _, sysid := range sorted {
-		if sess, ok := t.sessions[sysid]; ok {
-			snaps = append(snaps, captured{snap: sess.snap, rev: sess.rev})
+	for _, k := range sorted {
+		if sess, ok := t.resolveSessionByKeyLocked(k); ok {
+			snaps = append(snaps, captured{
+				vkey: sess.vkey,
+				gen:  sess.sessionGen,
+				snap: sess.snap,
+				rev:  sess.rev,
+			})
 		}
 	}
 	t.mu.RUnlock()
+
+	slices.SortFunc(snaps, func(a, b captured) int {
+		if c := int(a.snap.SysID) - int(b.snap.SysID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.vkey, b.vkey)
+	})
 
 	items := make([]SnapshotBatchItem, 0, len(snaps))
 	for _, c := range snaps {
@@ -2642,9 +3038,11 @@ func (t *Tracker) BuildUrgentBatch(sysids []uint8) ([]SnapshotBatchItem, error) 
 			return nil, err
 		}
 		items = append(items, SnapshotBatchItem{
-			SysID:   c.snap.SysID,
-			Rev:     c.rev,
-			Payload: raw,
+			VehicleKey: c.vkey,
+			SysID:      c.snap.SysID,
+			SessionGen: c.gen,
+			Rev:        c.rev,
+			Payload:    raw,
 		})
 	}
 	return items, nil

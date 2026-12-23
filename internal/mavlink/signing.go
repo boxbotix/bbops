@@ -58,6 +58,7 @@ type ReplayStreamKey struct {
 type SigningConfig struct {
 	Key         mavcodec.SigningKey
 	LinkID      uint8
+	GCSSysID    uint8
 	Store       *SigningWatermarkStore
 	ReserveStep uint64
 }
@@ -330,6 +331,7 @@ func syncDirectory(dir string) error {
 type signingState struct {
 	key         mavcodec.SigningKey
 	linkID      uint8
+	gcsSysID    uint8
 	entryKey    string
 	store       *SigningWatermarkStore
 	reserveStep uint64
@@ -354,10 +356,18 @@ func newSigningState(cfg SigningConfig) (*signingState, error) {
 	if step == 0 {
 		step = DefaultOutboundReserveStep
 	}
+	gcsSysID := cfg.GCSSysID
+	if gcsSysID == 0 {
+		gcsSysID = DefaultGCSSysID
+	}
 	entryKey := cfg.Key.Fingerprint() + ":" + strconv.Itoa(int(cfg.LinkID))
+	if gcsSysID != DefaultGCSSysID {
+		entryKey += ":sys" + strconv.Itoa(int(gcsSysID))
+	}
 	return &signingState{
 		key:         cfg.Key,
 		linkID:      cfg.LinkID,
+		gcsSysID:    gcsSysID,
 		entryKey:    entryKey,
 		store:       cfg.Store,
 		reserveStep: step,

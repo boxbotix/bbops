@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -54,6 +55,7 @@ type VehicleSnapshot struct {
 	Org      string `json:"org"`
 	Platform string `json:"platform"`
 	SysID    uint8  `json:"sysid"`
+	Endpoint string `json:"endpoint,omitempty"`
 	Title    string `json:"title"`
 
 	Domain        string `json:"domain"`
@@ -130,6 +132,34 @@ func NewVehicleSnapshot(org, platform string, sysid uint8, domain string) (*Vehi
 	}, nil
 }
 
+// NewVehicleSnapshotForEndpoint constructs an endpoint-keyed VehicleSnapshot initialized
+// with neutral finite defaults and canonicalized Endpoint (`<addr>:<port>`), minting
+// `<org>.<platform>.robotics.uxs.vehicle.<vkey>` while keeping the constant 22-predicate set.
+func NewVehicleSnapshotForEndpoint(org, platform string, peer netip.AddrPort, sysid uint8, domain string) (*VehicleSnapshot, error) {
+	normPeer, err := NormalizeVehicleEndpoint(peer)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := VehicleEntityIDForEndpoint(org, platform, normPeer, sysid); err != nil {
+		return nil, err
+	}
+	if !IsValidDomain(domain) {
+		return nil, fmt.Errorf("uxsvocab: invalid vehicle domain %q", domain)
+	}
+	return &VehicleSnapshot{
+		Org:           org,
+		Platform:      platform,
+		SysID:         sysid,
+		Endpoint:      normPeer.String(),
+		Title:         defaultVehicleTitle(sysid),
+		Domain:        domain,
+		Authority:     AuthorityMCUFailsafe,
+		CompanionMode: ModeDisarmed,
+		LinkTier:      LinkTierSITLLocal,
+		PoseMetadata:  true,
+	}, nil
+}
+
 func defaultVehicleTitle(sysid uint8) string {
 	return fmt.Sprintf("UXS-%d", sysid)
 }
@@ -151,7 +181,7 @@ func (s *VehicleSnapshot) Validate() error {
 	if s == nil {
 		return errors.New("uxsvocab: nil vehicle snapshot")
 	}
-	if _, err := VehicleEntityID(s.Org, s.Platform, s.SysID); err != nil {
+	if _, err := s.validatedEntityID(); err != nil {
 		return err
 	}
 	if !IsValidDomain(s.Domain) {
@@ -275,13 +305,27 @@ func copyStrictFloat64Vector(name string, elems []*float64, dst []float64) error
 	return nil
 }
 
-// EntityID implements graph.Graphable, returning `<org>.<platform>.robotics.uxs.vehicle.<sysid>`
-// or the empty string if identity inputs are invalid.
-func (s *VehicleSnapshot) EntityID() string {
+func (s *VehicleSnapshot) validatedEntityID() (string, error) {
 	if s == nil {
-		return ""
+		return "", errors.New("uxsvocab: nil vehicle snapshot")
 	}
-	id, err := VehicleEntityID(s.Org, s.Platform, s.SysID)
+	if s.Endpoint != "" {
+		if strings.TrimSpace(s.Endpoint) != s.Endpoint {
+			return "", fmt.Errorf("uxsvocab: invalid padded endpoint %q", s.Endpoint)
+		}
+		peer, err := netip.ParseAddrPort(s.Endpoint)
+		if err != nil {
+			return "", fmt.Errorf("uxsvocab: invalid endpoint %q: %w", s.Endpoint, err)
+		}
+		return VehicleEntityIDForEndpoint(s.Org, s.Platform, peer, s.SysID)
+	}
+	return VehicleEntityID(s.Org, s.Platform, s.SysID)
+}
+
+// EntityID implements graph.Graphable, returning `<org>.<platform>.robotics.uxs.vehicle.<vkey>`
+// when Endpoint is set (or `.<sysid>` when Endpoint is empty), or the empty string if invalid.
+func (s *VehicleSnapshot) EntityID() string {
+	id, err := s.validatedEntityID()
 	if err != nil {
 		return ""
 	}

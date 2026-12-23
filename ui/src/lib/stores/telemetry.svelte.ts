@@ -22,10 +22,12 @@ import {
   isValidEntityIdString,
   isValidHeadingDeg,
   isValidLatLon,
-  parseCanonicalSysIdSegment,
+  isValidVehicleSysId,
   parseFiniteTuple3,
   parseFiniteTuple4,
   parseHealthFlags,
+  parseVehicleEntityId,
+  parseVehicleKey,
 } from "../uxs";
 import {
   ManagedWebSocketClient,
@@ -46,6 +48,8 @@ export const TRANSITION_EVENT_KINDS = [
 export type TransitionEventKind = (typeof TRANSITION_EVENT_KINDS)[number];
 
 export interface VehicleKinematics {
+  vehicle_key?: string;
+  endpoint?: string;
   sysid: number;
   domain: UxsDomainKind;
   seq: number;
@@ -76,6 +80,8 @@ export interface StatusTextPayload {
 }
 
 export interface TransitionEvent {
+  vehicle_key?: string;
+  endpoint?: string;
   sysid: number;
   entity_id: string;
   domain: UxsDomainKind;
@@ -98,6 +104,8 @@ export interface TransitionEvent {
 }
 
 export interface VehicleTelemetryLinkState {
+  readonly vehicleKey?: string;
+  readonly endpoint?: string;
   readonly sysid: number;
   readonly linkLost: boolean;
   readonly linkLostAtMs: number | null;
@@ -127,9 +135,12 @@ export interface TelemetryStore {
   readonly malformedFrameCount: number;
   connect(overrideUrl?: string): void;
   disconnect(): void;
-  getKinematics(sysid: number): VehicleKinematics | undefined;
-  getLinkState(sysid: number): VehicleTelemetryLinkState | undefined;
+  getKinematics(keyOrSysId: number | string): VehicleKinematics | undefined;
+  getLinkState(
+    keyOrSysId: number | string,
+  ): VehicleTelemetryLinkState | undefined;
   kinematicsEntries(): IterableIterator<[number, VehicleKinematics]>;
+  kinematicsByKeyEntries?(): IterableIterator<[string, VehicleKinematics]>;
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
@@ -172,6 +183,8 @@ function parseStatusText(value: unknown): StatusTextPayload | null {
 
 function parseTelemetryPayload(
   payload: unknown,
+  expectedKey: string,
+  expectedEndpoint: string | undefined,
   expectedSysId: number,
   receivedAtMs: number,
   priorLegacyAttitudeLatched: boolean,
@@ -184,6 +197,13 @@ function parseTelemetryPayload(
   }
   if (
     payload.sysid !== expectedSysId ||
+    (payload.vehicle_key !== undefined &&
+      payload.vehicle_key !== "" &&
+      payload.vehicle_key !== expectedKey) ||
+    (payload.endpoint !== undefined &&
+      payload.endpoint !== "" &&
+      expectedEndpoint !== undefined &&
+      payload.endpoint !== expectedEndpoint) ||
     !isUxsDomainKind(payload.domain) ||
     !isNonNegativeInt(payload.seq) ||
     payload.seq > 255 ||
@@ -256,7 +276,14 @@ function parseTelemetryPayload(
     typeof payload.has_heading === "boolean"
       ? payload.has_heading || hasAttitude
       : hasAttitude || payload.hdg_deg !== 0;
+  const endpoint =
+    expectedEndpoint ??
+    (typeof payload.endpoint === "string" && payload.endpoint.length > 0
+      ? payload.endpoint
+      : undefined);
   return {
+    vehicle_key: expectedKey,
+    ...(endpoint !== undefined ? { endpoint } : {}),
     sysid: expectedSysId,
     domain: payload.domain,
     seq: payload.seq,
@@ -284,6 +311,8 @@ function overwriteKinematicsInPlace(
   target: VehicleKinematics,
   next: VehicleKinematics,
 ): void {
+  target.vehicle_key = next.vehicle_key;
+  target.endpoint = next.endpoint;
   target.domain = next.domain;
   target.seq = next.seq;
   target.msg_id = next.msg_id;
@@ -318,13 +347,19 @@ function overwriteKinematicsInPlace(
 
 function parseTransitionEventPayload(
   payload: unknown,
+  expectedKey: string,
+  expectedEndpoint: string | undefined,
   expectedSysId: number,
+  expectedHasEndpoint: boolean,
 ): TransitionEvent | null {
   if (!isRecord(payload)) {
     return null;
   }
   if (
     payload.sysid !== expectedSysId ||
+    (payload.vehicle_key !== undefined &&
+      payload.vehicle_key !== "" &&
+      payload.vehicle_key !== expectedKey) ||
     !isValidEntityIdString(payload.entity_id) ||
     !isUxsDomainKind(payload.domain) ||
     !isNonNegativeInt(payload.seq) ||
@@ -339,6 +374,19 @@ function parseTransitionEventPayload(
     !isFiniteNumber(payload.timestamp)
   ) {
     return null;
+  }
+  const parsedEntity = parseVehicleEntityId(payload.entity_id);
+  if (parsedEntity !== null) {
+    if (parsedEntity.sysid !== expectedSysId) {
+      return null;
+    }
+    if (
+      expectedHasEndpoint &&
+      parsedEntity.endpoint !== undefined &&
+      parsedEntity.vehicleKey !== expectedKey
+    ) {
+      return null;
+    }
   }
   const flags = parseHealthFlags(payload.flags);
   if (!flags) {
@@ -415,7 +463,16 @@ function parseTransitionEventPayload(
     statusText = parsedStatus;
   }
 
+  const endpoint =
+    expectedEndpoint ??
+    parsedEntity?.endpoint ??
+    (typeof payload.endpoint === "string" && payload.endpoint.length > 0
+      ? payload.endpoint
+      : undefined);
+
   const event: TransitionEvent = {
+    vehicle_key: expectedKey,
+    ...(endpoint !== undefined ? { endpoint } : {}),
     sysid: expectedSysId,
     entity_id: payload.entity_id,
     domain: payload.domain,
@@ -463,6 +520,8 @@ export function createTelemetryStore(
       : undefined;
 
   interface MutableTelemetryLinkState {
+    vehicleKey?: string;
+    endpoint?: string;
     sysid: number;
     linkLost: boolean;
     linkLostAtMs: number | null;
@@ -473,19 +532,21 @@ export function createTelemetryStore(
 
   // D1 Option A: non-reactive Map mutated in place so 20 Hz frames never trigger DOM $state thrash.
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const kinematicsBySysId = new Map<number, VehicleKinematics>();
+  const kinematicsByKey = new Map<string, VehicleKinematics>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const linkStateBySysId = new Map<number, MutableTelemetryLinkState>();
+  const linkStateByKey = new Map<string, MutableTelemetryLinkState>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const lastLinkTransitionTsBySysId = new Map<number, number>();
+  const keysBySysId = new Map<number, Set<string>>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const legacyAttitudeLatchedBySysId = new Set<number>();
+  const lastLinkTransitionTsByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const legacyLocalPosLatchedAtBySysId = new Map<number, number>();
+  const legacyAttitudeLatchedByKey = new Set<string>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const localPosObservedAtBySysId = new Map<number, number>();
+  const legacyLocalPosLatchedAtByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const globalPosObservedAtBySysId = new Map<number, number>();
+  const localPosObservedAtByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const globalPosObservedAtByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const kinematicsAcceptedListeners = new Set<
     (frame: VehicleKinematics) => void
@@ -508,13 +569,72 @@ export function createTelemetryStore(
   let reconnectCount = $state(0);
   let lastDisconnectedAt = $state<number | null>(null);
 
-  function latestLinkWatermark(sysid: number): number | null {
+  function registerVehicleKey(vkey: string, sysid: number): void {
+    let set = keysBySysId.get(sysid);
+    if (!set) {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      set = new Set<string>();
+      keysBySysId.set(sysid, set);
+    }
+    set.add(vkey);
+  }
+
+  function resolveStoredVehicleKey(
+    keyOrSysId: number | string,
+  ): string | undefined {
+    if (typeof keyOrSysId === "number") {
+      if (!isValidVehicleSysId(keyOrSysId)) {
+        return undefined;
+      }
+      const set = keysBySysId.get(keyOrSysId);
+      if (!set || set.size !== 1) {
+        return undefined;
+      }
+      return set.values().next().value;
+    }
+    const trimmed = keyOrSysId.trim();
+    if (trimmed.length === 0) {
+      return undefined;
+    }
+    if (kinematicsByKey.has(trimmed) || linkStateByKey.has(trimmed)) {
+      const parsedDirect = parseVehicleKey(trimmed);
+      if (parsedDirect && !parsedDirect.hasEndpoint) {
+        const set = keysBySysId.get(parsedDirect.sysid);
+        if (set && set.size > 1) {
+          return undefined;
+        }
+      }
+      return trimmed;
+    }
+    if (trimmed.includes(".")) {
+      const parsedEntity = parseVehicleEntityId(trimmed);
+      if (!parsedEntity) {
+        return undefined;
+      }
+      if (parsedEntity.endpoint !== undefined) {
+        return parsedEntity.vehicleKey;
+      }
+      const set = keysBySysId.get(parsedEntity.sysid);
+      return set && set.size === 1 ? set.values().next().value : undefined;
+    }
+    const parsedKey = parseVehicleKey(trimmed);
+    if (!parsedKey) {
+      return undefined;
+    }
+    if (parsedKey.hasEndpoint) {
+      return parsedKey.vehicleKey;
+    }
+    const set = keysBySysId.get(parsedKey.sysid);
+    return set && set.size === 1 ? set.values().next().value : undefined;
+  }
+
+  function latestLinkWatermark(vkey: string): number | null {
     let maxTs: number | null = null;
-    const kin = kinematicsBySysId.get(sysid);
+    const kin = kinematicsByKey.get(vkey);
     if (kin !== undefined) {
       maxTs = kin.timestamp;
     }
-    const entry = linkStateBySysId.get(sysid);
+    const entry = linkStateByKey.get(vkey);
     if (entry !== undefined) {
       if (
         entry.lastPacketTimestamp !== null &&
@@ -529,7 +649,7 @@ export function createTelemetryStore(
         maxTs = entry.linkLostTimestamp;
       }
     }
-    const lastTransitionTs = lastLinkTransitionTsBySysId.get(sysid);
+    const lastTransitionTs = lastLinkTransitionTsByKey.get(vkey);
     if (
       lastTransitionTs !== undefined &&
       (maxTs === null || lastTransitionTs > maxTs)
@@ -540,13 +660,17 @@ export function createTelemetryStore(
   }
 
   function recordPacketLinkReceipt(
+    vkey: string,
+    endpoint: string | undefined,
     sysid: number,
     packetTimestamp: number,
     receivedAtMs: number,
   ): void {
-    const entry = linkStateBySysId.get(sysid);
+    registerVehicleKey(vkey, sysid);
+    const entry = linkStateByKey.get(vkey);
     if (entry === undefined) {
-      linkStateBySysId.set(sysid, {
+      linkStateByKey.set(vkey, {
+        ...(endpoint !== undefined ? { vehicleKey: vkey, endpoint } : {}),
         sysid,
         linkLost: false,
         linkLostAtMs: null,
@@ -556,6 +680,10 @@ export function createTelemetryStore(
       });
       linkStateVersion += 1;
       return;
+    }
+    if (endpoint !== undefined && entry.endpoint === undefined) {
+      entry.vehicleKey = vkey;
+      entry.endpoint = endpoint;
     }
     const predatesActiveLoss =
       entry.linkLost &&
@@ -582,11 +710,14 @@ export function createTelemetryStore(
   }
 
   function recordLinkLostTransition(
+    vkey: string,
+    endpoint: string | undefined,
     sysid: number,
     lossTimestamp: number,
     receivedAtMs: number,
   ): void {
-    const entry = linkStateBySysId.get(sysid);
+    registerVehicleKey(vkey, sysid);
+    const entry = linkStateByKey.get(vkey);
     if (
       entry !== undefined &&
       entry.lastPacketTimestamp !== null &&
@@ -602,7 +733,8 @@ export function createTelemetryStore(
       return;
     }
     if (entry === undefined) {
-      linkStateBySysId.set(sysid, {
+      linkStateByKey.set(vkey, {
+        ...(endpoint !== undefined ? { vehicleKey: vkey, endpoint } : {}),
         sysid,
         linkLost: true,
         linkLostAtMs: receivedAtMs,
@@ -612,6 +744,10 @@ export function createTelemetryStore(
       });
       linkStateVersion += 1;
       return;
+    }
+    if (endpoint !== undefined && entry.endpoint === undefined) {
+      entry.vehicleKey = vkey;
+      entry.endpoint = endpoint;
     }
     const wasLost = entry.linkLost;
     entry.linkLost = true;
@@ -623,17 +759,17 @@ export function createTelemetryStore(
   }
 
   function clearAllSessionLatches(): void {
-    legacyAttitudeLatchedBySysId.clear();
-    legacyLocalPosLatchedAtBySysId.clear();
-    localPosObservedAtBySysId.clear();
-    globalPosObservedAtBySysId.clear();
+    legacyAttitudeLatchedByKey.clear();
+    legacyLocalPosLatchedAtByKey.clear();
+    localPosObservedAtByKey.clear();
+    globalPosObservedAtByKey.clear();
   }
 
-  function clearSysIdSessionLatches(sysid: number): void {
-    legacyAttitudeLatchedBySysId.delete(sysid);
-    legacyLocalPosLatchedAtBySysId.delete(sysid);
-    localPosObservedAtBySysId.delete(sysid);
-    globalPosObservedAtBySysId.delete(sysid);
+  function clearKeySessionLatches(vkey: string): void {
+    legacyAttitudeLatchedByKey.delete(vkey);
+    legacyLocalPosLatchedAtByKey.delete(vkey);
+    localPosObservedAtByKey.delete(vkey);
+    globalPosObservedAtByKey.delete(vkey);
   }
 
   function snapshotEventRing(): readonly TransitionEvent[] {
@@ -685,64 +821,72 @@ export function createTelemetryStore(
     }
 
     if (segments.length === 3) {
-      const sysid = parseCanonicalSysIdSegment(segments[2]);
-      if (sysid === null) {
+      const parsedKey = parseVehicleKey(segments[2] ?? "");
+      if (parsedKey === null) {
         malformedFrames += 1;
         return;
       }
+      const vkey = parsedKey.vehicleKey;
+      const sysid = parsedKey.sysid;
       const frame = parseTelemetryPayload(
         parsed.payload,
+        vkey,
+        parsedKey.endpoint,
         sysid,
         receivedAtMs,
-        legacyAttitudeLatchedBySysId.has(sysid),
-        legacyLocalPosLatchedAtBySysId.get(sysid) ?? null,
-        localPosObservedAtBySysId.get(sysid) ?? null,
-        globalPosObservedAtBySysId.get(sysid) ?? null,
+        legacyAttitudeLatchedByKey.has(vkey),
+        legacyLocalPosLatchedAtByKey.get(vkey) ?? null,
+        localPosObservedAtByKey.get(vkey) ?? null,
+        globalPosObservedAtByKey.get(vkey) ?? null,
       );
       if (!frame) {
         malformedFrames += 1;
         return;
       }
-      const existing = kinematicsBySysId.get(sysid);
+      const existing = kinematicsByKey.get(vkey);
       if (existing !== undefined && frame.timestamp < existing.timestamp) {
         droppedOutOfOrder += 1;
         return;
       }
-      recordPacketLinkReceipt(sysid, frame.timestamp, receivedAtMs);
+      registerVehicleKey(vkey, sysid);
+      recordPacketLinkReceipt(
+        vkey,
+        frame.endpoint,
+        sysid,
+        frame.timestamp,
+        receivedAtMs,
+      );
       if (frame.has_attitude) {
-        legacyAttitudeLatchedBySysId.add(sysid);
+        legacyAttitudeLatchedByKey.add(vkey);
       } else {
-        legacyAttitudeLatchedBySysId.delete(sysid);
+        legacyAttitudeLatchedByKey.delete(vkey);
       }
       if (
         frame.has_local_pos &&
         frame.local_pos_confirmed_at_ms !== null &&
         frame.local_pos_confirmed_at_ms !== undefined
       ) {
-        legacyLocalPosLatchedAtBySysId.set(
-          sysid,
-          frame.local_pos_confirmed_at_ms,
-        );
+        legacyLocalPosLatchedAtByKey.set(vkey, frame.local_pos_confirmed_at_ms);
       } else {
-        legacyLocalPosLatchedAtBySysId.delete(sysid);
+        legacyLocalPosLatchedAtByKey.delete(vkey);
       }
       if (
         frame.has_local_pos &&
         frame.local_pos_observed_at_ms !== null &&
         frame.local_pos_observed_at_ms !== undefined
       ) {
-        localPosObservedAtBySysId.set(sysid, frame.local_pos_observed_at_ms);
+        localPosObservedAtByKey.set(vkey, frame.local_pos_observed_at_ms);
       } else {
-        localPosObservedAtBySysId.delete(sysid);
+        localPosObservedAtByKey.delete(vkey);
       }
       if (
         frame.has_global_pos &&
         frame.global_pos_observed_at_ms !== null &&
         frame.global_pos_observed_at_ms !== undefined
       ) {
-        globalPosObservedAtBySysId.set(sysid, frame.global_pos_observed_at_ms);
+        globalPosObservedAtByKey.set(vkey, frame.global_pos_observed_at_ms);
       } else {
-        globalPosObservedAtBySysId.delete(sysid);
+        globalPosObservedAtByKey.delete(vkey);
       }
       if (existing !== undefined) {
         overwriteKinematicsInPlace(existing, frame);
@@ -751,8 +895,8 @@ export function createTelemetryStore(
         }
         return;
       }
-      kinematicsBySysId.set(sysid, frame);
-      vehicleCount = kinematicsBySysId.size;
+      kinematicsByKey.set(vkey, frame);
+      vehicleCount = kinematicsByKey.size;
       for (const listener of kinematicsAcceptedListeners) {
         listener(frame);
       }
@@ -760,17 +904,26 @@ export function createTelemetryStore(
     }
 
     if (segments.length === 4 && segments[2] === "events") {
-      const sysid = parseCanonicalSysIdSegment(segments[3]);
-      if (sysid === null) {
+      const parsedKey = parseVehicleKey(segments[3] ?? "");
+      if (parsedKey === null) {
         malformedFrames += 1;
         return;
       }
-      const transition = parseTransitionEventPayload(parsed.payload, sysid);
+      const vkey = parsedKey.vehicleKey;
+      const sysid = parsedKey.sysid;
+      const transition = parseTransitionEventPayload(
+        parsed.payload,
+        vkey,
+        parsedKey.endpoint,
+        sysid,
+        parsedKey.hasEndpoint,
+      );
       if (!transition) {
         malformedFrames += 1;
         return;
       }
-      const watermark = latestLinkWatermark(sysid);
+      registerVehicleKey(vkey, sysid);
+      const watermark = latestLinkWatermark(vkey);
       const notOlderThanLinkState =
         watermark === null || transition.timestamp >= watermark;
       if (
@@ -778,19 +931,37 @@ export function createTelemetryStore(
           transition.kind === "link_restored") &&
         notOlderThanLinkState
       ) {
-        lastLinkTransitionTsBySysId.set(sysid, transition.timestamp);
-        clearSysIdSessionLatches(sysid);
+        lastLinkTransitionTsByKey.set(vkey, transition.timestamp);
+        clearKeySessionLatches(vkey);
       }
       if (transition.kind === "link_lost") {
         if (notOlderThanLinkState) {
-          recordLinkLostTransition(sysid, transition.timestamp, receivedAtMs);
+          recordLinkLostTransition(
+            vkey,
+            transition.endpoint,
+            sysid,
+            transition.timestamp,
+            receivedAtMs,
+          );
         }
       } else if (transition.kind === "link_restored") {
         if (notOlderThanLinkState) {
-          recordPacketLinkReceipt(sysid, transition.timestamp, receivedAtMs);
+          recordPacketLinkReceipt(
+            vkey,
+            transition.endpoint,
+            sysid,
+            transition.timestamp,
+            receivedAtMs,
+          );
         }
       } else {
-        recordPacketLinkReceipt(sysid, transition.timestamp, receivedAtMs);
+        recordPacketLinkReceipt(
+          vkey,
+          transition.endpoint,
+          sysid,
+          transition.timestamp,
+          receivedAtMs,
+        );
       }
       pushTransitionEvent(transition);
       for (const listener of transitionEventListeners) {
@@ -803,10 +974,11 @@ export function createTelemetryStore(
   }
 
   function clearFeedState(): void {
-    const hadLinkState = linkStateBySysId.size > 0;
-    kinematicsBySysId.clear();
-    linkStateBySysId.clear();
-    lastLinkTransitionTsBySysId.clear();
+    const hadLinkState = linkStateByKey.size > 0;
+    kinematicsByKey.clear();
+    linkStateByKey.clear();
+    keysBySysId.clear();
+    lastLinkTransitionTsByKey.clear();
     clearAllSessionLatches();
     eventRing.fill(undefined);
     ringWriteIdx = 0;
@@ -859,6 +1031,24 @@ export function createTelemetryStore(
   });
   let currentUrl = $state(wsClient.url);
 
+  function* unambiguousSysIdKinematicsEntries(): IterableIterator<
+    [number, VehicleKinematics]
+  > {
+    for (const [sysid, set] of keysBySysId.entries()) {
+      if (set.size !== 1) {
+        continue;
+      }
+      const onlyKey = set.values().next().value;
+      if (onlyKey === undefined) {
+        continue;
+      }
+      const kin = kinematicsByKey.get(onlyKey);
+      if (kin !== undefined) {
+        yield [sysid, kin];
+      }
+    }
+  }
+
   return {
     get status() {
       return status;
@@ -891,15 +1081,20 @@ export function createTelemetryStore(
       wsClient.disconnect();
       clearAllSessionLatches();
     },
-    getKinematics(sysid: number) {
-      return kinematicsBySysId.get(sysid);
+    getKinematics(keyOrSysId: number | string) {
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return resolved !== undefined ? kinematicsByKey.get(resolved) : undefined;
     },
-    getLinkState(sysid: number) {
+    getLinkState(keyOrSysId: number | string) {
       void linkStateVersion;
-      return linkStateBySysId.get(sysid);
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return resolved !== undefined ? linkStateByKey.get(resolved) : undefined;
     },
     kinematicsEntries() {
-      return kinematicsBySysId.entries();
+      return unambiguousSysIdKinematicsEntries();
+    },
+    kinematicsByKeyEntries() {
+      return kinematicsByKey.entries();
     },
     onKinematicsAccepted(listener: (frame: VehicleKinematics) => void) {
       kinematicsAcceptedListeners.add(listener);

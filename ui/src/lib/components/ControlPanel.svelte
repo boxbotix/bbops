@@ -17,6 +17,7 @@
   import type { FleetFreshnessContext } from "$lib/hud/view-model";
   import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import { resolveVehicleKey } from "$lib/uxs";
 
   interface Props {
     vehicle: VehicleEntityState;
@@ -63,8 +64,10 @@
     ),
   );
 
+  const vehicleKey = $derived(resolveVehicleKey(vehicle));
+
   const canUseBodyNed = $derived(
-    controller.activeSysId === vehicle.sysid
+    controller.activeVehicleKey === vehicleKey
       ? controller.hasAttitude
       : safety.hasAttitude,
   );
@@ -73,20 +76,21 @@
     controller.signingMotionGateReason !== null,
   );
 
-  let trackedVehicleSysId: number | null = null;
+  let trackedVehicleKey: string | null = null;
   $effect(() => {
-    const nextSysId = vehicle.sysid;
-    if (trackedVehicleSysId !== null && trackedVehicleSysId !== nextSysId) {
+    const nextVehicleKey = resolveVehicleKey(vehicle);
+    if (trackedVehicleKey !== null && trackedVehicleKey !== nextVehicleKey) {
       if (pendingToggleIntent?.kind === "engage") {
         pendingToggleIntent = {
           kind: "cancelled",
+          vehicleKey: pendingToggleIntent.vehicleKey,
           sysid: pendingToggleIntent.sysid,
           session: null,
         };
         suppressPadBlur = false;
       }
     }
-    trackedVehicleSysId = nextSysId;
+    trackedVehicleKey = nextVehicleKey;
     controller.reconcileVehicle(vehicle, freshnessContext);
   });
 
@@ -103,6 +107,7 @@
   let buttonKeyReleased = false;
   let pendingToggleIntent: {
     readonly kind: "disengage" | "engage" | "cancelled";
+    readonly vehicleKey: string;
     readonly sysid: number;
     readonly session: string | null;
   } | null = null;
@@ -202,6 +207,7 @@
     }
     pendingToggleIntent = {
       kind: controller.engaged ? "disengage" : "engage",
+      vehicleKey: controller.engagedVehicleKey ?? vehicleKey,
       sysid: controller.engagedSysId ?? vehicle.sysid,
       session: controller.engagedSession,
     };
@@ -284,7 +290,7 @@
     pendingToggleIntent = null;
     if (
       intent?.kind === "cancelled" ||
-      (intent?.kind === "engage" && intent.sysid !== vehicle.sysid)
+      (intent?.kind === "engage" && intent.vehicleKey !== vehicleKey)
     ) {
       return;
     }
@@ -292,6 +298,7 @@
       if (intent.session !== null) {
         await controller.disengageTeleop({
           sendZero: true,
+          vehicleKey: intent.vehicleKey,
           sysid: intent.sysid,
           session: intent.session,
         });
@@ -445,6 +452,7 @@
   class="control-panel"
   data-testid="control-panel"
   data-sysid={vehicle.sysid}
+  data-vehicle-key={vehicleKey}
   data-link-tier={safety.linkTier}
   data-authority={safety.authority}
   data-engaged={controller.engaged ? "true" : "false"}

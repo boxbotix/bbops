@@ -10,6 +10,13 @@ import {
   type TransitionEvent,
   type VehicleKinematics,
 } from "./telemetry.svelte";
+import {
+  formatVehicleKey,
+  parseEndpointVehicleKey,
+  parseVehicleEntityId,
+  parseVehicleKey,
+  vehicleEntityIdForEndpoint,
+} from "../uxs";
 
 function buildKinematicEnvelope(
   sysid: number,
@@ -1088,6 +1095,307 @@ describe("telemetry.svelte.ts — WS #1 kinematic & transition event store", () 
       }),
     );
     expect(store.getLinkState(1)?.linkLost).toBe(false);
+
+    store.disconnect();
+  });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  it("preserves bijective formatVehicleKey <-> parseVehicleKey round-trips across seeded IPv4, v4-mapped IPv6, IPv6, and zoned IPv6 endpoints while rejecting non-canonical inputs", () => {
+    const rng = createSeededRng(0xb1_0114);
+    let v4Count = 0;
+    let v4MappedCount = 0;
+    let v6Count = 0;
+    let v6ZonedCount = 0;
+
+    for (let iter = 0; iter < 240; iter += 1) {
+      const sysid = 1 + Math.floor(rng() * 254);
+      const port = 1 + Math.floor(rng() * 65535);
+      const kind = iter % 4;
+      if (kind === 0 || kind === 1) {
+        let a = Math.floor(rng() * 256);
+        const b = Math.floor(rng() * 256);
+        const c = Math.floor(rng() * 256);
+        let d = Math.floor(rng() * 256);
+        if (a === 0 && b === 0 && c === 0 && d === 0) {
+          a = 127;
+          d = 1;
+        }
+        const canonicalEp = `${a}.${b}.${c}.${d}:${port}`;
+        const inputEp =
+          kind === 0 ? canonicalEp : `[::ffff:${a}.${b}.${c}.${d}]:${port}`;
+        if (kind === 0) {
+          v4Count += 1;
+        } else {
+          v4MappedCount += 1;
+        }
+        const vkey = formatVehicleKey(inputEp, sysid);
+        expect(vkey).toBe(`v4-${a}-${b}-${c}-${d}-p${port}-s${sysid}`);
+        const parsed = parseEndpointVehicleKey(vkey!);
+        expect(parsed).toEqual({
+          vehicleKey: vkey,
+          sysid,
+          hasEndpoint: true,
+          endpoint: canonicalEp,
+        });
+        const entityId = vehicleEntityIdForEndpoint(
+          "boxbotix",
+          "bbops",
+          inputEp,
+          sysid,
+        );
+        expect(entityId).toBe(`boxbotix.bbops.robotics.uxs.vehicle.${vkey}`);
+        expect(parseVehicleEntityId(entityId!)).toEqual({
+          org: "boxbotix",
+          platform: "bbops",
+          vehicleKey: vkey,
+          sysid,
+          endpoint: canonicalEp,
+        });
+      } else {
+        const words = new Array<number>(8);
+        for (let w = 0; w < 8; w += 1) {
+          words[w] = Math.floor(rng() * 65536);
+        }
+        // Guarantee non-zero and non-v4-mapped IPv6 address.
+        words[0] = 0xfe80;
+        words[1] = 0;
+        const zone = kind === 3 ? `eth${iter % 8}-mesh_0` : "";
+        if (kind === 2) {
+          v6Count += 1;
+        } else {
+          v6ZonedCount += 1;
+        }
+        const rawIp = words.map((w) => w.toString(16).toUpperCase()).join(":");
+        const inputEp =
+          zone.length > 0 ? `[${rawIp}%${zone}]:${port}` : `[${rawIp}]:${port}`;
+        const vkey = formatVehicleKey(inputEp, sysid);
+        expect(vkey).not.toBeNull();
+        expect(vkey!.startsWith("v6-")).toBe(true);
+        const parsed = parseEndpointVehicleKey(vkey!);
+        expect(parsed).not.toBeNull();
+        expect(parsed?.sysid).toBe(sysid);
+        // Re-formatting the parsed canonical endpoint must produce the identical vkey.
+        expect(formatVehicleKey(parsed!.endpoint, parsed!.sysid)).toBe(vkey);
+        const entityId = vehicleEntityIdForEndpoint(
+          "boxbotix",
+          "bbops",
+          inputEp,
+          sysid,
+        );
+        expect(parseVehicleEntityId(entityId!)?.vehicleKey).toBe(vkey);
+      }
+    }
+
+    expect(v4Count).toBe(60);
+    expect(v4MappedCount).toBe(60);
+    expect(v6Count).toBe(60);
+    expect(v6ZonedCount).toBe(60);
+
+    // Legacy bare-<sysid> compatibility.
+    expect(parseVehicleKey("1")).toEqual({
+      vehicleKey: "1",
+      sysid: 1,
+      hasEndpoint: false,
+    });
+    expect(
+      parseVehicleEntityId("boxbotix.bbops.robotics.uxs.vehicle.254"),
+    ).toEqual({
+      org: "boxbotix",
+      platform: "bbops",
+      vehicleKey: "254",
+      sysid: 254,
+    });
+
+    // Reject unspecified hosts, invalid ports/sysids, zoned v4-mapped IPv6, leading zeros, uppercase hex, and bad zones.
+    expect(formatVehicleKey("0.0.0.0:14550", 1)).toBeNull();
+    expect(formatVehicleKey("[::]:14550", 1)).toBeNull();
+    expect(formatVehicleKey("[::ffff:0.0.0.0]:14550", 1)).toBeNull();
+    expect(formatVehicleKey("[::ffff:127.0.0.1%eth0]:14550", 1)).toBeNull();
+    expect(formatVehicleKey("127.0.0.1:0", 1)).toBeNull();
+    expect(formatVehicleKey("127.0.0.1:65536", 1)).toBeNull();
+    expect(formatVehicleKey("127.0.0.1:14550", 0)).toBeNull();
+    expect(formatVehicleKey("127.0.0.1:14550", 255)).toBeNull();
+    expect(formatVehicleKey("[fe80::1%bad zone]:14550", 1)).toBeNull();
+    expect(formatVehicleKey(`[fe80::1%${"z".repeat(33)}]:14550`, 1)).toBeNull();
+    expect(parseVehicleKey("01")).toBeNull();
+    expect(parseEndpointVehicleKey("v4-01-0-0-1-p14550-s1")).toBeNull();
+    expect(parseEndpointVehicleKey("v4-0-0-0-0-p14550-s1")).toBeNull();
+    expect(
+      parseEndpointVehicleKey("v6-00000000000000000000ffff7f000001-p14550-s1"),
+    ).toBeNull();
+    expect(
+      parseEndpointVehicleKey("v6-FE800000000000000000000000000001-p14550-s1"),
+    ).toBeNull();
+  });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("isolates simultaneous vehicles sharing sysid=1 on distinct endpoints across kinematics, link_lost, >100-entry ring eviction, and ambiguous numeric lookups", () => {
+    let nowMs = 1_732_400_010_000;
+    const rig = new MockWebSocketRig();
+    const store = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      now: () => nowMs,
+      createSocket: rig.createSocket,
+    });
+    store.connect();
+    rig.latest.serverOpen();
+
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+    const entityA = `boxbotix.bbops.robotics.uxs.vehicle.${keyA}`;
+    const entityB = `boxbotix.bbops.robotics.uxs.vehicle.${keyB}`;
+
+    // 1. Stream distinct poses on keyA and keyB (both sysid = 1).
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${keyA}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          has_attitude: true,
+          body_rates: [0, 0, 0],
+          ned_xyz: [10, 20, -15],
+          has_local_pos: true,
+          ned_vel: [1, 0, 0],
+          lat_lon_alt: [37.7749, -122.4194, 40],
+          has_global_pos: true,
+          hdg_deg: 45,
+          has_heading: true,
+          timestamp: nowMs,
+        },
+      }),
+    );
+
+    nowMs += 20;
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${keyB}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyB,
+          endpoint: "127.0.0.1:14562",
+          sysid: 1,
+          domain: "rover",
+          seq: 1,
+          msg_id: 32,
+          quat_wxyz: [0.7071, 0, 0, 0.7071],
+          has_attitude: true,
+          body_rates: [0, 0, 0.2],
+          ned_xyz: [-55, 80, 0],
+          has_local_pos: true,
+          ned_vel: [0, 2.5, 0],
+          lat_lon_alt: [37.78, -122.41, 5],
+          has_global_pos: true,
+          hdg_deg: 270,
+          has_heading: true,
+          timestamp: nowMs,
+        },
+      }),
+    );
+
+    expect(store.vehicleCount).toBe(2);
+    expect(store.getKinematics(keyA)?.ned_xyz).toEqual([10, 20, -15]);
+    expect(store.getKinematics(entityA)?.hdg_deg).toBe(45);
+    expect(store.getKinematics(keyB)?.ned_xyz).toEqual([-55, 80, 0]);
+    expect(store.getKinematics(entityB)?.hdg_deg).toBe(270);
+
+    // Ambiguous bare sysid=1 lookups must return undefined rather than picking an arbitrary vehicle.
+    expect(store.getKinematics(1)).toBeUndefined();
+    expect(store.getKinematics("1")).toBeUndefined();
+    expect(
+      store.getKinematics("boxbotix.bbops.robotics.uxs.vehicle.1"),
+    ).toBeUndefined();
+    expect(store.getLinkState(1)).toBeUndefined();
+    expect(Array.from(store.kinematicsEntries())).toEqual([]);
+
+    // 2. Emit link_lost on keyA, then >100 events on keyB evicting keyA's event from the 100-entry ring.
+    nowMs += 3_000;
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.events.${keyA}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: entityA,
+          domain: "quadcopter",
+          seq: 2,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["silence_timeout"],
+          armed: true,
+          authority: "companion-teleop",
+          companion_mode: "teleop-velocity",
+          link_tier: "sitl-local",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: nowMs,
+        },
+      }),
+    );
+
+    for (let i = 0; i < 120; i += 1) {
+      nowMs += 10;
+      rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${keyB}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: keyB,
+            endpoint: "127.0.0.1:14562",
+            sysid: 1,
+            entity_id: entityB,
+            domain: "rover",
+            seq: (i + 2) % 256,
+            msg_id: 253,
+            kind: "statustext",
+            reasons: ["statustext"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            status_text: {
+              severity: 6,
+              text: `peer-b-${i}`,
+              id: 0,
+              chunk_seq: 0,
+            },
+            timestamp: nowMs,
+          },
+        }),
+      );
+    }
+
+    expect(store.events).toHaveLength(100);
+    expect(store.events.every((ev) => ev.vehicle_key === keyB)).toBe(true);
+    expect(store.getLinkState(keyA)?.linkLost).toBe(true);
+    expect(store.getLinkState(entityA)?.linkLost).toBe(true);
+    expect(store.getLinkState(keyB)?.linkLost).toBe(false);
+    expect(store.getLinkState(entityB)?.linkLost).toBe(false);
+    expect(store.getLinkState(1)).toBeUndefined();
 
     store.disconnect();
   });

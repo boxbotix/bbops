@@ -7,6 +7,7 @@ import {
   type LinkTier,
   isFiniteNumber,
   parseVehicleEntityId,
+  resolveVehicleKey,
 } from "../uxs";
 import {
   type CopEntityState,
@@ -1106,6 +1107,10 @@ export interface FleetFreshnessContext {
   readonly getTelemetryLink?: (
     sysid: number,
   ) => VehicleTelemetryLinkState | undefined;
+  readonly getTelemetryLinkByKey?: (
+    vehicleKey: string,
+    sysid: number,
+  ) => VehicleTelemetryLinkState | undefined;
   readonly skgStatus?: WsConnectionStatus | string;
   readonly skgSynced?: boolean;
   readonly skgLastSyncedRevision?: number | null;
@@ -1116,8 +1121,12 @@ function resolveVehicleFreshnessFromContext(
   vehicle: VehicleEntityState,
   context: FleetFreshnessContext,
 ): VehicleFreshnessView {
+  const vkey = resolveVehicleKey(vehicle);
   const telemetryLink =
-    context.telemetryLink ?? context.getTelemetryLink?.(vehicle.sysid);
+    context.telemetryLink ??
+    (context.getTelemetryLinkByKey
+      ? context.getTelemetryLinkByKey(vkey, vehicle.sysid)
+      : context.getTelemetryLink?.(vehicle.sysid));
   return evaluateVehicleFreshness(vehicle, {
     telemetryLink,
     telemetryStatus: context.telemetryStatus,
@@ -1131,9 +1140,13 @@ function resolvePoisonedVehicleFreshnessFromContext(
   entity: Pick<CopEntityState, "observedAt" | "poisonedAtMs">,
   sysid: number,
   context: FleetFreshnessContext,
+  vehicleKey?: string,
 ): VehicleFreshnessView {
   const telemetryLink =
-    context.telemetryLink ?? context.getTelemetryLink?.(sysid);
+    context.telemetryLink ??
+    (vehicleKey !== undefined && context.getTelemetryLinkByKey
+      ? context.getTelemetryLinkByKey(vehicleKey, sysid)
+      : context.getTelemetryLink?.(sysid));
   return evaluatePoisonedVehicleFreshness(entity, {
     telemetryLink,
     telemetryStatus: context.telemetryStatus,
@@ -1252,6 +1265,7 @@ export function selectBannerPresentation(
             entity,
             parsed.sysid,
             freshnessContext,
+            parsed.vehicleKey,
           )
         : null;
       return {
@@ -1709,6 +1723,7 @@ export function summarizeFleetHealth(
           entity,
           parsed.sysid,
           context,
+          parsed.vehicleKey,
         );
         ownshipEntries.set(entity.id, {
           sysid: parsed.sysid,
@@ -1944,6 +1959,7 @@ export function buildFaultedOwnshipEntries(
               entity,
               parsed.sysid,
               freshnessContext,
+              parsed.vehicleKey,
             )
           : null;
         rows.push({
@@ -2029,6 +2045,10 @@ export function buildFilmstripItems(
   const orderedOwnship = Array.from(ownshipById.values()).sort(
     (a, b) => a.sysid - b.sysid || a.id.localeCompare(b.id),
   );
+  const sysidCounts = new Map<number, number>();
+  for (const entry of orderedOwnship) {
+    sysidCounts.set(entry.sysid, (sysidCounts.get(entry.sysid) ?? 0) + 1);
+  }
   const orderedContacts = Array.from(contacts).sort((a, b) =>
     a.id.localeCompare(b.id),
   );
@@ -2036,6 +2056,7 @@ export function buildFilmstripItems(
   const items: FilmstripItemView[] = [];
   for (const entry of orderedOwnship) {
     const shortcutKey = items.length < 9 ? String(items.length + 1) : null;
+    const duplicateSysId = (sysidCounts.get(entry.sysid) ?? 0) > 1;
     if ("decoded" in entry) {
       const vehicle = entry.decoded;
       const authCode = formatAuthorityBadge(vehicle.authority).code;
@@ -2045,7 +2066,13 @@ export function buildFilmstripItems(
         : null;
       const stale = freshness !== null && !freshness.fresh;
       const armLabel = vehicle.armed ? "ARMED" : "DISARMED";
-      const baseSecondary = `#${vehicle.sysid} · ${authCode} · ${armLabel}`;
+      const endpoint =
+        vehicle.endpoint ?? parseVehicleEntityId(vehicle.id)?.endpoint;
+      const idPrefix =
+        duplicateSysId && endpoint
+          ? `#${vehicle.sysid} · ${endpoint}`
+          : `#${vehicle.sysid}`;
+      const baseSecondary = `${idPrefix} · ${authCode} · ${armLabel}`;
       const staleDetail =
         stale && freshness.decodeErrorAgeLabel
           ? `${freshness.ageLabel} · decode error ${freshness.decodeErrorAgeLabel}`
@@ -2068,11 +2095,13 @@ export function buildFilmstripItems(
         ageLabel: stale ? freshness.ageLabel : null,
       });
     } else {
+      const parsedPoisoned = parseVehicleEntityId(entry.id);
       const pFresh = freshnessContext
         ? resolvePoisonedVehicleFreshnessFromContext(
             entry.poisonedEntity,
             entry.sysid,
             freshnessContext,
+            parsedPoisoned?.vehicleKey,
           )
         : null;
       const stale = pFresh !== null && !pFresh.fresh;
@@ -2082,14 +2111,18 @@ export function buildFilmstripItems(
           : stale
             ? pFresh.ageLabel
             : null;
+      const pPrefix =
+        duplicateSysId && parsedPoisoned?.endpoint
+          ? `#${entry.sysid} · ${parsedPoisoned.endpoint}`
+          : `#${entry.sysid}`;
       items.push({
         entityId: entry.id,
         shortcutKey,
         kind: "uxs-vehicle",
         primaryLabel: entry.poisonedEntity.title ?? `UXS #${entry.sysid}`,
         secondaryLabel: staleDetail
-          ? `#${entry.sysid} · POISONED · LAST KNOWN (${staleDetail})`
-          : `#${entry.sysid} · POISONED`,
+          ? `${pPrefix} · POISONED · LAST KNOWN (${staleDetail})`
+          : `${pPrefix} · POISONED`,
         safetySeverity: "error",
         contactFeedStatus: null,
         stale,

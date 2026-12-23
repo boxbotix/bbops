@@ -35,6 +35,7 @@
     deadReckonExternalContact,
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import { telemetryLookupKey } from "$lib/uxs";
   import {
     COP_LAYERS,
     DECLUTTER_LEVELS,
@@ -163,9 +164,10 @@
     v: VehicleEntityState,
     nowMs = now(),
   ): ResolvedVehiclePose {
+    const lookupKey = telemetryLookupKey(v);
     return resolveLiveVehiclePose(v, {
-      fast: telemetryStore.getKinematics(v.sysid),
-      telemetryLink: telemetryStore.getLinkState(v.sysid),
+      fast: telemetryStore.getKinematics(lookupKey),
+      telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
       skgStatus: skgStore.status,
       nowMs,
@@ -1025,7 +1027,9 @@
           continue;
         }
         const vehicleFreshness = evaluateVehicleFreshness(vehicle, {
-          telemetryLink: telemetryStore.getLinkState(vehicle.sysid),
+          telemetryLink: telemetryStore.getLinkState(
+            telemetryLookupKey(vehicle),
+          ),
           telemetryStatus: telemetryStore.status,
           skgStatus: hasLiveSkgSession ? skgStore.status : undefined,
           skgSynced: hasLiveSkgSession ? skgStore.synced : undefined,

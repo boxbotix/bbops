@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
-import { isFiniteNumber } from "../uxs";
+import {
+  isFiniteNumber,
+  isValidVehicleSysId,
+  parseVehicleEntityId,
+  parseVehicleKey,
+  resolveVehicleKey,
+} from "../uxs";
 import type { SkgStore, VehicleSysStatus } from "../stores/skg.svelte";
 import type { VehicleKinematics } from "../stores/telemetry.svelte";
 
@@ -157,6 +163,7 @@ export class VehicleRingBuffer {
 
 export interface TelemetryIngressSource {
   kinematicsEntries(): IterableIterator<[number, VehicleKinematics]>;
+  kinematicsByKeyEntries?(): IterableIterator<[string, VehicleKinematics]>;
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
@@ -168,27 +175,62 @@ export type MeasuredSysStatusSlice = Pick<
   "loopDtUs" | "rttUs" | "hasSysStatus"
 >;
 
-type SysStatusLookup = (sysid: number) => MeasuredSysStatusSlice | null;
+type SysStatusLookup = (
+  sysid: number,
+  vehicleKey?: string,
+) => MeasuredSysStatusSlice | null;
 
 /**
- * Resolves measured, non-poisoned 0xB1 MCU loop/RTT timing for a UXS sysid.
- * Excludes poisoned vehicle entities (`commandableVehicles` filters `!v.poisoned`)
- * and vehicles that have not yet reported `#1 SYS_STATUS` (`hasSysStatus === false`).
+ * Resolves measured, non-poisoned 0xB1 MCU loop/RTT timing for a UXS vehicle key
+ * (or unambiguous single-vehicle sysid). Excludes poisoned vehicle entities and
+ * vehicles that have not yet reported `#1 SYS_STATUS` (`hasSysStatus === false`).
  */
 export function lookupMeasuredSysStatus(
   skgStore: Pick<SkgStore, "commandableVehicles">,
-  sysid: number,
+  keyOrSysId: number | string,
 ): VehicleSysStatus | null {
-  const vehicle = skgStore.commandableVehicles.find((v) => v.sysid === sysid);
-  if (!vehicle || vehicle.sysStatus.hasSysStatus === false) {
+  if (typeof keyOrSysId === "string") {
+    const trimmed = keyOrSysId.trim();
+    const targetKey = trimmed.includes(".")
+      ? parseVehicleEntityId(trimmed)?.vehicleKey
+      : parseVehicleKey(trimmed)?.vehicleKey;
+    if (!targetKey) {
+      return null;
+    }
+    const parsedTarget = parseVehicleKey(targetKey);
+    if (parsedTarget && !parsedTarget.hasEndpoint) {
+      const matches = skgStore.commandableVehicles.filter(
+        (v) => v.sysid === parsedTarget.sysid,
+      );
+      if (
+        matches.length !== 1 ||
+        matches[0]!.sysStatus.hasSysStatus === false
+      ) {
+        return null;
+      }
+      return matches[0]!.sysStatus;
+    }
+    const vehicle = skgStore.commandableVehicles.find(
+      (v) => resolveVehicleKey(v) === targetKey || v.id === trimmed,
+    );
+    if (!vehicle || vehicle.sysStatus.hasSysStatus === false) {
+      return null;
+    }
+    return vehicle.sysStatus;
+  }
+  const matches = skgStore.commandableVehicles.filter(
+    (v) => v.sysid === keyOrSysId,
+  );
+  if (matches.length !== 1 || matches[0]!.sysStatus.hasSysStatus === false) {
     return null;
   }
-  return vehicle.sysStatus;
+  return matches[0]!.sysStatus;
 }
 
 export class TelemetryTraceBook {
   readonly capacityPerVehicle: number;
-  private readonly buffers = new Map<number, VehicleRingBuffer>();
+  private readonly buffers = new Map<string, VehicleRingBuffer>();
+  private readonly keysBySysId = new Map<number, Set<string>>();
   private readonly attachments = new Map<
     TelemetryIngressSource,
     {
@@ -202,24 +244,110 @@ export class TelemetryTraceBook {
     this.capacityPerVehicle = capacityPerVehicle;
   }
 
-  getOrCreateBuffer(sysid: number): VehicleRingBuffer {
-    let buf = this.buffers.get(sysid);
+  private registerKey(vkey: string, sysid: number): void {
+    let set = this.keysBySysId.get(sysid);
+    if (!set) {
+      set = new Set<string>();
+      this.keysBySysId.set(sysid, set);
+    }
+    set.add(vkey);
+  }
+
+  private normalizeCreateKey(keyOrSysId: number | string): {
+    vkey: string;
+    sysid: number | null;
+  } {
+    if (typeof keyOrSysId === "number") {
+      return {
+        vkey: String(keyOrSysId),
+        sysid: isValidVehicleSysId(keyOrSysId) ? keyOrSysId : null,
+      };
+    }
+    const trimmed = keyOrSysId.trim();
+    if (trimmed.includes(".")) {
+      const parsed = parseVehicleEntityId(trimmed);
+      if (parsed) {
+        return { vkey: parsed.vehicleKey, sysid: parsed.sysid };
+      }
+    } else {
+      const parsed = parseVehicleKey(trimmed);
+      if (parsed) {
+        return { vkey: parsed.vehicleKey, sysid: parsed.sysid };
+      }
+    }
+    return { vkey: trimmed, sysid: null };
+  }
+
+  private resolveReadKey(keyOrSysId: number | string): string | undefined {
+    if (typeof keyOrSysId === "number") {
+      const set = this.keysBySysId.get(keyOrSysId);
+      if (set) {
+        return set.size === 1 ? set.values().next().value : undefined;
+      }
+      const fallback = String(keyOrSysId);
+      return this.buffers.has(fallback) ? fallback : undefined;
+    }
+    const trimmed = keyOrSysId.trim();
+    if (this.buffers.has(trimmed)) {
+      const parsed = parseVehicleKey(trimmed);
+      if (parsed && !parsed.hasEndpoint) {
+        const set = this.keysBySysId.get(parsed.sysid);
+        if (set && set.size > 1) {
+          return undefined;
+        }
+      }
+      return trimmed;
+    }
+    if (trimmed.includes(".")) {
+      const parsed = parseVehicleEntityId(trimmed);
+      if (!parsed) {
+        return undefined;
+      }
+      if (parsed.endpoint !== undefined) {
+        return parsed.vehicleKey;
+      }
+      const set = this.keysBySysId.get(parsed.sysid);
+      return set && set.size === 1 ? set.values().next().value : undefined;
+    }
+    const parsed = parseVehicleKey(trimmed);
+    if (!parsed) {
+      return undefined;
+    }
+    if (parsed.hasEndpoint) {
+      return parsed.vehicleKey;
+    }
+    const set = this.keysBySysId.get(parsed.sysid);
+    return set && set.size === 1 ? set.values().next().value : undefined;
+  }
+
+  getOrCreateBuffer(keyOrSysId: number | string): VehicleRingBuffer {
+    const { vkey, sysid } = this.normalizeCreateKey(keyOrSysId);
+    if (sysid !== null) {
+      this.registerKey(vkey, sysid);
+    }
+    let buf = this.buffers.get(vkey);
     if (!buf) {
       buf = new VehicleRingBuffer(this.capacityPerVehicle);
-      this.buffers.set(sysid, buf);
+      this.buffers.set(vkey, buf);
     }
     return buf;
   }
 
-  getBuffer(sysid: number): VehicleRingBuffer | undefined {
-    return this.buffers.get(sysid);
+  getBuffer(keyOrSysId: number | string): VehicleRingBuffer | undefined {
+    const resolved = this.resolveReadKey(keyOrSysId);
+    return resolved !== undefined ? this.buffers.get(resolved) : undefined;
   }
 
   recordKinematics(
     kinematics: VehicleKinematics,
     sysStatus?: MeasuredSysStatusSlice | null,
   ): boolean {
-    const buf = this.getOrCreateBuffer(kinematics.sysid);
+    const vkey =
+      typeof kinematics.vehicle_key === "string" &&
+      kinematics.vehicle_key.length > 0
+        ? kinematics.vehicle_key
+        : String(kinematics.sysid);
+    const buf = this.getOrCreateBuffer(vkey);
     const hasLocal = kinematics.has_local_pos === true;
     const hasAtt = kinematics.has_attitude === true;
     const hasTiming =
@@ -295,16 +423,31 @@ export class TelemetryTraceBook {
       unsubscribe: () => {},
     };
 
-    for (const [sysid, kin] of source.kinematicsEntries()) {
-      if ((this.buffers.get(sysid)?.size ?? 0) === 0) {
-        this.recordKinematics(kin, entry.lookupSysStatus?.(sysid) ?? null);
+    if (typeof source.kinematicsByKeyEntries === "function") {
+      for (const [vkey, kin] of source.kinematicsByKeyEntries()) {
+        if ((this.buffers.get(vkey)?.size ?? 0) === 0) {
+          this.recordKinematics(
+            kin,
+            entry.lookupSysStatus?.(kin.sysid, vkey) ?? null,
+          );
+        }
+      }
+    } else {
+      for (const [sysid, kin] of source.kinematicsEntries()) {
+        const vkey = kin.vehicle_key ?? String(sysid);
+        if ((this.buffers.get(vkey)?.size ?? 0) === 0) {
+          this.recordKinematics(
+            kin,
+            entry.lookupSysStatus?.(sysid, kin.vehicle_key) ?? null,
+          );
+        }
       }
     }
 
     const offAccepted = source.onKinematicsAccepted((frame) => {
       this.recordKinematics(
         frame,
-        entry.lookupSysStatus?.(frame.sysid) ?? null,
+        entry.lookupSysStatus?.(frame.sysid, frame.vehicle_key) ?? null,
       );
     });
     const offReset = source.onFeedReset?.(() => {
@@ -330,5 +473,6 @@ export class TelemetryTraceBook {
 
   clear(): void {
     this.buffers.clear();
+    this.keysBySysId.clear();
   }
 }

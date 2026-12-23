@@ -1230,7 +1230,12 @@ func TestRuntimeMAVLinkThreeLaneUDPIngest(t *testing.T) {
 			t.Fatalf("sysid=%d WS #1 frame count = %d (%+v), want %d (#31, #32, #33)",
 				v.sysid, len(frames), frames, len(wantSeqMsgs))
 		}
-		wantSubject := fmt.Sprintf("bbops.telemetry.%d", v.sysid)
+		wantPeer := v.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+		wantKey, kErr := uxsvocab.FormatVehicleKey(wantPeer, v.sysid)
+		if kErr != nil {
+			t.Fatalf("FormatVehicleKey(%v, %d): %v", wantPeer, v.sysid, kErr)
+		}
+		wantSubject := "bbops.telemetry." + wantKey
 		gotPairs := make([]seqMsgPair, 0, len(frames))
 		for _, rec := range frames {
 			if rec.subject != wantSubject {
@@ -1246,7 +1251,6 @@ func TestRuntimeMAVLinkThreeLaneUDPIngest(t *testing.T) {
 			t.Fatalf("sysid=%d fused WS #1 TelemetryFrame = %+v, want domain=%s nedX=%v yaw=%v HasGlobalPos=true",
 				v.sysid, tf, v.domName, float64(v.sysid)*10, v.wantYaw)
 		}
-		wantPeer := v.conn.LocalAddr().(*net.UDPAddr).AddrPort()
 		if gotPeer, ok := ingestComp.PeerAddr(v.sysid); !ok || gotPeer != wantPeer {
 			t.Fatalf("sysid=%d PeerAddr = (%v, %v), want (%v, true)", v.sysid, gotPeer, ok, wantPeer)
 		}
@@ -1256,9 +1260,9 @@ func TestRuntimeMAVLinkThreeLaneUDPIngest(t *testing.T) {
 	platform := rt.Platform()
 	wantEntities := make(map[string]bool, 3)
 	for _, v := range vehicles {
-		eid, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, v.sysid)
+		eid, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, v.conn.LocalAddr().(*net.UDPAddr).AddrPort(), v.sysid)
 		if idErr != nil {
-			t.Fatalf("VehicleEntityID(%d): %v", v.sysid, idErr)
+			t.Fatalf("VehicleEntityIDForEndpoint(%d): %v", v.sysid, idErr)
 		}
 		wantEntities[eid] = false
 	}
@@ -1321,7 +1325,7 @@ func TestRuntimeMAVLinkThreeLaneUDPIngest(t *testing.T) {
 	}
 
 	// Verify out-of-band SKG upsert converges in GraphQL / ENTITY_STATES without waiting for the 1000ms periodic tick!
-	vehicle1ID, _ := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 1)
+	vehicle1ID, _ := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, vehicles[0].conn.LocalAddr().(*net.UDPAddr).AddrPort(), 1)
 	gqlURL := endpoints.HTTPBaseURL + "/graph-gateway/graphql"
 	waitForCondition(t, 5*time.Second, "GraphQL reflects urgent DirectCRSFOverride edge on vehicle.1", func() bool {
 		reqBody, _ := json.Marshal(map[string]any{
@@ -1491,8 +1495,10 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 	sendFrame(2, 1, hb2)
 
 	platform := rt.Platform()
-	vehicle1ID, _ := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 1)
-	vehicle2ID, _ := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 2)
+	clientAP := udpClient.LocalAddr().(*net.UDPAddr).AddrPort()
+	vkey1, _ := uxsvocab.FormatVehicleKey(clientAP, 1)
+	vehicle1ID, _ := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, clientAP, 1)
+	vehicle2ID, _ := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, clientAP, 2)
 	entityBucket, err := rt.NATSClient().GetKeyValueBucket(ctx, graph.BucketEntityStates)
 	if err != nil {
 		t.Fatalf("lookup ENTITY_STATES: %v", err)
@@ -1676,6 +1682,8 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 	// 2. Urgent SKG sync on `link_restored` MUST immediately advance vehicle.1 in ENTITY_STATES.
 	sendFrame(1, 5, mavcodec.LocalPositionNED{X: 33, Y: -4, Z: -12})
 
+	wantEventSubj1 := "bbops.telemetry.events." + vkey1
+	wantTelSubj1 := "bbops.telemetry." + vkey1
 	var resumeSubjects []string
 	for len(resumeSubjects) < 2 {
 		wsFrame := readWSFrame(t, telWS, 5*time.Second)
@@ -1683,7 +1691,7 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 			continue
 		}
 		switch wsFrame.Subject {
-		case "bbops.telemetry.events.1":
+		case wantEventSubj1:
 			var ev mavlink.TransitionEvent
 			if uErr := json.Unmarshal(wsFrame.Payload, &ev); uErr != nil {
 				t.Fatalf("unmarshal link_restored: %v", uErr)
@@ -1692,7 +1700,7 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 				t.Fatalf("event on resume = %+v, want link_restored seq=5", ev)
 			}
 			resumeSubjects = append(resumeSubjects, wsFrame.Subject)
-		case "bbops.telemetry.1":
+		case wantTelSubj1:
 			var tf mavlink.TelemetryFrame
 			if uErr := json.Unmarshal(wsFrame.Payload, &tf); uErr != nil {
 				t.Fatalf("unmarshal TelemetryFrame on resume: %v", uErr)
@@ -1703,8 +1711,8 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 			resumeSubjects = append(resumeSubjects, wsFrame.Subject)
 		}
 	}
-	if !slices.Equal(resumeSubjects, []string{"bbops.telemetry.events.1", "bbops.telemetry.1"}) {
-		t.Fatalf("WS #1 resume ordering = %v, want [bbops.telemetry.events.1, bbops.telemetry.1]", resumeSubjects)
+	if !slices.Equal(resumeSubjects, []string{wantEventSubj1, wantTelSubj1}) {
+		t.Fatalf("WS #1 resume ordering = %v, want [%s, %s]", resumeSubjects, wantEventSubj1, wantTelSubj1)
 	}
 
 	waitForCondition(t, 5*time.Second, "vehicle.1 ENTITY_STATES revision advances on link_restored", func() bool {
@@ -1963,8 +1971,10 @@ func TestRuntimeWarmBootPersistedFlowPreservesOperatorSettings(t *testing.T) {
 	if err := json.Unmarshal(wsFrame.Payload, &tf); err != nil {
 		t.Fatalf("unmarshal upgraded WS #1 frame: %v", err)
 	}
-	if wsFrame.Subject != "bbops.telemetry.1" || tf.SysID != 1 || tf.MsgID != mavcodec.MsgIDLocalPositionNED || tf.NEDXYZ[0] != 77 {
-		t.Fatalf("upgraded UDP -> custom WS #1 frame = (%q, %+v), want subject=bbops.telemetry.1 NEDXYZ[0]=77", wsFrame.Subject, tf)
+	wantWarmKey, _ := uxsvocab.FormatVehicleKey(udpClient.LocalAddr().(*net.UDPAddr).AddrPort(), 1)
+	wantWarmSubj := "bbops.telemetry." + wantWarmKey
+	if wsFrame.Subject != wantWarmSubj || tf.SysID != 1 || tf.MsgID != mavcodec.MsgIDLocalPositionNED || tf.NEDXYZ[0] != 77 {
+		t.Fatalf("upgraded UDP -> custom WS #1 frame = (%q, %+v), want subject=%s NEDXYZ[0]=77", wsFrame.Subject, tf, wantWarmSubj)
 	}
 
 	// 5. Verify a stale pre-M1.2 KV store (missing required mavlink-ingest) fails closed WITHOUT mutating KV.

@@ -3,10 +3,17 @@
 
 import { flushSync, mount, tick, unmount } from "svelte";
 import { describe, expect, it, vi } from "vitest";
+import {
+  TelemetryTraceBook,
+  lookupMeasuredSysStatus,
+} from "../bench/ring-buffer";
 import { createDiagnosticsDraftStore } from "../bench/tuning-rack";
 import ControlPanel from "../components/ControlPanel.svelte";
 import WorkspaceShell from "../components/WorkspaceShell.svelte";
-import type { FleetFreshnessContext } from "../hud/view-model";
+import {
+  buildFilmstripItems,
+  type FleetFreshnessContext,
+} from "../hud/view-model";
 import { createSkgStore, type VehicleEntityState } from "../stores/skg.svelte";
 import { createTelemetryStore } from "../stores/telemetry.svelte";
 import {
@@ -9910,6 +9917,481 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(stopF.signal).toBeUndefined();
       expect(stopF.prevNudgeAbortedBeforeStop).toBe(true);
     } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
+  it("isolates simultaneous sysid=1 vehicles on distinct endpoints across SKG, FleetFilmstrip, TelemetryTraceBook, ControlPanel, and vehicle_id-scoped /control/* calls", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-11-24T11:00:00.500Z");
+    let perfMs = 1_000;
+    vi.setSystemTime(nowMs);
+
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      now: () => nowMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8080/ws",
+      now: () => nowMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const traceBook = new TelemetryTraceBook(16);
+    const detachTraces = traceBook.attach(telemetryStore, (sysid, vkey) =>
+      lookupMeasuredSysStatus(skgStore, vkey ?? sysid),
+    );
+
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+    const payloadA = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.rttus": 310,
+        "dc.terms.title": "Alpha-1",
+      },
+      {
+        org: "boxbotix",
+        platform: "bbops",
+        endpoint: "127.0.0.1:14561",
+        observedAt: "2026-11-24T11:00:00.450Z",
+        hasSysStatus: true,
+      },
+    );
+    const payloadB = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "rover",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.rttus": 940,
+        "dc.terms.title": "Bravo-1",
+      },
+      {
+        org: "boxbotix",
+        platform: "bbops",
+        endpoint: "127.0.0.1:14562",
+        observedAt: "2026-11-24T11:00:00.450Z",
+        hasSysStatus: true,
+      },
+    );
+
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: payloadA.id,
+        revision: 1,
+        payload: payloadA,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: payloadB.id,
+        revision: 2,
+        payload: payloadB,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+      }),
+    );
+
+    expect(skgStore.commandableVehicles).toHaveLength(2);
+    const vehicleA = skgStore.getCommandableVehicle(payloadA.id)!;
+    const vehicleB = skgStore.getCommandableVehicle(payloadB.id)!;
+    expect(vehicleA.vehicleKey).toBe(keyA);
+    expect(vehicleA.endpoint).toBe("127.0.0.1:14561");
+    expect(vehicleB.vehicleKey).toBe(keyB);
+    expect(vehicleB.endpoint).toBe("127.0.0.1:14562");
+
+    // Stream WS1 kinematics for both endpoints and verify TelemetryTraceBook isolation.
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${keyA}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          has_attitude: true,
+          body_rates: [0.1, 0, 0],
+          ned_xyz: [1, 2, -5],
+          has_local_pos: true,
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [37.7749, -122.4194, 15],
+          has_global_pos: true,
+          hdg_deg: 90,
+          has_heading: true,
+          timestamp: nowMs,
+        },
+      }),
+    );
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${keyB}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyB,
+          endpoint: "127.0.0.1:14562",
+          sysid: 1,
+          domain: "rover",
+          seq: 1,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          has_attitude: true,
+          body_rates: [0, 0, 0.4],
+          ned_xyz: [20, -10, 0],
+          has_local_pos: true,
+          ned_vel: [1.5, 0, 0],
+          lat_lon_alt: [37.7755, -122.418, 2],
+          has_global_pos: true,
+          hdg_deg: 180,
+          has_heading: true,
+          timestamp: nowMs,
+        },
+      }),
+    );
+
+    expect(lookupMeasuredSysStatus(skgStore, 1)).toBeNull();
+    expect(traceBook.getBuffer(1)).toBeUndefined();
+    expect(traceBook.getBuffer(keyA)?.toChronologicalSamples()[0]?.rttUs).toBe(
+      310,
+    );
+    expect(traceBook.getBuffer(keyB)?.toChronologicalSamples()[0]?.rttUs).toBe(
+      940,
+    );
+
+    // FleetFilmstrip disambiguates duplicate-sysid secondary labels with host:port.
+    const filmstrip = buildFilmstripItems(
+      skgStore.commandableVehicles,
+      skgStore.externalContacts,
+      skgStore.entities.values(),
+      {
+        telemetryStatus: telemetryStore.status,
+        getTelemetryLinkByKey: (vkey: string) =>
+          telemetryStore.getLinkState(vkey),
+        skgStatus: skgStore.status,
+        skgSynced: skgStore.synced,
+        nowMs,
+      },
+    );
+    expect(filmstrip).toHaveLength(2);
+    expect(
+      filmstrip.find((item) => item.entityId === payloadA.id)?.secondaryLabel,
+    ).toContain("127.0.0.1:14561");
+    expect(
+      filmstrip.find((item) => item.entityId === payloadB.id)?.secondaryLabel,
+    ).toContain("127.0.0.1:14562");
+
+    // Exercise createControlClient + createActuationController + ControlPanel across vehicleA and vehicleB.
+    const httpCalls: Array<{
+      method: string;
+      url: string;
+      body?: Record<string, unknown>;
+    }> = [];
+    const fetchStub = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      httpCalls.push({ method, url, ...(body !== undefined ? { body } : {}) });
+
+      if (url.includes("/control/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: nowMs,
+              vehicles: [
+                {
+                  vehicle_id: keyA,
+                  entity_id: payloadA.id,
+                  endpoint: "127.0.0.1:14561",
+                  sysid: 1,
+                  signing_active: true,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 0,
+                },
+                {
+                  vehicle_id: keyB,
+                  entity_id: payloadB.id,
+                  endpoint: "127.0.0.1:14562",
+                  sysid: 1,
+                  signing_active: true,
+                  clock_sync_locked: true,
+                  link_lost: false,
+                  holdoff_remaining_ms: 0,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/control/teleop")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              sysid: 1,
+              vehicle_id: body?.vehicle_id,
+              lease_active: body?.stop !== true,
+              expires_ms: nowMs + 240,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      const cmdVehicleId = String(body?.vehicle_id ?? "");
+      const cmdSuffix = cmdVehicleId === keyA ? "nbootac1" : "nbootbc1";
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            command_id: `boxbotix.bbops.robotics.uxs.command.s1t100${cmdSuffix}`,
+            sysid: 1,
+            vehicle_id: cmdVehicleId,
+            cmd_id: 17,
+            action: String(body?.action ?? "hold-position"),
+            phase: "confirmed",
+            ack_result: 0,
+            detail: `accepted:${cmdVehicleId}`,
+            issued_ms: nowMs,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const client = createControlClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: fetchStub,
+    });
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client,
+      now: () => nowMs,
+      perfNow: () => perfMs,
+    });
+
+    const viewportStore = createViewportStore();
+    viewportStore.selectEntity(payloadA.id);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const mounted = mount(ControlPanel, {
+      target: host,
+      props: {
+        get vehicle() {
+          return skgStore.getCommandableVehicle(
+            viewportStore.selectedEntityId ?? payloadA.id,
+          )!;
+        },
+        telemetryStore,
+        skgStore,
+        controller,
+        now: () => nowMs,
+      },
+    });
+
+    try {
+      flushSync();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+
+      const panelEl = host.querySelector('[data-testid="control-panel"]');
+      expect(panelEl?.getAttribute("data-vehicle-key")).toBe(keyA);
+      await controller.refreshSigningStatus(keyA);
+      expect(
+        httpCalls.some((c) =>
+          c.url.includes(`/control/status?vehicle_id=${keyA}&sysid=1`),
+        ),
+      ).toBe(true);
+
+      // Engage teleop on vehicleA -> must send vehicle_id: keyA.
+      const engagedA = await controller.engageTeleop(vehicleA);
+      expect(engagedA).toBe(true);
+      expect(controller.engaged).toBe(true);
+      expect(controller.engagedVehicleKey).toBe(keyA);
+      const engageCallA = httpCalls.find(
+        (c) => c.url.endsWith("/control/teleop") && c.body?.engage === true,
+      );
+      expect(engageCallA?.body?.vehicle_id).toBe(keyA);
+
+      // Switch ControlPanel directly from vehicleA (sysid=1) to vehicleB (sysid=1):
+      // must disengage vehicleA with stop:true targeting keyA and reconcile keyB!
+      viewportStore.selectEntity(payloadB.id);
+      flushSync();
+      await tick();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+
+      expect(controller.activeVehicleKey).toBe(keyB);
+      expect(controller.engaged).toBe(false);
+      expect(panelEl?.getAttribute("data-vehicle-key")).toBe(keyB);
+      await controller.refreshSigningStatus(keyB);
+      const stopCallA = httpCalls.find(
+        (c) => c.url.endsWith("/control/teleop") && c.body?.stop === true,
+      );
+      expect(stopCallA?.body?.vehicle_id).toBe(keyA);
+      expect(
+        httpCalls.some((c) =>
+          c.url.includes(`/control/status?vehicle_id=${keyB}&sysid=1`),
+        ),
+      ).toBe(true);
+
+      // Ingest two uxs.command entities in ENTITY_STATES targeting payloadA.id vs payloadB.id.
+      const cmdIdA = "boxbotix.bbops.robotics.uxs.command.s1t200nbootac1";
+      const cmdIdB = "boxbotix.bbops.robotics.uxs.command.s1t300nbootbc1";
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: cmdIdA,
+          revision: 10,
+          payload: {
+            id: cmdIdA,
+            updated_at: "2026-11-24T11:00:01.000Z",
+            triples: [
+              makeTriple(cmdIdA, "uxs.command.sysid", 1),
+              makeTriple(cmdIdA, "uxs.command.target", payloadA.id),
+              makeTriple(cmdIdA, "uxs.command.peer", "127.0.0.1:14561"),
+              makeTriple(cmdIdA, "uxs.command.cmdid", 17),
+              makeTriple(cmdIdA, "uxs.command.action", "hold-position"),
+              makeTriple(cmdIdA, "uxs.command.phase", "confirmed"),
+              makeTriple(cmdIdA, "uxs.command.ackresult", 0),
+              makeTriple(cmdIdA, "uxs.command.detail", "alpha-hold"),
+              makeTriple(cmdIdA, "uxs.command.issuedms", nowMs + 100),
+              makeTriple(cmdIdA, "uxs.command.updatedms", nowMs + 120),
+            ],
+          },
+        }),
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: cmdIdB,
+          revision: 11,
+          payload: {
+            id: cmdIdB,
+            updated_at: "2026-11-24T11:00:02.000Z",
+            triples: [
+              makeTriple(cmdIdB, "uxs.command.sysid", 1),
+              makeTriple(cmdIdB, "uxs.command.target", payloadB.id),
+              makeTriple(cmdIdB, "uxs.command.peer", "127.0.0.1:14562"),
+              makeTriple(cmdIdB, "uxs.command.cmdid", 176),
+              makeTriple(cmdIdB, "uxs.command.action", "mode-autonomous"),
+              makeTriple(cmdIdB, "uxs.command.phase", "rejected"),
+              makeTriple(cmdIdB, "uxs.command.ackresult", 4),
+              makeTriple(cmdIdB, "uxs.command.detail", "bravo-rejected"),
+              makeTriple(cmdIdB, "uxs.command.issuedms", nowMs + 200),
+              makeTriple(cmdIdB, "uxs.command.updatedms", nowMs + 220),
+            ],
+          },
+        }),
+      );
+      flushSync();
+
+      // Even though cmdIdB has a newer issuedMs (nowMs + 200 > nowMs + 100),
+      // querying vehicleA MUST return cmdIdA and querying vehicleB MUST return cmdIdB!
+      expect(
+        extractLatestVehicleCommand(skgStore.entities.values(), payloadA.id)
+          ?.id,
+      ).toBe(cmdIdA);
+      expect(
+        extractLatestVehicleCommand(skgStore.entities.values(), payloadB.id)
+          ?.id,
+      ).toBe(cmdIdB);
+      expect(controller.latestCommand?.id).toBe(cmdIdB);
+
+      // Dispatch a discrete command on vehicleB -> must include vehicle_id: keyB.
+      const cmdRespB = await controller.sendDiscreteCommand(
+        vehicleB,
+        "hold-position",
+      );
+      expect(cmdRespB.ok).toBe(true);
+      const discreteCallB = httpCalls.find((c) =>
+        c.url.endsWith("/control/command"),
+      );
+      expect(discreteCallB?.body?.vehicle_id).toBe(keyB);
+
+      // Hardware preemption on vehicleA must latch preemption on keyA WITHOUT preempting engaged teleop on vehicleB!
+      const engagedB = await controller.engageTeleop(vehicleB);
+      expect(engagedB).toBe(true);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${keyA}`,
+          timestamp: nowMs + 300,
+          payload: {
+            vehicle_key: keyA,
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: payloadA.id,
+            domain: "quadcopter",
+            seq: 9,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "direct-crsf-override",
+            prev_authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs + 300,
+          },
+        }),
+      );
+      expect(controller.engaged).toBe(true);
+      expect(controller.engagedVehicleKey).toBe(keyB);
+      expect(controller.preemptionLatch).toBeNull();
+    } finally {
+      unmount(mounted);
+      host.remove();
+      detachTraces();
       controller.dispose();
       telemetryStore.disconnect();
       skgStore.disconnect();

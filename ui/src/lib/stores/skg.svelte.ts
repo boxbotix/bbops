@@ -148,6 +148,8 @@ export interface VehicleEntityState extends CopEntityBase {
   kind: "uxs-vehicle";
   org: string;
   platform: string;
+  vehicleKey?: string;
+  endpoint?: string;
   sysid: number;
   domain: UxsDomainKind;
   authority: ControlAuthority;
@@ -1106,6 +1108,10 @@ export function parseCopEntityState(
         kind: "uxs-vehicle",
         org: vehicleIdentity.org,
         platform: vehicleIdentity.platform,
+        vehicleKey: vehicleIdentity.vehicleKey,
+        ...(vehicleIdentity.endpoint !== undefined
+          ? { endpoint: vehicleIdentity.endpoint }
+          : {}),
         sysid: vehicleIdentity.sysid,
         domain,
         authority,
@@ -1695,7 +1701,7 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
         list.push(entity);
       }
     }
-    list.sort((a, b) => a.sysid - b.sysid);
+    list.sort((a, b) => a.sysid - b.sysid || a.id.localeCompare(b.id));
     return list;
   });
 

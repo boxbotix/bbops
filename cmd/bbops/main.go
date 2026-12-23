@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,40 @@ func (f *repeatableStringFlag) Set(value string) error {
 	}
 	*f = append(*f, trimmed)
 	return nil
+}
+
+type optionalIntFlag struct {
+	val int
+	set bool
+}
+
+func (f *optionalIntFlag) String() string {
+	if f == nil || !f.set {
+		return ""
+	}
+	return fmt.Sprintf("%d", f.val)
+}
+
+func (f *optionalIntFlag) Set(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return errors.New("value must not be empty")
+	}
+	parsed, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid integer %q: %w", value, err)
+	}
+	f.val = parsed
+	f.set = true
+	return nil
+}
+
+func (f *optionalIntFlag) Ptr() *int {
+	if f == nil || !f.set {
+		return nil
+	}
+	v := f.val
+	return &v
 }
 
 var (
@@ -68,12 +103,16 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		mavlinkUDPPort           = fs.Int("mavlink-udp-port", 0, "override MAVLink v2 UDP ingest port (1024..65535; <0 disables)")
 		bindHost                 = fs.String("bind-host", "", "override output/websocket and UDP bind host (e.g. 127.0.0.1)")
 		mavlinkBindHost          = fs.String("mavlink-bind-host", "", "override MAVLink v2 UDP bind host only (leaves HTTP and WebSockets on 127.0.0.1)")
+		mavlinkGCSSysID          optionalIntFlag
+		mavlinkSigningLinkID     optionalIntFlag
 		mavlinkSigningKeyFile    string
 		mavlinkSigningKeyFileSet bool
 		shutdownTimeout          = fs.Duration("shutdown-timeout", 10*time.Second, "graceful shutdown timeout")
 		mavlinkPeers             repeatableStringFlag
 		allowedHosts             []string
 	)
+	fs.Var(&mavlinkGCSSysID, "mavlink-gcs-sysid", "override station outbound MAVLink GCS system ID (1..255; default 255)")
+	fs.Var(&mavlinkSigningLinkID, "mavlink-signing-link-id", "override station outbound MAVLink v2 signing link_id (0..255; default 1)")
 	fs.Func("mavlink-signing-key-file", "optional path to 32-byte owner-only (0600) MAVLink v2 signing key file", func(v string) error {
 		mavlinkSigningKeyFile = v
 		mavlinkSigningKeyFileSet = true
@@ -98,14 +137,16 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	}
 
 	overrides := host.PortOverrides{
-		HTTPPort:            *httpPort,
-		TelemetryWSPort:     *telemetryWSPort,
-		GraphWSPort:         *graphWSPort,
-		MetricsPort:         *metricsPort,
-		MAVLinkUDPPort:      *mavlinkUDPPort,
-		BindHost:            *bindHost,
-		MAVLinkBindHost:     strings.TrimSpace(*mavlinkBindHost),
-		MAVLinkAllowedPeers: []string(mavlinkPeers),
+		HTTPPort:             *httpPort,
+		TelemetryWSPort:      *telemetryWSPort,
+		GraphWSPort:          *graphWSPort,
+		MetricsPort:          *metricsPort,
+		MAVLinkUDPPort:       *mavlinkUDPPort,
+		BindHost:             *bindHost,
+		MAVLinkBindHost:      strings.TrimSpace(*mavlinkBindHost),
+		MAVLinkAllowedPeers:  []string(mavlinkPeers),
+		MAVLinkGCSSysID:      mavlinkGCSSysID.Ptr(),
+		MAVLinkSigningLinkID: mavlinkSigningLinkID.Ptr(),
 	}
 
 	if *validateOnly {

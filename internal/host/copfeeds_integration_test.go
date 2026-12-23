@@ -604,6 +604,13 @@ func TestHostOfflineAndFailingCOPFeedsDoNotImpairGCSOrTAK(t *testing.T) {
 	sendMAV(mavcodec.LocalPositionNED{TimeBootMs: 100, X: 1, Y: 2, Z: -3})
 	sendMAV(mavcodec.GlobalPositionInt{TimeBootMs: 100, Lat: 377749000, Lon: -1224194000, Alt: 50000, RelativeAlt: 15000, Hdg: 9000})
 
+	udpLocalAP := udpConn.LocalAddr().(*net.UDPAddr).AddrPort()
+	wantOwnVKey, err := uxsvocab.FormatVehicleKey(udpLocalAP, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOwnSubj := "bbops.telemetry." + wantOwnVKey
+
 	// WS #1 must deliver live UXS #1 telemetry and never deliver COP feed frames.
 	_ = ws1.SetReadDeadline(time.Now().Add(5 * time.Second))
 	sawTelemetry := false
@@ -616,14 +623,14 @@ func TestHostOfflineAndFailingCOPFeedsDoNotImpairGCSOrTAK(t *testing.T) {
 		if strings.Contains(text, "entity.cop") || strings.Contains(text, "offline-adsb") {
 			t.Fatalf("unexpected COP feed payload on TelemetryWS: %s", text)
 		}
-		if strings.Contains(text, "bbops.telemetry.1") {
+		if strings.Contains(text, wantOwnSubj) {
 			sawTelemetry = true
 		}
 	}
 
 	// ENTITY_STATES / GraphQL must materialize both ownship UXS #1 and inbound TAK responder.
 	platform := rt.Platform()
-	wantVehID, err := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 1)
+	wantVehID, err := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, udpLocalAP, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

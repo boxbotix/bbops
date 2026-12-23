@@ -87,6 +87,10 @@ type PortOverrides struct {
 	MAVLinkBindHost string
 	// MAVLinkAllowedPeers overrides mavlink-ingest's allowed_peers list when non-empty.
 	MAVLinkAllowedPeers []string
+	// MAVLinkGCSSysID overrides mavlink-ingest's outbound GCS system ID (1..255) when non-nil.
+	MAVLinkGCSSysID *int
+	// MAVLinkSigningLinkID overrides mavlink-ingest's outbound signing link_id (0..255) when non-nil.
+	MAVLinkSigningLinkID *int
 }
 
 // ResolvedEndpoints holds the effective local URLs and UDP bind address for a configured bbops runtime.
@@ -259,6 +263,17 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 	}
 
+	if overrides.MAVLinkGCSSysID != nil {
+		if v := *overrides.MAVLinkGCSSysID; v < mavlink.MinGCSSysID || v > mavlink.MaxGCSSysID {
+			return fmt.Errorf("mavlink-gcs-sysid %d out of range [%d, %d]", v, mavlink.MinGCSSysID, mavlink.MaxGCSSysID)
+		}
+	}
+	if overrides.MAVLinkSigningLinkID != nil {
+		if v := *overrides.MAVLinkSigningLinkID; v < mavlink.MinSigningLinkID || v > mavlink.MaxSigningLinkID {
+			return fmt.Errorf("mavlink-signing-link-id %d out of range [%d, %d]", v, mavlink.MinSigningLinkID, mavlink.MaxSigningLinkID)
+		}
+	}
+
 	mavBindHost := overrides.MAVLinkBindHost
 	if mavBindHost == "" {
 		mavBindHost = overrides.BindHost
@@ -270,13 +285,24 @@ func ApplyPortOverrides(cfg *config.Config, overrides PortOverrides) error {
 		}
 		comp.Enabled = false
 		cfg.Components[MAVLinkIngestComponent] = comp
-	} else if overrides.MAVLinkUDPPort > 0 || mavBindHost != "" || len(overrides.MAVLinkAllowedPeers) > 0 {
+	} else if overrides.MAVLinkUDPPort > 0 ||
+		mavBindHost != "" ||
+		len(overrides.MAVLinkAllowedPeers) > 0 ||
+		overrides.MAVLinkGCSSysID != nil ||
+		overrides.MAVLinkSigningLinkID != nil {
 		if overrides.MAVLinkUDPPort > 0 {
 			if err := validateUserPort("mavlink-udp-port", overrides.MAVLinkUDPPort); err != nil {
 				return err
 			}
 		}
-		if err := patchMAVLinkUDPEndpoint(cfg, mavBindHost, overrides.MAVLinkUDPPort, overrides.MAVLinkAllowedPeers); err != nil {
+		if err := patchMAVLinkUDPEndpoint(
+			cfg,
+			mavBindHost,
+			overrides.MAVLinkUDPPort,
+			overrides.MAVLinkAllowedPeers,
+			overrides.MAVLinkGCSSysID,
+			overrides.MAVLinkSigningLinkID,
+		); err != nil {
 			return err
 		}
 	}
@@ -333,6 +359,11 @@ func ValidateOffline(cfg *config.Config) (*composition.Result, error) {
 	}
 	if mavComp.Name != mavlink.FactoryName {
 		return nil, fmt.Errorf("required component %q must use factory %q, got %q", MAVLinkIngestComponent, mavlink.FactoryName, mavComp.Name)
+	}
+	if !isEmptyOrNullJSON(mavComp.Config) {
+		if _, err := mavlink.NewComponent(mavComp.Config, component.Dependencies{}); err != nil {
+			return nil, fmt.Errorf("validate %s config: %w", MAVLinkIngestComponent, err)
+		}
 	}
 
 	if _, err := ResolveEndpoints(cfg); err != nil {
@@ -758,7 +789,14 @@ func patchWebSocketEndpoint(cfg *config.Config, componentName, host string, port
 	return nil
 }
 
-func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int, allowedPeers []string) error {
+func patchMAVLinkUDPEndpoint(
+	cfg *config.Config,
+	host string,
+	port int,
+	allowedPeers []string,
+	gcsSysID *int,
+	signingLinkID *int,
+) error {
 	comp, ok := cfg.Components[MAVLinkIngestComponent]
 	if !ok {
 		return fmt.Errorf("missing required component %q", MAVLinkIngestComponent)
@@ -794,6 +832,12 @@ func patchMAVLinkUDPEndpoint(cfg *config.Config, host string, port int, allowedP
 	}
 	if len(allowedPeers) > 0 {
 		doc["allowed_peers"] = slices.Clone(allowedPeers)
+	}
+	if gcsSysID != nil {
+		doc["gcs_sysid"] = *gcsSysID
+	}
+	if signingLinkID != nil {
+		doc["signing_link_id"] = *signingLinkID
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {

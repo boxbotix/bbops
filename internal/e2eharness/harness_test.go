@@ -206,9 +206,9 @@ func TestStartStackStreamsMultiDomainTelemetryEdgesAndPathSearch(t *testing.T) {
 			if ev.SysID == 3 && ev.Kind == mavlink.EventKindStatusText && ev.StatusText != nil && ev.StatusText.Text == "CROSS CURRENT DRIFT" {
 				sawStatusTextEvent = true
 			}
-		} else if env.Subject == "bbops.telemetry.3" {
+		} else if strings.HasPrefix(env.Subject, "bbops.telemetry.") {
 			var tf mavlink.TelemetryFrame
-			if err := json.Unmarshal(env.Payload, &tf); err == nil && tf.HasLocalPos && tf.NEDVel[0] > 1.0 && tf.NEDVel[1] > 1.0 {
+			if err := json.Unmarshal(env.Payload, &tf); err == nil && tf.SysID == 3 && tf.HasLocalPos && tf.NEDVel[0] > 1.0 && tf.NEDVel[1] > 1.0 {
 				sawBoatKinematics = true
 			}
 		}
@@ -378,9 +378,9 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 			Subject string          `json:"subject"`
 			Payload json.RawMessage `json:"payload"`
 		}
-		if json.Unmarshal(raw, &env) == nil && env.Subject == "bbops.telemetry.1" {
+		if json.Unmarshal(raw, &env) == nil && strings.HasPrefix(env.Subject, "bbops.telemetry.") && !strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
 			var tf mavlink.TelemetryFrame
-			if json.Unmarshal(env.Payload, &tf) == nil && tf.HasLocalPos && tf.NEDXYZ[0] > 24.4 {
+			if json.Unmarshal(env.Payload, &tf) == nil && tf.SysID == 1 && tf.HasLocalPos && tf.NEDXYZ[0] > 24.4 {
 				movedNorth = true
 			}
 		}
@@ -407,9 +407,9 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 			Subject string          `json:"subject"`
 			Payload json.RawMessage `json:"payload"`
 		}
-		if json.Unmarshal(wsRaw, &env) == nil && env.Subject == "bbops.telemetry.events.1" {
+		if json.Unmarshal(wsRaw, &env) == nil && strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
 			var ev mavlink.TransitionEvent
-			if json.Unmarshal(env.Payload, &ev) == nil && ev.Kind == mavlink.EventKindHeartbeatEdge {
+			if json.Unmarshal(env.Payload, &ev) == nil && ev.SysID == 1 && ev.Kind == mavlink.EventKindHeartbeatEdge {
 				if ev.Authority == "mcu-failsafe" {
 					sawFailsafe = true
 				} else if sawFailsafe && ev.Authority == "companion-teleop" {
@@ -464,7 +464,8 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" {
 			continue
 		}
-		if gEnv.Key == cmdOut.Result.CommandID {
+		switch gEnv.Key {
+		case cmdOut.Result.CommandID:
 			for _, tr := range gEnv.Payload.Triples {
 				switch tr.Predicate {
 				case "uxs.command.phase":
@@ -480,7 +481,7 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 					}
 				}
 			}
-		} else if strings.HasSuffix(gEnv.Key, ".robotics.uxs.vehicle.1") {
+		case info.Vehicles.Quadcopter:
 			for _, tr := range gEnv.Payload.Triples {
 				if tr.Predicate == "uxs.health.armed" && tr.Object == false {
 					sawVehicleDisarmed = true
@@ -531,13 +532,14 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" {
 			continue
 		}
-		if gEnv.Key == cmdOut.Result.CommandID {
+		switch gEnv.Key {
+		case cmdOut.Result.CommandID:
 			for _, tr := range gEnv.Payload.Triples {
 				if tr.Predicate == "uxs.command.phase" && tr.Object == "confirmed" {
 					t.Fatalf("dropped-ACK disarm promoted to confirmed during subsequent activity")
 				}
 			}
-		} else if gEnv.Key == armOut.Result.CommandID {
+		case armOut.Result.CommandID:
 			for _, tr := range gEnv.Payload.Triples {
 				if tr.Predicate == "uxs.command.phase" {
 					if tr.Object == "commit_unknown" {
@@ -548,7 +550,7 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 					}
 				}
 			}
-		} else if strings.HasSuffix(gEnv.Key, ".robotics.uxs.vehicle.1") {
+		case info.Vehicles.Quadcopter:
 			for _, tr := range gEnv.Payload.Triples {
 				if tr.Predicate == "uxs.health.armed" && tr.Object == true {
 					sawVehicleArmedAgain = true

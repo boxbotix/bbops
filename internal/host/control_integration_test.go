@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -20,6 +21,7 @@ import (
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/graph"
 )
 
@@ -134,15 +136,47 @@ func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 		t.Fatal("vehicle sysid=1 was not admitted within 3s")
 	}
 
-	// Spoofed datagram from second port claiming sysid=1 while live must NOT hijack TX peer.
+	peerKey, err := uxsvocab.FormatVehicleKey(peerConn.LocalAddr().(*net.UDPAddr).AddrPort(), 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(peerConn): %v", err)
+	}
+
+	// Second allowed loopback sender claiming sysid=1 admits as a distinct session without hijacking peerConn;
+	// bare-sysid calls then fail closed with 409 ambiguous_vehicle_sysid while vehicle_id targets peerConn strictly.
 	if _, err := spoofConn.WriteToUDP(hbBytes, udpDst); err != nil {
 		t.Fatalf("spoofConn WriteToUDP: %v", err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	spoofKey, err := uxsvocab.FormatVehicleKey(spoofConn.LocalAddr().(*net.UDPAddr).AddrPort(), 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(spoofConn): %v", err)
+	}
+	spoofDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(spoofDeadline) {
+		if _, ok := rt.MAVLinkIngest().ActuationTargetByKey(spoofKey); ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	ambReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath,
+		bytes.NewBufferString(`{"sysid":1,"frame":"local-ned","vx":1.0,"vy":0,"vz":0,"yaw_rate":0,"engage":true}`))
+	if err != nil {
+		t.Fatalf("NewRequest ambiguous bare-sysid teleop: %v", err)
+	}
+	ambReq.Header.Set("Origin", baseURL)
+	ambReq.Header.Set("Content-Type", "application/json")
+	ambResp, err := http.DefaultClient.Do(ambReq)
+	if err != nil {
+		t.Fatalf("POST ambiguous bare-sysid /control/teleop: %v", err)
+	}
+	ambBody, _ := io.ReadAll(ambResp.Body)
+	_ = ambResp.Body.Close()
+	if ambResp.StatusCode != http.StatusConflict || !strings.Contains(string(ambBody), "ambiguous_vehicle_sysid") {
+		t.Fatalf("bare-sysid teleop status=%d body=%s, want 409 ambiguous_vehicle_sysid", ambResp.StatusCode, string(ambBody))
+	}
 
-	// 3. Before #31 ATTITUDE_QUATERNION, body-ned teleop is refused with 409 attitude_unmeasured and zero UDP frames.
+	// 3. Before #31 ATTITUDE_QUATERNION, body-ned teleop on peerKey is refused with 409 attitude_unmeasured and zero UDP frames.
 	preAttReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath,
-		bytes.NewBufferString(`{"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vehicle_id":%q,"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`, peerKey)))
 	if err != nil {
 		t.Fatalf("NewRequest pre-attitude body-ned teleop: %v", err)
 	}
@@ -173,18 +207,18 @@ func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 	}
 	attDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(attDeadline) {
-		if target, ok := rt.MAVLinkIngest().ActuationTarget(1); ok && target.HasAttitude {
+		if target, ok := rt.MAVLinkIngest().ActuationTargetByKey(peerKey); ok && target.HasAttitude {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if target, ok := rt.MAVLinkIngest().ActuationTarget(1); !ok || !target.HasAttitude {
-		t.Fatalf("vehicle sysid=1 HasAttitude did not flip true after #31: (%+v, %v)", target, ok)
+	if target, ok := rt.MAVLinkIngest().ActuationTargetByKey(peerKey); !ok || !target.HasAttitude {
+		t.Fatalf("vehicle %s HasAttitude did not flip true after #31: (%+v, %v)", peerKey, target, ok)
 	}
 
 	// 3b. Same-origin POST /control/teleop delivers GCS #0 HEARTBEAT + #84 velocity frame to peerConn (never spoofConn).
 	teleopReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath,
-		bytes.NewBufferString(`{"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vehicle_id":%q,"sysid":1,"frame":"body-ned","vx":1.4,"vy":-0.3,"vz":0,"yaw_rate":0.2,"engage":true}`, peerKey)))
 	if err != nil {
 		t.Fatalf("NewRequest teleop: %v", err)
 	}
@@ -244,7 +278,7 @@ func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 	// 4. Same-origin POST /control/command sends single #76 COMMAND_LONG, creates CommandEntity in ENTITY_STATES,
 	// and CAS-transitions pending -> confirmed upon inbound #77 COMMAND_ACK from pinned peer.
 	cmdReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.CommandFrontDoorPath,
-		bytes.NewBufferString(`{"sysid":1,"action":"hold-position"}`))
+		bytes.NewBufferString(fmt.Sprintf(`{"vehicle_id":%q,"sysid":1,"action":"hold-position"}`, peerKey)))
 	if err != nil {
 		t.Fatalf("NewRequest command: %v", err)
 	}

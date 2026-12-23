@@ -4239,11 +4239,18 @@ func makeTestVehicleHeartbeatFrameWithTier(t *testing.T, sysid, seq uint8, armed
 }
 
 func deliverTrackerOutcome(svc *Service, out mavlink.IngestOutcome, now time.Time) {
+	if out.Evicted != nil {
+		svc.OnSessionEvicted(*out.Evicted)
+	}
 	for _, ev := range out.Events {
 		svc.OnTransitionEvent(ev)
 	}
 	if out.CommandAck != nil {
-		svc.OnCommandAckFrame(out.SysID, out.CommandAckSeq, *out.CommandAck, now)
+		if ackPeer, _, err := uxsvocab.ParseEndpointVehicleKey(out.VehicleKey); err == nil {
+			svc.OnKeyCommandAckFrame(out.VehicleKey, ackPeer, out.SysID, out.CommandAckSeq, *out.CommandAck, now)
+		} else {
+			svc.OnCommandAckFrame(out.SysID, out.CommandAckSeq, *out.CommandAck, now)
+		}
 	}
 }
 
@@ -11430,8 +11437,9 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					}
 				}
 
-				// If replacement peerB displaced sysid=1, even if peerB later goes silent and peerA reconnects disarmed in svc2,
-				// targetDisplaced MUST remain latched and never confirm the displaced command!
+				// Under #114 endpoint-keyed session isolation, peerB != peerA admits a distinct vehicle key
+				// and never marks peerA's recovered command DisplacedBroken; when peerA reconnects disarmed,
+				// peerA's command preserves DisplacedIntact (-1) while remaining PhaseCommitUnknown (heartbeats never confirm).
 				if secondPeer != peerA {
 					now2 = now2.Add(3100 * time.Millisecond)
 					for _, ev := range tr2.EvaluateSilence(now2) {
@@ -11441,15 +11449,15 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 25, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
 					svc2.Advance(ctx, now2)
 					gotReconnected := lookupStoredEntity(t, store, disarmRes.CommandID)
-					if gotReconnected.PhaseState != PhaseCommitUnknown || gotReconnected.Displaced != DisplacedBroken {
-						t.Fatalf("admitBeforeRecovery=%v: re-admitted peerA after peerB displacement = %+v, want PhaseCommitUnknown Displaced=1", admitBeforeRecovery, gotReconnected)
+					if gotReconnected.PhaseState != PhaseCommitUnknown || gotReconnected.Displaced != DisplacedIntact {
+						t.Fatalf("admitBeforeRecovery=%v: re-admitted peerA after separate peerB session = %+v, want PhaseCommitUnknown Displaced=-1", admitBeforeRecovery, gotReconnected)
 					}
 				}
 			}
 
-			// Replacement Peer B (peerB != peerA) stamps DisplacedBroken (1) and stays PhaseCommitUnknown in both admission orders.
-			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, true, DisplacedBroken)
-			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, false, DisplacedBroken)
+			// Separate Peer B (peerB != peerA) admits an independent vehicle key without marking Peer A's command DisplacedBroken.
+			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, true, DisplacedIntact)
+			runRestartDisarmCase(t, peerB, mavcodec.DomainQuadcopter, false, DisplacedIntact)
 
 			// Same Peer A with matching domain preserves DisplacedIntact (-1) while staying PhaseCommitUnknown across heartbeats (D2).
 			runRestartDisarmCase(t, peerA, mavcodec.DomainQuadcopter, true, DisplacedIntact)
@@ -11725,11 +11733,21 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						activeSvc = svc2
 					}
 
-					// Replacement Peer B legitimately takes over sysid=1, receives its FIRST command, and returns MAV_RESULT_DENIED.
+					// Separate Peer B shares sysid=1, receives its FIRST command (via vehicle_id when >=2 sessions exist), and returns MAV_RESULT_DENIED.
+					vkeyB, err := uxsvocab.FormatVehicleKey(peerB, 1)
+					if err != nil {
+						t.Fatalf("FormatVehicleKey peerB: %v", err)
+					}
 					now = now.Add(20 * time.Millisecond)
 					deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, now), now)
 					now = now.Add(10 * time.Millisecond)
-					cmdB, err := activeSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: action})
+					if !withRestart {
+						var ambCE *ControlError
+						if _, ambErr := activeSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: action}); !errors.As(ambErr, &ambCE) || ambCE.Code != "ambiguous_vehicle_sysid" {
+							t.Fatalf("action=%s expected bare-sysid ambiguous_vehicle_sysid when peerA and peerB share sysid 1, got %v", action, ambErr)
+						}
+					}
+					cmdB, err := activeSvc.SubmitCommand(ctx, CommandRequest{VehicleID: vkeyB, SysID: 1, Action: action})
 					if err != nil {
 						t.Fatalf("action=%s restart=%v seq=%v SubmitCommand Peer B: %v", action, withRestart, withFrameSeq, err)
 					}
@@ -11746,7 +11764,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							Message:     ackMsg,
 						}, peerB, now), now)
 					} else {
-						activeSvc.OnCommandAck(1, ackMsg, now)
+						activeSvc.OnKeyCommandAck(vkeyB, peerB, 1, ackMsg, now)
 					}
 
 					entB, _ := store.get(cmdB.CommandID)
@@ -12044,10 +12062,14 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						}
 
 						// Peer A is admitted (still armed) and issues Disarm.
+						vkeyA, err := uxsvocab.FormatVehicleKey(peerA, 1)
+						if err != nil {
+							t.Fatalf("FormatVehicleKey peerA: %v", err)
+						}
 						now = now.Add(20 * time.Millisecond)
 						deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 						now = now.Add(10 * time.Millisecond)
-						disarmA, err := activeSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+						disarmA, err := activeSvc.SubmitCommand(ctx, CommandRequest{VehicleID: vkeyA, SysID: 1, Action: ActionDisarm})
 						if err != nil {
 							t.Fatalf("SubmitCommand Disarm Peer A: %v", err)
 						}
@@ -12067,7 +12089,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 								Message:     acceptedAck,
 							}, peerA, now), now)
 						} else {
-							activeSvc.OnCommandAck(1, acceptedAck, now)
+							activeSvc.OnKeyCommandAck(vkeyA, peerA, 1, acceptedAck, now)
 						}
 						gotA := lookupStoredEntity(t, store, disarmA.CommandID)
 						if gotA.PhaseState != PhaseCommitUnknown || gotA.AckResult != UnacknowledgedResult {
@@ -12079,7 +12101,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						now = now.Add(time.Second)
 						deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 12, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
 						activeSvc.Advance(ctx, now)
-						if tgt, ok := activeTr.ActuationTarget(1); !ok || tgt.Armed {
+						if tgt, ok := activeTr.ActuationTargetByKey(vkeyA); !ok || tgt.Armed {
 							t.Fatalf("phase=%s restart=%v seq=%v observed Peer A target = %+v (ok=%v), want Armed=false",
 								legacyPhase, restartAfterPeerB, withFrameSeq, tgt, ok)
 						}
@@ -12137,10 +12159,14 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			for _, ev := range trCtrl.EvaluateSilence(nowCtrl) {
 				svcCtrl.OnTransitionEvent(ev)
 			}
+			vkeyCtrlA, err := uxsvocab.FormatVehicleKey(peerA, 1)
+			if err != nil {
+				t.Fatalf("FormatVehicleKey ctrlA: %v", err)
+			}
 			nowCtrl = nowCtrl.Add(20 * time.Millisecond)
 			deliverTrackerOutcome(svcCtrl, trCtrl.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowCtrl), nowCtrl)
 			nowCtrl = nowCtrl.Add(10 * time.Millisecond)
-			ctrlDisarmA, err := svcCtrl.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			ctrlDisarmA, err := svcCtrl.SubmitCommand(ctx, CommandRequest{VehicleID: vkeyCtrlA, SysID: 1, Action: ActionDisarm})
 			if err != nil {
 				t.Fatalf("SubmitCommand ctrlDisarmA: %v", err)
 			}
@@ -12226,9 +12252,10 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				}
 			}
 
-			// Case A: svc1 crashes with Peer A's Disarm in PhasePending -> svc2 admits Peer B and recovers,
+			// Case A: svc1 crashes with Peer A's Disarm in PhasePending -> svc2 observes same-key Domain change on Peer A and recovers,
 			// exercising transient TransitionDisplaced failure + retry convergence.
 			{
+				_ = peerB
 				rec := newSnapshotRecordingStore(newStore(t))
 				tr1, _ := mavlink.NewTracker("boxbotix", "bbops")
 				now1 := time.Date(2026, 11, 28, 11, 0, 0, 0, time.UTC)
@@ -12261,7 +12288,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				if err != nil {
 					t.Fatalf("Case A NewService 2: %v", err)
 				}
-				deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, now2), now2)
+				deliverTrackerOutcome(svc2, tr2.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now2), now2)
 				now2 = now2.Add(20 * time.Millisecond)
 				svc2.Advance(ctx, now2)
 				if rec.transitionDisplacedFailureCount() < 1 {
@@ -13090,8 +13117,9 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			if err != nil {
 				t.Fatalf("History 1 NewService B: %v", err)
 			}
-			// Admit replacement Peer B BEFORE recovery runs so B is already admitted when pending Disarm transitions.
-			outB := trH1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowH1B)
+			_ = peerB
+			// Admit same-key continuity break (DomainRover on Peer A) BEFORE recovery runs so displacement transitions atomically.
+			outB := trH1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowH1B)
 			deliverTrackerOutcome(svcH1B, outB, nowH1B)
 			svcH1B.Advance(ctx, nowH1B)
 
@@ -13157,7 +13185,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			if err != nil {
 				t.Fatalf("History 2 NewService B: %v", err)
 			}
-			deliverTrackerOutcome(svcH2B, trH2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowH2B), nowH2B)
+			deliverTrackerOutcome(svcH2B, trH2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowH2B), nowH2B)
 			svcH2B.Advance(ctx, nowH2B)
 
 			snapsH2 := recH2.snapshots()
@@ -13462,7 +13490,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			Org: "boxbotix", Platform: "bbops", Targets: trD1B, Sender: &fakeFrameSender{}, Store: recD1,
 			Now: func() time.Time { return nowD1B },
 		})
-		deliverTrackerOutcome(svcD1B, trD1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowD1B), nowD1B)
+		deliverTrackerOutcome(svcD1B, trD1B.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowD1B), nowD1B)
 		svcD1B.Advance(ctx, nowD1B)
 
 		snapsD1 := recD1.snapshots()
@@ -13529,7 +13557,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			Org: "boxbotix", Platform: "bbops", Targets: trD2B, Sender: &fakeFrameSender{}, Store: recD2,
 			Now: func() time.Time { return nowD2B },
 		})
-		deliverTrackerOutcome(svcD2B, trD2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, nowD2B), nowD2B)
+		deliverTrackerOutcome(svcD2B, trD2B.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, nowD2B), nowD2B)
 		svcD2B.Advance(ctx, nowD2B)
 		if recD2.recordDisplacedFailureCount() == 0 {
 			t.Fatal("Defect 2 expected transient RecordDisplaced failure to fire")
@@ -13620,18 +13648,18 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			nowRet = nowRet.Add(1600 * time.Millisecond)
 			svcRet1.Advance(ctx, nowRet)
 
-			// Switch to Peer B -> Hold's Displaced=1 is persisted while PhaseState stays commit_unknown.
+			// Same-key Domain switch on Peer A -> Hold's Displaced=1 is persisted while PhaseState stays commit_unknown.
 			nowRet = nowRet.Add(100 * time.Millisecond)
-			tgPeerB := tgPeerA
-			tgPeerB.PeerAddr = peerB
-			tgPeerB.HeartbeatObservedUnixNs = nowRet.UnixNano()
-			retTargets.set(tgPeerB)
+			tgPeerBRover := tgPeerA
+			tgPeerBRover.Domain = uxsvocab.DomainRover
+			tgPeerBRover.HeartbeatObservedUnixNs = nowRet.UnixNano()
+			retTargets.set(tgPeerBRover)
 			svcRet1.Advance(ctx, nowRet)
 			if gotHoldDisp := lookupStoredEntity(t, returnStore, holdRet.CommandID); gotHoldDisp.PhaseState != PhaseCommitUnknown || gotHoldDisp.Displaced != DisplacedBroken {
-				t.Fatalf("return-then-dispatch Hold after switch to B = %+v, want PhaseCommitUnknown Displaced=1", gotHoldDisp)
+				t.Fatalf("return-then-dispatch Hold after switch to Rover = %+v, want PhaseCommitUnknown Displaced=1", gotHoldDisp)
 			}
 
-			// Switch back to Peer A in the SAME boot -> issue fresh Disarm -> let it time out while A remains target.
+			// Switch back to Quadcopter on Peer A in the SAME boot -> issue fresh Disarm -> let it time out while A remains Quadcopter.
 			nowRet = nowRet.Add(100 * time.Millisecond)
 			tgPeerA.HeartbeatObservedUnixNs = nowRet.UnixNano()
 			retTargets.set(tgPeerA)
@@ -13647,7 +13675,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 				t.Fatalf("return-then-dispatch Disarm before restart = %+v, want PhaseCommitUnknown Displaced=-1", preRestartDisarm)
 			}
 
-			// Restart while Peer A remains the live target: Disarm MUST keep Displaced=-1 and PhaseCommitUnknown!
+			// Restart while Peer A remains Quadcopter: Disarm MUST keep Displaced=-1 and PhaseCommitUnknown!
 			nowRet2 := nowRet.Add(500 * time.Millisecond)
 			tgPeerA.HeartbeatObservedUnixNs = nowRet2.UnixNano()
 			retTargets.set(tgPeerA)
@@ -13667,13 +13695,13 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			if postAckDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); postAckDisarm.Displaced != DisplacedIntact {
 				t.Fatalf("return-then-dispatch Disarm after Peer A heartbeat/ACK = %+v, want Displaced=-1", postAckDisarm)
 			}
-			// And if Peer B genuinely replaces Peer A AFTER restart on svcRet2, Disarm now records Displaced=1.
+			// And if Peer A changes Domain to Rover AFTER restart on svcRet2, Disarm now records Displaced=1.
 			nowRet2 = nowRet2.Add(2 * time.Second)
-			tgPeerB.HeartbeatObservedUnixNs = nowRet2.UnixNano()
-			retTargets.set(tgPeerB)
+			tgPeerBRover.HeartbeatObservedUnixNs = nowRet2.UnixNano()
+			retTargets.set(tgPeerBRover)
 			svcRet2.Advance(ctx, nowRet2)
 			if postSwitchDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); postSwitchDisarm.Displaced != DisplacedBroken {
-				t.Fatalf("return-then-dispatch Disarm after post-restart switch to Peer B = %+v, want Displaced=1", postSwitchDisarm)
+				t.Fatalf("return-then-dispatch Disarm after post-restart same-key Domain switch = %+v, want Displaced=1", postSwitchDisarm)
 			}
 		})
 
@@ -13811,19 +13839,19 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 					targets1.set(tg)
 					svc1.Advance(ctx, now1)
 
-					// Switch to Peer B -> Hold becomes Displaced=1.
+					// Same-key Domain switch on Peer A -> Hold becomes Displaced=1.
 					now1 = now1.Add(50 * time.Millisecond)
-					tg.PeerAddr = peerB
+					tg.Domain = uxsvocab.DomainRover
 					tg.HeartbeatObservedUnixNs = now1.UnixNano()
 					targets1.set(tg)
 					svc1.Advance(ctx, now1)
 					if g := lookupStoredEntity(t, st, holdRes.CommandID); g.Displaced != DisplacedBroken {
-						t.Fatalf("Hold after switch to Peer B = %+v, want Displaced=1", g)
+						t.Fatalf("Hold after same-key Domain switch = %+v, want Displaced=1", g)
 					}
 
-					// Return to Peer A, then step wall clock BACKWARD by 10 seconds before issuing Disarm!
+					// Return Peer A to Quadcopter, then step wall clock BACKWARD by 10 seconds before issuing Disarm!
 					now1 = now1.Add(50 * time.Millisecond)
-					tg.PeerAddr = peerA
+					tg.Domain = uxsvocab.DomainQuadcopter
 					tg.HeartbeatObservedUnixNs = now1.UnixNano()
 					targets1.set(tg)
 					svc1.Advance(ctx, now1)
@@ -13851,6 +13879,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 					now2 := now1.Add(500 * time.Millisecond)
 					tg2 := tg
 					tg2.PeerAddr = peerA
+					tg2.Domain = uxsvocab.DomainQuadcopter
 					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
 					svc2, err := NewService(Options{
 						Org: "boxbotix", Platform: "bbops", Targets: targets2, Sender: &fakeFrameSender{}, Store: st,
@@ -13878,14 +13907,14 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 					}
 					assertPeerADisarmedAndAckedStaysUnknown(t, "History1/"+orderName, st, disarmRes.CommandID, mavcodec.MAVCmdComponentArmDisarm, now2.Add(time.Second))
 
-					// Now switch svc2 to Peer B -> Disarm's own continuity breaks, so Disarm becomes Displaced=1.
+					// Now switch Peer A Domain to Rover on svc2 -> Disarm's own continuity breaks, so Disarm becomes Displaced=1.
 					now2 = now2.Add(2 * time.Second)
-					tg2.PeerAddr = peerB
+					tg2.Domain = uxsvocab.DomainRover
 					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
 					targets2.set(tg2)
 					svc2.Advance(ctx, now2)
 					if gDisarm := lookupStoredEntity(t, st, disarmRes.CommandID); gDisarm.Displaced != DisplacedBroken {
-						t.Fatalf("Disarm after post-restart switch to Peer B = %+v, want Displaced=1", gDisarm)
+						t.Fatalf("Disarm after post-restart same-key Domain switch = %+v, want Displaced=1", gDisarm)
 					}
 				})
 
@@ -14124,14 +14153,14 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 						t.Fatalf("open same-cmdID commands displaced while Peer A intact: arm=%+v disarm=%+v", gArm, gDis)
 					}
 
-					// Peer B replaces Peer A -> BOTH Arm (detached in openContinuity) and Disarm become Displaced=1; settled stays Displaced=-1.
+					// Same-key Domain switch on Peer A -> BOTH Arm (detached in openContinuity) and Disarm become Displaced=1; settled stays Displaced=-1.
 					now2 = now2.Add(100 * time.Millisecond)
-					tg2.PeerAddr = peerB
+					tg2.Domain = uxsvocab.DomainRover
 					tg2.HeartbeatObservedUnixNs = now2.UnixNano()
 					targets2.set(tg2)
 					svc2.Advance(ctx, now2)
 					if gArm, gDis := lookupStoredEntity(t, st, armRes.CommandID), lookupStoredEntity(t, st, disarmRes.CommandID); gArm.Displaced != DisplacedBroken || gDis.Displaced != DisplacedBroken {
-						t.Fatalf("after switch to Peer B want BOTH same-cmdID open commands Displaced=1: arm=%+v disarm=%+v", gArm, gDis)
+						t.Fatalf("after same-key Domain switch want BOTH same-cmdID open commands Displaced=1: arm=%+v disarm=%+v", gArm, gDis)
 					}
 					if gSettled := lookupStoredEntity(t, st, settledRes.CommandID); gSettled.PhaseState != PhaseConfirmed || gSettled.AckResult != 0 || gSettled.Displaced != DisplacedIntact {
 						t.Fatalf("settled command mutated: %+v", gSettled)
@@ -14203,10 +14232,10 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 					var model []*refCmd
 					applyObservationToModel := func() {
 						for _, m := range model {
-							if m.terminal || m.displaced == DisplacedBroken {
+							if m.terminal || m.displaced == DisplacedBroken || curPeer != m.peer {
 								continue
 							}
-							if curPeer != m.peer || curDomainStr != m.domain || (m.sitlOnly && curTierStr != uxsvocab.LinkTierSITLLocal) {
+							if curDomainStr != m.domain || (m.sitlOnly && curTierStr != uxsvocab.LinkTierSITLLocal) {
 								m.displaced = DisplacedBroken
 							}
 						}
@@ -14243,9 +14272,9 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 									ackRes = mavcodec.MAVResultDenied
 									wantPh = PhaseRejected
 								}
-								sender.onSend = func(f mavcodec.Frame, _ netip.AddrPort) error {
+								sender.onSend = func(f mavcodec.Frame, sendPeer netip.AddrPort) error {
 									if cl, ok := f.Message.(mavcodec.CommandLong); ok {
-										svc.OnCommandAck(1, mavcodec.CommandAck{Command: cl.Command, Result: ackRes}, curNow.Add(time.Millisecond))
+										svc.OnKeyCommandAck("", sendPeer, 1, mavcodec.CommandAck{Command: cl.Command, Result: ackRes}, curNow.Add(time.Millisecond))
 									}
 									return nil
 								}
@@ -14308,7 +14337,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 							if curTierStr == uxsvocab.LinkTierSITLLocal {
 								curTierStr = uxsvocab.LinkTierDirectBench
 								for _, m := range model {
-									if !m.terminal && m.displaced == DisplacedIntact && m.sitlOnly {
+									if !m.terminal && m.displaced == DisplacedIntact && m.peer == curPeer && m.sitlOnly {
 										tierBreaks++
 									}
 								}
@@ -14326,7 +14355,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 								curDomainStr = uxsvocab.DomainQuadcopter
 							}
 							for _, m := range model {
-								if !m.terminal && m.displaced == DisplacedIntact && m.domain != curDomainStr {
+								if !m.terminal && m.displaced == DisplacedIntact && m.peer == curPeer && m.domain != curDomainStr {
 									domainBreaks++
 								}
 							}
@@ -14959,4 +14988,352 @@ func TestSubmitTeleopBodyNEDAttitudeGateAndStopRelease(t *testing.T) {
 	if !sawBody {
 		t.Fatal("expected outbound #84 with MAV_FRAME_BODY_NED after HasAttitude=true")
 	}
+}
+
+// spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+// spec: uxs-control / Signing 5-second post-connect and link-restoration holdoff and clock_sync_locked actuation gate
+func TestEndpointKeyedMultiVehicleSameSysIDIsolationAndEviction(t *testing.T) {
+	ctx := context.Background()
+	peerA := netip.MustParseAddrPort("127.0.0.1:24551")
+	peerB := netip.MustParseAddrPort("127.0.0.1:24552")
+	vkeyA, err := uxsvocab.FormatVehicleKey(peerA, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(peerA): %v", err)
+	}
+	vkeyB, err := uxsvocab.FormatVehicleKey(peerB, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(peerB): %v", err)
+	}
+	entityA, err := uxsvocab.VehicleEntityIDForEndpoint("boxbotix", "bbops", peerA, 1)
+	if err != nil {
+		t.Fatalf("VehicleEntityIDForEndpoint(peerA): %v", err)
+	}
+
+	// 1. Multi-vehicle same-sysid actuation, 409 ambiguous_vehicle_sysid fail-closed gate,
+	//    unambiguous single-session pinning mid-Create, and configurable station gcs_sysid.
+	t.Run("multi_vehicle_same_sysid_routing_409_ambiguous_and_single_session_pinning", func(t *testing.T) {
+		tr, err := mavlink.NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker: %v", err)
+		}
+		if err := tr.SetGCSSysID(250); err != nil {
+			t.Fatalf("SetGCSSysID(250): %v", err)
+		}
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			GCSSysID: 250,
+			Targets:  tr,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		// Admit only Peer A first; start a bare-sysid SubmitCommand and admit Peer B mid-Create!
+		// The resolved target for the new request MUST remain pinned to Peer A and succeed.
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+		store.afterCreate = func(_ CommandEntity) {
+			deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainRover, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, now.Add(time.Millisecond)), now.Add(time.Millisecond))
+		}
+		pinnedRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+		store.afterCreate = nil
+		if err != nil {
+			t.Fatalf("single-session bare-sysid request admitted Peer B mid-Create failed: %v", err)
+		}
+		if pinnedRes.VehicleID != vkeyA || pinnedRes.EntityID != entityA || pinnedRes.Endpoint != peerA.String() {
+			t.Fatalf("pinnedRes = %+v, want VehicleID=%s EntityID=%s Endpoint=%s", pinnedRes, vkeyA, entityA, peerA)
+		}
+		sentBeforeAmbiguous := sender.snapshot()
+		var sawPinnedCmdA bool
+		for _, rec := range sentBeforeAmbiguous {
+			if rec.frame.SystemID != 250 {
+				t.Fatalf("outbound frame SystemID = %d, want configured gcs_sysid 250", rec.frame.SystemID)
+			}
+			if _, ok := rec.frame.Message.(mavcodec.CommandLong); ok && rec.peer == peerA {
+				sawPinnedCmdA = true
+			}
+		}
+		if !sawPinnedCmdA {
+			t.Fatalf("expected #76 COMMAND_LONG sent strictly to pinned peerA, got %+v", sentBeforeAmbiguous)
+		}
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence:    2,
+			SystemID:    1,
+			ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{
+				Command:      mavcodec.MAVCmdNavLoiterUnlim,
+				Result:       mavcodec.MAVResultAccepted,
+				TargetSystem: 250,
+			},
+		}, peerA, now.Add(5*time.Millisecond)), now.Add(5*time.Millisecond))
+		if gotPinned := lookupStoredEntity(t, store, pinnedRes.CommandID); gotPinned.PhaseState != PhaseConfirmed {
+			t.Fatalf("pinnedRes after TargetSystem=250 ACK = %+v, want confirmed", gotPinned)
+		}
+
+		// Now both Peer A and Peer B share sysid=1: bare-sysid /control/command and /control/teleop MUST fail closed with 409 and zero packets.
+		beforeCount := len(sender.snapshot())
+		var ce *ControlError
+		if _, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition}); !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "ambiguous_vehicle_sysid" {
+			t.Fatalf("bare-sysid SubmitCommand err = %v, want 409 ambiguous_vehicle_sysid", err)
+		}
+		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{SysID: 1, Vx: 1.0, Engage: true}); !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "ambiguous_vehicle_sysid" {
+			t.Fatalf("bare-sysid SubmitTeleop err = %v, want 409 ambiguous_vehicle_sysid", err)
+		}
+		if afterCount := len(sender.snapshot()); afterCount != beforeCount {
+			t.Fatalf("ambiguous bare-sysid requests emitted %d packets, want 0", afterCount-beforeCount)
+		}
+
+		// vehicle_id-targeted teleop and status isolate Peer A vs Peer B cleanly.
+		now = now.Add(20 * time.Millisecond)
+		teleopB, err := svc.SubmitTeleop(ctx, TeleopRequest{VehicleID: vkeyB, Session: "sess-b", Seq: 1, Vx: 2.5, Engage: true})
+		if err != nil || !teleopB.LeaseActive || teleopB.VehicleID != vkeyB {
+			t.Fatalf("SubmitTeleop(vkeyB) = (%+v, %v)", teleopB, err)
+		}
+		if !svc.HasActiveLeaseByKey(vkeyB) || svc.HasActiveLeaseByKey(vkeyA) || svc.HasActiveLease(1) {
+			t.Fatalf("lease isolation broken: HasActiveLeaseByKey(B)=%v (A)=%v HasActiveLease(1)=%v",
+				svc.HasActiveLeaseByKey(vkeyB), svc.HasActiveLeaseByKey(vkeyA), svc.HasActiveLease(1))
+		}
+
+		recStatus := httptest.NewRecorder()
+		svc.ServeStatus(recStatus, httptest.NewRequest(http.MethodGet, "/control/status?vehicle_id="+vkeyB, nil))
+		if recStatus.Code != http.StatusOK {
+			t.Fatalf("GET /control/status?vehicle_id=%s code = %d", vkeyB, recStatus.Code)
+		}
+		var statusEnv Envelope[StatusResult]
+		if err := json.Unmarshal(recStatus.Body.Bytes(), &statusEnv); err != nil || statusEnv.Result == nil || len(statusEnv.Result.Vehicles) != 1 ||
+			statusEnv.Result.Vehicles[0].VehicleID != vkeyB || statusEnv.Result.Vehicles[0].Endpoint != peerB.String() {
+			t.Fatalf("GET /control/status?vehicle_id=%s = %s", vkeyB, recStatus.Body.String())
+		}
+	})
+
+	// 2. Both Judge Finding 1 open-command isolation histories (silence link_lost AND host restart):
+	//    Peer B (same sysid=1) sending #0 HEARTBEAT and #77 COMMAND_ACK never marks Peer A's open command
+	//    DisplacedBroken and never settles or consumes ACK accounting on it; Peer A reconciles strictly
+	//    against Peer A's target and peer preserving existing expiry, ACK-fence, and same-key continuity gates.
+	for _, acrossRestart := range []bool{false, true} {
+		for _, sitlAction := range []bool{false, true} {
+			action := ActionHoldPosition
+			wantCmdID := uint16(mavcodec.MAVCmdNavLoiterUnlim)
+			if sitlAction {
+				action = ActionSITLCompanionBlackout
+				wantCmdID = mavcodec.MAVCmdUser1
+			}
+			name := fmt.Sprintf("restart=%v_sitlOnly=%v", acrossRestart, sitlAction)
+			t.Run("open_command_cross_key_isolation/"+name, func(t *testing.T) {
+				store := newFakeCommandStore()
+				tr1, _ := mavlink.NewTracker("boxbotix", "bbops")
+				now := time.Date(2026, 12, 23, 12, 30, 0, 0, time.UTC)
+				svc1, err := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: tr1, Sender: &fakeFrameSender{}, Store: store,
+					Now: func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService 1: %v", err)
+				}
+
+				deliverTrackerOutcome(svc1, tr1.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				now = now.Add(10 * time.Millisecond)
+				cmdA, err := svc1.SubmitCommand(ctx, CommandRequest{VehicleID: entityA, Action: action})
+				if err != nil {
+					t.Fatalf("SubmitCommand Peer A: %v", err)
+				}
+				// Advance past 1500ms ACK timeout so cmdA enters commit_unknown before silence or restart.
+				now = now.Add(1600 * time.Millisecond)
+				svc1.Advance(ctx, now)
+
+				activeTr := tr1
+				activeSvc := svc1
+				if acrossRestart {
+					tr2, _ := mavlink.NewTracker("boxbotix", "bbops")
+					now = now.Add(100 * time.Millisecond)
+					svc2, rErr := NewService(Options{
+						Org: "boxbotix", Platform: "bbops", Targets: tr2, Sender: &fakeFrameSender{}, Store: store,
+						Now: func() time.Time { return now },
+					})
+					if rErr != nil {
+						t.Fatalf("NewService 2: %v", rErr)
+					}
+					activeTr = tr2
+					activeSvc = svc2
+				} else {
+					now = now.Add(3100 * time.Millisecond)
+					for _, ev := range tr1.EvaluateSilence(now) {
+						svc1.OnTransitionEvent(ev)
+					}
+				}
+
+				// Peer B (different endpoint, same sysid=1) admits with Rover heartbeat and sends #77 ACCEPTED!
+				now = now.Add(20 * time.Millisecond)
+				deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainRover, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerB, now), now)
+				now = now.Add(10 * time.Millisecond)
+				deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(mavcodec.Frame{
+					Sequence:    11,
+					SystemID:    1,
+					ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{
+						Command: wantCmdID,
+						Result:  mavcodec.MAVResultAccepted,
+					},
+				}, peerB, now), now)
+				activeSvc.Advance(ctx, now)
+
+				gotMid := lookupStoredEntity(t, store, cmdA.CommandID)
+				if gotMid.Displaced != DisplacedIntact || gotMid.AckAccounted != 0 {
+					t.Fatalf("Peer B falsely displaced or accounted Peer A command: %+v", gotMid)
+				}
+				if gotMid.PhaseState == PhaseConfirmed || gotMid.PhaseState == PhaseRejected {
+					t.Fatalf("Peer B ACK falsely settled Peer A command: %+v", gotMid)
+				}
+
+				// Peer A returns with matching Quadcopter continuity and sends its own #77 ACCEPTED.
+				now = now.Add(30 * time.Millisecond)
+				deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 20, mavcodec.DomainQuadcopter, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				now = now.Add(20 * time.Millisecond)
+				deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 21, mavcodec.DomainQuadcopter, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+				activeSvc.Advance(ctx, now)
+				gotAfterReturn := lookupStoredEntity(t, store, cmdA.CommandID)
+				if gotAfterReturn.Displaced != DisplacedIntact {
+					t.Fatalf("Peer A return mutated Displaced: %+v", gotAfterReturn)
+				}
+
+				now = now.Add(10 * time.Millisecond)
+				deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(mavcodec.Frame{
+					Sequence:    22,
+					SystemID:    1,
+					ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{
+						Command: wantCmdID,
+						Result:  mavcodec.MAVResultAccepted,
+					},
+				}, peerA, now), now)
+				gotFinal := lookupStoredEntity(t, store, cmdA.CommandID)
+				if gotFinal.Displaced != DisplacedIntact {
+					t.Fatalf("Peer A final Displaced = %d, want %d (%+v)", gotFinal.Displaced, DisplacedIntact, gotFinal)
+				}
+				switch {
+				case acrossRestart:
+					// Restart preserves pre-restart ACK sequence uncertainty (commit_unknown, AckAccounted=1, Displaced=-1),
+					// and a subsequent same-key Domain break on Peer A marks DisplacedBroken=1!
+					if gotFinal.PhaseState != PhaseCommitUnknown || gotFinal.AckAccounted != 1 {
+						t.Fatalf("post-restart Peer A #77 = %+v, want PhaseCommitUnknown AckAccounted=1", gotFinal)
+					}
+					now = now.Add(20 * time.Millisecond)
+					deliverTrackerOutcome(activeSvc, activeTr.IngestFrame(makeHBWithDomainAndTier(t, 1, 23, mavcodec.DomainRover, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
+					activeSvc.Advance(ctx, now)
+					if gotDisp := lookupStoredEntity(t, store, cmdA.CommandID); gotDisp.Displaced != DisplacedBroken {
+						t.Fatalf("same-key Domain break on Peer A failed to mark DisplacedBroken: %+v", gotDisp)
+					}
+				case sitlAction:
+					// Live SITL-only command is not preempted by link_lost and settles cleanly to PhaseConfirmed on Peer A's #77!
+					if gotFinal.PhaseState != PhaseConfirmed || gotFinal.AckResult != int(mavcodec.MAVResultAccepted) {
+						t.Fatalf("live SITL command after Peer A return + #77 = %+v, want PhaseConfirmed", gotFinal)
+					}
+				default:
+					// Live standard command was preempted by Peer A's own link_lost while keeping DisplacedIntact (-1).
+					if gotFinal.PhaseState != PhasePreempted {
+						t.Fatalf("live standard command after Peer A link_lost = %+v, want PhasePreempted", gotFinal)
+					}
+				}
+			})
+		}
+	}
+
+	// 3. MaxVehicleSessions=512 linkLost eviction retires transient control state with sessionGen fencing
+	//    while preserving durable CommandEntity records.
+	t.Run("eviction_retires_transient_control_state_and_fences_late_old_session_events", func(t *testing.T) {
+		store := newFakeCommandStore()
+		tr, _ := mavlink.NewTracker("boxbotix", "bbops")
+		now := time.Date(2026, 12, 23, 13, 0, 0, 0, time.UTC)
+		svc, err := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: store,
+			Now: func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		peer0 := netip.MustParseAddrPort("127.0.0.1:30000")
+		vkey0, _ := uxsvocab.FormatVehicleKey(peer0, 1)
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, now), now)
+		tgt0, ok := tr.ActuationTargetByKey(vkey0)
+		if !ok || tgt0.SessionGen == 0 {
+			t.Fatalf("initial peer0 target = %+v (ok=%v)", tgt0, ok)
+		}
+		gen1 := tgt0.SessionGen
+
+		now = now.Add(10 * time.Millisecond)
+		durableCmd, err := svc.SubmitCommand(ctx, CommandRequest{VehicleID: vkey0, Action: ActionHoldPosition})
+		if err != nil {
+			t.Fatalf("SubmitCommand peer0: %v", err)
+		}
+
+		// Admit 511 more peers and let all 512 enter linkLost (latching preemption on vkey0).
+		for i := 1; i < mavlink.MaxVehicleSessions; i++ {
+			p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(30000+i))
+			deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), p, now), now)
+		}
+		now = now.Add(3100 * time.Millisecond)
+		for _, ev := range tr.EvaluateSilence(now) {
+			svc.OnTransitionEvent(ev)
+		}
+		if !svc.IsPreemptedByKey(vkey0) {
+			t.Fatal("expected vkey0 to hold preemption latch on link_lost prior to eviction")
+		}
+
+		// Admit 513th peer -> evicts oldest linkLost peer0 (gen1) and retires control transient state!
+		now = now.Add(10 * time.Millisecond)
+		peer512 := netip.MustParseAddrPort("127.0.0.1:30512")
+		out512 := tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 1, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer512, now)
+		if out512.Evicted == nil || out512.Evicted.VehicleKey != vkey0 || out512.Evicted.SessionGen != gen1 {
+			t.Fatalf("expected eviction of (%s, gen=%d), got %+v", vkey0, gen1, out512.Evicted)
+		}
+		deliverTrackerOutcome(svc, out512, now)
+
+		if svc.IsPreemptedByKey(vkey0) {
+			t.Fatal("expected evicted vkey0 transient preemption latch to be retired")
+		}
+		if gotDurable := lookupStoredEntity(t, store, durableCmd.CommandID); gotDurable.ID != durableCmd.CommandID {
+			t.Fatalf("durable CommandEntity lost on transient session eviction: %+v", gotDurable)
+		}
+
+		// Re-admit peer0 (receives strictly higher sessionGen > gen1) and engage teleop cleanly.
+		now = now.Add(10 * time.Millisecond)
+		deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 2, mavcodec.DomainQuadcopter, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peer0, now), now)
+		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+			Sequence: 3, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peer0, now), now)
+		tgtRe, ok := tr.ActuationTargetByKey(vkey0)
+		if !ok || tgtRe.SessionGen <= gen1 {
+			t.Fatalf("re-admitted peer0 SessionGen = %d, want > %d", tgtRe.SessionGen, gen1)
+		}
+
+		if _, err := svc.SubmitTeleop(ctx, TeleopRequest{VehicleID: vkey0, Session: "fresh-gen", Seq: 1, Vx: 1.0, Engage: true}); err != nil {
+			t.Fatalf("re-admitted peer0 SubmitTeleop failed: %v", err)
+		}
+		if !svc.HasActiveLeaseByKey(vkey0) {
+			t.Fatal("expected active lease on re-admitted peer0")
+		}
+
+		// Late stale transition event carrying retired SessionGen == gen1 MUST be fenced and MUST NOT revoke the re-admitted lease!
+		svc.OnTransitionEvent(mavlink.TransitionEvent{
+			Kind:       mavlink.EventKindLinkLost,
+			VehicleKey: vkey0,
+			SessionGen: gen1,
+			SysID:      1,
+			Authority:  uxsvocab.AuthorityMCUFailsafe,
+			Timestamp:  now.UnixMilli(),
+		})
+		if !svc.HasActiveLeaseByKey(vkey0) || svc.IsPreemptedByKey(vkey0) {
+			t.Fatalf("stale retired gen=%d event revoked or latched re-admitted gen=%d session", gen1, tgtRe.SessionGen)
+		}
+	})
 }

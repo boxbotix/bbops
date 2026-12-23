@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -465,6 +466,23 @@ func TestEncodeVehicleCoTDeterministicUIDDatumTrackAndPlatformCop(t *testing.T) 
 	}
 	if d, eErr := copExp.Export(localCopCand, obs); eErr != nil || d.Outcome != ShareEmit || d.UID != "bbops.acme.cop.uxs.1" {
 		t.Fatalf("platform=cop local vehicle = (%+v, %v), want ShareEmit uid=bbops.acme.cop.uxs.1", d, eErr)
+	}
+	epSnap, err := uxsvocab.NewVehicleSnapshotForEndpoint("acme", "cop", netip.MustParseAddrPort("127.0.0.1:14561"), 1, uxsvocab.DomainQuadcopter)
+	if err != nil {
+		t.Fatalf("NewVehicleSnapshotForEndpoint: %v", err)
+	}
+	epSnap.HasGlobalPos = true
+	epSnap.GlobalPosObservedUnixNs = obs.UnixNano()
+	epSnap.Latitude = 37.77
+	epSnap.Longitude = -122.41
+	epCand := ShareCandidateFromSnapshot(*epSnap, 3*time.Second)
+	if _, _, encErr := EncodeVehicleCoT("acme", "cop", epCand, obs, 3*time.Second, 15*time.Second, DefaultMaxEventBytes); encErr != nil {
+		t.Fatalf("endpoint-keyed vehicle snapshot EncodeVehicleCoT failed: %v", encErr)
+	}
+	mismatchedEpCand := epCand
+	mismatchedEpCand.EntityID = "acme.cop.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s2"
+	if _, _, encErr := EncodeVehicleCoT("acme", "cop", mismatchedEpCand, obs, 3*time.Second, 15*time.Second, DefaultMaxEventBytes); encErr == nil {
+		t.Fatal("mismatched sysid endpoint-keyed candidate succeeded, want error")
 	}
 	extCopCand := localCopCand
 	extCopCand.EntityID = "acme.cop.situational.cop.contact.lab-0123456789abcdef"

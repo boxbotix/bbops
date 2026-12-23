@@ -1,6 +1,7 @@
 package mavlink
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/c360studio/semengine/payloadregistry"
 	"github.com/c360studio/semengine/types"
 	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func allocateLoopbackUDPPort(t *testing.T) int {
@@ -539,13 +541,26 @@ func TestTrackerSessionAdmissionSanitizationAndThreeLanes(t *testing.T) {
 		t.Fatalf("PeerAddr(2) = (%v, %v), want (%v, true)", gotPeer, ok, peerA)
 	}
 
-	// OQ1 Option A: Mismatched peerB while sysid=2 is live is rejected without redirecting PeerAddr or emitting events.
-	spoofOut := tracker.IngestDatagram(encodeFrameBytes(t, 2, 1, 4, validRoverHB), peerB, t0.Add(500*time.Millisecond))
+	// Second allowed peerB sharing sysid=2 admits as its own independent session without redirecting peerA;
+	// verify peerA stays isolated when we exercise peerA's own single-session path on a clean tracker or distinct sysid.
+	disallowedTracker, err := NewTrackerWithOptions("boxbotix", "bbops", DefaultLinkTimeout, DefaultSupervisoryTimeout, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+	if err != nil {
+		t.Fatalf("NewTrackerWithOptions(disallowedTracker): %v", err)
+	}
+	_ = disallowedTracker.IngestDatagram(encodeFrameBytes(t, 2, 1, 3, validRoverHB), peerA, t0)
+	spoofOut := disallowedTracker.IngestDatagram(encodeFrameBytes(t, 2, 1, 4, validRoverHB), netip.MustParseAddrPort("10.0.0.9:45002"), t0.Add(500*time.Millisecond))
 	if spoofOut.Accepted || !spoofOut.CountedError || len(spoofOut.Events) != 0 || spoofOut.UrgentSKGSync {
-		t.Fatalf("spoofed peerB HEARTBEAT while live outcome = %+v, want rejected", spoofOut)
+		t.Fatalf("disallowed peerB HEARTBEAT while live outcome = %+v, want rejected", spoofOut)
+	}
+	if gotPeer, ok := disallowedTracker.PeerAddr(2); !ok || gotPeer != peerA {
+		t.Fatalf("PeerAddr(2) after disallowed peerB = (%v, %v), want (%v, true)", gotPeer, ok, peerA)
+	}
+	unadmittedNonHB := tracker.IngestDatagram(encodeFrameBytes(t, 2, 1, 4, mavcodec.SysStatus{Load: 999}), peerB, t0.Add(500*time.Millisecond))
+	if unadmittedNonHB.Accepted || len(unadmittedNonHB.Events) != 0 || unadmittedNonHB.UrgentSKGSync {
+		t.Fatalf("unadmitted peerB non-HB outcome = %+v, want ignored", unadmittedNonHB)
 	}
 	if gotPeer, ok := tracker.PeerAddr(2); !ok || gotPeer != peerA {
-		t.Fatalf("PeerAddr(2) after spoofed peerB = (%v, %v), want (%v, true)", gotPeer, ok, peerA)
+		t.Fatalf("PeerAddr(2) after unadmitted peerB non-HB = (%v, %v), want (%v, true)", gotPeer, ok, peerA)
 	}
 
 	// Steady HEARTBEAT from pinned peerA refreshes liveness without emitting an edge event.
@@ -853,9 +868,9 @@ func TestTrackerLinkLossSilenceThresholdsAndRestoration(t *testing.T) {
 	if err != nil || len(initBatch) != 2 {
 		t.Fatalf("initial BuildPeriodicBatch = (%d, %v), want 2 items", len(initBatch), err)
 	}
-	confirmed := map[uint8]uint64{
-		initBatch[0].SysID: initBatch[0].Rev,
-		initBatch[1].SysID: initBatch[1].Rev,
+	confirmed := map[string]ConfirmedRevision{
+		initBatch[0].VehicleKey: {SessionGen: initBatch[0].SessionGen, Rev: initBatch[0].Rev},
+		initBatch[1].VehicleKey: {SessionGen: initBatch[1].SessionGen, Rev: initBatch[1].Rev},
 	}
 
 	// Rejected datagrams (GCS HB, bad sysid/compid, NaN #31, out-of-bounds #33, outbound #76) MUST NOT refresh lastPacketAt.
@@ -1240,6 +1255,14 @@ func TestComponentSerializesSilenceLossBeforeConcurrentResumption(t *testing.T) 
 		t.Fatalf("WriteToUDP(LocalPositionNED): %v", err)
 	}
 
+	clientAP := udpClient.LocalAddr().(*net.UDPAddr).AddrPort()
+	wantVKey, err := uxsvocab.FormatVehicleKey(clientAP, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(clientAP): %v", err)
+	}
+	wantEventSubj := "bbops.telemetry.events." + wantVKey
+	wantTelSubj := "bbops.telemetry." + wantVKey
+
 	// Collect wire order while JetStream publishBatch remains blocked!
 	var wireOrder []string
 	for len(wireOrder) < 3 {
@@ -1248,23 +1271,23 @@ func TestComponentSerializesSilenceLossBeforeConcurrentResumption(t *testing.T) 
 			t.Fatalf("NextMsg(%d): %v (wireOrder so far: %v)", len(wireOrder), nextErr, wireOrder)
 		}
 		switch msg.Subject {
-		case "bbops.telemetry.events.1":
+		case wantEventSubj:
 			var ev TransitionEvent
 			if uErr := json.Unmarshal(msg.Data, &ev); uErr != nil {
 				t.Fatalf("unmarshal TransitionEvent: %v", uErr)
 			}
 			wireOrder = append(wireOrder, ev.Kind)
-		case "bbops.telemetry.1":
+		case wantTelSubj:
 			var tf TelemetryFrame
 			if uErr := json.Unmarshal(msg.Data, &tf); uErr != nil {
 				t.Fatalf("unmarshal TelemetryFrame: %v", uErr)
 			}
-			if !tf.HasLocalPos || tf.NEDXYZ[0] != 42 {
-				t.Fatalf("TelemetryFrame = %+v, want NEDXYZ[0]=42", tf)
+			if !tf.HasLocalPos || tf.NEDXYZ[0] != 42 || tf.VehicleKey != wantVKey {
+				t.Fatalf("TelemetryFrame = %+v, want NEDXYZ[0]=42 VehicleKey=%q", tf, wantVKey)
 			}
 			wireOrder = append(wireOrder, "telemetry")
 		default:
-			t.Fatalf("unexpected NATS subject %q", msg.Subject)
+			t.Fatalf("unexpected NATS subject %q (want %q or %q)", msg.Subject, wantEventSubj, wantTelSubj)
 		}
 	}
 	wantOrder := []string{EventKindLinkLost, EventKindLinkRestored, "telemetry"}
@@ -1325,12 +1348,19 @@ func TestPublisherBackpressureAndUrgentPriority(t *testing.T) {
 	// Admit sysid=1 (Quadcopter) and sysid=2 (Rover).
 	hb1 := makeVehicleHB(mavcodec.DomainQuadcopter, false, mavcodec.AuthorityMCUFailsafe, mavcodec.ModeDisarmed, mavcodec.LinkTierSITLLocal, uxsvocab.HealthFlags{})
 	hb2 := makeVehicleHB(mavcodec.DomainRover, false, mavcodec.AuthorityMCUFailsafe, mavcodec.ModeDisarmed, mavcodec.LinkTierSITLLocal, uxsvocab.HealthFlags{})
-	tracker.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb1}, peer, t0)
-	tracker.IngestFrame(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hb2}, peer, t0)
-	if skippedAll, bErr := tracker.BuildPeriodicBatch(map[uint8]uint64{1: 1, 2: 1}); bErr != nil || len(skippedAll) != 0 {
+	out1 := tracker.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb1}, peer, t0)
+	out2 := tracker.IngestFrame(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hb2}, peer, t0)
+	vkey1, gen1 := out1.VehicleKey, out1.SessionGen
+	vkey2, gen2 := out2.VehicleKey, out2.SessionGen
+	if skippedAll, bErr := tracker.BuildPeriodicBatch(map[string]ConfirmedRevision{
+		vkey1: {SessionGen: gen1, Rev: 1},
+		vkey2: {SessionGen: gen2, Rev: 1},
+	}); bErr != nil || len(skippedAll) != 0 {
 		t.Fatalf("BuildPeriodicBatch with all revisions confirmed = (%+v, %v), want empty pre-marshal skip", skippedAll, bErr)
 	}
-	if only2, bErr := tracker.BuildPeriodicBatch(map[uint8]uint64{1: 1}); bErr != nil || len(only2) != 1 || only2[0].SysID != 2 {
+	if only2, bErr := tracker.BuildPeriodicBatch(map[string]ConfirmedRevision{
+		vkey1: {SessionGen: gen1, Rev: 1},
+	}); bErr != nil || len(only2) != 1 || only2[0].SysID != 2 || only2[0].VehicleKey != vkey2 {
 		t.Fatalf("BuildPeriodicBatch with sysid=1 confirmed = (%+v, %v), want only sysid=2", only2, bErr)
 	}
 
@@ -1408,7 +1438,7 @@ func TestPublisherBackpressureAndUrgentPriority(t *testing.T) {
 	// while periodicPending is already set.
 	edgeHB := makeVehicleHB(mavcodec.DomainQuadcopter, true, mavcodec.AuthorityDirectCRSFOverride, mavcodec.ModeHoldPosition, mavcodec.LinkTierMeshHighRate, uxsvocab.HealthFlags{TeleopDeadmanClamped: true})
 	tracker.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 99, Message: edgeHB}, peer, t0.Add(10*time.Second))
-	pub.NotifyUrgent(1)
+	pub.NotifyUrgent(vkey1)
 
 	// Release stalled call #0 and wait for urgent flush (#1) + coalesced build-at-flush periodic batch (#2).
 	close(releaseFirst)
@@ -1472,10 +1502,10 @@ func TestPublisherBackpressureAndUrgentPriority(t *testing.T) {
 		func(_ context.Context, _ string, _ [][]byte) error {
 			return errors.New("jetstream publish timeout")
 		},
-		func(_ []uint8) ([]SnapshotBatchItem, error) {
+		func(_ []string) ([]SnapshotBatchItem, error) {
 			return nil, errors.New("build urgent failure")
 		},
-		func(confirmed map[uint8]uint64) ([]SnapshotBatchItem, error) {
+		func(confirmed map[string]ConfirmedRevision) ([]SnapshotBatchItem, error) {
 			if buildPeriodicAttempt.Add(1) == 1 {
 				return nil, errors.New("build periodic failure")
 			}
@@ -1483,7 +1513,7 @@ func TestPublisherBackpressureAndUrgentPriority(t *testing.T) {
 		},
 		func() { failCount.Add(1) },
 	)
-	failPub.NotifyUrgent(1)
+	failPub.NotifyUrgent(vkey1)
 	failPub.NotifyPeriodic()
 	failCtx, failCancel := context.WithCancel(context.Background())
 	failDone := make(chan struct{})
@@ -1552,8 +1582,8 @@ func TestPublisherBackpressureAndUrgentPriority(t *testing.T) {
 		func() { partialErrors.Add(1) },
 	)
 
-	partialPub.NotifyUrgent(1)
-	partialPub.NotifyUrgent(2)
+	partialPub.NotifyUrgent(vkey1)
+	partialPub.NotifyUrgent(vkey2)
 
 	partialCtx, partialCancel := context.WithCancel(context.Background())
 	partialDone := make(chan struct{})
@@ -1784,6 +1814,8 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 
 	type refVehicle struct {
 		admitted      bool
+		vkey          string
+		sysid         uint8
 		peerAddr      netip.AddrPort
 		domain        string
 		armed         bool
@@ -1826,9 +1858,25 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 		mavcodec.LinkTierMeshSupervisory,
 	}
 
+	// Slot endpoints include two simultaneous peers sharing sysid=1 (ports 40011 and 40012),
+	// plus sysid=2 and sysid=3, alongside disallowed and unadmitted probe peers.
+	slotSpecs := []struct {
+		sysid uint8
+		peer  netip.AddrPort
+	}{
+		{sysid: 1, peer: netip.MustParseAddrPort("127.0.0.1:40011")},
+		{sysid: 1, peer: netip.MustParseAddrPort("127.0.0.1:40012")},
+		{sysid: 2, peer: netip.MustParseAddrPort("127.0.0.1:40021")},
+		{sysid: 3, peer: netip.MustParseAddrPort("127.0.0.1:40031")},
+	}
+	disallowedProbePeer := netip.MustParseAddrPort("192.168.99.9:14550")
+	unadmittedAllowedPeer := netip.MustParseAddrPort("127.0.0.1:49999")
+	allowedLoopback := []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+
 	// Boundary reach & assertion activation counters across generated histories.
 	var (
 		sawAdmission             int
+		sawSameSysIDDualLive     int
 		sawSysStatusBaseline     int
 		sawQuatOverride          int
 		sawHdgFallback           int
@@ -1837,8 +1885,8 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 		sawFailsafeEdge          int
 		sawStatusText            int
 		sawSanitizedReject       int
-		sawPinnedPeerReject      int
-		sawPeerRebindAfterLoss   int
+		sawDisallowedPeerReject  int
+		sawUnadmittedPeerIgnore  int
 		sawCoalescedPeriodic     int
 		sawTrackerRestart        int
 		sawLinkLost              int
@@ -1848,27 +1896,38 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 		sawSilentNoReupsert      int
 	)
 
+	newRefSlots := func() ([]*refVehicle, map[string]*refVehicle) {
+		slots := make([]*refVehicle, len(slotSpecs))
+		byKey := make(map[string]*refVehicle, len(slotSpecs))
+		for i, sp := range slotSpecs {
+			vk, err := uxsvocab.FormatVehicleKey(sp.peer, sp.sysid)
+			if err != nil {
+				t.Fatalf("FormatVehicleKey(%v, %d): %v", sp.peer, sp.sysid, err)
+			}
+			rv := &refVehicle{vkey: vk, sysid: sp.sysid, peerAddr: sp.peer}
+			slots[i] = rv
+			byKey[vk] = rv
+		}
+		return slots, byKey
+	}
+
 	for seed := uint64(1); seed <= 50; seed++ {
 		rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
-		tracker, err := NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+		tracker, err := NewTrackerWithOptions("boxbotix", "bbops", 3*time.Second, 10*time.Second, allowedLoopback)
 		if err != nil {
-			t.Fatalf("NewTrackerWithTimeouts: %v", err)
+			t.Fatalf("NewTrackerWithOptions: %v", err)
 		}
-		ref := map[uint8]*refVehicle{
-			1: {},
-			2: {},
-			3: {},
-		}
+		slots, ref := newRefSlots()
 
 		var publishedMu sync.Mutex
 		var publishCalls atomic.Int64
-		materialized := map[uint8]uxsvocab.VehicleSnapshot{}
-		mergedTriples := map[uint8][]message.Triple{}
-		lastObservedAt := map[uint8]time.Time{}
+		materialized := map[string]uxsvocab.VehicleSnapshot{}
+		mergedTriples := map[string][]message.Triple{}
+		lastObservedAt := map[string]time.Time{}
 
 		materializedNotify := make(chan struct{}, 1)
 		newPub := func() *Publisher {
-			return NewPublisher(
+			p := NewPublisher(
 				DefaultEntitySubject,
 				func(_ context.Context, _ string, msgs [][]byte) error {
 					publishCalls.Add(1)
@@ -1880,18 +1939,24 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 							t.Fatalf("seed %d: decoder.Decode: %v", seed, uErr)
 						}
 						snap := *bm.Payload().(*uxsvocab.VehicleSnapshot)
-						if prevTS, ok := lastObservedAt[snap.SysID]; ok && snap.ObservedAt.Before(prevTS) {
+						parsedID, idErr := uxsvocab.ParseVehicleEntityID(snap.EntityID())
+						if idErr != nil {
 							publishedMu.Unlock()
-							t.Fatalf("seed %d sysid=%d: monotonic ObservedAt regressed (%v < %v)", seed, snap.SysID, snap.ObservedAt, prevTS)
+							t.Fatalf("seed %d: ParseVehicleEntityID(%q): %v", seed, snap.EntityID(), idErr)
 						}
-						lastObservedAt[snap.SysID] = snap.ObservedAt
-						materialized[snap.SysID] = snap
-						rep := graph.ReplaceBySource(mergedTriples[snap.SysID], snap.Triples())
+						vk := parsedID.Key
+						if prevTS, ok := lastObservedAt[vk]; ok && snap.ObservedAt.Before(prevTS) {
+							publishedMu.Unlock()
+							t.Fatalf("seed %d vkey=%s: monotonic ObservedAt regressed (%v < %v)", seed, vk, snap.ObservedAt, prevTS)
+						}
+						lastObservedAt[vk] = snap.ObservedAt
+						materialized[vk] = snap
+						rep := graph.ReplaceBySource(mergedTriples[vk], snap.Triples())
 						if len(rep.Stale) != 0 {
 							publishedMu.Unlock()
-							t.Fatalf("seed %d sysid=%d: ReplaceBySource rejected triples as stale: %+v", seed, snap.SysID, rep.Stale)
+							t.Fatalf("seed %d vkey=%s: ReplaceBySource rejected triples as stale: %+v", seed, vk, rep.Stale)
 						}
-						mergedTriples[snap.SysID] = rep.Triples
+						mergedTriples[vk] = rep.Triples
 					}
 					publishedMu.Unlock()
 					select {
@@ -1900,31 +1965,33 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					}
 					return nil
 				},
-				func(sysids []uint8) ([]SnapshotBatchItem, error) {
-					return tracker.BuildUrgentBatch(sysids)
+				func(keys []string) ([]SnapshotBatchItem, error) {
+					return tracker.BuildUrgentBatch(keys)
 				},
-				func(confirmed map[uint8]uint64) ([]SnapshotBatchItem, error) {
+				func(confirmed map[string]ConfirmedRevision) ([]SnapshotBatchItem, error) {
 					return tracker.BuildPeriodicBatch(confirmed)
 				},
 				func() { t.Errorf("seed %d: unexpected publisher error", seed) },
 			)
+			p.SetActiveSessionGen(tracker.ActiveSessionGen)
+			return p
 		}
 		pub := newPub()
 
 		drainPub := func() {
-			wantObserved := make(map[uint8]time.Time, len(ref))
-			for sysid, rv := range ref {
+			wantObserved := make(map[string]time.Time, len(ref))
+			for vk, rv := range ref {
 				if !rv.admitted {
 					continue
 				}
-				snap, ok := tracker.Snapshot(sysid)
+				snap, ok := tracker.SnapshotByKey(vk)
 				if !ok {
-					t.Fatalf("seed %d: admitted sysid=%d missing from tracker", seed, sysid)
+					t.Fatalf("seed %d: admitted vkey=%s missing from tracker", seed, vk)
 				}
 				if !snap.ObservedAt.Equal(rv.skgObservedAt) {
-					t.Fatalf("seed %d sysid=%d: Snapshot ObservedAt = %v, want reference %v", seed, sysid, snap.ObservedAt, rv.skgObservedAt)
+					t.Fatalf("seed %d vkey=%s: Snapshot ObservedAt = %v, want reference %v", seed, vk, snap.ObservedAt, rv.skgObservedAt)
 				}
-				wantObserved[sysid] = rv.skgObservedAt
+				wantObserved[vk] = rv.skgObservedAt
 			}
 
 			converged := func() bool {
@@ -1933,8 +2000,8 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				}
 				publishedMu.Lock()
 				defer publishedMu.Unlock()
-				for sysid, wantTS := range wantObserved {
-					got, ok := materialized[sysid]
+				for vk, wantTS := range wantObserved {
+					got, ok := materialized[vk]
 					if !ok || !got.ObservedAt.Equal(wantTS) {
 						return false
 					}
@@ -1975,37 +2042,42 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				pub.NotifyPeriodic()
 				drainPub()
 
-				tracker, err = NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+				tracker, err = NewTrackerWithOptions("boxbotix", "bbops", 3*time.Second, 10*time.Second, allowedLoopback)
 				if err != nil {
-					t.Fatalf("seed %d: restart NewTrackerWithTimeouts: %v", seed, err)
+					t.Fatalf("seed %d: restart NewTrackerWithOptions: %v", seed, err)
 				}
 				pub = newPub()
 				publishedMu.Lock()
-				materialized = map[uint8]uxsvocab.VehicleSnapshot{}
+				materialized = map[string]uxsvocab.VehicleSnapshot{}
+				mergedTriples = map[string][]message.Triple{}
+				lastObservedAt = map[string]time.Time{}
 				publishedMu.Unlock()
-				ref = map[uint8]*refVehicle{
-					1: {},
-					2: {},
-					3: {},
-				}
+				slots, ref = newRefSlots()
 				now = now.Add(time.Minute)
 				sawTrackerRestart++
 			}
 
 			now = now.Add(50 * time.Millisecond)
-			sysid := uint8(1 + rng.IntN(3))
-			rv := ref[sysid]
+			slotIdx := rng.IntN(len(slots))
+			rv := slots[slotIdx]
+			sysid := rv.sysid
 			peer := rv.peerAddr
-			if !rv.admitted {
-				peer = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(40000+int(sysid)*10+rng.IntN(5)))
-			} else if rng.IntN(5) == 0 {
-				altPort := uint16(40000 + int(sysid)*10 + int((rv.peerAddr.Port()-uint16(40000+int(sysid)*10)+1)%5))
-				peer = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), altPort)
+			probeDisallowed := false
+			probeUnadmittedNonHB := false
+			if rng.IntN(12) == 0 {
+				peer = disallowedProbePeer
+				probeDisallowed = true
+			} else if rng.IntN(12) == 0 {
+				peer = unadmittedAllowedPeer
+				probeUnadmittedNonHB = true
 			}
 
 			switch rng.IntN(8) {
 			case 0: // #0 HEARTBEAT
-				dom := domains[int(sysid-1)%len(domains)]
+				if probeUnadmittedNonHB {
+					peer = rv.peerAddr
+				}
+				dom := domains[(slotIdx+rng.IntN(len(domains)))%len(domains)]
 				armed := rng.IntN(2) == 1
 				auth := authorities[rng.IntN(len(authorities))]
 				mode := modes[rng.IntN(len(modes))]
@@ -2014,18 +2086,15 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				hb := makeVehicleHB(dom, armed, auth, mode, tier, flags)
 
 				out := tracker.IngestFrame(mavcodec.Frame{SystemID: sysid, ComponentID: 1, Sequence: uint8(step), Message: hb}, peer, now)
-				if rv.admitted && !rv.linkLost && peer != rv.peerAddr {
+				if probeDisallowed {
 					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d step %d: mismatched peer HB while live not rejected: %+v", seed, step, out)
+						t.Fatalf("seed %d step %d: disallowed peer HB not rejected: %+v", seed, step, out)
 					}
-					if gotPeer, ok := tracker.PeerAddr(sysid); !ok || gotPeer != rv.peerAddr {
-						t.Fatalf("seed %d step %d: PeerAddr redirected on live mismatch: got %v, want %v", seed, step, gotPeer, rv.peerAddr)
-					}
-					sawPinnedPeerReject++
+					sawDisallowedPeerReject++
 					continue
 				}
-				if !out.Accepted || out.CountedError {
-					t.Fatalf("seed %d step %d: valid HB rejected: %+v", seed, step, out)
+				if !out.Accepted || out.CountedError || out.VehicleKey != rv.vkey {
+					t.Fatalf("seed %d step %d: valid HB outcome=%+v, want vkey=%s", seed, step, out, rv.vkey)
 				}
 
 				domS, _ := dom.VocabString()
@@ -2034,18 +2103,12 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				tierS, _ := tier.VocabString()
 				if !rv.admitted {
 					rv.admitted = true
-					rv.peerAddr = peer
 					sawAdmission++
 					if len(out.Events) != 0 || out.UrgentSKGSync {
 						t.Fatalf("seed %d step %d: first HB emitted edge event: %+v", seed, step, out)
 					}
 				} else {
 					wasLost := rv.linkLost
-					if wasLost && peer != rv.peerAddr {
-						sawPeerRebindAfterLoss++
-						rv.hasAttitude = false
-					}
-					rv.peerAddr = peer
 					changed := rv.domain != domS || rv.armed != armed || rv.authority != authS ||
 						rv.mode != modeS || rv.tier != tierS || rv.flags != flags
 					var wantKinds []string
@@ -2068,7 +2131,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 						t.Fatalf("seed %d step %d: HB kinds=%v urgent=%v, want kinds=%v", seed, step, gotKinds, out.UrgentSKGSync, wantKinds)
 					}
 					if out.UrgentSKGSync {
-						pub.NotifyUrgent(sysid)
+						pub.NotifyUrgent(rv.vkey)
 					}
 				}
 				rv.domain, rv.armed, rv.authority, rv.mode, rv.tier, rv.flags = domS, armed, authS, modeS, tierS, flags
@@ -2076,6 +2139,12 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				rv.skgObservedAt = now
 				rv.linkLost = false
 				rv.rev++
+				if slots[0].admitted && !slots[0].linkLost && slots[1].admitted && !slots[1].linkLost {
+					if _, ok := tracker.ActuationTarget(1); ok {
+						t.Fatalf("seed %d step %d: ambiguous ActuationTarget(1) succeeded with 2 live peers", seed, step)
+					}
+					sawSameSysIDDualLive++
+				}
 
 			case 1: // #1 SYS_STATUS
 				var nextFS uint16
@@ -2097,17 +2166,20 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 					Message: mavcodec.SysStatus{Load: 800, ErrorsCount1: nextFS},
 				}, peer, now)
-				if !rv.admitted {
-					if out.Accepted {
-						t.Fatalf("seed %d: unadmitted SYS_STATUS accepted", seed)
+				if probeDisallowed {
+					if out.Accepted || !out.CountedError {
+						t.Fatalf("seed %d: disallowed peer SYS_STATUS accepted", seed)
 					}
+					sawDisallowedPeerReject++
 					continue
 				}
-				if peer != rv.peerAddr {
-					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d: mismatched peer SYS_STATUS accepted", seed)
+				if probeUnadmittedNonHB || !rv.admitted {
+					if out.Accepted || out.CountedError {
+						t.Fatalf("seed %d: unadmitted SYS_STATUS outcome=%+v", seed, out)
 					}
-					sawPinnedPeerReject++
+					if probeUnadmittedNonHB {
+						sawUnadmittedPeerIgnore++
+					}
 					continue
 				}
 				wasLost := rv.linkLost
@@ -2135,7 +2207,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					sawSysStatusBaseline++
 				}
 				if out.UrgentSKGSync {
-					pub.NotifyUrgent(sysid)
+					pub.NotifyUrgent(rv.vkey)
 				}
 				rv.hasSysStatus = true
 				rv.failsafes = int(nextFS)
@@ -2150,11 +2222,11 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					if rng.IntN(2) == 0 {
 						badQ.Q1 = float32(math.NaN())
 					}
-					out := tracker.IngestFrame(mavcodec.Frame{SystemID: sysid, ComponentID: 1, Sequence: uint8(step), Message: badQ}, peer, now)
+					out := tracker.IngestFrame(mavcodec.Frame{SystemID: sysid, ComponentID: 1, Sequence: uint8(step), Message: badQ}, rv.peerAddr, now)
 					if !out.CountedError || out.Accepted {
 						t.Fatalf("seed %d: invalid #31 not rejected: %+v", seed, out)
 					}
-					if rv.admitted && tracker.IsLinkLost(sysid) != rv.linkLost {
+					if rv.admitted && tracker.IsLinkLostByKey(rv.vkey) != rv.linkLost {
 						t.Fatalf("seed %d: invalid #31 mutated linkLost state", seed)
 					}
 					sawSanitizedReject++
@@ -2166,17 +2238,20 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 					Message: mavcodec.AttitudeQuaternion{Q1: float32(q[0]), Q2: float32(q[1]), Q3: float32(q[2]), Q4: float32(q[3])},
 				}, peer, now)
-				if !rv.admitted {
-					if out.Accepted {
-						t.Fatalf("seed %d: unadmitted #31 accepted", seed)
+				if probeDisallowed {
+					if out.Accepted || !out.CountedError {
+						t.Fatalf("seed %d: disallowed peer #31 accepted", seed)
 					}
+					sawDisallowedPeerReject++
 					continue
 				}
-				if peer != rv.peerAddr {
-					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d: mismatched peer #31 accepted", seed)
+				if probeUnadmittedNonHB || !rv.admitted {
+					if out.Accepted || out.CountedError {
+						t.Fatalf("seed %d: unadmitted #31 outcome=%+v", seed, out)
 					}
-					sawPinnedPeerReject++
+					if probeUnadmittedNonHB {
+						sawUnadmittedPeerIgnore++
+					}
 					continue
 				}
 				wasLost := rv.linkLost
@@ -2185,7 +2260,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 						t.Fatalf("seed %d: #31 link_restored mismatch: %+v", seed, out)
 					}
 					sawLinkRestored++
-					pub.NotifyUrgent(sysid)
+					pub.NotifyUrgent(rv.vkey)
 				} else if len(out.Events) != 0 || out.UrgentSKGSync {
 					t.Fatalf("seed %d: unexpected #31 edge: %+v", seed, out)
 				}
@@ -2208,11 +2283,11 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					out := tracker.IngestFrame(mavcodec.Frame{
 						SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 						Message: mavcodec.GlobalPositionInt{Lat: 900_000_001, Lon: 0, Hdg: 0},
-					}, peer, now)
+					}, rv.peerAddr, now)
 					if !out.CountedError || out.Accepted {
 						t.Fatalf("seed %d: out-of-bounds #33 not rejected", seed)
 					}
-					if rv.admitted && tracker.IsLinkLost(sysid) != rv.linkLost {
+					if rv.admitted && tracker.IsLinkLostByKey(rv.vkey) != rv.linkLost {
 						t.Fatalf("seed %d: invalid #33 mutated linkLost state", seed)
 					}
 					sawSanitizedReject++
@@ -2228,17 +2303,20 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 					Message: mavcodec.GlobalPositionInt{Lat: latE7, Lon: lonE7, Alt: 25000, Hdg: hdgCdeg},
 				}, peer, now)
-				if !rv.admitted {
-					if out.Accepted {
-						t.Fatalf("seed %d: unadmitted #33 accepted", seed)
+				if probeDisallowed {
+					if out.Accepted || !out.CountedError {
+						t.Fatalf("seed %d: disallowed peer #33 accepted", seed)
 					}
+					sawDisallowedPeerReject++
 					continue
 				}
-				if peer != rv.peerAddr {
-					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d: mismatched peer #33 accepted", seed)
+				if probeUnadmittedNonHB || !rv.admitted {
+					if out.Accepted || out.CountedError {
+						t.Fatalf("seed %d: unadmitted #33 outcome=%+v", seed, out)
 					}
-					sawPinnedPeerReject++
+					if probeUnadmittedNonHB {
+						sawUnadmittedPeerIgnore++
+					}
 					continue
 				}
 				wasLost := rv.linkLost
@@ -2247,7 +2325,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 						t.Fatalf("seed %d: #33 link_restored mismatch: %+v", seed, out)
 					}
 					sawLinkRestored++
-					pub.NotifyUrgent(sysid)
+					pub.NotifyUrgent(rv.vkey)
 				} else if len(out.Events) != 0 || out.UrgentSKGSync {
 					t.Fatalf("seed %d: unexpected #33 edge: %+v", seed, out)
 				}
@@ -2280,14 +2358,20 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 					Message: mavcodec.LocalPositionNED{X: x, Y: 5, Z: -10},
 				}, peer, now)
-				if !rv.admitted {
+				if probeDisallowed {
+					if out.Accepted || !out.CountedError {
+						t.Fatalf("seed %d: disallowed peer #32 accepted", seed)
+					}
+					sawDisallowedPeerReject++
 					continue
 				}
-				if peer != rv.peerAddr {
-					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d: mismatched peer #32 accepted", seed)
+				if probeUnadmittedNonHB || !rv.admitted {
+					if out.Accepted || out.CountedError {
+						t.Fatalf("seed %d: unadmitted #32 outcome=%+v", seed, out)
 					}
-					sawPinnedPeerReject++
+					if probeUnadmittedNonHB {
+						sawUnadmittedPeerIgnore++
+					}
 					continue
 				}
 				wasLost := rv.linkLost
@@ -2296,7 +2380,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 						t.Fatalf("seed %d: #32 link_restored mismatch: %+v", seed, out)
 					}
 					sawLinkRestored++
-					pub.NotifyUrgent(sysid)
+					pub.NotifyUrgent(rv.vkey)
 				} else if len(out.Events) != 0 || out.UrgentSKGSync {
 					t.Fatalf("seed %d: unexpected #32 edge: %+v", seed, out)
 				}
@@ -2315,14 +2399,20 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					SystemID: sysid, ComponentID: 1, Sequence: uint8(step),
 					Message: mavcodec.StatusText{Severity: 6, Text: "OK\x00"},
 				}, peer, now)
-				if !rv.admitted {
+				if probeDisallowed {
+					if out.Accepted || !out.CountedError {
+						t.Fatalf("seed %d: disallowed peer #253 accepted", seed)
+					}
+					sawDisallowedPeerReject++
 					continue
 				}
-				if peer != rv.peerAddr {
-					if out.Accepted || !out.CountedError {
-						t.Fatalf("seed %d: mismatched peer #253 accepted", seed)
+				if probeUnadmittedNonHB || !rv.admitted {
+					if out.Accepted || out.CountedError {
+						t.Fatalf("seed %d: unadmitted #253 outcome=%+v", seed, out)
 					}
-					sawPinnedPeerReject++
+					if probeUnadmittedNonHB {
+						sawUnadmittedPeerIgnore++
+					}
 					continue
 				}
 				sawStatusText++
@@ -2339,7 +2429,7 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					}
 					sawLinkRestored++
 					sawConcurrentRestoreEdge++
-					pub.NotifyUrgent(sysid)
+					pub.NotifyUrgent(rv.vkey)
 				} else {
 					if out.UrgentSKGSync || len(out.Events) != 1 ||
 						out.Events[0].Kind != EventKindStatusText || out.Events[0].StatusText.Text != "OK" {
@@ -2360,10 +2450,9 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				advance := time.Duration(2+rng.IntN(11)) * time.Second
 				now = now.Add(advance)
 
-				var wantLost []uint8
+				var wantLost []string
 				anyAdmitted := false
-				for s := uint8(1); s <= 3; s++ {
-					srv := ref[s]
+				for _, srv := range slots {
 					if !srv.admitted {
 						continue
 					}
@@ -2378,22 +2467,29 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 					elapsed := now.Sub(srv.lastPacketAt)
 					if elapsed >= thresh {
 						srv.linkLost = true
-						wantLost = append(wantLost, s)
+						wantLost = append(wantLost, srv.vkey)
 					} else if srv.tier == uxsvocab.LinkTierMeshSupervisory && elapsed >= 3*time.Second {
 						sawSupervisoryHold++
 					}
 				}
+				slices.SortFunc(wantLost, func(a, b string) int {
+					ra, rb := ref[a], ref[b]
+					if c := int(ra.sysid) - int(rb.sysid); c != 0 {
+						return c
+					}
+					return strings.Compare(a, b)
+				})
 
 				gotLostEvs := tracker.EvaluateSilence(now)
-				gotLostSysIDs := make([]uint8, len(gotLostEvs))
+				gotLostKeys := make([]string, len(gotLostEvs))
 				for i, ev := range gotLostEvs {
 					if ev.Kind != EventKindLinkLost || ev.Timestamp != now.UnixMilli() {
 						t.Fatalf("seed %d step %d: EvaluateSilence event = %+v", seed, step, ev)
 					}
-					gotLostSysIDs[i] = ev.SysID
+					gotLostKeys[i] = ev.VehicleKey
 				}
-				if !slices.Equal(gotLostSysIDs, wantLost) {
-					t.Fatalf("seed %d step %d: EvaluateSilence sysids = %v, want %v", seed, step, gotLostSysIDs, wantLost)
+				if !slices.Equal(gotLostKeys, wantLost) {
+					t.Fatalf("seed %d step %d: EvaluateSilence keys = %v, want %v", seed, step, gotLostKeys, wantLost)
 				}
 				sawLinkLost += len(gotLostEvs)
 
@@ -2401,15 +2497,15 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				if dup := tracker.EvaluateSilence(now); len(dup) != 0 {
 					t.Fatalf("seed %d step %d: duplicate link_lost emitted: %+v", seed, step, dup)
 				}
-				for s := uint8(1); s <= 3; s++ {
-					if !ref[s].admitted {
+				for _, srv := range slots {
+					if !srv.admitted {
 						continue
 					}
-					if tracker.IsLinkLost(s) != ref[s].linkLost {
-						t.Fatalf("seed %d step %d sysid=%d: IsLinkLost=%v, want %v", seed, step, s, tracker.IsLinkLost(s), ref[s].linkLost)
+					if tracker.IsLinkLostByKey(srv.vkey) != srv.linkLost {
+						t.Fatalf("seed %d step %d vkey=%s: IsLinkLostByKey=%v, want %v", seed, step, srv.vkey, tracker.IsLinkLostByKey(srv.vkey), srv.linkLost)
 					}
-					if snap, _ := tracker.Snapshot(s); !snap.ObservedAt.Equal(ref[s].skgObservedAt) {
-						t.Fatalf("seed %d step %d sysid=%d: EvaluateSilence mutated ObservedAt (%v != %v)", seed, step, s, snap.ObservedAt, ref[s].skgObservedAt)
+					if snap, _ := tracker.SnapshotByKey(srv.vkey); !snap.ObservedAt.Equal(srv.skgObservedAt) {
+						t.Fatalf("seed %d step %d vkey=%s: EvaluateSilence mutated ObservedAt (%v != %v)", seed, step, srv.vkey, snap.ObservedAt, srv.skgObservedAt)
 					}
 				}
 
@@ -2434,16 +2530,16 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 
 		// Verify materialized SKG snapshots and retained ReplaceBySource triples match the reference model.
 		publishedMu.Lock()
-		for sysid, rv := range ref {
-			snap, ok := materialized[sysid]
+		for vk, rv := range ref {
+			snap, ok := materialized[vk]
 			if !rv.admitted {
 				if ok {
-					t.Fatalf("seed %d: unadmitted sysid=%d materialized", seed, sysid)
+					t.Fatalf("seed %d: unadmitted vkey=%s materialized", seed, vk)
 				}
 				continue
 			}
 			if !ok {
-				t.Fatalf("seed %d: admitted sysid=%d missing from materialized SKG", seed, sysid)
+				t.Fatalf("seed %d: admitted vkey=%s missing from materialized SKG", seed, vk)
 			}
 			if snap.Domain != rv.domain || snap.Armed != rv.armed || snap.Authority != rv.authority ||
 				snap.CompanionMode != rv.mode || snap.LinkTier != rv.tier || snap.Flags != rv.flags ||
@@ -2452,12 +2548,12 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 				snap.HasHeading != rv.hasHeading || angularDiffDeg(snap.HeadingDeg, rv.hdgDeg) > 1e-2 ||
 				snap.NED != rv.nedXYZ || [3]float64{snap.Latitude, snap.Longitude, snap.Altitude} != rv.latLonAlt ||
 				!snap.ObservedAt.Equal(rv.skgObservedAt) {
-				t.Fatalf("seed %d sysid=%d materialized mismatch:\ngot =%+v\nwant=%+v", seed, sysid, snap, *rv)
+				t.Fatalf("seed %d vkey=%s materialized mismatch:\ngot =%+v\nwant=%+v", seed, vk, snap, *rv)
 			}
 			assertMergedDomain := func(pred string, wantMeasured bool) message.Triple {
-				for i := range mergedTriples[sysid] {
-					if mergedTriples[sysid][i].Predicate == pred {
-						tr := mergedTriples[sysid][i]
+				for i := range mergedTriples[vk] {
+					if mergedTriples[vk][i].Predicate == pred {
+						tr := mergedTriples[vk][i]
 						wantConf := 0.0
 						wantCtx := ""
 						if wantMeasured {
@@ -2465,12 +2561,12 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 							wantCtx = "measured"
 						}
 						if tr.Confidence != wantConf || tr.Context != wantCtx {
-							t.Fatalf("seed %d sysid=%d ReplaceBySource %s = %+v, want measured=%v", seed, sysid, pred, tr, wantMeasured)
+							t.Fatalf("seed %d vkey=%s ReplaceBySource %s = %+v, want measured=%v", seed, vk, pred, tr, wantMeasured)
 						}
 						return tr
 					}
 				}
-				t.Fatalf("seed %d sysid=%d: missing %s in ReplaceBySource output", seed, sysid, pred)
+				t.Fatalf("seed %d vkey=%s: missing %s in ReplaceBySource output", seed, vk, pred)
 				return message.Triple{}
 			}
 			assertMergedDomain(uxsvocab.PredicateHealthLoopDtUs, rv.hasSysStatus)
@@ -2481,21 +2577,21 @@ func TestPropertyThreeLaneHistoryAgainstReferenceModel(t *testing.T) {
 			gotHdgTr := assertMergedDomain(uxsvocab.PredicateKinematicsHeadingDeg, rv.hasHeading)
 			gotHdgVal, okHdg := gotHdgTr.Object.(float64)
 			if !okHdg || angularDiffDeg(gotHdgVal, rv.hdgDeg) > 1e-2 {
-				t.Fatalf("seed %d sysid=%d ReplaceBySource heading value = %+v, want %v", seed, sysid, gotHdgTr, rv.hdgDeg)
+				t.Fatalf("seed %d vkey=%s ReplaceBySource heading value = %+v, want %v", seed, vk, gotHdgTr, rv.hdgDeg)
 			}
 		}
 		publishedMu.Unlock()
 	}
 
-	if sawAdmission == 0 || sawSysStatusBaseline == 0 || sawQuatOverride == 0 || sawHdgFallback == 0 || sawHdgInvalidation == 0 ||
+	if sawAdmission == 0 || sawSameSysIDDualLive == 0 || sawSysStatusBaseline == 0 || sawQuatOverride == 0 || sawHdgFallback == 0 || sawHdgInvalidation == 0 ||
 		sawHeartbeatEdge == 0 || sawFailsafeEdge == 0 || sawStatusText == 0 ||
-		sawSanitizedReject == 0 || sawPinnedPeerReject == 0 || sawPeerRebindAfterLoss == 0 ||
+		sawSanitizedReject == 0 || sawDisallowedPeerReject == 0 || sawUnadmittedPeerIgnore == 0 ||
 		sawCoalescedPeriodic == 0 || sawTrackerRestart == 0 ||
 		sawLinkLost == 0 || sawSupervisoryHold == 0 || sawLinkRestored == 0 ||
 		sawConcurrentRestoreEdge == 0 || sawSilentNoReupsert == 0 {
-		t.Fatalf("insufficient property boundary reach: admit=%d sysBaseline=%d quatOverride=%d hdgFallback=%d hdgInvalid=%d hbEdge=%d fsEdge=%d st=%d reject=%d peerReject=%d peerRebind=%d coalesced=%d restart=%d lost=%d supHold=%d restored=%d concurrent=%d silentSkip=%d",
-			sawAdmission, sawSysStatusBaseline, sawQuatOverride, sawHdgFallback, sawHdgInvalidation,
-			sawHeartbeatEdge, sawFailsafeEdge, sawStatusText, sawSanitizedReject, sawPinnedPeerReject, sawPeerRebindAfterLoss,
+		t.Fatalf("insufficient property boundary reach: admit=%d dualSameSys=%d sysBaseline=%d quatOverride=%d hdgFallback=%d hdgInvalid=%d hbEdge=%d fsEdge=%d st=%d reject=%d disallowed=%d unadmittedIgnore=%d coalesced=%d restart=%d lost=%d supHold=%d restored=%d concurrent=%d silentSkip=%d",
+			sawAdmission, sawSameSysIDDualLive, sawSysStatusBaseline, sawQuatOverride, sawHdgFallback, sawHdgInvalidation,
+			sawHeartbeatEdge, sawFailsafeEdge, sawStatusText, sawSanitizedReject, sawDisallowedPeerReject, sawUnadmittedPeerIgnore,
 			sawCoalescedPeriodic, sawTrackerRestart, sawLinkLost, sawSupervisoryHold, sawLinkRestored, sawConcurrentRestoreEdge, sawSilentNoReupsert)
 	}
 }
@@ -2792,11 +2888,19 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		t.Fatalf("ActuationTarget(1) = (%+v, %v), want pinned %v armed HasAttitude=true companion-teleop", target, ok, peerPinned)
 	}
 
-	snapBeforeSpoof, _ := tracker.Snapshot(1)
+	keyPinned, err := uxsvocab.FormatVehicleKey(peerPinned, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(peerPinned): %v", err)
+	}
+	keyRotated, err := uxsvocab.FormatVehicleKey(peerRotated, 1)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey(peerRotated): %v", err)
+	}
+	snapBeforeSpoof, _ := tracker.SnapshotByKey(keyPinned)
 
-	// While live (!linkLost), spoofed packets from another allowed peer MUST be rejected across all message types
-	// without mutating VehicleSnapshot, redirecting PeerAddr, or refreshing freshness!
-	spoofMsgs := []mavcodec.Message{
+	// Disallowed peers are rejected with CountedError=true across all message types, while
+	// non-HEARTBEAT packets from an unadmitted allowed peer are ignored without mutating peerPinned!
+	disallowedMsgs := []mavcodec.Message{
 		makeVehicleHB(mavcodec.DomainRover, false, mavcodec.AuthorityMCUFailsafe, mavcodec.ModeDisarmed, mavcodec.LinkTierMeshSupervisory, uxsvocab.HealthFlags{}),
 		mavcodec.SysStatus{Load: 999, ErrorsCount1: 5},
 		mavcodec.AttitudeQuaternion{Q1: 1},
@@ -2805,91 +2909,104 @@ func TestTrackerPeerPinningAndCommandAck(t *testing.T) {
 		mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
 		mavcodec.StatusText{Severity: 1, Text: "SPOOF"},
 	}
-	for i, msg := range spoofMsgs {
-		out := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, uint8(10+i), msg), peerSpoofAllowed, t0.Add(2*time.Second))
+	for i, msg := range disallowedMsgs {
+		out := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, uint8(10+i), msg), peerDisallowed, t0.Add(2*time.Second))
 		if out.Accepted || !out.CountedError || out.CommandAck != nil || len(out.Events) != 0 || out.Telemetry != nil {
-			t.Fatalf("spoofed message %d (%T) while live = %+v, want rejected", i, msg, out)
+			t.Fatalf("disallowed message %d (%T) while live = %+v, want rejected CountedError", i, msg, out)
 		}
 	}
-	snapAfterSpoof, _ := tracker.Snapshot(1)
+	for i, msg := range disallowedMsgs[1:] {
+		out := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, uint8(20+i), msg), peerSpoofAllowed, t0.Add(2*time.Second))
+		if out.Accepted || out.CountedError || out.CommandAck != nil || len(out.Events) != 0 || out.Telemetry != nil {
+			t.Fatalf("unadmitted allowed non-HB %d (%T) = %+v, want ignored", i, msg, out)
+		}
+	}
+	snapAfterSpoof, _ := tracker.SnapshotByKey(keyPinned)
 	if snapAfterSpoof != snapBeforeSpoof {
-		t.Fatalf("spoofed peer mutated snapshot:\nbefore=%+v\nafter =%+v", snapBeforeSpoof, snapAfterSpoof)
+		t.Fatalf("rejected packets mutated snapshot:\nbefore=%+v\nafter =%+v", snapBeforeSpoof, snapAfterSpoof)
 	}
 	if gotPeer, _ := tracker.PeerAddr(1); gotPeer != peerPinned {
 		t.Fatalf("PeerAddr(1) after spoof = %v, want %v", gotPeer, peerPinned)
 	}
 
-	// Because spoofed packets at t0+2s did NOT refresh freshness, silence evaluation at t0+3.1s marks sysid=1 link_lost!
+	// Because rejected packets at t0+2s did NOT refresh freshness, silence evaluation at t0+3.1s marks keyPinned link_lost!
 	lostEvs := tracker.EvaluateSilence(t0.Add(3100 * time.Millisecond))
-	if len(lostEvs) != 1 || lostEvs[0].SysID != 1 || lostEvs[0].Kind != EventKindLinkLost {
-		t.Fatalf("EvaluateSilence after spoof = %+v, want link_lost on sysid=1", lostEvs)
+	if len(lostEvs) != 1 || lostEvs[0].SysID != 1 || lostEvs[0].VehicleKey != keyPinned || lostEvs[0].Kind != EventKindLinkLost {
+		t.Fatalf("EvaluateSilence after spoof = %+v, want link_lost on %s", lostEvs, keyPinned)
 	}
 	if targetLost, ok := tracker.ActuationTarget(1); !ok || !targetLost.LinkLost {
 		t.Fatalf("ActuationTarget(1) after silence = (%+v, %v), want LinkLost=true", targetLost, ok)
 	}
 
-	// Even after link_lost, a non-HEARTBEAT frame (#32 or #77) from rotated peer MUST still be rejected!
+	// Non-HEARTBEAT frame (#32) from unadmitted peerRotated is ignored, and disallowed peer HEARTBEAT fails with CountedError!
 	rotNonHB := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 30, mavcodec.LocalPositionNED{X: 5}), peerRotated, t0.Add(3500*time.Millisecond))
-	if rotNonHB.Accepted || !rotNonHB.CountedError {
-		t.Fatalf("non-HEARTBEAT from rotated peer after link_lost = %+v, want rejected", rotNonHB)
+	if rotNonHB.Accepted || rotNonHB.CountedError {
+		t.Fatalf("non-HEARTBEAT from unadmitted peerRotated = %+v, want ignored", rotNonHB)
 	}
 	rotDisallowedHB := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 31, hbTeleop), peerDisallowed, t0.Add(3600*time.Millisecond))
 	if rotDisallowedHB.Accepted || !rotDisallowedHB.CountedError {
 		t.Fatalf("disallowed peer HEARTBEAT after link_lost = %+v, want rejected", rotDisallowedHB)
 	}
 
-	// Valid 0xB1 #0 HEARTBEAT from allowed rotated peer after link_lost cleanly re-binds PeerAddr,
-	// emits link_restored, and invalidates the previous peer's attitude across ActuationTarget, SKG, and telemetry.
+	// Valid 0xB1 #0 HEARTBEAT from allowed peerRotated admits (peerRotated, 1) as an independent session (keyRotated)
+	// starting with HasAttitude=false, leaves (peerPinned, 1) untouched in linkLost, and makes bare ActuationTarget(1) fail closed!
 	rebindOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 32, hbTeleop), peerRotated, t0.Add(4*time.Second))
-	if !rebindOut.Accepted || rebindOut.CountedError || !rebindOut.UrgentSKGSync || len(rebindOut.Events) != 1 || rebindOut.Events[0].Kind != EventKindLinkRestored {
-		t.Fatalf("rebind HEARTBEAT after link_lost = %+v, want Accepted + UrgentSKGSync + link_restored", rebindOut)
+	if !rebindOut.Accepted || rebindOut.CountedError || rebindOut.VehicleKey != keyRotated || len(rebindOut.Events) != 0 {
+		t.Fatalf("second allowed peer admission = %+v, want Accepted on %s without link_restored", rebindOut, keyRotated)
 	}
-	if gotPeer, _ := tracker.PeerAddr(1); gotPeer != peerRotated {
-		t.Fatalf("PeerAddr(1) after rebind = %v, want %v", gotPeer, peerRotated)
+	if _, ok := tracker.PeerAddr(1); ok {
+		t.Fatal("ambiguous PeerAddr(1) succeeded when two sessions share sysid=1")
 	}
-	reboundTarget, ok := tracker.ActuationTarget(1)
-	if !ok || reboundTarget.PeerAddr != peerRotated || reboundTarget.HasAttitude {
-		t.Fatalf("ActuationTarget(1) after peer rebind = (%+v, %v), want PeerAddr=%v HasAttitude=false", reboundTarget, ok, peerRotated)
+	if _, ok := tracker.ActuationTarget(1); ok {
+		t.Fatal("ambiguous ActuationTarget(1) succeeded when two sessions share sysid=1")
 	}
-	reboundSnap, ok := tracker.Snapshot(1)
+	pinnedStillLost, ok := tracker.ActuationTargetByKey(keyPinned)
+	if !ok || !pinnedStillLost.LinkLost || pinnedStillLost.PeerAddr != peerPinned || !pinnedStillLost.HasAttitude {
+		t.Fatalf("ActuationTargetByKey(keyPinned) = (%+v, %v), want untouched LinkLost=true on %v", pinnedStillLost, ok, peerPinned)
+	}
+	reboundTarget, ok := tracker.ActuationTargetByKey(keyRotated)
+	if !ok || reboundTarget.PeerAddr != peerRotated || reboundTarget.HasAttitude || reboundTarget.LinkLost {
+		t.Fatalf("ActuationTargetByKey(keyRotated) = (%+v, %v), want PeerAddr=%v HasAttitude=false", reboundTarget, ok, peerRotated)
+	}
+	reboundSnap, ok := tracker.SnapshotByKey(keyRotated)
 	if !ok || reboundSnap.HasAttitude || reboundSnap.Quaternion != [4]float64{} || reboundSnap.BodyRates != [3]float64{} {
-		t.Fatalf("Snapshot(1) after peer rebind = (%+v, %v), want cleared attitude (HasAttitude=false, zero quat/rates)", reboundSnap, ok)
+		t.Fatalf("SnapshotByKey(keyRotated) = (%+v, %v), want unmeasured attitude (HasAttitude=false, zero quat/rates)", reboundSnap, ok)
 	}
 
-	// Telemetry frames from the replacement peer before its own #31 report HasAttitude=false with zero quat/rates.
+	// Telemetry frames from keyRotated before its own #31 report HasAttitude=false with zero quat/rates.
 	rotPosOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 33, mavcodec.LocalPositionNED{X: 1.5, Y: -0.5, Z: -2.0}), peerRotated, t0.Add(4100*time.Millisecond))
 	if !rotPosOut.Accepted || rotPosOut.Telemetry == nil || rotPosOut.Telemetry.HasAttitude ||
 		rotPosOut.Telemetry.QuatWXYZ != [4]float64{} || rotPosOut.Telemetry.BodyRates != [3]float64{} {
-		t.Fatalf("replacement peer pre-#31 telemetry = %+v, want HasAttitude=false and zero attitude", rotPosOut.Telemetry)
+		t.Fatalf("keyRotated pre-#31 telemetry = %+v, want HasAttitude=false and zero attitude", rotPosOut.Telemetry)
 	}
 
-	// Replacement peer's first valid #31 ATTITUDE_QUATERNION re-establishes measured attitude under the new peer.
+	// keyRotated's first valid #31 ATTITUDE_QUATERNION establishes measured attitude on keyRotated.
 	rotAttOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 34, mavcodec.AttitudeQuaternion{
 		Q1: 1, Q2: 0, Q3: 0, Q4: 0,
 	}), peerRotated, t0.Add(4150*time.Millisecond))
 	if !rotAttOut.Accepted || rotAttOut.CountedError || rotAttOut.Telemetry == nil || !rotAttOut.Telemetry.HasAttitude ||
 		rotAttOut.Telemetry.QuatWXYZ != [4]float64{1, 0, 0, 0} {
-		t.Fatalf("replacement peer first #31 outcome = %+v, want Accepted + HasAttitude=true + identity quat", rotAttOut)
+		t.Fatalf("keyRotated first #31 outcome = %+v, want Accepted + HasAttitude=true + identity quat", rotAttOut)
 	}
-	rotAttTarget, ok := tracker.ActuationTarget(1)
+	rotAttTarget, ok := tracker.ActuationTargetByKey(keyRotated)
 	if !ok || !rotAttTarget.HasAttitude || rotAttTarget.PeerAddr != peerRotated {
-		t.Fatalf("ActuationTarget(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true on %v", rotAttTarget, ok, peerRotated)
+		t.Fatalf("ActuationTargetByKey(keyRotated) after #31 = (%+v, %v), want HasAttitude=true on %v", rotAttTarget, ok, peerRotated)
 	}
-	rotAttSnap, ok := tracker.Snapshot(1)
+	rotAttSnap, ok := tracker.SnapshotByKey(keyRotated)
 	if !ok || !rotAttSnap.HasAttitude || rotAttSnap.Quaternion != [4]float64{1, 0, 0, 0} {
-		t.Fatalf("Snapshot(1) after replacement peer #31 = (%+v, %v), want HasAttitude=true + identity quat", rotAttSnap, ok)
+		t.Fatalf("SnapshotByKey(keyRotated) after #31 = (%+v, %v), want HasAttitude=true + identity quat", rotAttSnap, ok)
 	}
 
-	// #77 COMMAND_ACK from the newly pinned peer is accepted and surfaced on IngestOutcome.CommandAck.
+	// #77 COMMAND_ACK from keyRotated is accepted and surfaced on IngestOutcome with keyRotated.
 	ackOut := tracker.IngestDatagram(encodeFrameBytes(t, 1, 1, 35, mavcodec.CommandAck{
 		Command:      mavcodec.MAVCmdComponentArmDisarm,
 		Result:       mavcodec.MAVResultAccepted,
 		TargetSystem: mavcodec.GCSSystemID,
 	}), peerRotated, t0.Add(4200*time.Millisecond))
-	if !ackOut.Accepted || ackOut.CountedError || ackOut.CommandAck == nil ||
+	if !ackOut.Accepted || ackOut.CountedError || ackOut.VehicleKey != keyRotated || ackOut.CommandAck == nil ||
 		ackOut.CommandAck.Command != mavcodec.MAVCmdComponentArmDisarm ||
 		ackOut.CommandAck.Result != mavcodec.MAVResultAccepted {
-		t.Fatalf("COMMAND_ACK from pinned peer = %+v, want CommandAck(400, Accepted)", ackOut)
+		t.Fatalf("COMMAND_ACK from keyRotated = %+v, want CommandAck(400, Accepted)", ackOut)
 	}
 }
 
@@ -5080,5 +5197,448 @@ func TestNonLoopbackAllowedPeersFailClosedAndActuationTargetHasAttitude(t *testi
 	tgtPost, ok := tr.ActuationTarget(1)
 	if !ok || !tgtPost.HasAttitude {
 		t.Fatalf("post-#31 ActuationTarget(1) = (%+v, %v), want ok=true HasAttitude=true", tgtPost, ok)
+	}
+}
+
+type inMemoryPacket struct {
+	peer netip.AddrPort
+	data []byte
+}
+
+type inMemoryDatagramTransport struct {
+	local netip.AddrPort
+	rxCh  chan inMemoryPacket
+
+	mu       sync.Mutex
+	closed   bool
+	outbound []inMemoryPacket
+}
+
+func newInMemoryDatagramTransport(local netip.AddrPort) *inMemoryDatagramTransport {
+	return &inMemoryDatagramTransport{
+		local: local,
+		rxCh:  make(chan inMemoryPacket, 64),
+	}
+}
+
+func (m *inMemoryDatagramTransport) Inject(peer netip.AddrPort, raw []byte) {
+	cp := append([]byte(nil), raw...)
+	m.rxCh <- inMemoryPacket{peer: peer, data: cp}
+}
+
+func (m *inMemoryDatagramTransport) ReadDatagram(buf []byte) (int, netip.AddrPort, error) {
+	pkt, ok := <-m.rxCh
+	if !ok {
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	n := copy(buf, pkt.data)
+	return n, pkt.peer, nil
+}
+
+func (m *inMemoryDatagramTransport) WriteDatagram(payload []byte, peer netip.AddrPort) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return net.ErrClosed
+	}
+	m.outbound = append(m.outbound, inMemoryPacket{
+		peer: peer,
+		data: append([]byte(nil), payload...),
+	})
+	return nil
+}
+
+func (m *inMemoryDatagramTransport) LocalAddr() netip.AddrPort {
+	return m.local
+}
+
+func (m *inMemoryDatagramTransport) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.closed {
+		m.closed = true
+		close(m.rxCh)
+	}
+	return nil
+}
+
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+// spec: host-runtime / Configurable station MAVLink signing link_id and outbound GCS sysid offline validation
+func TestInMemoryDatagramTransportMultiVehicleSameSysIDAndStationConfig(t *testing.T) {
+	if err := uxsvocab.Register(); err != nil {
+		t.Fatalf("uxsvocab.Register: %v", err)
+	}
+	reg := payloadregistry.New()
+	if err := uxsvocab.RegisterPayloads(reg); err != nil {
+		t.Fatalf("uxsvocab.RegisterPayloads: %v", err)
+	}
+	decoder := message.NewDecoder(reg)
+
+	// Validate gcs_sysid (1..255, default 255) and signing_link_id (0..255, default 1) bounds offline.
+	defSettings, err := resolveConfig(nil)
+	if err != nil || defSettings.gcsSysID != 255 || defSettings.signingLinkID != 1 {
+		t.Fatalf("default resolveConfig = (gcs=%d link=%d err=%v), want (255, 1, nil)", defSettings.gcsSysID, defSettings.signingLinkID, err)
+	}
+	zeroLinkSettings, err := resolveConfig(json.RawMessage(`{"signing_link_id":0}`))
+	if err != nil || zeroLinkSettings.gcsSysID != 255 || zeroLinkSettings.signingLinkID != 0 {
+		t.Fatalf("link=0 resolveConfig = (gcs=%d link=%d err=%v), want (255, 0, nil)", zeroLinkSettings.gcsSysID, zeroLinkSettings.signingLinkID, err)
+	}
+	pairedSettings, err := resolveConfig(json.RawMessage(`{"gcs_sysid":250,"signing_link_id":7}`))
+	if err != nil || pairedSettings.gcsSysID != 250 || pairedSettings.signingLinkID != 7 {
+		t.Fatalf("paired resolveConfig = (gcs=%d link=%d err=%v), want (250, 7, nil)", pairedSettings.gcsSysID, pairedSettings.signingLinkID, err)
+	}
+	for _, badRaw := range []string{
+		`{"gcs_sysid":0}`,
+		`{"gcs_sysid":256}`,
+		`{"gcs_sysid":-1}`,
+		`{"signing_link_id":-1}`,
+		`{"signing_link_id":256}`,
+	} {
+		if _, err := resolveConfig(json.RawMessage(badRaw)); err == nil {
+			t.Fatalf("resolveConfig(%s) succeeded, want error", badRaw)
+		}
+	}
+
+	// Verify watermark entryKey compatibility for gcs_sysid=255 vs isolation for gcs_sysid!=255.
+	keyBytes := bytes.Repeat([]byte{0x42}, mavcodec.SigningKeySize)
+	sigKey, err := mavcodec.NewSigningKey(keyBytes)
+	if err != nil {
+		t.Fatalf("NewSigningKey: %v", err)
+	}
+	wmStore, err := OpenSigningWatermarkStore(t.TempDir() + "/wm.json")
+	if err != nil {
+		t.Fatalf("OpenSigningWatermarkStore: %v", err)
+	}
+	stDef, err := newSigningState(SigningConfig{Key: sigKey, LinkID: 1, GCSSysID: 255, Store: wmStore})
+	if err != nil || stDef.entryKey != sigKey.Fingerprint()+":1" {
+		t.Fatalf("default entryKey = (%q, %v)", stDef.entryKey, err)
+	}
+	stZero, err := newSigningState(SigningConfig{Key: sigKey, LinkID: 0, GCSSysID: 255, Store: wmStore})
+	if err != nil || stZero.entryKey != sigKey.Fingerprint()+":0" {
+		t.Fatalf("link=0 entryKey = (%q, %v)", stZero.entryKey, err)
+	}
+	stPaired, err := newSigningState(SigningConfig{Key: sigKey, LinkID: 7, GCSSysID: 250, Store: wmStore})
+	if err != nil || stPaired.entryKey != sigKey.Fingerprint()+":7:sys250" {
+		t.Fatalf("paired entryKey = (%q, %v)", stPaired.entryKey, err)
+	}
+
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host:      "127.0.0.1",
+		Port:      -1,
+		NoLog:     true,
+		NoSigs:    true,
+		JetStream: true,
+		StoreDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("natsserver.NewServer: %v", err)
+	}
+	srv.Start()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("NATS server not ready")
+	}
+	t.Cleanup(srv.Shutdown)
+
+	nc, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithMaxReconnects(0))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := nc.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { _ = nc.Close(context.Background()) })
+	if _, err := nc.CreateStream(context.Background(), jetstream.StreamConfig{
+		Name:     "ENTITY",
+		Subjects: []string{"entity.>"},
+		Storage:  jetstream.MemoryStorage,
+		MaxAge:   time.Hour,
+		MaxBytes: 16 << 20,
+		Discard:  jetstream.DiscardOld,
+	}); err != nil {
+		t.Fatalf("CreateStream: %v", err)
+	}
+
+	subTel, err := nc.GetConnection().SubscribeSync("bbops.telemetry.>")
+	if err != nil {
+		t.Fatalf("SubscribeSync(telemetry): %v", err)
+	}
+	subEnt, err := nc.GetConnection().SubscribeSync("entity.uxs.upsert")
+	if err != nil {
+		t.Fatalf("SubscribeSync(entity): %v", err)
+	}
+	_ = nc.GetConnection().Flush()
+
+	comp, err := NewComponent(json.RawMessage(`{"skg_hz":5,"link_timeout_ms":250,"gcs_sysid":250,"signing_link_id":7}`), component.Dependencies{
+		NATSClient: nc,
+		Platform:   types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+	})
+	if err != nil {
+		t.Fatalf("NewComponent: %v", err)
+	}
+	memTr := newInMemoryDatagramTransport(netip.MustParseAddrPort("127.0.0.1:14550"))
+	comp.testTransport = memTr
+
+	var ackMu sync.Mutex
+	var acks []string
+	comp.SetActuationKeyCallbacks(nil, func(vkey string, peer netip.AddrPort, sysid, _ uint8, ack mavcodec.CommandAck, _ time.Time) {
+		ackMu.Lock()
+		acks = append(acks, fmt.Sprintf("%s@%s:%d:%d:%d", vkey, peer, sysid, ack.Command, ack.Result))
+		ackMu.Unlock()
+	}, nil)
+
+	if err := comp.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := comp.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = comp.Stop(context.Background()) }()
+
+	if comp.BoundAddr() != memTr.LocalAddr() || comp.UDPConn() != nil || comp.GCSSysID() != 250 || comp.SigningLinkID() != 7 {
+		t.Fatalf("component transport/station state = (bound=%v conn=%v gcs=%d link=%d)", comp.BoundAddr(), comp.UDPConn(), comp.GCSSysID(), comp.SigningLinkID())
+	}
+
+	peerA := netip.MustParseAddrPort("127.0.0.1:14561")
+	peerB := netip.MustParseAddrPort("127.0.0.1:14562")
+	vkeyA, _ := uxsvocab.FormatVehicleKey(peerA, 1)
+	vkeyB, _ := uxsvocab.FormatVehicleKey(peerB, 1)
+
+	hbQuad := makeVehicleHB(mavcodec.DomainQuadcopter, true, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeTeleopVelocity, mavcodec.LinkTierSITLLocal, uxsvocab.HealthFlags{ClockSyncLocked: true})
+	hbBoat := makeVehicleHB(mavcodec.DomainSurfaceBoat, false, mavcodec.AuthorityCompanionAutonomous, mavcodec.ModeAutonomousVelocity, mavcodec.LinkTierDirectBench, uxsvocab.HealthFlags{ClockSyncLocked: true})
+
+	memTr.Inject(peerA, encodeFrameBytes(t, 1, 1, 1, hbQuad))
+	memTr.Inject(peerB, encodeFrameBytes(t, 1, 1, 1, hbBoat))
+	memTr.Inject(peerA, encodeFrameBytes(t, 1, 1, 2, mavcodec.LocalPositionNED{X: 11}))
+	memTr.Inject(peerB, encodeFrameBytes(t, 1, 1, 2, mavcodec.LocalPositionNED{X: 22}))
+	// ACK addressed to 255 must be ignored when gcs_sysid=250; ACK addressed to 250 must match peerB only!
+	memTr.Inject(peerA, encodeFrameBytes(t, 1, 1, 3, mavcodec.CommandAck{Command: 400, Result: 0, TargetSystem: 255}))
+	memTr.Inject(peerB, encodeFrameBytes(t, 1, 1, 3, mavcodec.CommandAck{Command: 400, Result: 0, TargetSystem: 250}))
+
+	seenTel := map[string]float64{}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(seenTel) < 2 && time.Now().Before(deadline) {
+		msg, nErr := subTel.NextMsg(200 * time.Millisecond)
+		if nErr != nil {
+			continue
+		}
+		var tf TelemetryFrame
+		if json.Unmarshal(msg.Data, &tf) == nil && tf.HasLocalPos {
+			seenTel[msg.Subject] = tf.NEDXYZ[0]
+		}
+	}
+	if seenTel["bbops.telemetry."+vkeyA] != 11 || seenTel["bbops.telemetry."+vkeyB] != 22 {
+		t.Fatalf("Lane 1 subjects = %+v, want %s->11 and %s->22", seenTel, vkeyA, vkeyB)
+	}
+
+	seenEnt := map[string]string{}
+	for len(seenEnt) < 2 && time.Now().Before(deadline) {
+		msg, nErr := subEnt.NextMsg(300 * time.Millisecond)
+		if nErr != nil {
+			continue
+		}
+		bm, dErr := decoder.Decode(msg.Data)
+		if dErr != nil {
+			t.Fatalf("Decode entity upsert: %v", dErr)
+		}
+		snap := bm.Payload().(*uxsvocab.VehicleSnapshot)
+		seenEnt[snap.EntityID()] = snap.Domain
+	}
+	if seenEnt["boxbotix.bbops.robotics.uxs.vehicle."+vkeyA] != uxsvocab.DomainQuadcopter ||
+		seenEnt["boxbotix.bbops.robotics.uxs.vehicle."+vkeyB] != uxsvocab.DomainSurfaceBoat {
+		t.Fatalf("Lane 2 SKG entities = %+v", seenEnt)
+	}
+
+	// Ambiguous bare sysid lookups fail closed while key lookups isolate each vehicle.
+	if _, ok := comp.ActuationTarget(1); ok {
+		t.Fatal("ambiguous comp.ActuationTarget(1) succeeded")
+	}
+	if _, _, ok := comp.ShareSnapshot(1); ok {
+		t.Fatal("ambiguous comp.ShareSnapshot(1) succeeded")
+	}
+	tgtA, okA := comp.ActuationTargetByKey(vkeyA)
+	tgtB, okB := comp.ActuationTargetByKey(vkeyB)
+	if !okA || !okB || tgtA.Domain != uxsvocab.DomainQuadcopter || tgtB.Domain != uxsvocab.DomainSurfaceBoat {
+		t.Fatalf("ActuationTargetByKey = (%+v/%v, %+v/%v)", tgtA, okA, tgtB, okB)
+	}
+
+	ackMu.Lock()
+	gotAcks := slices.Clone(acks)
+	ackMu.Unlock()
+	wantAck := fmt.Sprintf("%s@%s:1:400:0", vkeyB, peerB)
+	if !slices.Equal(gotAcks, []string{wantAck}) {
+		t.Fatalf("recorded ACKs = %v, want [%s]", gotAcks, wantAck)
+	}
+
+	// SendFrame writes through the injected DatagramTransport to the target peer.
+	if err := comp.SendFrame(mavcodec.Frame{
+		SystemID:    comp.GCSSysID(),
+		ComponentID: mavcodec.CompIDMissionPlanner,
+		Sequence:    9,
+		Message:     mavcodec.Heartbeat{Type: mavcodec.MAVTypeGCS},
+	}, peerB); err != nil {
+		t.Fatalf("SendFrame: %v", err)
+	}
+	memTr.mu.Lock()
+	if len(memTr.outbound) != 1 || memTr.outbound[0].peer != peerB {
+		memTr.mu.Unlock()
+		t.Fatalf("outbound packets = %+v, want 1 packet to %v", memTr.outbound, peerB)
+	}
+	memTr.mu.Unlock()
+}
+
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+func TestMaxVehicleSessionsEvictionRetiresPublisherStateAndFencesDelayedFlush(t *testing.T) {
+	if err := uxsvocab.Register(); err != nil {
+		t.Fatalf("uxsvocab.Register: %v", err)
+	}
+	reg := payloadregistry.New()
+	if err := uxsvocab.RegisterPayloads(reg); err != nil {
+		t.Fatalf("uxsvocab.RegisterPayloads: %v", err)
+	}
+	decoder := message.NewDecoder(reg)
+
+	tr, err := NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+	if err != nil {
+		t.Fatalf("NewTrackerWithTimeouts: %v", err)
+	}
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	hb := makeVehicleHB(mavcodec.DomainQuadcopter, false, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeDisarmed, mavcodec.LinkTierSITLLocal, uxsvocab.HealthFlags{})
+
+	peerA := netip.MustParseAddrPort("127.0.0.1:30000")
+	admitA := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb}, peerA, t0)
+	if !admitA.Accepted || admitA.SessionGen != 1 {
+		t.Fatalf("admitA = %+v, want SessionGen=1", admitA)
+	}
+	keyA := admitA.VehicleKey
+	// Advance A to rev=5 so a retained high-water mark would suppress rev=1 on re-admission!
+	for step := 1; step <= 4; step++ {
+		tr.IngestFrame(mavcodec.Frame{
+			SystemID:    1,
+			ComponentID: 1,
+			Sequence:    uint8(1 + step),
+			Message:     mavcodec.SysStatus{Load: uint16(100 * step)},
+		}, peerA, t0.Add(time.Duration(step)*10*time.Millisecond))
+	}
+
+	blockFirstFlush := make(chan struct{})
+	releaseFirstFlush := make(chan struct{})
+	var mu sync.Mutex
+	var deliveredForA []int
+	var callNum atomic.Int32
+
+	pub := NewPublisher(
+		DefaultEntitySubject,
+		func(_ context.Context, _ string, msgs [][]byte) error {
+			n := callNum.Add(1)
+			if n == 1 {
+				close(blockFirstFlush)
+				<-releaseFirstFlush
+			}
+			for _, raw := range msgs {
+				bm, dErr := decoder.Decode(raw)
+				if dErr != nil {
+					t.Fatalf("Decode: %v", dErr)
+				}
+				snap := bm.Payload().(*uxsvocab.VehicleSnapshot)
+				if snap.Endpoint == peerA.String() {
+					mu.Lock()
+					deliveredForA = append(deliveredForA, snap.LoopDtUs)
+					mu.Unlock()
+				}
+			}
+			return nil
+		},
+		tr.BuildUrgentBatch,
+		tr.BuildPeriodicBatch,
+		func() { t.Error("unexpected Publisher error") },
+	)
+	pub.SetActiveSessionGen(tr.ActiveSessionGen)
+	var evictedEvents []EvictedSession
+	tr.SetOnEvict(func(ev EvictedSession) {
+		evictedEvents = append(evictedEvents, ev)
+		pub.RetireSession(ev.VehicleKey, ev.SessionGen)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pub.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Start flush #1 for A (SessionGen=1, Rev=5, LoopDtUs=400) and stall inside publishBatch.
+	pub.NotifyPeriodic()
+	select {
+	case <-blockFirstFlush:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first flush to enter publishBatch")
+	}
+
+	// Fill remaining 511 live slots (total 512 live sessions) and verify 513th live peer is refused!
+	tLive := t0.Add(time.Second)
+	for i := 1; i < MaxVehicleSessions; i++ {
+		p := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(30000+i))
+		out := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb}, p, tLive)
+		if !out.Accepted {
+			t.Fatalf("slot %d admission failed: %+v", i, out)
+		}
+	}
+	overflowPeer := netip.MustParseAddrPort("127.0.0.1:39999")
+	if overOut := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb}, overflowPeer, tLive); overOut.Accepted || !overOut.CountedError {
+		t.Fatalf("513th admission with 512 live sessions = %+v, want refused CountedError", overOut)
+	}
+
+	// Advance clock to t0+3.5s so A (last packet t0+40ms) crosses 3s link_lost while the 511 peers at t0+1s stay live!
+	lost := tr.EvaluateSilence(t0.Add(3500 * time.Millisecond))
+	if len(lost) != 1 || lost[0].VehicleKey != keyA {
+		t.Fatalf("EvaluateSilence(3.5s) = %+v, want only A lost", lost)
+	}
+
+	// Now admitting overflowPeer MUST evict oldest linkLost session A (SessionGen=1)!
+	evictOut := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb}, overflowPeer, t0.Add(3600*time.Millisecond))
+	if !evictOut.Accepted || evictOut.Evicted == nil || evictOut.Evicted.VehicleKey != keyA || evictOut.Evicted.SessionGen != 1 {
+		t.Fatalf("eviction admission = %+v, want Evicted=%s gen=1", evictOut, keyA)
+	}
+	if len(evictedEvents) != 1 || evictedEvents[0].VehicleKey != keyA || tr.SessionCount() != MaxVehicleSessions {
+		t.Fatalf("evictedEvents=%+v count=%d", evictedEvents, tr.SessionCount())
+	}
+
+	// Advance clock to t0+4.5s so the 511 peers from t0+1s go link_lost, then re-admit A at rev=1 (LoopDtUs=0)!
+	_ = tr.EvaluateSilence(t0.Add(4500 * time.Millisecond))
+	readmitA := tr.IngestFrame(mavcodec.Frame{SystemID: 1, ComponentID: 1, Sequence: 1, Message: hb}, peerA, t0.Add(4600*time.Millisecond))
+	if !readmitA.Accepted || readmitA.SessionGen <= 1 {
+		t.Fatalf("re-admit A = %+v, want new SessionGen > 1", readmitA)
+	}
+
+	// Release the delayed publishBatch completion from old A (SessionGen=1, Rev=5, LoopDtUs=400),
+	// then flush periodic snapshots and verify re-admitted A's fresh Rev=1 (LoopDtUs=0) is NOT suppressed!
+	close(releaseFirstFlush)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && pub.hasPending() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	pub.NotifyPeriodic()
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := slices.Clone(deliveredForA)
+		mu.Unlock()
+		if len(got) >= 2 && !pub.hasPending() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	finalA := slices.Clone(deliveredForA)
+	mu.Unlock()
+	if !slices.Equal(finalA, []int{400, 0}) {
+		t.Fatalf("delivered LoopDtUs history for A = %v, want [400, 0] (re-admitted Rev=1 must not be suppressed by delayed Gen=1 Rev=5 completion)", finalA)
+	}
+	if gotKeys := pub.ConfirmedKeyCount(); gotKeys > MaxVehicleSessions {
+		t.Fatalf("Publisher.ConfirmedKeyCount() = %d, exceeds MaxVehicleSessions (%d)", gotKeys, MaxVehicleSessions)
 	}
 }

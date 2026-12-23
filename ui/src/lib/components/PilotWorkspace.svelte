@@ -29,7 +29,7 @@
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
-  import { parseVehicleEntityId } from "$lib/uxs";
+  import { parseVehicleEntityId, telemetryLookupKeyFromParts } from "$lib/uxs";
 
   interface Props {
     telemetryStore: TelemetryStore;
@@ -116,11 +116,22 @@
       return null;
     }
     if (selectedVehicle) {
+      const vkey =
+        selectedVehicle.vehicleKey ??
+        parseVehicleEntityId(selectedVehicle.id)?.vehicleKey ??
+        String(selectedVehicle.sysid);
       return evaluateVehicleFreshness(selectedVehicle, {
         telemetryLink:
           freshnessContext.telemetryLink ??
-          freshnessContext.getTelemetryLink?.(selectedVehicle.sysid) ??
-          telemetryStore.getLinkState(selectedVehicle.sysid),
+          (freshnessContext.getTelemetryLinkByKey
+            ? freshnessContext.getTelemetryLinkByKey(
+                vkey,
+                selectedVehicle.sysid,
+              )
+            : freshnessContext.getTelemetryLink?.(selectedVehicle.sysid)) ??
+          telemetryStore.getLinkState(
+            telemetryLookupKeyFromParts(vkey, selectedVehicle.sysid),
+          ),
         telemetryStatus:
           freshnessContext.telemetryStatus ?? telemetryStore.status,
         skgStatus: freshnessContext.skgStatus ?? skgStore.status,
@@ -132,8 +143,18 @@
       return evaluatePoisonedVehicleFreshness(selectedEntity, {
         telemetryLink:
           freshnessContext.telemetryLink ??
-          freshnessContext.getTelemetryLink?.(poisonedOwnshipId.sysid) ??
-          telemetryStore.getLinkState(poisonedOwnshipId.sysid),
+          (freshnessContext.getTelemetryLinkByKey
+            ? freshnessContext.getTelemetryLinkByKey(
+                poisonedOwnshipId.vehicleKey,
+                poisonedOwnshipId.sysid,
+              )
+            : freshnessContext.getTelemetryLink?.(poisonedOwnshipId.sysid)) ??
+          telemetryStore.getLinkState(
+            telemetryLookupKeyFromParts(
+              poisonedOwnshipId.vehicleKey,
+              poisonedOwnshipId.sysid,
+            ),
+          ),
         telemetryStatus:
           freshnessContext.telemetryStatus ?? telemetryStore.status,
         skgStatus: freshnessContext.skgStatus ?? skgStore.status,
