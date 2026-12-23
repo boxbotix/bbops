@@ -126,7 +126,11 @@ func (s *Service) ServeStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	res := s.StatusFiltered(filterVehicleKey, filterSysID)
+	res, err := s.StatusQuery(filterVehicleKey, filterSysID)
+	if err != nil {
+		writeControlFailure[StatusResult](w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeControlJSON(w, http.StatusOK, Envelope[StatusResult]{
 		OK:     true,

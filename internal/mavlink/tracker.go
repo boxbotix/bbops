@@ -262,6 +262,7 @@ const (
 type vehicleSession struct {
 	vkey                            string
 	sessionGen                      uint64
+	incarnation                     string
 	snap                            uxsvocab.VehicleSnapshot
 	rev                             uint64
 	authorityEpoch                  uint64
@@ -856,9 +857,9 @@ func (s *vehicleSession) evaluateCommandAckSeq(seq uint8, msg mavcodec.CommandAc
 	return pos, false, false, true, dup, false
 }
 
-func (s *vehicleSession) recordAuthorityObservation(wallUTC time.Time) {
+func (s *vehicleSession) recordAuthorityObservation(rev uint64, wallUTC time.Time) {
 	ms := wallUTC.UnixMilli()
-	s.obsRev++
+	s.obsRev = rev
 	s.obsHistory[s.obsIdx] = authorityObsRecord{
 		rev:   s.obsRev,
 		epoch: s.authorityEpoch,
@@ -987,7 +988,21 @@ type Tracker struct {
 
 	mu             sync.RWMutex
 	nextSessionGen uint64
+	nextObsRev     uint64
+	evictionCount  uint64
 	sessions       map[string]*vehicleSession
+}
+
+func (t *Tracker) allocateObsRevLocked() uint64 {
+	t.nextObsRev++
+	return t.nextObsRev
+}
+
+func (t *Tracker) sessionIncarnation(sess *vehicleSession) string {
+	if sess != nil && sess.incarnation != "" {
+		return sess.incarnation
+	}
+	return t.incarnation
 }
 
 // SetGCSSysID updates the effective station GCS system ID (`1..=255`, default `255`)
@@ -1251,12 +1266,13 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 	nextKey := hbStateKeyOf(next)
 	sess.recordHbSlot(seq, hbOrder, nextKey)
 	sess.recordLinkHbHistory(seq, nextKey)
-	sess.recordAuthorityObservation(wallUTC)
+	sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+	sessInc := t.sessionIncarnation(sess)
 
 	var events []TransitionEvent
 	urgent := wasUnconfirmed
 	if wasLost {
-		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, sessInc, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		urgent = true
 	}
 	if len(reasons) > 0 {
@@ -1278,7 +1294,7 @@ func (t *Tracker) commitConfirmedHeartbeatLocked(
 			Armed:                next.Armed,
 			Authority:            next.Authority,
 			PrevAuthority:        prevAuth,
-			AuthorityIncarnation: t.incarnation,
+			AuthorityIncarnation: sessInc,
 			AuthorityEpoch:       sess.authorityEpoch,
 			ObservationRev:       sess.obsRev,
 			CompanionMode:        next.CompanionMode,
@@ -1334,7 +1350,7 @@ func (t *Tracker) applyUncorroboratedPreemptLocked(
 	}
 	sess.snapHbOrder = 0
 	sess.snapHbReceiptSeq = receiptSeq
-	sess.recordAuthorityObservation(wallUTC)
+	sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 	if len(reasons) == 0 {
 		return nil, false
 	}
@@ -1356,7 +1372,7 @@ func (t *Tracker) applyUncorroboratedPreemptLocked(
 		Armed:                effectiveNext.Armed,
 		Authority:            effectiveNext.Authority,
 		PrevAuthority:        prevAuth,
-		AuthorityIncarnation: t.incarnation,
+		AuthorityIncarnation: t.sessionIncarnation(sess),
 		AuthorityEpoch:       sess.authorityEpoch,
 		ObservationRev:       sess.obsRev,
 		CompanionMode:        effectiveNext.CompanionMode,
@@ -1517,6 +1533,7 @@ func (t *Tracker) evictOldestLinkLostLocked() (*EvictedSession, bool) {
 		return nil, false
 	}
 	delete(t.sessions, victimKey)
+	t.evictionCount++
 	return &EvictedSession{
 		VehicleKey: victimKey,
 		SysID:      victim.snap.SysID,
@@ -1586,9 +1603,14 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		}
 		t.nextSessionGen++
 		gen := t.nextSessionGen
+		sessInc := t.incarnation
+		if t.evictionCount > 0 {
+			sessInc = fmt.Sprintf("%s:g%d", t.incarnation, gen)
+		}
 		newSess := &vehicleSession{
 			vkey:                   vkey,
 			sessionGen:             gen,
+			incarnation:            sessInc,
 			snap:                   *snap,
 			rev:                    1,
 			authorityEpoch:         1,
@@ -1606,7 +1628,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		newSess.recordHbSlot(seq, 1, initKey)
 		newSess.recordAcceptedPacket(seq, mavcodec.MsgIDHeartbeat, normPeer, wallUTC, monoSample)
 		newSess.recordLinkHbHistory(seq, initKey)
-		newSess.recordAuthorityObservation(wallUTC)
+		newSess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 		t.sessions[vkey] = newSess
 		t.mu.Unlock()
 
@@ -1729,7 +1751,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		var holdEvents []TransitionEvent
 		if isPreemptAuthority(next.Authority) {
 			preemptEvents, _ := t.applyUncorroboratedPreemptLocked(sess, sysid, seq, prev, next, 1, receiptSeq, true, wallUTC, monoSample)
-			restoreEv := newLinkTransitionEvent(sess.vkey, sess.sessionGen, sess.snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC)
+			restoreEv := newLinkTransitionEvent(sess.vkey, sess.sessionGen, sess.snap, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC)
 			holdEvents = append(holdEvents, restoreEv)
 			holdEvents = append(holdEvents, preemptEvents...)
 			return IngestOutcome{
@@ -1754,8 +1776,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		if reason := nonTeleopUncertainReason(next); reason != "" {
 			sess.setTeleopUncertain(reason, next, 1)
 		}
-		sess.recordAuthorityObservation(wallUTC)
-		holdEvents = append(holdEvents, newLinkTransitionEvent(sess.vkey, sess.sessionGen, restoredSnap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		holdEvents = append(holdEvents, newLinkTransitionEvent(sess.vkey, sess.sessionGen, restoredSnap, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDHeartbeat, EventKindLinkRestored, "link_restored", wallUTC))
 		return IngestOutcome{
 			Accepted:      true,
 			SysID:         sysid,
@@ -1940,8 +1962,9 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, normPeer, wallUTC, monoSample)
 	failsafeInc := hadSysStatus && next.Failsafes > prevFailsafes
 	if wasLost || failsafeInc {
-		sess.recordAuthorityObservation(wallUTC)
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 	}
+	sessInc := t.sessionIncarnation(sess)
 
 	out := IngestOutcome{
 		Accepted:      true,
@@ -1952,7 +1975,7 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
-		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDSysStatus, EventKindLinkRestored, "link_restored", wallUTC))
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, sessInc, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDSysStatus, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	if failsafeInc {
@@ -1969,7 +1992,7 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 			Reasons:              []string{"failsafes_incremented"},
 			Armed:                next.Armed,
 			Authority:            next.Authority,
-			AuthorityIncarnation: t.incarnation,
+			AuthorityIncarnation: sessInc,
 			AuthorityEpoch:       sess.authorityEpoch,
 			ObservationRev:       sess.obsRev,
 			CompanionMode:        next.CompanionMode,
@@ -2062,8 +2085,8 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
-		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDAttitudeQuaternion, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDAttitudeQuaternion, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
@@ -2129,8 +2152,8 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
-		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDLocalPositionNED, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDLocalPositionNED, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
@@ -2216,8 +2239,8 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 		UrgentSKGSync: gapUrgent,
 	}
 	if wasLost {
-		sess.recordAuthorityObservation(wallUTC)
-		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDGlobalPositionInt, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		out.Events = append(out.Events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDGlobalPositionInt, EventKindLinkRestored, "link_restored", wallUTC))
 		out.UrgentSKGSync = true
 	}
 	return out
@@ -2270,8 +2293,8 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 		setGap = false
 		recordAckSlot = true
 		ackUncertain = false
-		sess.recordAuthorityObservation(wallUTC)
-		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDCommandAck, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDCommandAck, EventKindLinkRestored, "link_restored", wallUTC))
 	}
 	if isDupAck {
 		return IngestOutcome{
@@ -2368,9 +2391,10 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 		urgent = true
 	}
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDStatusText, normPeer, wallUTC, monoSample)
+	sessInc := t.sessionIncarnation(sess)
 	if wasLost {
-		sess.recordAuthorityObservation(wallUTC)
-		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, snap, t.incarnation, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDStatusText, EventKindLinkRestored, "link_restored", wallUTC))
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, snap, sessInc, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDStatusText, EventKindLinkRestored, "link_restored", wallUTC))
 	}
 
 	cleanText := strings.TrimRight(msg.Text, "\x00")
@@ -2387,7 +2411,7 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 		Reasons:              []string{"statustext"},
 		Armed:                snap.Armed,
 		Authority:            snap.Authority,
-		AuthorityIncarnation: t.incarnation,
+		AuthorityIncarnation: sessInc,
 		AuthorityEpoch:       sess.authorityEpoch,
 		ObservationRev:       sess.obsRev,
 		CompanionMode:        snap.CompanionMode,
@@ -2680,12 +2704,12 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	sess.seenAckFrames = [256]ackFrameSlot{}
 	sess.seenHbFrames = [256]hbFrameSlot{}
 	sess.seenSeqOrder = [256]uint64{}
-	sess.recordAuthorityObservation(wallUTC)
+	sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 	return newLinkTransitionEvent(
 		sess.vkey,
 		sess.sessionGen,
 		sess.snap,
-		t.incarnation,
+		t.sessionIncarnation(sess),
 		sess.authorityEpoch,
 		sess.obsRev,
 		sess.lastSeq,
@@ -2837,7 +2861,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		ClockSyncLocked:           sess.currentLinkHbConfirmed && !sess.linkLost && sess.snap.Flags.ClockSyncLocked,
 		LinkConnectedAt:           sess.linkConnectedAt,
 		Authority:                 sess.snap.Authority,
-		AuthorityIncarnation:      t.incarnation,
+		AuthorityIncarnation:      t.sessionIncarnation(sess),
 		AuthorityEpoch:            sess.authorityEpoch,
 		ObservationRev:            sess.obsRev,
 		HeartbeatSeq:              sess.heartbeatSeq,

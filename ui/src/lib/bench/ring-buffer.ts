@@ -2,6 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import {
+  MAX_TRACKED_VEHICLE_KEYS,
   isFiniteNumber,
   isValidVehicleSysId,
   parseVehicleEntityId,
@@ -167,6 +168,7 @@ export interface TelemetryIngressSource {
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
+  onVehicleEvicted?(listener: (vehicleKey: string) => void): () => void;
   onFeedReset?(listener: () => void): () => void;
 }
 
@@ -229,6 +231,7 @@ export function lookupMeasuredSysStatus(
 
 export class TelemetryTraceBook {
   readonly capacityPerVehicle: number;
+  readonly maxVehicles: number;
   private readonly buffers = new Map<string, VehicleRingBuffer>();
   private readonly keysBySysId = new Map<number, Set<string>>();
   private readonly attachments = new Map<
@@ -240,8 +243,25 @@ export class TelemetryTraceBook {
     }
   >();
 
-  constructor(capacityPerVehicle: number = DEFAULT_TRACE_CAPACITY) {
+  constructor(
+    capacityPerVehicle: number = DEFAULT_TRACE_CAPACITY,
+    maxVehicles: number = MAX_TRACKED_VEHICLE_KEYS,
+  ) {
     this.capacityPerVehicle = capacityPerVehicle;
+    if (!Number.isInteger(maxVehicles) || maxVehicles < 1) {
+      throw new RangeError(
+        `maxVehicles (${maxVehicles}) must be an integer >= 1`,
+      );
+    }
+    this.maxVehicles = maxVehicles;
+  }
+
+  get trackedVehicleCount(): number {
+    return this.buffers.size;
+  }
+
+  get trackedSysIdIndexCount(): number {
+    return this.keysBySysId.size;
   }
 
   private registerKey(vkey: string, sysid: number): void {
@@ -320,16 +340,46 @@ export class TelemetryTraceBook {
     return set && set.size === 1 ? set.values().next().value : undefined;
   }
 
+  deleteBuffer(keyOrSysId: number | string): boolean {
+    const { vkey, sysid } = this.normalizeCreateKey(keyOrSysId);
+    const removed = this.buffers.delete(vkey);
+    const cleanSysId = sysid ?? parseVehicleKey(vkey)?.sysid ?? null;
+    if (cleanSysId !== null) {
+      const set = this.keysBySysId.get(cleanSysId);
+      if (set) {
+        set.delete(vkey);
+        if (set.size === 0) {
+          this.keysBySysId.delete(cleanSysId);
+        }
+      }
+    }
+    return removed;
+  }
+
   getOrCreateBuffer(keyOrSysId: number | string): VehicleRingBuffer {
     const { vkey, sysid } = this.normalizeCreateKey(keyOrSysId);
+    const existing = this.buffers.get(vkey);
+    if (existing) {
+      if (sysid !== null) {
+        this.registerKey(vkey, sysid);
+      }
+      // Refresh insertion-order recency for standalone LRU eviction.
+      this.buffers.delete(vkey);
+      this.buffers.set(vkey, existing);
+      return existing;
+    }
+    while (this.buffers.size >= this.maxVehicles) {
+      const oldestKey = this.buffers.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.deleteBuffer(oldestKey);
+    }
     if (sysid !== null) {
       this.registerKey(vkey, sysid);
     }
-    let buf = this.buffers.get(vkey);
-    if (!buf) {
-      buf = new VehicleRingBuffer(this.capacityPerVehicle);
-      this.buffers.set(vkey, buf);
-    }
+    const buf = new VehicleRingBuffer(this.capacityPerVehicle);
+    this.buffers.set(vkey, buf);
     return buf;
   }
 
@@ -450,11 +500,15 @@ export class TelemetryTraceBook {
         entry.lookupSysStatus?.(frame.sysid, frame.vehicle_key) ?? null,
       );
     });
+    const offEvicted = source.onVehicleEvicted?.((vkey) => {
+      this.deleteBuffer(vkey);
+    });
     const offReset = source.onFeedReset?.(() => {
       this.clear();
     });
     entry.unsubscribe = () => {
       offAccepted();
+      offEvicted?.();
       offReset?.();
     };
     this.attachments.set(source, entry);

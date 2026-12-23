@@ -11,7 +11,9 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  MAX_TRACKED_VEHICLE_KEYS,
   type UxsDomainKind,
+  formatVehicleKey,
   isCompanionMode,
   isControlAuthority,
   isFiniteNumber,
@@ -117,6 +119,7 @@ export interface VehicleTelemetryLinkState {
 export interface TelemetryStoreOptions {
   url?: string;
   maxEvents?: number;
+  maxVehicles?: number;
   keepaliveIntervalMs?: number;
   initialBackoffMs?: number;
   maxBackoffMs?: number;
@@ -128,6 +131,7 @@ export interface TelemetryStore {
   readonly status: WsConnectionStatus;
   readonly url: string;
   readonly vehicleCount: number;
+  readonly trackedLinkCount?: number;
   readonly events: readonly TransitionEvent[];
   readonly reconnectCount: number;
   readonly lastDisconnectedAt: number | null;
@@ -145,6 +149,7 @@ export interface TelemetryStore {
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
   onTransitionEvent?(listener: (event: TransitionEvent) => void): () => void;
+  onVehicleEvicted?(listener: (vehicleKey: string) => void): () => void;
   onFeedReset?(listener: () => void): () => void;
   ingestRawFrame(rawText: string): void;
   clearEvents(): void;
@@ -181,11 +186,54 @@ function parseStatusText(value: unknown): StatusTextPayload | null {
   };
 }
 
+function validateTelemetryIdentityFields(
+  payload: Record<string, unknown>,
+  expectedKey: string,
+  expectedEndpoint: string | undefined,
+  expectedSysId: number,
+  expectedHasEndpoint: boolean,
+  requireEntityId: boolean,
+): boolean {
+  if (payload.sysid !== expectedSysId) {
+    return false;
+  }
+  if (payload.vehicle_key !== undefined) {
+    if (
+      typeof payload.vehicle_key !== "string" ||
+      payload.vehicle_key !== expectedKey
+    ) {
+      return false;
+    }
+  }
+  if (payload.endpoint !== undefined) {
+    if (!expectedHasEndpoint || typeof payload.endpoint !== "string") {
+      return false;
+    }
+    if (
+      payload.endpoint !== expectedEndpoint ||
+      formatVehicleKey(payload.endpoint, expectedSysId) !== expectedKey
+    ) {
+      return false;
+    }
+  }
+  if (requireEntityId || payload.entity_id !== undefined) {
+    if (!isValidEntityIdString(payload.entity_id)) {
+      return false;
+    }
+    const parsedEntity = parseVehicleEntityId(payload.entity_id);
+    if (parsedEntity === null || parsedEntity.vehicleKey !== expectedKey) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function parseTelemetryPayload(
   payload: unknown,
   expectedKey: string,
   expectedEndpoint: string | undefined,
   expectedSysId: number,
+  expectedHasEndpoint: boolean,
   receivedAtMs: number,
   priorLegacyAttitudeLatched: boolean,
   priorLegacyLocalPosConfirmedAtMs: number | null,
@@ -196,14 +244,14 @@ function parseTelemetryPayload(
     return null;
   }
   if (
-    payload.sysid !== expectedSysId ||
-    (payload.vehicle_key !== undefined &&
-      payload.vehicle_key !== "" &&
-      payload.vehicle_key !== expectedKey) ||
-    (payload.endpoint !== undefined &&
-      payload.endpoint !== "" &&
-      expectedEndpoint !== undefined &&
-      payload.endpoint !== expectedEndpoint) ||
+    !validateTelemetryIdentityFields(
+      payload,
+      expectedKey,
+      expectedEndpoint,
+      expectedSysId,
+      expectedHasEndpoint,
+      false,
+    ) ||
     !isUxsDomainKind(payload.domain) ||
     !isNonNegativeInt(payload.seq) ||
     payload.seq > 255 ||
@@ -276,14 +324,9 @@ function parseTelemetryPayload(
     typeof payload.has_heading === "boolean"
       ? payload.has_heading || hasAttitude
       : hasAttitude || payload.hdg_deg !== 0;
-  const endpoint =
-    expectedEndpoint ??
-    (typeof payload.endpoint === "string" && payload.endpoint.length > 0
-      ? payload.endpoint
-      : undefined);
   return {
-    vehicle_key: expectedKey,
-    ...(endpoint !== undefined ? { endpoint } : {}),
+    ...(expectedHasEndpoint ? { vehicle_key: expectedKey } : {}),
+    ...(expectedEndpoint !== undefined ? { endpoint: expectedEndpoint } : {}),
     sysid: expectedSysId,
     domain: payload.domain,
     seq: payload.seq,
@@ -356,10 +399,14 @@ function parseTransitionEventPayload(
     return null;
   }
   if (
-    payload.sysid !== expectedSysId ||
-    (payload.vehicle_key !== undefined &&
-      payload.vehicle_key !== "" &&
-      payload.vehicle_key !== expectedKey) ||
+    !validateTelemetryIdentityFields(
+      payload,
+      expectedKey,
+      expectedEndpoint,
+      expectedSysId,
+      expectedHasEndpoint,
+      true,
+    ) ||
     !isValidEntityIdString(payload.entity_id) ||
     !isUxsDomainKind(payload.domain) ||
     !isNonNegativeInt(payload.seq) ||
@@ -374,19 +421,6 @@ function parseTransitionEventPayload(
     !isFiniteNumber(payload.timestamp)
   ) {
     return null;
-  }
-  const parsedEntity = parseVehicleEntityId(payload.entity_id);
-  if (parsedEntity !== null) {
-    if (parsedEntity.sysid !== expectedSysId) {
-      return null;
-    }
-    if (
-      expectedHasEndpoint &&
-      parsedEntity.endpoint !== undefined &&
-      parsedEntity.vehicleKey !== expectedKey
-    ) {
-      return null;
-    }
   }
   const flags = parseHealthFlags(payload.flags);
   if (!flags) {
@@ -463,16 +497,9 @@ function parseTransitionEventPayload(
     statusText = parsedStatus;
   }
 
-  const endpoint =
-    expectedEndpoint ??
-    parsedEntity?.endpoint ??
-    (typeof payload.endpoint === "string" && payload.endpoint.length > 0
-      ? payload.endpoint
-      : undefined);
-
   const event: TransitionEvent = {
-    vehicle_key: expectedKey,
-    ...(endpoint !== undefined ? { endpoint } : {}),
+    ...(expectedHasEndpoint ? { vehicle_key: expectedKey } : {}),
+    ...(expectedEndpoint !== undefined ? { endpoint: expectedEndpoint } : {}),
     sysid: expectedSysId,
     entity_id: payload.entity_id,
     domain: payload.domain,
@@ -512,6 +539,12 @@ export function createTelemetryStore(
   const maxEvents = options.maxEvents ?? DEFAULT_EVENT_RING_CAPACITY;
   if (!Number.isInteger(maxEvents) || maxEvents < 1) {
     throw new RangeError(`maxEvents (${maxEvents}) must be an integer >= 1`);
+  }
+  const maxVehicles = options.maxVehicles ?? MAX_TRACKED_VEHICLE_KEYS;
+  if (!Number.isInteger(maxVehicles) || maxVehicles < 1) {
+    throw new RangeError(
+      `maxVehicles (${maxVehicles}) must be an integer >= 1`,
+    );
   }
   const now = options.now ?? (() => Date.now());
   const envUrl =
@@ -554,6 +587,8 @@ export function createTelemetryStore(
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const transitionEventListeners = new Set<(event: TransitionEvent) => void>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const vehicleEvictedListeners = new Set<(vehicleKey: string) => void>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const feedResetListeners = new Set<() => void>();
   const eventRing = new Array<TransitionEvent | undefined>(maxEvents);
   let ringWriteIdx = 0;
@@ -577,6 +612,79 @@ export function createTelemetryStore(
       keysBySysId.set(sysid, set);
     }
     set.add(vkey);
+  }
+
+  function evictTrackedKey(victimKey: string): void {
+    const victimSysId =
+      linkStateByKey.get(victimKey)?.sysid ??
+      kinematicsByKey.get(victimKey)?.sysid ??
+      parseVehicleKey(victimKey)?.sysid;
+    const hadKinematics = kinematicsByKey.delete(victimKey);
+    const hadLink = linkStateByKey.delete(victimKey);
+    lastLinkTransitionTsByKey.delete(victimKey);
+    clearKeySessionLatches(victimKey);
+    if (victimSysId !== undefined) {
+      const set = keysBySysId.get(victimSysId);
+      if (set) {
+        set.delete(victimKey);
+        if (set.size === 0) {
+          keysBySysId.delete(victimSysId);
+        }
+      }
+    }
+    if (hadKinematics) {
+      vehicleCount = kinematicsByKey.size;
+    }
+    if (hadLink) {
+      linkStateVersion += 1;
+    }
+    for (const listener of vehicleEvictedListeners) {
+      listener(victimKey);
+    }
+  }
+
+  function ensureVehicleCapacityFor(incomingKey: string): void {
+    if (linkStateByKey.has(incomingKey) || kinematicsByKey.has(incomingKey)) {
+      return;
+    }
+    while (linkStateByKey.size >= maxVehicles) {
+      let bestLostKey: string | null = null;
+      let bestLostTs = Number.POSITIVE_INFINITY;
+      for (const [k, st] of linkStateByKey.entries()) {
+        if (!st.linkLost) {
+          continue;
+        }
+        const ts = st.linkLostTimestamp ?? Number.NEGATIVE_INFINITY;
+        if (bestLostKey === null || ts < bestLostTs) {
+          bestLostKey = k;
+          bestLostTs = ts;
+        }
+      }
+      if (bestLostKey !== null) {
+        evictTrackedKey(bestLostKey);
+        continue;
+      }
+      let oldestLiveKey: string | null = null;
+      let oldestRecvMs = Number.POSITIVE_INFINITY;
+      let oldestPktTs = Number.POSITIVE_INFINITY;
+      for (const [k, st] of linkStateByKey.entries()) {
+        const recvMs = st.lastPacketReceivedAtMs ?? Number.NEGATIVE_INFINITY;
+        const pktTs = st.lastPacketTimestamp ?? Number.NEGATIVE_INFINITY;
+        if (
+          oldestLiveKey === null ||
+          recvMs < oldestRecvMs ||
+          (recvMs === oldestRecvMs && pktTs < oldestPktTs)
+        ) {
+          oldestLiveKey = k;
+          oldestRecvMs = recvMs;
+          oldestPktTs = pktTs;
+        }
+      }
+      if (oldestLiveKey === null) {
+        break;
+      }
+      evictTrackedKey(oldestLiveKey);
+    }
   }
 
   function resolveStoredVehicleKey(
@@ -833,6 +941,7 @@ export function createTelemetryStore(
         vkey,
         parsedKey.endpoint,
         sysid,
+        parsedKey.hasEndpoint,
         receivedAtMs,
         legacyAttitudeLatchedByKey.has(vkey),
         legacyLocalPosLatchedAtByKey.get(vkey) ?? null,
@@ -848,6 +957,7 @@ export function createTelemetryStore(
         droppedOutOfOrder += 1;
         return;
       }
+      ensureVehicleCapacityFor(vkey);
       registerVehicleKey(vkey, sysid);
       recordPacketLinkReceipt(
         vkey,
@@ -922,6 +1032,7 @@ export function createTelemetryStore(
         malformedFrames += 1;
         return;
       }
+      ensureVehicleCapacityFor(vkey);
       registerVehicleKey(vkey, sysid);
       const watermark = latestLinkWatermark(vkey);
       const notOlderThanLinkState =
@@ -1059,6 +1170,10 @@ export function createTelemetryStore(
     get vehicleCount() {
       return vehicleCount;
     },
+    get trackedLinkCount() {
+      void linkStateVersion;
+      return linkStateByKey.size;
+    },
     get events() {
       return events;
     },
@@ -1106,6 +1221,12 @@ export function createTelemetryStore(
       transitionEventListeners.add(listener);
       return () => {
         transitionEventListeners.delete(listener);
+      };
+    },
+    onVehicleEvicted(listener: (vehicleKey: string) => void) {
+      vehicleEvictedListeners.add(listener);
+      return () => {
+        vehicleEvictedListeners.delete(listener);
       };
     },
     onFeedReset(listener: () => void) {

@@ -100,13 +100,38 @@ type resolvedSettings struct {
 	outputPorts        []component.Port
 }
 
+type strictOptionalInt struct {
+	set   bool
+	value int
+}
+
+func (o *strictOptionalInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("expected integer value, got null")
+	}
+	if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+		return fmt.Errorf("expected integer literal, got %s", string(trimmed))
+	}
+	if strings.ContainsAny(string(trimmed), ".eE") {
+		return fmt.Errorf("expected exact integer value, got %s", string(trimmed))
+	}
+	var parsed int
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return fmt.Errorf("expected integer value: %w", err)
+	}
+	o.set = true
+	o.value = parsed
+	return nil
+}
+
 func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	var wire struct {
 		SKGHz                *float64              `json:"skg_hz"`
 		LinkTimeoutMs        *int                  `json:"link_timeout_ms"`
 		SupervisoryTimeoutMs *int                  `json:"supervisory_timeout_ms"`
-		GCSSysID             *int                  `json:"gcs_sysid"`
-		SigningLinkID        *int                  `json:"signing_link_id"`
+		GCSSysID             strictOptionalInt     `json:"gcs_sysid"`
+		SigningLinkID        strictOptionalInt     `json:"signing_link_id"`
 		AllowedPeers         []string              `json:"allowed_peers"`
 		Ports                *component.PortConfig `json:"ports"`
 	}
@@ -147,16 +172,16 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	}
 
 	gcsSysID := int(DefaultGCSSysID)
-	if wire.GCSSysID != nil {
-		gcsSysID = *wire.GCSSysID
+	if wire.GCSSysID.set {
+		gcsSysID = wire.GCSSysID.value
 	}
 	if gcsSysID < MinGCSSysID || gcsSysID > MaxGCSSysID {
 		return resolvedSettings{}, fmt.Errorf("mavlink: gcs_sysid %d out of range [%d, %d]", gcsSysID, MinGCSSysID, MaxGCSSysID)
 	}
 
 	signingLinkID := int(DefaultSigningLinkID)
-	if wire.SigningLinkID != nil {
-		signingLinkID = *wire.SigningLinkID
+	if wire.SigningLinkID.set {
+		signingLinkID = wire.SigningLinkID.value
 	}
 	if signingLinkID < MinSigningLinkID || signingLinkID > MaxSigningLinkID {
 		return resolvedSettings{}, fmt.Errorf("mavlink: signing_link_id %d out of range [%d, %d]", signingLinkID, MinSigningLinkID, MaxSigningLinkID)

@@ -5642,3 +5642,50 @@ func TestMaxVehicleSessionsEvictionRetiresPublisherStateAndFencesDelayedFlush(t 
 		t.Fatalf("Publisher.ConfirmedKeyCount() = %d, exceeds MaxVehicleSessions (%d)", gotKeys, MaxVehicleSessions)
 	}
 }
+
+// spec: host-runtime / Configurable station MAVLink signing link_id and outbound GCS sysid offline validation
+func TestConfigRejectsExplicitNullAndNonIntegerStationIDs(t *testing.T) {
+	deps := component.Dependencies{
+		NATSClient: &natsclient.Client{},
+		Platform:   types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+	}
+
+	// Omitted fields select defaults (255, 1); explicit signing_link_id: 0 selects (255, 0).
+	dc, err := NewComponent(json.RawMessage(`{}`), deps)
+	if err != nil {
+		t.Fatalf("NewComponent({}): %v", err)
+	}
+	if dc.GCSSysID() != 255 || dc.SigningLinkID() != 1 {
+		t.Fatalf("default (GCSSysID, SigningLinkID) = (%d, %d), want (255, 1)", dc.GCSSysID(), dc.SigningLinkID())
+	}
+
+	zc, err := NewComponent(json.RawMessage(`{"signing_link_id":0}`), deps)
+	if err != nil {
+		t.Fatalf("NewComponent(signing_link_id=0): %v", err)
+	}
+	if zc.GCSSysID() != 255 || zc.SigningLinkID() != 0 {
+		t.Fatalf("zero-link (GCSSysID, SigningLinkID) = (%d, %d), want (255, 0)", zc.GCSSysID(), zc.SigningLinkID())
+	}
+
+	invalidJSONs := []string{
+		`{"gcs_sysid":null}`,
+		`{"signing_link_id":null}`,
+		`{"gcs_sysid":"250"}`,
+		`{"signing_link_id":"1"}`,
+		`{"gcs_sysid":true}`,
+		`{"signing_link_id":false}`,
+		`{"gcs_sysid":250.5}`,
+		`{"signing_link_id":1.0}`,
+		`{"gcs_sysid":1e2}`,
+		`{"gcs_sysid":{}}`,
+		`{"signing_link_id":[]}`,
+	}
+	for _, raw := range invalidJSONs {
+		if _, err := resolveConfig(json.RawMessage(raw)); err == nil {
+			t.Fatalf("resolveConfig(%s) succeeded, want error", raw)
+		}
+		if _, err := NewComponent(json.RawMessage(raw), deps); err == nil {
+			t.Fatalf("NewComponent(%s) succeeded, want error", raw)
+		}
+	}
+}

@@ -1407,6 +1407,12 @@ func TestRunCLIMAVLinkStationIdentityValidation(t *testing.T) {
 	}
 
 	for _, badMutate := range []func(map[string]any){
+		func(mav map[string]any) { mav["gcs_sysid"] = nil },
+		func(mav map[string]any) { mav["signing_link_id"] = nil },
+		func(mav map[string]any) { mav["gcs_sysid"] = "250" },
+		func(mav map[string]any) { mav["signing_link_id"] = "1" },
+		func(mav map[string]any) { mav["gcs_sysid"] = true },
+		func(mav map[string]any) { mav["signing_link_id"] = false },
 		func(mav map[string]any) { mav["gcs_sysid"] = 0 },
 		func(mav map[string]any) { mav["gcs_sysid"] = 256 },
 		func(mav map[string]any) { mav["signing_link_id"] = -1 },
@@ -1418,8 +1424,21 @@ func TestRunCLIMAVLinkStationIdentityValidation(t *testing.T) {
 		})
 		stdout.Reset()
 		stderr.Reset()
-		if code := run([]string{"-validate", "-config", badCfg}, &stdout, &stderr, "dev", "sha"); code != 1 {
-			t.Fatalf("bad JSON -validate (%s): code=%d stderr=%q, want 1", badCfg, code, stderr.String())
+		if code := run([]string{"-validate", "-config", badCfg}, &stdout, &stderr, "dev", "sha"); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("bad JSON -validate (%s): code=%d stdout=%q stderr=%q, want 1", badCfg, code, stdout.String(), stderr.String())
+		}
+
+		dataDir := filepath.Join(t.TempDir(), "untouched-json-data")
+		startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stdout.Reset()
+		stderr.Reset()
+		startCode := runContext(startCtx, []string{"-config", badCfg, "-data-dir", dataDir}, &stdout, &stderr, "dev", "sha")
+		cancel()
+		if startCode != 1 {
+			t.Fatalf("bad JSON startup (%s): code=%d stderr=%q, want 1", badCfg, startCode, stderr.String())
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("bad JSON startup (%s) touched dataDir %q despite offline rejection", badCfg, dataDir)
 		}
 	}
 }

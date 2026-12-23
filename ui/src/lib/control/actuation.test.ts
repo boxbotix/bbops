@@ -10339,19 +10339,101 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           ?.id,
       ).toBe(cmdIdB);
       expect(controller.latestCommand?.id).toBe(cmdIdB);
+      expect(
+        host
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(cmdIdB);
 
-      // Dispatch a discrete command on vehicleB -> must include vehicle_id: keyB.
+      // Reactive A -> B -> A selection switching WITHOUT any new SKG ENTITY_STATES put frames:
+      // switching back to vehicleA must immediately re-project cmdIdA, then switching to vehicleB
+      // must re-project cmdIdB, and back to vehicleA must re-project cmdIdA!
+      viewportStore.selectEntity(payloadA.id);
+      flushSync();
+      await tick();
+      flushSync();
+      expect(controller.activeVehicleKey).toBe(keyA);
+      expect(controller.latestCommand?.id).toBe(cmdIdA);
+      expect(
+        host
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(cmdIdA);
+
+      viewportStore.selectEntity(payloadB.id);
+      flushSync();
+      await tick();
+      flushSync();
+      expect(controller.activeVehicleKey).toBe(keyB);
+      expect(controller.latestCommand?.id).toBe(cmdIdB);
+      expect(
+        host
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(cmdIdB);
+
+      viewportStore.selectEntity(payloadA.id);
+      flushSync();
+      await tick();
+      flushSync();
+      expect(controller.activeVehicleKey).toBe(keyA);
+      expect(controller.latestCommand?.id).toBe(cmdIdA);
+
+      // Dispatch optimistic discrete commands on vehicleA and vehicleB (no SKG put needed)
+      // and verify A -> B -> A switching also switches optimistic command projection immediately.
+      nowMs += 20;
+      const cmdRespA = await controller.sendDiscreteCommand(
+        vehicleA,
+        "hold-position",
+      );
+      expect(cmdRespA.ok).toBe(true);
+      const optCmdIdA = cmdRespA.ok ? cmdRespA.result.command_id : "";
+      expect(controller.latestCommand?.id).toBe(optCmdIdA);
+
+      viewportStore.selectEntity(payloadB.id);
+      flushSync();
+      await tick();
+      flushSync();
+      nowMs += 20;
       const cmdRespB = await controller.sendDiscreteCommand(
         vehicleB,
         "hold-position",
       );
       expect(cmdRespB.ok).toBe(true);
-      const discreteCallB = httpCalls.find((c) =>
-        c.url.endsWith("/control/command"),
+      const optCmdIdB = cmdRespB.ok ? cmdRespB.result.command_id : "";
+      expect(optCmdIdB).not.toBe(optCmdIdA);
+      const discreteCallB = httpCalls.find(
+        (c) =>
+          c.url.endsWith("/control/command") && c.body?.vehicle_id === keyB,
       );
       expect(discreteCallB?.body?.vehicle_id).toBe(keyB);
+      expect(controller.latestCommand?.id).toBe(optCmdIdB);
+
+      // Switch B -> A -> B with both optimistic records cached and zero SKG puts:
+      viewportStore.selectEntity(payloadA.id);
+      flushSync();
+      await tick();
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(optCmdIdA);
+      expect(
+        host
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(optCmdIdA);
+
+      viewportStore.selectEntity(payloadB.id);
+      flushSync();
+      await tick();
+      flushSync();
+      expect(controller.latestCommand?.id).toBe(optCmdIdB);
+      expect(
+        host
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(optCmdIdB);
 
       // Hardware preemption on vehicleA must latch preemption on keyA WITHOUT preempting engaged teleop on vehicleB!
+      await controller.refreshSigningStatus(keyB);
       const engagedB = await controller.engageTeleop(vehicleB);
       expect(engagedB).toBe(true);
       ws1Rig.latest.serverMessage(

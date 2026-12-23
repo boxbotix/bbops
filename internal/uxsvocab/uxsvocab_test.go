@@ -1044,12 +1044,102 @@ func TestVehicleSnapshotEndpointEntityIDAndConstantPredicates(t *testing.T) {
 	}
 }
 
+func referenceValidIPv6Zone(zone string) bool {
+	if len(zone) == 0 || len(zone) > 32 {
+		return false
+	}
+	for i := 0; i < len(zone); i++ {
+		c := zone[i]
+		if c < 0x21 || c > 0x7e || c == '%' || c == '[' || c == ']' || c == '/' {
+			return false
+		}
+	}
+	return true
+}
+
+func referenceValidEndpointAndSysID(useV4 bool, addrBytes []byte, zone string, port uint16, sysid uint8) (netip.AddrPort, bool) {
+	if port == 0 || sysid < 1 || sysid > 254 {
+		return netip.AddrPort{}, false
+	}
+	if useV4 {
+		if len(addrBytes) < 4 {
+			return netip.AddrPort{}, false
+		}
+		var b4 [4]byte
+		copy(b4[:], addrBytes[:4])
+		if b4 == ([4]byte{}) {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(netip.AddrFrom4(b4), port), true
+	}
+	if len(addrBytes) < 16 {
+		return netip.AddrPort{}, false
+	}
+	var b16 [16]byte
+	copy(b16[:], addrBytes[:16])
+	isV4Mapped := b16[0] == 0 && b16[1] == 0 && b16[2] == 0 && b16[3] == 0 &&
+		b16[4] == 0 && b16[5] == 0 && b16[6] == 0 && b16[7] == 0 &&
+		b16[8] == 0 && b16[9] == 0 && b16[10] == 0xff && b16[11] == 0xff
+	if isV4Mapped {
+		if zone != "" {
+			return netip.AddrPort{}, false
+		}
+		var b4 [4]byte
+		copy(b4[:], b16[12:16])
+		if b4 == ([4]byte{}) {
+			return netip.AddrPort{}, false
+		}
+		return netip.AddrPortFrom(netip.AddrFrom4(b4), port), true
+	}
+	if b16 == ([16]byte{}) {
+		return netip.AddrPort{}, false
+	}
+	if zone != "" && !referenceValidIPv6Zone(zone) {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(netip.AddrFrom16(b16).WithZone(zone), port), true
+}
+
+// spec: mavlink-ingest / UXS consumer vocabulary pack and ADR-102 vehicle entity identity
+func TestIPv6ZoneUnspecifiedSlashAndBOMRejections(t *testing.T) {
+	badPeers := []netip.AddrPort{
+		netip.MustParseAddrPort("[::%en0]:14550"),
+		netip.AddrPortFrom(netip.MustParseAddr("::ffff:127.0.0.1").WithZone("en0"), 14550),
+		netip.AddrPortFrom(netip.MustParseAddr("::ffff:0.0.0.0").WithZone("en0"), 14550),
+		netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone("a/b"), 14550),
+		netip.AddrPortFrom(netip.MustParseAddr("fe80::1").WithZone("\xef\xbb\xbfen0"), 14550),
+	}
+	for _, peer := range badPeers {
+		if norm, err := NormalizeVehicleEndpoint(peer); err == nil {
+			t.Fatalf("NormalizeVehicleEndpoint(%v) succeeded with %v, want error", peer, norm)
+		}
+		if key, err := FormatVehicleKey(peer, 1); err == nil {
+			t.Fatalf("FormatVehicleKey(%v, 1) succeeded with %q, want error", peer, key)
+		}
+	}
+
+	badKeys := []string{
+		"v6-00000000000000000000000000000000-z656e30-p14550-s1",
+		"v6-00000000000000000000ffff7f000001-z656e30-p14550-s1",
+		"v6-fe800000000000000000000000000001-z612f62-p14550-s1",
+		"v6-fe800000000000000000000000000001-zefbbbf656e30-p14550-s1",
+	}
+	for _, key := range badKeys {
+		if parsed, err := ParseVehicleKey(key); err == nil {
+			t.Fatalf("ParseVehicleKey(%q) succeeded with %+v, want error", key, parsed)
+		}
+	}
+}
+
 // spec: mavlink-ingest / UXS consumer vocabulary pack and ADR-102 vehicle entity identity
 func FuzzFormatParseVehicleKey(f *testing.F) {
 	f.Add(true, []byte{127, 0, 0, 1}, "", uint16(14550), uint8(1), "v4-127-0-0-1-p14550-s1")
 	f.Add(false, []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, "en0", uint16(14561), uint8(254), "v6-fe800000000000000000000000000001-z656e30-p14561-s254")
 	f.Add(false, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 2}, "", uint16(14550), uint8(7), "v6-00000000000000000000ffff0a000002-p14550-s7")
 	f.Add(true, []byte{0, 0, 0, 0}, "", uint16(0), uint8(0), "42")
+	f.Add(false, make([]byte, 16), "en0", uint16(14550), uint8(1), "v6-00000000000000000000000000000000-z656e30-p14550-s1")
+	f.Add(false, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1}, "en0", uint16(14550), uint8(1), "v6-00000000000000000000ffff7f000001-z656e30-p14550-s1")
+	f.Add(false, []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, "a/b", uint16(14550), uint8(1), "v6-fe800000000000000000000000000001-zefbbbf656e30-p14550-s1")
 
 	f.Fuzz(func(t *testing.T, useV4 bool, addrBytes []byte, zone string, port uint16, sysid uint8, rawKey string) {
 		var addr netip.Addr
@@ -1073,9 +1163,7 @@ func FuzzFormatParseVehicleKey(f *testing.F) {
 		if addr.IsValid() {
 			peer := netip.AddrPortFrom(addr, port)
 			key, err := FormatVehicleKey(peer, sysid)
-			norm, normErr := NormalizeVehicleEndpoint(peer)
-			sysErr := ValidateSysID(sysid)
-			wantOK := normErr == nil && sysErr == nil
+			wantNorm, wantOK := referenceValidEndpointAndSysID(useV4, addrBytes, zone, port, sysid)
 			if wantOK && err != nil {
 				t.Fatalf("FormatVehicleKey(%v, %d) failed unexpectedly: %v", peer, sysid, err)
 			}
@@ -1087,20 +1175,20 @@ func FuzzFormatParseVehicleKey(f *testing.F) {
 				if pErr != nil {
 					t.Fatalf("ParseVehicleKey(%q) failed after FormatVehicleKey: %v", key, pErr)
 				}
-				if !parsed.HasEndpoint || parsed.Endpoint != norm || parsed.SysID != sysid || parsed.Key != key {
-					t.Fatalf("round-trip mismatch for %q: got %+v, want peer=%v sysid=%d", key, parsed, norm, sysid)
+				if !parsed.HasEndpoint || parsed.Endpoint != wantNorm || parsed.SysID != sysid || parsed.Key != key {
+					t.Fatalf("round-trip mismatch for %q: got %+v, want peer=%v sysid=%d", key, parsed, wantNorm, sysid)
 				}
 				// String endpoint serialization must also round-trip through netip.ParseAddrPort.
-				reparsedAP, apErr := netip.ParseAddrPort(norm.String())
-				if apErr != nil || reparsedAP != norm {
-					t.Fatalf("netip.ParseAddrPort(%q) = (%v, %v), want %v", norm.String(), reparsedAP, apErr, norm)
+				reparsedAP, apErr := netip.ParseAddrPort(wantNorm.String())
+				if apErr != nil || reparsedAP != wantNorm {
+					t.Fatalf("netip.ParseAddrPort(%q) = (%v, %v), want %v", wantNorm.String(), reparsedAP, apErr, wantNorm)
 				}
 				eid, eidErr := VehicleEntityIDForEndpoint("boxbotix", "bbops", peer, sysid)
 				if eidErr != nil {
 					t.Fatalf("VehicleEntityIDForEndpoint(%v, %d): %v", peer, sysid, eidErr)
 				}
 				parsedEID, peErr := ParseVehicleEntityID(eid)
-				if peErr != nil || parsedEID.Endpoint != norm || parsedEID.SysID != sysid || parsedEID.Key != key {
+				if peErr != nil || parsedEID.Endpoint != wantNorm || parsedEID.SysID != sysid || parsedEID.Key != key {
 					t.Fatalf("ParseVehicleEntityID(%q) = (%+v, %v)", eid, parsedEID, peErr)
 				}
 			}

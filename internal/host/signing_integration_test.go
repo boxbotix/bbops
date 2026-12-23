@@ -548,7 +548,7 @@ func TestHostStationIdentityAndMultiVehicleSameSysIDSigningC2(t *testing.T) {
 				var vkey string
 				deadline := time.Now().Add(3 * time.Second)
 				for time.Now().Before(deadline) {
-					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rt.Endpoints().HTTPBaseURL+control.StatusFrontDoorPath+"?sysid=1", nil)
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rt.Endpoints().HTTPBaseURL+control.StatusFrontDoorPath, nil)
 					req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
 					resp, doErr := httpClient.Do(req)
 					if doErr == nil {

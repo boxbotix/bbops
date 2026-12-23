@@ -11,12 +11,14 @@ import {
   type VehicleKinematics,
 } from "./telemetry.svelte";
 import {
+  MAX_TRACKED_VEHICLE_KEYS,
   formatVehicleKey,
   parseEndpointVehicleKey,
   parseVehicleEntityId,
   parseVehicleKey,
   vehicleEntityIdForEndpoint,
 } from "../uxs";
+import { TelemetryTraceBook } from "../bench/ring-buffer";
 
 function buildKinematicEnvelope(
   sysid: number,
@@ -1397,6 +1399,428 @@ describe("telemetry.svelte.ts — WS #1 kinematic & transition event store", () 
     expect(store.getLinkState(entityB)?.linkLost).toBe(false);
     expect(store.getLinkState(1)).toBeUndefined();
 
+    store.disconnect();
+  });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("rejects zoned unspecified IPv6, zoned IPv4-in-IPv6, slash-containing zones, and UTF-8 BOM zone encodings across format and parse helpers", () => {
+    const validKey = formatVehicleKey("[fe80::1%en0]:14550", 1);
+    expect(validKey).toBe(
+      "v6-fe800000000000000000000000000001-z656e30-p14550-s1",
+    );
+    expect(parseEndpointVehicleKey(validKey!)).toEqual({
+      vehicleKey: validKey,
+      sysid: 1,
+      hasEndpoint: true,
+      endpoint: "[fe80::1%en0]:14550",
+    });
+
+    for (const invalidEndpoint of [
+      "[::%en0]:14550",
+      "[::ffff:127.0.0.1%en0]:14550",
+      "[fe80::1%a/b]:14550",
+      "[fe80::1%en 0]:14550",
+      "[fe80::1%en%0]:14550",
+    ]) {
+      expect(formatVehicleKey(invalidEndpoint, 1)).toBeNull();
+      expect(
+        vehicleEntityIdForEndpoint("boxbotix", "bbops", invalidEndpoint, 1),
+      ).toBeNull();
+    }
+
+    for (const invalidKey of [
+      // Zoned unspecified [::%en0]:14550
+      "v6-00000000000000000000000000000000-z656e30-p14550-s1",
+      // Zoned IPv4-mapped [::ffff:127.0.0.1%en0]:14550
+      "v6-00000000000000000000ffff7f000001-z656e30-p14550-s1",
+      // Zone containing '/' ('a/b' = 612f62)
+      "v6-fe800000000000000000000000000001-z612f62-p14550-s1",
+      // Leading UTF-8 BOM (efbbbf + 'en0' = efbbbf656e30) that TextDecoder without raw byte gate would strip
+      "v6-fe800000000000000000000000000001-zefbbbf656e30-p14550-s1",
+    ]) {
+      expect(parseEndpointVehicleKey(invalidKey)).toBeNull();
+      expect(parseVehicleKey(invalidKey)).toBeNull();
+      expect(
+        parseVehicleEntityId(
+          `boxbotix.bbops.robotics.uxs.vehicle.${invalidKey}`,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("rejects contradictory vehicle_key, endpoint, sysid, and entity_id fields across WS #1 Lane 1 kinematics and Lane 3 transition events", () => {
+    let nowMs = 1_732_400_020_000;
+    const rig = new MockWebSocketRig();
+    const store = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      now: () => nowMs,
+      createSocket: rig.createSocket,
+    });
+    store.connect();
+    rig.latest.serverOpen();
+
+    const acceptedKinematics: VehicleKinematics[] = [];
+    const acceptedEvents: TransitionEvent[] = [];
+    const offKin = store.onKinematicsAccepted((f) =>
+      acceptedKinematics.push(f),
+    );
+    const offEv = store.onTransitionEvent!((e) => acceptedEvents.push(e));
+
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+    const entityA = `boxbotix.bbops.robotics.uxs.vehicle.${keyA}`;
+    const entityB = `boxbotix.bbops.robotics.uxs.vehicle.${keyB}`;
+
+    // Establish valid live state on keyA.
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${keyA}`,
+        timestamp: nowMs,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: entityA,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          has_attitude: true,
+          body_rates: [0, 0, 0],
+          ned_xyz: [12, 24, -18],
+          has_local_pos: true,
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [37.7749, -122.4194, 40],
+          has_global_pos: true,
+          hdg_deg: 90,
+          has_heading: true,
+          timestamp: nowMs,
+        },
+      }),
+    );
+    expect(store.getLinkState(keyA)?.linkLost).toBe(false);
+    expect(acceptedKinematics).toHaveLength(1);
+    expect(store.malformedFrameCount).toBe(0);
+
+    const contradictoryFrames = [
+      // 1. Exact reviewer probe: Lane 3 link_lost on keyA subject carrying peer B's endpoint.
+      {
+        type: "data",
+        subject: `bbops.telemetry.events.${keyA}`,
+        timestamp: nowMs + 50,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14562",
+          sysid: 1,
+          entity_id: entityA,
+          domain: "quadcopter",
+          seq: 2,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["silence_timeout"],
+          armed: true,
+          authority: "companion-teleop",
+          companion_mode: "teleop-velocity",
+          link_tier: "sitl-local",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: nowMs + 50,
+        },
+      },
+      // 2. Lane 3 transition event on keyA subject carrying entityB in entity_id.
+      {
+        type: "data",
+        subject: `bbops.telemetry.events.${keyA}`,
+        timestamp: nowMs + 60,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: entityB,
+          domain: "quadcopter",
+          seq: 3,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["silence_timeout"],
+          armed: true,
+          authority: "companion-teleop",
+          companion_mode: "teleop-velocity",
+          link_tier: "sitl-local",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: nowMs + 60,
+        },
+      },
+      // 3. Lane 1 kinematics on keyA subject carrying peer B's endpoint.
+      {
+        type: "data",
+        subject: `bbops.telemetry.${keyA}`,
+        timestamp: nowMs + 70,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14562",
+          sysid: 1,
+          entity_id: entityA,
+          domain: "quadcopter",
+          seq: 4,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          body_rates: [0, 0, 0],
+          ned_xyz: [999, 999, -999],
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [0, 0, 0],
+          hdg_deg: 0,
+          timestamp: nowMs + 70,
+        },
+      },
+      // 4. Lane 1 kinematics on keyA subject carrying entityB in entity_id.
+      {
+        type: "data",
+        subject: `bbops.telemetry.${keyA}`,
+        timestamp: nowMs + 80,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: entityB,
+          domain: "quadcopter",
+          seq: 5,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          body_rates: [0, 0, 0],
+          ned_xyz: [888, 888, -888],
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [0, 0, 0],
+          hdg_deg: 0,
+          timestamp: nowMs + 80,
+        },
+      },
+      // 5. Legacy bare subject bbops.telemetry.1 carrying an unexpected endpoint field.
+      {
+        type: "data",
+        subject: "bbops.telemetry.1",
+        timestamp: nowMs + 90,
+        payload: {
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          domain: "quadcopter",
+          seq: 6,
+          msg_id: 32,
+          quat_wxyz: [1, 0, 0, 0],
+          body_rates: [0, 0, 0],
+          ned_xyz: [777, 777, -777],
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [0, 0, 0],
+          hdg_deg: 0,
+          timestamp: nowMs + 90,
+        },
+      },
+      // 6. Legacy bare subject bbops.telemetry.events.1 carrying an endpoint-keyed entity_id.
+      {
+        type: "data",
+        subject: "bbops.telemetry.events.1",
+        timestamp: nowMs + 100,
+        payload: {
+          sysid: 1,
+          entity_id: entityB,
+          domain: "quadcopter",
+          seq: 7,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["silence_timeout"],
+          armed: true,
+          authority: "companion-teleop",
+          companion_mode: "teleop-velocity",
+          link_tier: "sitl-local",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: nowMs + 100,
+        },
+      },
+    ];
+
+    for (const frame of contradictoryFrames) {
+      rig.latest.serverMessage(JSON.stringify(frame));
+    }
+
+    expect(store.malformedFrameCount).toBe(contradictoryFrames.length);
+    expect(store.getLinkState(keyA)?.linkLost).toBe(false);
+    expect(store.getKinematics(keyA)?.ned_xyz).toEqual([12, 24, -18]);
+    expect(store.getKinematics(keyB)).toBeUndefined();
+    expect(store.events).toHaveLength(0);
+    expect(acceptedKinematics).toHaveLength(1);
+    expect(acceptedEvents).toHaveLength(0);
+
+    offKin();
+    offEv();
+    store.disconnect();
+  });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("bounds inactive endpoint retention at MAX_TRACKED_VEHICLE_KEYS across TelemetryStore and TelemetryTraceBook under ephemeral-port churn while keeping live peers and recent link_lost state", () => {
+    let nowMs = 1_732_400_100_000;
+    const rig = new MockWebSocketRig();
+    const store = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      now: () => nowMs,
+      createSocket: rig.createSocket,
+    });
+    const traceBook = new TelemetryTraceBook();
+    const detachTrace = traceBook.attach(store);
+
+    store.connect();
+    rig.latest.serverOpen();
+
+    const pinnedA = "v4-127-0-0-1-p14561-s1";
+    const pinnedB = "v4-127-0-0-1-p14562-s1";
+
+    function pushKinematics(port: number, seq: number, xVal: number) {
+      const key = `v4-127-0-0-1-p${port}-s1`;
+      rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key,
+            endpoint: `127.0.0.1:${port}`,
+            sysid: 1,
+            entity_id: `boxbotix.bbops.robotics.uxs.vehicle.${key}`,
+            domain: "quadcopter",
+            seq: seq % 256,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0.1, 0, 0],
+            ned_xyz: [xVal, 0, -10],
+            has_local_pos: true,
+            ned_vel: [1, 0, 0],
+            lat_lon_alt: [37.7749, -122.4194, 30],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      return key;
+    }
+
+    function pushLinkLost(port: number, seq: number) {
+      const key = `v4-127-0-0-1-p${port}-s1`;
+      rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key}`,
+          timestamp: nowMs,
+          payload: {
+            vehicle_key: key,
+            endpoint: `127.0.0.1:${port}`,
+            sysid: 1,
+            entity_id: `boxbotix.bbops.robotics.uxs.vehicle.${key}`,
+            domain: "quadcopter",
+            seq: seq % 256,
+            msg_id: 0,
+            kind: "link_lost",
+            reasons: ["silence_timeout"],
+            armed: false,
+            authority: "companion-autonomous",
+            companion_mode: "hold-position",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: nowMs,
+          },
+        }),
+      );
+      return key;
+    }
+
+    pushKinematics(14561, 1, 101);
+    nowMs += 5;
+    pushKinematics(14562, 1, 202);
+
+    const totalEphemeral = MAX_TRACKED_VEHICLE_KEYS * 3; // 1,536 sessions (3x capacity)
+    const basePort = 20_000;
+    let lastLostKey = "";
+    for (let i = 0; i < totalEphemeral; i += 1) {
+      const port = basePort + i;
+      nowMs += 5;
+      pushKinematics(port, 1, i);
+      nowMs += 5;
+      lastLostKey = pushLinkLost(port, 2);
+      if (i % 64 === 0) {
+        nowMs += 5;
+        pushKinematics(14561, i / 64 + 2, 101);
+        nowMs += 5;
+        pushKinematics(14562, i / 64 + 2, 202);
+      }
+      expect(store.vehicleCount).toBeLessThanOrEqual(MAX_TRACKED_VEHICLE_KEYS);
+      expect(store.trackedLinkCount).toBeLessThanOrEqual(
+        MAX_TRACKED_VEHICLE_KEYS,
+      );
+      expect(traceBook.trackedVehicleCount).toBeLessThanOrEqual(
+        MAX_TRACKED_VEHICLE_KEYS,
+      );
+    }
+
+    // Exact capacity ceiling holds and sysid index remains bounded at 1 entry for sysid=1.
+    expect(store.vehicleCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+    expect(store.trackedLinkCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+    expect(traceBook.trackedVehicleCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+    expect(traceBook.trackedSysIdIndexCount).toBe(1);
+
+    // Pinned live vehicles were NEVER evicted by ephemeral link_lost churn.
+    expect(store.getKinematics(pinnedA)?.ned_xyz[0]).toBe(101);
+    expect(store.getLinkState(pinnedA)?.linkLost).toBe(false);
+    expect(traceBook.getBuffer(pinnedA)?.size).toBeGreaterThan(0);
+    expect(store.getKinematics(pinnedB)?.ned_xyz[0]).toBe(202);
+    expect(store.getLinkState(pinnedB)?.linkLost).toBe(false);
+    expect(traceBook.getBuffer(pinnedB)?.size).toBeGreaterThan(0);
+
+    // Recent link_lost sessions within capacity preserve their last pose and linkLost=true state.
+    expect(store.getLinkState(lastLostKey)?.linkLost).toBe(true);
+    expect(store.getKinematics(lastLostKey)?.ned_xyz[0]).toBe(
+      totalEphemeral - 1,
+    );
+
+    // Oldest ephemeral port was evicted from both TelemetryStore and TelemetryTraceBook, and re-admits cleanly.
+    const oldestKey = `v4-127-0-0-1-p${basePort}-s1`;
+    expect(store.getKinematics(oldestKey)).toBeUndefined();
+    expect(store.getLinkState(oldestKey)).toBeUndefined();
+    expect(traceBook.getBuffer(oldestKey)).toBeUndefined();
+
+    nowMs += 10;
+    pushKinematics(basePort, 1, 999);
+    expect(store.getKinematics(oldestKey)?.ned_xyz[0]).toBe(999);
+    expect(store.getLinkState(oldestKey)?.linkLost).toBe(false);
+    expect(traceBook.getBuffer(oldestKey)?.size).toBe(1);
+    expect(store.vehicleCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+    expect(traceBook.trackedVehicleCount).toBe(MAX_TRACKED_VEHICLE_KEYS);
+
+    detachTrace();
     store.disconnect();
   });
 });

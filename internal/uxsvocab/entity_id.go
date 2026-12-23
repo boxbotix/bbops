@@ -51,7 +51,7 @@ func isValidIPv6Zone(zone string) bool {
 	}
 	for i := 0; i < len(zone); i++ {
 		c := zone[i]
-		if c < 0x21 || c > 0x7e || c == '%' || c == '[' || c == ']' {
+		if c < 0x21 || c > 0x7e || c == '%' || c == '[' || c == ']' || c == '/' {
 			return false
 		}
 	}
@@ -60,7 +60,8 @@ func isValidIPv6Zone(zone string) bool {
 
 // NormalizeVehicleEndpoint validates and canonicalizes a vehicle peer endpoint,
 // unmapping IPv4-in-IPv6 addresses (`::ffff:a.b.c.d` -> `a.b.c.d`), rejecting
-// unspecified addresses, port 0, IPv4 zones, and invalid or >32-byte IPv6 zones.
+// unspecified addresses (including zoned `[::%zone]`), port 0, IPv4/v4-mapped zones,
+// and invalid or >32-byte IPv6 zones.
 func NormalizeVehicleEndpoint(peer netip.AddrPort) (netip.AddrPort, error) {
 	if !peer.IsValid() {
 		return netip.AddrPort{}, errors.New("uxsvocab: invalid vehicle endpoint")
@@ -69,11 +70,13 @@ func NormalizeVehicleEndpoint(peer netip.AddrPort) (netip.AddrPort, error) {
 		return netip.AddrPort{}, errors.New("uxsvocab: vehicle endpoint port must be in [1, 65535]")
 	}
 	rawAddr := peer.Addr()
-	if (rawAddr.Is4() || rawAddr.Is4In6()) && rawAddr.Zone() != "" {
+	rawNoZone := rawAddr.WithZone("")
+	if (rawNoZone.Is4() || rawNoZone.Is4In6()) && rawAddr.Zone() != "" {
 		return netip.AddrPort{}, errors.New("uxsvocab: IPv4 endpoint must not carry an IPv6 zone")
 	}
 	addr := rawAddr.Unmap()
-	if !addr.IsValid() || addr.IsUnspecified() {
+	addrNoZone := addr.WithZone("")
+	if !addr.IsValid() || addrNoZone.IsUnspecified() || addrNoZone.Is4In6() {
 		return netip.AddrPort{}, errors.New("uxsvocab: unspecified vehicle endpoint address")
 	}
 	if addr.Is6() {

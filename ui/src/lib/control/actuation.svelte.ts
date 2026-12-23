@@ -1163,8 +1163,8 @@ export function createActuationController(
   let timerRenewalsInFlight = 0;
   let timerGen = 0;
   let engageCounter = 0;
-  let activeEntityId: string | null = null;
-  let engagedEntityId: string | null = null;
+  let activeEntityId = $state<string | null>(null);
+  let engagedEntityId = $state<string | null>(null);
   let engagedSession = $state<string | null>(null);
   let teleopSeq = 0;
   let lastFreshnessContext: FleetFreshnessContext | undefined;
@@ -1281,26 +1281,29 @@ export function createActuationController(
     );
   }
 
-  const skgLatestCommand = $derived(
-    extractLatestVehicleCommand(
-      skgStore.entities.values(),
-      activeEntityId ?? activeVehicleKey,
-    ),
-  );
-
-  const latestCommand = $derived.by<VehicleCommandRecord | null>(() => {
-    if (activeVehicleKey === null) {
+  const skgLatestCommand = $derived.by<VehicleCommandRecord | null>(() => {
+    const key = activeVehicleKey;
+    const entityId = activeEntityId;
+    if (key === null && entityId === null) {
       return null;
     }
-    const opt = optimisticByKey.get(activeVehicleKey) ?? null;
+    return extractLatestVehicleCommand(
+      skgStore.entities.values(),
+      entityId ?? key,
+    );
+  });
+
+  const latestCommand = $derived.by<VehicleCommandRecord | null>(() => {
+    const key = activeVehicleKey;
+    const entityId = activeEntityId;
+    if (key === null) {
+      return null;
+    }
+    const opt = optimisticByKey.get(key) ?? null;
     if (!opt) {
       return skgLatestCommand;
     }
-    const newerGraphCmd = findNewerGraphCommand(
-      activeVehicleKey,
-      activeEntityId ?? activeVehicleKey,
-      opt,
-    );
+    const newerGraphCmd = findNewerGraphCommand(key, entityId ?? key, opt);
     if (newerGraphCmd) {
       return newerGraphCmd;
     }

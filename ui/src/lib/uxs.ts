@@ -4,6 +4,7 @@
 export const MIN_VEHICLE_SYSID = 1;
 export const MAX_VEHICLE_SYSID = 254;
 export const MAX_ENTITY_ID_BYTES = 256;
+export const MAX_TRACKED_VEHICLE_KEYS = 512;
 
 export const UXS_DOMAIN_KINDS = [
   "quadcopter",
@@ -119,28 +120,37 @@ function parseCanonicalOctetSegment(segment: string): number | null {
     : null;
 }
 
-function isValidIpv6Zone(zone: string): boolean {
-  if (zone.length === 0) {
+function isValidIpv6ZoneBytes(bytes: Uint8Array): boolean {
+  if (bytes.length === 0 || bytes.length > MAX_IPV6_ZONE_BYTES) {
     return false;
   }
-  const utf8Bytes = new TextEncoder().encode(zone);
-  if (utf8Bytes.length === 0 || utf8Bytes.length > MAX_IPV6_ZONE_BYTES) {
-    return false;
-  }
-  for (let i = 0; i < zone.length; i += 1) {
-    const code = zone.charCodeAt(i);
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
     if (
-      code <= 0x20 ||
-      code >= 0x7f ||
-      zone[i] === "%" ||
-      zone[i] === "[" ||
-      zone[i] === "]" ||
-      zone[i] === "/"
+      b <= 0x20 ||
+      b >= 0x7f ||
+      b === 0x25 || // %
+      b === 0x5b || // [
+      b === 0x5d || // ]
+      b === 0x2f // /
     ) {
       return false;
     }
   }
   return true;
+}
+
+function isValidIpv6Zone(zone: string): boolean {
+  if (zone.length === 0 || zone.length > MAX_IPV6_ZONE_BYTES) {
+    return false;
+  }
+  for (let i = 0; i < zone.length; i += 1) {
+    const code = zone.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) {
+      return false;
+    }
+  }
+  return isValidIpv6ZoneBytes(new TextEncoder().encode(zone));
 }
 
 function bytesToLowerHex(bytes: Uint8Array): string {
@@ -434,11 +444,14 @@ export function parseEndpointVehicleKey(
         return null;
       }
       const zoneBytes = lowerHexToBytes(zSeg.slice(1));
-      if (!zoneBytes || zoneBytes.length > MAX_IPV6_ZONE_BYTES) {
+      if (!zoneBytes || !isValidIpv6ZoneBytes(zoneBytes)) {
         return null;
       }
       try {
-        zone = new TextDecoder("utf-8", { fatal: true }).decode(zoneBytes);
+        zone = new TextDecoder("utf-8", {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(zoneBytes);
       } catch {
         return null;
       }
