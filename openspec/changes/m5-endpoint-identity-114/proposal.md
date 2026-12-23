@@ -12,6 +12,7 @@ Track: design (updates four capabilities under `openspec/specs/` — `mavlink-in
 Issue: #114
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:ad491a69f17c
 
 ## Why
 

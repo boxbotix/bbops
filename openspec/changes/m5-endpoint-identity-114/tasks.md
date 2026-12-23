@@ -1,7 +1,6 @@
 # Tasks: Endpoint-keyed vehicle identity, configurable station signing link_id & GCS sysid, and DatagramTransport seam (#114)
 
 - [ ] 1.1 Obtain approval on `proposal.md`, `design.md`, and `specs/{mavlink-ingest,uxs-control,host-runtime,cop-ui}/spec.md` (premise: `openspec/changes/m5-endpoint-identity-114/proposal.md:1-28`, `openspec/changes/m5-endpoint-identity-114/design.md:1-51`; check: `ateam state spec-queue` digest recorded in `Approved-by:` or `Judged-by:` and hold cleared, `ateam state spec-check` exits 0 with zero warnings).
-  Hold: OPEN-Q proposal awaits owner approval
 
 - [ ] 2. Implement canonical bijective `(endpoint, sysid)` vehicle key formatting/parsing (`FormatVehicleKey`, `ParseVehicleKey`, `VehicleEntityIDForEndpoint`, `ParseVehicleEntityID`, `NewVehicleSnapshotForEndpoint`, and `VehicleSnapshot.Endpoint` preserving the constant 22-predicate `uxs.vehicle.v1` set) in `internal/uxsvocab` and update `internal/tak/share.go` candidate identity validation plus `docs/architecture/comms-topology.md`, adding independent-oracle unit + fuzz/round-trip tests and Go mutation `detection` (premise: `internal/uxsvocab/entity_id.go:22-52`, `internal/uxsvocab/snapshot.go:53-135,280-291`, `internal/tak/share.go:495-507`, `docs/architecture/comms-topology.md:62`; check: `go test -race ./internal/uxsvocab/... ./internal/tak/...` exits 0, `FuzzFormatParseVehicleKey` verifies canonical bijection, and `ateam mutate` on `internal/uxsvocab` reports `detection`).
 
