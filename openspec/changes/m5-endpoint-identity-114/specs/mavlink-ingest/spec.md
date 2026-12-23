@@ -30,7 +30,7 @@
 - **THEN** `ENTITY_STATES` and `POST /graph-gateway/graphql` materialize `<org>.<platform>.robotics.uxs.vehicle.<instance>` (`<vkey>` when `Endpoint` is set, `<sysid>` otherwise) carrying all 22 producer triples plus `entity.indexing.profile = "signal"`
 
 ### Requirement: Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
-`internal/mavlink` SHALL ingest `0xFD` `#0/#1/#31/#32/#33/#253` (`sysid 1..=254`, `compid = 1`) via `DatagramTransport` (UDP `127.0.0.1:14550` default, `1–5 Hz` SKG default `1 Hz`, configurable silence timeout, `MaxVehicleSessions = 512`, zero `bblink` IPC) per `(endpoint, sysid)` `<vkey>` without blocking reads on JetStream acks: Lane 1 `bbops.telemetry.<vkey>`, Lane 2 coalesced `entity.uxs.upsert` batches, and Lane 3 `bbops.telemetry.events.<vkey>` + urgent SKG flush + tick silence edges.
+`internal/mavlink` SHALL ingest `0xFD` `#0/#1/#31/#32/#33/#253` (`sysid 1..=254`, `compid = 1`) via internal 4-method `DatagramTransport` (UDP `127.0.0.1:14550` default, `1–5 Hz` SKG default `1 Hz`, silence timeout, `[256]` stripes, `MaxVehicleSessions = 512` retiring transient publish/control state on `linkLost` eviction with generation fencing, zero `bblink` IPC) per `<vkey>`: Lane 1 `bbops.telemetry.<vkey>`, Lane 2 `entity.uxs.upsert`, and Lane 3 `bbops.telemetry.events.<vkey>`.
 
 #### Scenario: Lane 1 streams multi-sysid kinematics uncoalesced to WebSocket #1
 - **WHEN** `Quadcopter`, `Rover`, and `SurfaceBoat` peers (`sysid` `1..=254`, `compid = 1`) transmit `0xB1` `#0 HEARTBEAT` followed by `#31 ATTITUDE_QUATERNION`, `#32 LOCAL_POSITION_NED`, and `#33 GLOBAL_POSITION_INT` datagrams to `bbops`
@@ -56,6 +56,6 @@
 - **THEN** the adapter drops the offending datagram without panicking, creating a bogus entity, refreshing link-loss timers, or corrupting an existing session's last valid `VehicleSnapshot`
 
 #### Scenario: Simultaneous multi-vehicle peers sharing identical sysid on distinct endpoints stream isolated 3-lane telemetry and SKG entities over DatagramTransport
-- **WHEN** multiple vehicle peers sharing `sysid = 1` (`compid = 1`) on distinct `(IP, port)` endpoints stream `0xB1` telemetry over `UDPDatagramTransport` or an injected in-memory `DatagramTransport`, and one peer goes silent past `link_timeout_ms` (plus `MaxVehicleSessions = 512` `linkLost` eviction checks)
-- **THEN** `bbops` materializes distinct `<org>.<platform>.robotics.uxs.vehicle.<vkey>` entities, streams isolated `bbops.telemetry.<vkey>` and `bbops.telemetry.events.<vkey>` frames without cross-vehicle overwrite or `Publisher` suppression, and marks only the silent peer `link_lost`
-- **AND** bare single-`sysid` `ActuationTarget(1)` fails closed (`false`) while `ActuationTargetByKey(<vkey>)` returns each peer's exact state and `MaxVehicleSessions` evicts `linkLost` sessions before refusing excess live admissions
+- **WHEN** multiple peers sharing `sysid = 1` (`compid = 1`) on distinct endpoints stream `0xB1` telemetry over startup-bound `UDPDatagramTransport` or a directly package-test-injected in-memory `DatagramTransport`, silent peer `A` is evicted across `512`-peer churn while an old `publishBatch` for `A` completes late, and `A` re-admits
+- **THEN** `bbops` materializes distinct `.<vkey>` entities, isolates `bbops.telemetry.<vkey>` and `bbops.telemetry.events.<vkey>` frames and `link_lost` edges, and refuses `513`th admission only when all `512` sessions are live
+- **AND** eviction retires transient `Publisher` and control session state (preserving replay protection and durable commands), prevents old `A`'s late publish completion from suppressing re-admitted `A`'s snapshots, and fails closed on ambiguous `ActuationTarget(1)`
