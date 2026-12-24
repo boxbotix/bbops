@@ -3,7 +3,9 @@
 This runbook connects `bbops` (standalone Go SKG host + Svelte 5 COP/GCS UI) to either:
 
 1. **Live `boxbotix/bbstack` SITL** pinned to upstream commit `327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b` (`bbnav sitl`, which embeds `bbsim` physics and virtual reflex nodes behind one MAVLink v2 UDP socket), or
-2. **Standalone pure-Go `bbops-mock-sitl`** (`cmd/bbops-mock-sitl`, `1..=25` synthetic `0xB1` vehicles implementing the exact `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b` command contract, zero Rust toolchain required).
+2. **Standalone pure-Go `bbops-mock-sitl`** (`cmd/bbops-mock-sitl`, `1..=25` synthetic `0xB1` vehicles implementing the exact `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b` command contract, zero Rust toolchain required),
+
+with `#114` endpoint-keyed `(endpoint, sysid)` `<vkey>` vehicle identity, station and per-vehicle MAVLink v2 SHA-256 signing `link_id` rules, and `#123` `-video-config` per-vehicle WHEP WebRTC live video streaming.
 
 ---
 
@@ -73,16 +75,143 @@ Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly tow
 
 ---
 
-## 4. Supported Scenarios & Recorded Interoperability Gaps (`bbstack @ 327a2f15`)
+## 4. Multi-Endpoint Vehicle Identity (`<vkey>`), Port-Reconnect `409` Notes & Signing `link_id` Rules (`#113`, `#114`)
+
+### Canonical `(endpoint, sysid)` `<vkey>` Identity
+
+`bbops` keys every admitted `0xB1` vehicle session (`sysid 1..=254`, `compid = 1`, up to `MaxVehicleSessions = 512`) bijectively by `(UDP peer endpoint, sysid)`:
+
+- **IPv4 / IPv4-mapped IPv6:** `v4-<a>-<b>-<c>-<d>-p<port>-s<sysid>` (for example `v4-127-0-0-1-p54321-s1`)
+- **Pure IPv6:** `v6-<32hex>[-z<zonehex>]-p<port>-s<sysid>`
+- **6-part SKG entity ID:** `<org>.<platform>.robotics.uxs.vehicle.<vkey>` (on default embedded NATS, `ConfigManager` suffixes `configs/bbops.json`'s `platform.id` to `bbops-<suffix>`, producing runtime entity IDs such as `boxbotix.bbops-8cfb57.robotics.uxs.vehicle.<vkey>`, exposed as `entity_id` in `GET /control/status`)
+- **NATS / WebSocket #1 subjects:** `bbops.telemetry.<vkey>` and `bbops.telemetry.events.<vkey>`
+
+Because sessions are isolated by `<vkey>`, multiple `bbnav sitl` bridges, `bbops-mock-sitl` swarms, or physical vehicles behind `bbrouter` ([docs/architecture/comms-topology.md](architecture/comms-topology.md)) may connect concurrently **even when they share `sysid = 1`**:
+
+```sh
+# Terminal 2A: vehicle A claiming sysid=1 on its own ephemeral UDP port
+GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 1 -start-sysid 1 -hz 20 -target 127.0.0.1:14550
+
+# Terminal 2B: vehicle B also claiming sysid=1 on a second ephemeral UDP port
+GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 1 -start-sysid 1 -hz 20 -target 127.0.0.1:14550
+```
+
+In the `bbops` UI, both `UXS #1` vehicles appear independently in `FleetFilmstrip` (disambiguated by their `127.0.0.1:<port>` secondary labels), `ControlPanel`, and `Diagnostics` without cross-talk.
+
+### Bare-`sysid` `/control/*` `409 ambiguous_vehicle_sysid` After Ephemeral UDP Port Reconnects
+
+`internal/mavlink.Tracker` intentionally retains silent `link_lost` `(endpoint, sysid)` sessions (up to `512` total sessions) so last-known positions and safety faults remain visible in `ENTITY_STATES` and the COP UI. Consequently:
+
+- When you stop and restart `bbops-mock-sitl`, `-bridge-sitl`, or any direct vehicle sender that binds an **ephemeral** UDP source port (`:0`) while `bbops` stays running, the restarted sender admits under a **new** `<vkey>` alongside the retained `LINK LOST` `<vkey>` from the previous port.
+- The `bbops` browser UI always sends canonical `vehicle_id` (`<vkey>`) on `POST /control/command` and `POST /control/teleop`, so UI actuation on the newly connected vehicle works immediately.
+- **Direct HTTP API callers (`curl` / scripts) sending bare `{"sysid": 1, ...}` without `vehicle_id`** (or querying `GET /control/status?sysid=1` without `vehicle_id`) will receive **`HTTP 409 Conflict`** (`{"ok":false,"error":{"code":"ambiguous_vehicle_sysid","message":"multiple admitted vehicles share sysid 1; specify vehicle_id"}}`) with zero outbound UDP packets transmitted.
+- **Operator guidance:**
+  1. **Copy canonical `vehicle_id` (`<vkey>`) from `GET /control/status` (`curl -s http://127.0.0.1:8080/control/status`):** Pass `"vehicle_id": "<vkey>"` (for example `"v4-127-0-0-1-p54321-s1"`) in **both** `/control/*` (`GET /control/status?vehicle_id=<vkey>`, `POST /control/command`, `POST /control/teleop`) and `-video-config`. For `/control/*` only, you may alternatively pass the **exact runtime `entity_id`** returned by `GET /control/status` (including its `bbops-<suffix>` runtime platform segment; an unsuffixed `boxbotix.bbops.robotics.uxs.vehicle.<vkey>` fails `/control/*` with `400 invalid_vehicle_id`). Do not use 6-part entity IDs in `-video-config`: `bbops` checks 6-part `vehicle_id` authorities against both the declared `platform.id` before `ConfigManager` arbitration and the suffixed runtime `platform.id` after `ConfigManager` arbitration (`internal/host/runtime.go:145,264`), and `ConfigManager` either rejects reusing a stored minted ID or appends a fresh suffix, so those two `platform.id` checks never match at startup.
+  2. **Scope fixed-port binding to the sender socket directly visible to `bbops` (`:14550`):** A fixed local UDP port (`bbnav trunk --mavlink-udp <ip>:<fixed-port> --mavlink-peer <bbops_ip>:14550`, adding `--mavlink-allow-network-bind` on non-loopback LAN binds per [docs/BENCH_GATE4_RUNBOOK.md](BENCH_GATE4_RUNBOOK.md)) preserves `<vkey>` across restarts (`link_restored` instead of a second session) **only** when that process transmits directly to `bbops`. In bridged `bbnav sitl` (Section 2), `bbnav sitl` is already fixed at `:14551`, while the sender socket visible to `bbops` belongs to `bbops-mock-sitl -bridge-sitl`, which always binds ephemeral port `0` (`internal/mocksitl/bridge.go:115`; standalone `bbops-mock-sitl` swarm likewise binds port `0` per vehicle in `internal/mocksitl/swarm.go:314`). Keep `-bridge-sitl` running across `bbnav sitl` restarts so the bridge's logged `local` endpoint and `<vkey>` remain unchanged; whenever you restart `-bridge-sitl` or `bbops-mock-sitl`, rediscover the new `vehicle_id` (`<vkey>`) from `GET /control/status`.
+  3. **Reset bench session table when bare-`sysid` convenience is wanted:** Restart `bbops` (with a fresh `-data-dir` when clearing persisted `ENTITY_STATES` bench history) after ephemeral-port bridge or swarm restarts.
+
+### Station & Per-Vehicle MAVLink v2 SHA-256 Signing `link_id` Rules (`#113`, `#114`)
+
+To run authenticated MAVLink v2 (`0xFD`, `incompat_flags = 0x01`, stdlib SHA-256 48-bit signature, `2015-01-01T00:00:00Z` `10 µs` epoch) across bench LANs or `bbrouter`:
+
+1. **Provision or reuse an owner-only 32-byte raw key file:**
+   - **First-time generation (atomic; refuses to overwrite an existing key):**
+     ```sh
+     (
+       umask 077
+       mkdir -p ~/.bbops && chmod 0700 ~/.bbops
+       if [ -e ~/.bbops/mavlink.key ] || [ -L ~/.bbops/mavlink.key ]; then
+         echo "Refusing to overwrite existing ~/.bbops/mavlink.key" >&2
+         exit 1
+       fi
+       tmp=$(mktemp ~/.bbops/.mavlink.key.XXXXXX) || exit 1
+       trap 'rm -f "$tmp"' EXIT INT TERM
+       openssl rand 32 > "$tmp" && chmod 0600 "$tmp" && ln "$tmp" ~/.bbops/mavlink.key
+     )
+     ```
+     *(Never run bare `> ~/.bbops/mavlink.key` against an active station key: shell `>` truncates the target file before the command runs and would destroy an already-provisioned key.)*
+   - **Reuse an existing provisioned key (leaves bytes untouched):**
+     ```sh
+     # Recommended owner-only permissions are 0600 (read-only 0400 is also accepted):
+     chmod 0600 ~/.bbops/mavlink.key
+     ./bin/bbops -validate -mavlink-signing-key-file ~/.bbops/mavlink.key
+     ```
+   *(Files other than regular `32`-byte files with zero group/other permission bits, `mode & 0o077 == 0`, fail closed during `-validate` and startup; key bytes are never written to NATS KV or logs.)*
+2. **Configure station identity and signing flags on `bbops`:**
+   ```sh
+   ./bin/bbops -validate \
+     -mavlink-bind-host 192.168.50.10 \
+     -mavlink-allow-peer 192.168.50.11 \
+     -mavlink-allow-peer 192.168.50.12 \
+     -mavlink-signing-key-file ~/.bbops/mavlink.key \
+     -mavlink-gcs-sysid 255 \
+     -mavlink-signing-link-id 1
+   ```
+   - **`-mavlink-gcs-sysid <1..255>` (default `255`):** Stamps `bbops`'s outbound `SystemID` on `#0 HEARTBEAT`, `#76 COMMAND_LONG`, and `#84` velocity frames and matches inbound `#77 COMMAND_ACK` `TargetSystem`.
+   - **`-mavlink-signing-link-id <0..255>` (default `1`):** Stamps `bbops`'s outbound MAVLink v2 signing `link_id` and persists forward-reserved (`200 ms`) monotonic upper bounds in `<data-dir>/mavlink-signing-watermark.json` (`0600`) under `<key_fingerprint>:<link_id>` (or `<key_fingerprint>:<link_id>:sys<gcs_sysid>` when `gcs_sysid != 255`). Multiple `bbops` stations sharing a signing key on the same network MUST choose distinct `(-mavlink-gcs-sysid, -mavlink-signing-link-id)` values so vehicles do not reject one station's frames against the other's replay watermark.
+   - **Distinct per-vehicle signing `link_id` rule when vehicles share `sysid`:** Inbound replay protection in `bbops` is keyed by **`(link_id, sysid, compid)`** (`link_id 0..=255, sysid 1..=254, compid 1`)—not by UDP source port—so NAT rebinding or carrier failover never resets replay state. Therefore, whenever **two or more signed vehicles share the same `sysid`** (`compid = 1`) across distinct endpoints, each vehicle **MUST** be configured with a **distinct MAVLink v2 signing `link_id`**. Sharing both `sysid` and `link_id` collides on the same `(link_id, sysid, compid)` watermark and drops frames from whichever vehicle's clock lags behind.
+   - **`5 s` post-connect warmup & `clock_sync_locked` holdoff:** On signed links, `bbops` gates `arm`, `mode-teleop`, `mode-autonomous`, and non-zero `#84` velocity nudges (`409 signing_holdoff_active` / `409 clock_sync_unlocked`, visible in `ControlPanel` via `GET /control/status`) until `5 s` after admission/`link_restored` and `clock_sync_locked == true`, while keeping eligible `disarm`, `hold-position`, and zero-velocity lease release (`stop`) immediate with zero warmup delay.
+
+---
+
+## 5. Per-Vehicle WHEP WebRTC Live Video & Bandwidth Shedding (`#123` `-video-config`)
+
+`bbops` discovers per-vehicle WHEP WebRTC streams via `-video-config <path>` (`GET /video/streams`) and negotiates `RTCPeerConnection` (`recvonly`) playback directly in the browser—keeping video completely off MAVLink, NATS/JetStream, and the Go host CPU.
+
+### Example `-video-config` JSON
+
+Create `/tmp/sitl-video.json`:
+
+```json
+{
+  "allowed_origins": [
+    "http://192.168.50.11:8889"
+  ],
+  "streams": [
+    {
+      "vehicle_id": "1",
+      "name": "Quad-1 Gimbal EO",
+      "whep_url": "http://127.0.0.1:8889/quad1/whep"
+    },
+    {
+      "vehicle_id": "v4-192-168-50-11-p14550-s2",
+      "name": "Rover-2 Mast Cam",
+      "whep_url": "http://192.168.50.11:8889/rover2/whep"
+    }
+  ]
+}
+```
+
+- **`vehicle_id`:** Copy the canonical `<vkey>` (`"v4-..."` / `"v6-..."`, reported as `vehicle_id` by `GET /control/status`) or use an unambiguous bare `"<sysid>"` (`"1"`..`"254"`). Each entry must resolve to a unique vehicle target; bare-`<sysid>` streams automatically close and report `Video: Unavailable` whenever `>= 2` admitted endpoints share that `sysid` (including across duplicate `bbops-mock-sitl` or `-bridge-sitl` runs or retained `link_lost` keys). Do not put 6-part entity IDs in `-video-config`: `bbops` checks 6-part `vehicle_id` authorities against both the pre-arbitration declared `platform.id` and `ConfigManager`'s post-arbitration suffixed `platform.id` (`internal/host/runtime.go:145,264`), so 6-part entries fail either offline `-validate` or live startup even under custom `-config` files, whereas canonical `<vkey>` passes `-validate`, live startup, and `/control/*`. Because `-video-config` is loaded at `bbops` startup and `GET /video/streams` on browser page load, updating `/tmp/sitl-video.json` to an ephemeral-port simulator's live `<vkey>` requires keeping that simulator/bridge running, restarting `bbops` with `-video-config`, and reloading the browser page.
+- **`whep_url` & `allowed_origins`:** Must be a printable-ASCII `http://` or `https://` URL with an explicit `/` path and **zero** embedded userinfo (`user:pass@`), query parameters (`?`), fragments (`#`), or unspecified/multicast/link-local IPs. Non-loopback signaling origins MUST appear in `allowed_origins` (`http(s)://host[:port]` with no path). During signaling, the browser rejects HTTP redirects on `POST` and `DELETE` and requires a readable, credential-free, same-origin `Location` response header before accepting the SDP answer.
+
+### Validate & Launch with SITL / Mock-SITL
+
+```sh
+./bin/bbops -validate -video-config /tmp/sitl-video.json
+./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data -video-config /tmp/sitl-video.json
+```
+
+With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP server (such as MediaMTX) publishing on `127.0.0.1:8889/quad1/whep`:
+
+1. Open `http://127.0.0.1:8080` and select `UXS #1`:
+   - In **Fleet (`G`)**, live video plays inside the inset PiP surface with status and **Pause Video** in the `Summary` tab.
+   - In **Vehicle (`D`)**, aspect-preserved letterboxed video mounts on the stage (filtered by `Normal`, `NVG`, `FLIR`, and `Noir` WebGL2 sensor optics while `.safety-hud-canvas` `#22c55e`/`#f59e0b`/`#ef4444` safety colors remain invariant) with status and **Pause Video** in `.pilot-toolbar`.
+   - Switching to **Diagnostics (`B`)** or **Analysis (`K`)** automatically suspends active WebRTC peer connections, and switching selected vehicles (`1`–`9` in `FleetFilmstrip`) tears down and `DELETE`s the outgoing vehicle's WHEP session before negotiating the newly selected vehicle's stream (preserving any active operator **Pause Video** latch across vehicle switches).
+2. **Radio bandwidth shedding (`Pause Video` / `Resume Video`):** Clicking **Pause Video** closes the local `RTCPeerConnection` and media tracks immediately (`Video: Paused`) and sends a single best-effort redirect-free `DELETE` to the validated WHEP session `Location` URL so the vehicle/router stops transmitting RTP/WebRTC video over HaLow or 5G without disturbing `0xB1` telemetry or `/control/*` actuation. Clicking **Resume Video** initiates a fresh WHEP handshake (`Connecting` → `Live`).
+
+---
+
+## 6. Supported Scenarios & Recorded Interoperability Gaps (`bbstack @ 327a2f15`)
 
 ### End-to-End Supported Today (`bbops` ↔ `bbnav sitl` & `bbops-mock-sitl`)
 
 | Scenario | Trigger | Expected Observation |
 | :--- | :--- | :--- |
-| **Cold-start 3-domain telemetry** | `BBSTACK_DIR=... task demo:sitl` (or `task demo:mock-sitl`) | `Quadcopter (#1)`, `Rover (#2)`, and `SurfaceBoat (#3)` appear in COP canvas, `/ws/telemetry`, `/ws/graph`, and `POST /graph-gateway/graphql` with `23` `signal`-profile predicates. |
-| **Velocity teleop + deadman (`#84`)** | Engage teleop (`POST /control/teleop`, `LOCAL_NED` or `BODY_NED`, `type_mask = 0x07C7`), then stop nudges *(on live `bbnav sitl`, arm the vehicle first — see arming prerequisite below)* | Once armed, vehicle tracks velocity while nudges stream (`sitl-local`); `bbops` expires lease `< 250 ms` ahead of `bbnav`'s `300 ms` deadman and velocity clamps to `0` (`bbops-mock-sitl` boots armed for out-of-the-box teleop). |
-| **Mode switch (`#76 DO_SET_MODE`)** | `POST /control/command` `action: "mode-autonomous"` or `"mode-teleop"` | `bbops` sends `Param1 = 1` (`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`) + f32-exact `0xB1` custom-mode word (`0xB1001200` Rover auto, etc.); receives `MAV_RESULT_ACCEPTED`, clears stale teleop velocity, and transitions command entity to `confirmed`. |
-| **Hold position (`#76 NAV_LOITER_UNLIM`)** | `POST /control/command` `action: "hold-position"` | Receives `MAV_RESULT_ACCEPTED`, clears teleop motion, and stages `hold-position`. |
+| **Cold-start 3-domain telemetry** | `BBSTACK_DIR=... task demo:sitl` (or `task demo:mock-sitl`) | `Quadcopter (#1)`, `Rover (#2)`, and `SurfaceBoat (#3)` materialize as `.<vkey>` entities in COP canvas, `/ws/telemetry` (`bbops.telemetry.<vkey>`), `/ws/graph`, and `POST /graph-gateway/graphql` with `23` `signal`-profile triples (`22` producer predicates + `entity.indexing.profile`). |
+| **Velocity teleop + deadman (`#84`)** | Engage teleop (`POST /control/teleop` with `vehicle_id`, `LOCAL_NED` or `BODY_NED`, `type_mask = 0x07C7`), then stop nudges *(on live `bbnav sitl`, arm the vehicle first — see arming prerequisite below)* | Once armed, vehicle tracks velocity while nudges stream (`sitl-local`); `bbops` expires lease `< 250 ms` ahead of `bbnav`'s `300 ms` deadman and velocity clamps to `0` (`bbops-mock-sitl` boots armed for out-of-the-box teleop). |
+| **Mode switch (`#76 DO_SET_MODE`)** | `POST /control/command` (`vehicle_id`) `action: "mode-autonomous"` or `"mode-teleop"` | `bbops` sends `Param1 = 1` (`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`) + f32-exact `0xB1` custom-mode word (`0xB1001200` Rover auto, etc.); receives `MAV_RESULT_ACCEPTED`, clears stale teleop velocity, and transitions command entity to `confirmed`. |
+| **Hold position (`#76 NAV_LOITER_UNLIM`)** | `POST /control/command` (`vehicle_id`) `action: "hold-position"` | Receives `MAV_RESULT_ACCEPTED`, clears teleop motion, and stages `hold-position`. |
 
 ### Known Pre-Existing Interoperability Gaps (Pinned to `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`)
 
@@ -96,7 +225,7 @@ Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly tow
 
 ---
 
-## 5. Reproducing the 65-Second 20-Vehicle Throughput Soak
+## 7. Reproducing the 65-Second 20-Vehicle Throughput Soak
 
 ```sh
 task soak
