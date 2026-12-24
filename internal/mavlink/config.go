@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/c360studio/semengine/component"
 )
 
@@ -50,6 +51,22 @@ const (
 	// DefaultEntitySubject is the JetStream ENTITY subject for Lane 2 and Lane 3 SKG snapshots.
 	DefaultEntitySubject = "entity.uxs.upsert"
 
+	// DefaultGCSSysID is the default outbound MAVLink v2 system ID for bbops ground stations (255).
+	DefaultGCSSysID uint8 = mavcodec.GCSSystemID
+	// MinGCSSysID is the minimum valid outbound station GCS system ID (1).
+	MinGCSSysID = 1
+	// MaxGCSSysID is the maximum valid outbound station GCS system ID (255).
+	MaxGCSSysID = 255
+
+	// MinSigningLinkID is the minimum valid outbound MAVLink v2 signing link_id (0).
+	MinSigningLinkID = 0
+	// MaxSigningLinkID is the maximum valid outbound MAVLink v2 signing link_id (255).
+	MaxSigningLinkID = 255
+
+	// MaxVehicleSessions caps total tracked (endpoint, sysid) vehicle sessions (512),
+	// evicting the oldest linkLost session first before refusing excess live admissions.
+	MaxVehicleSessions = 512
+
 	minUserPort = 1024
 	maxUserPort = 65535
 )
@@ -57,8 +74,10 @@ const (
 // Config describes the JSON configuration accepted by the "mavlink-udp" SemEngine input factory.
 type Config struct {
 	SKGHz                float64              `json:"skg_hz,omitempty" schema:"type:float,description:Coalesced SKG snapshot publish rate in Hz (1..5),default:1,min:1,max:5"`
-	LinkTimeoutMs        int                  `json:"link_timeout_ms,omitempty" schema:"type:int,description:Per-sysid silence timeout in ms for bench and high-rate links (200..300000),default:3000,min:200,max:300000"`
-	SupervisoryTimeoutMs int                  `json:"supervisory_timeout_ms,omitempty" schema:"type:int,description:Per-sysid silence timeout in ms for mesh-supervisory links (>= link_timeout_ms),default:10000,min:200,max:300000"`
+	LinkTimeoutMs        int                  `json:"link_timeout_ms,omitempty" schema:"type:int,description:Per-vehicle silence timeout in ms for bench and high-rate links (200..300000),default:3000,min:200,max:300000"`
+	SupervisoryTimeoutMs int                  `json:"supervisory_timeout_ms,omitempty" schema:"type:int,description:Per-vehicle silence timeout in ms for mesh-supervisory links (>= link_timeout_ms),default:10000,min:200,max:300000"`
+	GCSSysID             *int                 `json:"gcs_sysid,omitempty" schema:"type:int,description:Outbound GCS MAVLink system ID (1..255),default:255,min:1,max:255"`
+	SigningLinkID        *int                 `json:"signing_link_id,omitempty" schema:"type:int,description:Outbound MAVLink v2 signing link_id (0..255),default:1,min:0,max:255"`
 	AllowedPeers         []string             `json:"allowed_peers,omitempty" schema:"type:array,description:Allowed peer IP or CIDR prefixes for MAVLink UDP admission and actuation"`
 	Ports                component.PortConfig `json:"ports" schema:"type:ports,description:External MAVLink UDP input and NATS/JetStream outputs"`
 }
@@ -72,6 +91,8 @@ type resolvedSettings struct {
 	skgInterval        time.Duration
 	linkTimeout        time.Duration
 	supervisoryTimeout time.Duration
+	gcsSysID           uint8
+	signingLinkID      uint8
 	allowedPeers       []netip.Prefix
 	telemetryPrefix    string
 	entitySubject      string
@@ -79,11 +100,38 @@ type resolvedSettings struct {
 	outputPorts        []component.Port
 }
 
+type strictOptionalInt struct {
+	set   bool
+	value int
+}
+
+func (o *strictOptionalInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("expected integer value, got null")
+	}
+	if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+		return fmt.Errorf("expected integer literal, got %s", string(trimmed))
+	}
+	if strings.ContainsAny(string(trimmed), ".eE") {
+		return fmt.Errorf("expected exact integer value, got %s", string(trimmed))
+	}
+	var parsed int
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return fmt.Errorf("expected integer value: %w", err)
+	}
+	o.set = true
+	o.value = parsed
+	return nil
+}
+
 func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	var wire struct {
 		SKGHz                *float64              `json:"skg_hz"`
 		LinkTimeoutMs        *int                  `json:"link_timeout_ms"`
 		SupervisoryTimeoutMs *int                  `json:"supervisory_timeout_ms"`
+		GCSSysID             strictOptionalInt     `json:"gcs_sysid"`
+		SigningLinkID        strictOptionalInt     `json:"signing_link_id"`
 		AllowedPeers         []string              `json:"allowed_peers"`
 		Ports                *component.PortConfig `json:"ports"`
 	}
@@ -121,6 +169,22 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 	}
 	if supervisoryTimeoutMs < linkTimeoutMs {
 		return resolvedSettings{}, fmt.Errorf("mavlink: supervisory_timeout_ms (%d) must be >= link_timeout_ms (%d)", supervisoryTimeoutMs, linkTimeoutMs)
+	}
+
+	gcsSysID := int(DefaultGCSSysID)
+	if wire.GCSSysID.set {
+		gcsSysID = wire.GCSSysID.value
+	}
+	if gcsSysID < MinGCSSysID || gcsSysID > MaxGCSSysID {
+		return resolvedSettings{}, fmt.Errorf("mavlink: gcs_sysid %d out of range [%d, %d]", gcsSysID, MinGCSSysID, MaxGCSSysID)
+	}
+
+	signingLinkID := int(DefaultSigningLinkID)
+	if wire.SigningLinkID.set {
+		signingLinkID = wire.SigningLinkID.value
+	}
+	if signingLinkID < MinSigningLinkID || signingLinkID > MaxSigningLinkID {
+		return resolvedSettings{}, fmt.Errorf("mavlink: signing_link_id %d out of range [%d, %d]", signingLinkID, MinSigningLinkID, MaxSigningLinkID)
 	}
 
 	var portCfg component.PortConfig
@@ -228,6 +292,8 @@ func resolveConfig(rawConfig json.RawMessage) (resolvedSettings, error) {
 		skgInterval:        time.Duration(intervalNs),
 		linkTimeout:        time.Duration(linkTimeoutMs) * time.Millisecond,
 		supervisoryTimeout: time.Duration(supervisoryTimeoutMs) * time.Millisecond,
+		gcsSysID:           uint8(gcsSysID),
+		signingLinkID:      uint8(signingLinkID),
 		allowedPeers:       allowedPeers,
 		telemetryPrefix:    telemetryPrefix,
 		entitySubject:      entitySubject,

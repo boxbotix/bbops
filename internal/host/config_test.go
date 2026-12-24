@@ -22,6 +22,7 @@ import (
 
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/composition"
 	"github.com/c360studio/semengine/config"
@@ -2022,4 +2023,48 @@ func TestValidateServiceCompositionOfflineLifecycleAdmission(t *testing.T) {
 			t.Fatalf("okStub calls = (init=%d, start=%d), want (1, 0)", okStub.initCalls.Load(), okStub.startCalls.Load())
 		}
 	})
+}
+
+// spec: host-runtime / Configurable station MAVLink signing link_id and outbound GCS sysid offline validation
+func TestPrepareConfigMAVLinkStationIdentityBounds(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	// Valid combinations: default omission -> (255, 1), link-only 0 -> (255, 0), paired -> (250, 7).
+	validCases := []struct {
+		ov         PortOverrides
+		wantSysID  uint8
+		wantLinkID uint8
+	}{
+		{ov: PortOverrides{}, wantSysID: 255, wantLinkID: 1},
+		{ov: PortOverrides{MAVLinkSigningLinkID: intPtr(0)}, wantSysID: 255, wantLinkID: 0},
+		{ov: PortOverrides{MAVLinkGCSSysID: intPtr(250), MAVLinkSigningLinkID: intPtr(7)}, wantSysID: 250, wantLinkID: 7},
+	}
+	for _, tc := range validCases {
+		prepared, err := PrepareConfig("", tc.ov, "v0.3.0")
+		if err != nil {
+			t.Fatalf("PrepareConfig(%+v) failed: %v", tc.ov, err)
+		}
+		comp, err := mavlink.NewComponent(prepared.Effective.Components[MAVLinkIngestComponent].Config, component.Dependencies{})
+		if err != nil {
+			t.Fatalf("NewComponent(%+v): %v", tc.ov, err)
+		}
+		if comp.GCSSysID() != tc.wantSysID || comp.SigningLinkID() != tc.wantLinkID {
+			t.Fatalf("effective station identity for %+v = (%d, %d), want (%d, %d)",
+				tc.ov, comp.GCSSysID(), comp.SigningLinkID(), tc.wantSysID, tc.wantLinkID)
+		}
+	}
+
+	// Out-of-range overrides fail closed offline (even when mavlink-ingest is disabled via MAVLinkUDPPort=-1).
+	for _, ov := range []PortOverrides{
+		{MAVLinkGCSSysID: intPtr(0)},
+		{MAVLinkGCSSysID: intPtr(256)},
+		{MAVLinkSigningLinkID: intPtr(-1)},
+		{MAVLinkSigningLinkID: intPtr(256)},
+		{MAVLinkUDPPort: -1, MAVLinkGCSSysID: intPtr(0)},
+		{MAVLinkUDPPort: -1, MAVLinkSigningLinkID: intPtr(-1)},
+	} {
+		if _, err := PrepareConfig("", ov, "v0.3.0"); err == nil {
+			t.Fatalf("PrepareConfig(%+v) unexpectedly succeeded; want offline bounds error", ov)
+		}
+	}
 }

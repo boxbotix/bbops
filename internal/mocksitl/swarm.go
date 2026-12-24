@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -337,6 +338,22 @@ func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 	s.loopStarted.Store(true)
 	go s.runLoop(ctx)
 	return s, nil
+}
+
+// VehicleLocalAddr returns the bound local loopback UDP address of sysid's simulated vehicle socket.
+func (s *Swarm) VehicleLocalAddr(sysid uint8) (netip.AddrPort, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok || vs == nil || vs.conn == nil {
+		return netip.AddrPort{}, false
+	}
+	udpAddr, ok := vs.conn.LocalAddr().(*net.UDPAddr)
+	if !ok || udpAddr == nil {
+		return netip.AddrPort{}, false
+	}
+	ap := normalizeUDPAddrPort(udpAddr)
+	return ap, ap.IsValid()
 }
 
 func seedVehicle(index int, sysid uint8, tier mavcodec.LinkTier) *simVehicle {
@@ -850,7 +867,7 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 
 	switch msg := frame.Message.(type) {
 	case mavcodec.Heartbeat:
-		if frame.SystemID == mavcodec.GCSSystemID && msg.Type == mavcodec.MAVTypeGCS {
+		if frame.SystemID >= 1 && msg.Type == mavcodec.MAVTypeGCS {
 			vs.gcsHeartbeatCount++
 		}
 		return deadlineFired

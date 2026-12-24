@@ -197,7 +197,7 @@ func TestColdStartPassivePeerDiscoveryThreeDomains(t *testing.T) {
 	}
 	waitForCondition(t, 10*time.Second, "all three domains discovered from cold start via SITL bridge", func() bool {
 		for sysid, wantDomain := range wantDomains {
-			id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, sysid)
+			id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, bridge.LocalAddr(), sysid)
 			if idErr != nil {
 				return false
 			}
@@ -362,11 +362,22 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 
 	platform := rt.Platform()
 	wantIDs := make([]string, 3)
+	wantKeys := make([]string, 3)
 	for i := 0; i < 3; i++ {
-		id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, uint8(i+1))
-		if idErr != nil {
-			t.Fatalf("VehicleEntityID(%d): %v", i+1, idErr)
+		sysid := uint8(i + 1)
+		ap, ok := swarm.VehicleLocalAddr(sysid)
+		if !ok {
+			t.Fatalf("VehicleLocalAddr(%d) unavailable", sysid)
 		}
+		vkey, kErr := uxsvocab.FormatVehicleKey(ap, sysid)
+		if kErr != nil {
+			t.Fatalf("FormatVehicleKey(%d): %v", sysid, kErr)
+		}
+		id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, ap, sysid)
+		if idErr != nil {
+			t.Fatalf("VehicleEntityIDForEndpoint(%d): %v", sysid, idErr)
+		}
+		wantKeys[i] = vkey
 		wantIDs[i] = id
 	}
 
@@ -378,7 +389,7 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 			return false
 		}
 		for i, id := range wantIDs {
-			subj := fmt.Sprintf("bbops.telemetry.%d", i+1)
+			subj := "bbops.telemetry." + wantKeys[i]
 			if seenTelSys[subj] < 2 || !seenGraphEntities[id] {
 				return false
 			}
@@ -1102,9 +1113,14 @@ func TestSwarm20VehicleThroughputAndSoakQualification(t *testing.T) {
 	platform := rt.Platform()
 	entityIDs := make([]string, vehicleCount)
 	for i := 0; i < vehicleCount; i++ {
-		id, idErr := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, uint8(i+1))
+		sysid := uint8(i + 1)
+		ap, ok := swarm.VehicleLocalAddr(sysid)
+		if !ok {
+			t.Fatalf("VehicleLocalAddr(%d) unavailable", sysid)
+		}
+		id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, ap, sysid)
 		if idErr != nil {
-			t.Fatalf("VehicleEntityID(%d): %v", i+1, idErr)
+			t.Fatalf("VehicleEntityIDForEndpoint(%d): %v", sysid, idErr)
 		}
 		entityIDs[i] = id
 	}

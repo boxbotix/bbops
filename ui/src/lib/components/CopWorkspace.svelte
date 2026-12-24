@@ -40,6 +40,11 @@
     isVehicleEntity,
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import {
+    resolveVehicleKey,
+    telemetryLookupKey,
+    telemetryLookupKeyFromParts,
+  } from "$lib/uxs";
   import type {
     ViewportStore,
     WorkspaceMode,
@@ -163,6 +168,13 @@
           getTelemetryLink: (sysid) =>
             freshnessContext.getTelemetryLink?.(sysid) ??
             telemetryStore.getLinkState(sysid),
+          getTelemetryLinkByKey: (vkey, sysid) =>
+            freshnessContext.getTelemetryLinkByKey
+              ? freshnessContext.getTelemetryLinkByKey(vkey, sysid)
+              : (freshnessContext.getTelemetryLink?.(sysid) ??
+                telemetryStore.getLinkState(
+                  telemetryLookupKeyFromParts(vkey, sysid),
+                )),
           skgStatus: freshnessContext.skgStatus ?? skgStore.status,
           skgSynced: freshnessContext.skgSynced ?? skgStore.synced,
           skgLastSyncedRevision:
@@ -180,10 +192,13 @@
     if (!resolvedFreshnessContext) {
       return null;
     }
+    const vkey = resolveVehicleKey(vehicle);
     return evaluateVehicleFreshness(vehicle, {
       telemetryLink:
         resolvedFreshnessContext.telemetryLink ??
-        resolvedFreshnessContext.getTelemetryLink?.(vehicle.sysid),
+        (resolvedFreshnessContext.getTelemetryLinkByKey
+          ? resolvedFreshnessContext.getTelemetryLinkByKey(vkey, vehicle.sysid)
+          : resolvedFreshnessContext.getTelemetryLink?.(vehicle.sysid)),
       telemetryStatus: resolvedFreshnessContext.telemetryStatus,
       skgStatus: resolvedFreshnessContext.skgStatus,
       skgSynced: resolvedFreshnessContext.skgSynced,
@@ -225,10 +240,11 @@
     if (!selectedVehicle) {
       return null;
     }
-    const fast = telemetryStore.getKinematics(selectedVehicle.sysid);
+    const lookupKey = telemetryLookupKey(selectedVehicle);
+    const fast = telemetryStore.getKinematics(lookupKey);
     return resolveLiveVehiclePose(selectedVehicle, {
       fast,
-      telemetryLink: telemetryStore.getLinkState(selectedVehicle.sysid),
+      telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
       skgStatus: skgStore.status,
       nowMs: freshnessContext?.nowMs,
@@ -247,6 +263,8 @@
       resolvedFreshnessContext ?? {
         telemetryStatus: telemetryStore.status,
         getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
+        getTelemetryLinkByKey: (vkey, sysid) =>
+          telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
         skgStatus: skgStore.status,
         skgSynced: skgStore.synced,
         skgLastSyncedRevision: skgStore.lastSyncedRevision,

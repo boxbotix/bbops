@@ -43,6 +43,7 @@
   } from "$lib/hud/view-model";
   import type { SkgStore } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import { telemetryLookupKeyFromParts } from "$lib/uxs";
   import type {
     ViewportStore,
     WorkspaceMode,
@@ -242,6 +243,8 @@
   const freshnessContext = $derived<FleetFreshnessContext>({
     telemetryStatus: telemetryStore.status,
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
+    getTelemetryLinkByKey: (vkey, sysid) =>
+      telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
     skgStatus: skgStore.status,
     skgSynced: skgStore.synced,
     skgLastSyncedRevision: skgStore.lastSyncedRevision,
@@ -265,8 +268,8 @@
   );
 
   $effect(() => {
-    return traceBook.attach(telemetryStore, (sysid) =>
-      lookupMeasuredSysStatus(skgStore, sysid),
+    return traceBook.attach(telemetryStore, (sysid, vkey) =>
+      lookupMeasuredSysStatus(skgStore, vkey ?? sysid),
     );
   });
 

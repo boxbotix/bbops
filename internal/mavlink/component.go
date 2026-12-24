@@ -9,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/netip"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,9 +29,22 @@ const (
 	TOSEF = DSCPEF << 2
 )
 
-// Component is the SemEngine `input` LifecycleComponent ("mavlink-udp") that binds
-// a local MAVLink v2 UDP socket and routes `0xB1` vehicle telemetry across the
-// 3-lane hybrid SKG architecture (`D1`–`D4` Option A).
+type transportHolder struct {
+	tr DatagramTransport
+}
+
+func vehicleStripeIndex(vkey string) uint8 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(vkey); i++ {
+		h ^= uint32(vkey[i])
+		h *= 16777619
+	}
+	return uint8(h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24))
+}
+
+// Component is the SemEngine `input` LifecycleComponent ("mavlink-udp") that routes
+// `0xB1` vehicle telemetry across the 3-lane hybrid SKG architecture via an internal
+// 4-method DatagramTransport seam keyed by canonical `(endpoint, sysid)` identity.
 type Component struct {
 	settings  resolvedSettings
 	deps      component.Dependencies
@@ -41,12 +53,12 @@ type Component struct {
 	publisher *Publisher
 	lifecycle component.Lifecycle
 
-	conn      atomic.Pointer[net.UDPConn]
+	transport atomic.Pointer[transportHolder]
 	boundAddr atomic.Pointer[netip.AddrPort]
 
-	// sysidMu serializes per-vehicle Tracker transitions with Core NATS Lane 1 / Lane 3
-	// publication across readLoop and tickLoop while keeping JetStream acks off both paths.
-	sysidMu [256]sync.Mutex
+	// vehicleMu serializes per-(endpoint, sysid) Tracker transitions with Core NATS
+	// Lane 1 / Lane 3 publication across readLoop and tickLoop via 256 FNV-1a stripes.
+	vehicleMu [256]sync.Mutex
 
 	actuationHooks atomic.Pointer[actuationCallbacks]
 	wallNowFn      atomic.Pointer[func() time.Time]
@@ -64,7 +76,8 @@ type Component struct {
 	lane1FramesPublishedBySys [256]atomic.Uint64
 	readLoopBusyNs            atomic.Uint64
 
-	// Test-only synchronization hooks (nil in production).
+	// Test-only synchronization and in-memory transport injection hooks (nil in production).
+	testTransport     DatagramTransport
 	beforeIngestFrame func(frame mavcodec.Frame)
 	afterSilenceEval  func(ev TransitionEvent)
 	beforeSignedWrite func(frame mavcodec.Frame, raw []byte)
@@ -76,9 +89,11 @@ type Component struct {
 }
 
 type actuationCallbacks struct {
-	onEvent    func(TransitionEvent)
-	onAck      func(sysid uint8, ack mavcodec.CommandAck, observedAt time.Time)
-	onAckFrame func(sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onEvent       func(TransitionEvent)
+	onAck         func(sysid uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onAckFrame    func(sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onAckKeyFrame func(vkey string, peer netip.AddrPort, sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onEvict       func(EvictedSession)
 }
 
 var (
@@ -138,6 +153,9 @@ func NewComponent(rawConfig json.RawMessage, deps component.Dependencies) (*Comp
 	if err != nil {
 		return nil, err
 	}
+	if err := tracker.SetGCSSysID(settings.gcsSysID); err != nil {
+		return nil, err
+	}
 	logger := deps.GetLoggerWithComponent(DefaultInstanceName)
 	c := &Component{
 		settings:       settings,
@@ -159,6 +177,12 @@ func NewComponent(rawConfig json.RawMessage, deps component.Dependencies) (*Comp
 		tracker.BuildPeriodicBatch,
 		c.lifecycle.CountError,
 	)
+	c.publisher.SetActiveSessionGen(tracker.ActiveSessionGen)
+	tracker.SetOnEvict(func(ev EvictedSession) {
+		if c.publisher != nil {
+			c.publisher.RetireSession(ev.VehicleKey, ev.SessionGen)
+		}
+	})
 	return c, nil
 }
 
@@ -189,19 +213,20 @@ func (c *Component) Initialize() error {
 	return c.lifecycle.Initialize()
 }
 
-// Start binds the configured UDP listener and launches the UDP read loop,
-// periodic SKG snapshot ticker, and non-blocking JetStream batch publisher (`ADR-113`).
+// Start binds the configured transport (defaulting to DSCP-marked UDP) and launches
+// the datagram read loop, periodic SKG snapshot ticker, and JetStream batch publisher.
 func (c *Component) Start(ctx context.Context) error {
 	return c.lifecycle.Start(ctx, c.start, c.cleanup)
 }
 
-// Stop cancels background workers, closes the UDP listener, and waits for all
+// Stop cancels background workers, closes the transport, and waits for all
 // goroutines to exit within ctx's deadline (`ADR-108` / `ADR-113`).
 func (c *Component) Stop(ctx context.Context) error {
 	return c.lifecycle.Stop(ctx)
 }
 
-// BoundAddr returns the local UDP address bound by Start, or an invalid AddrPort before Start.
+// BoundAddr returns the local address reported by the active transport's LocalAddr,
+// or an invalid AddrPort before Start.
 func (c *Component) BoundAddr() netip.AddrPort {
 	if ptr := c.boundAddr.Load(); ptr != nil {
 		return *ptr
@@ -209,27 +234,69 @@ func (c *Component) BoundAddr() netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-// UDPConn returns the underlying bound *net.UDPConn while running, or nil before Start / after Stop.
+// UDPConn returns the underlying bound *net.UDPConn when backed by UDPDatagramTransport
+// while running, or nil before Start, after Stop, or on an in-memory test transport.
 func (c *Component) UDPConn() *net.UDPConn {
-	return c.conn.Load()
+	holder := c.transport.Load()
+	if holder == nil || holder.tr == nil {
+		return nil
+	}
+	if udpTr, ok := holder.tr.(*UDPDatagramTransport); ok {
+		return udpTr.UDPConn()
+	}
+	return nil
 }
 
-// PeerAddr returns the pinned validated peer UDP address recorded for sysid (`OQ1 Option A`).
+// GCSSysID returns the configured station outbound MAVLink system ID (`1..=255`, default `255`).
+func (c *Component) GCSSysID() uint8 {
+	return c.tracker.GCSSysID()
+}
+
+// SigningLinkID returns the active or configured outbound MAVLink v2 signing link_id (`0..=255`, default `1`).
+func (c *Component) SigningLinkID() uint8 {
+	if st := c.signing.Load(); st != nil {
+		return st.linkID
+	}
+	return c.settings.signingLinkID
+}
+
+// PeerAddrByKey returns the pinned endpoint recorded for vehicleKey or 6-part entity ID.
+func (c *Component) PeerAddrByKey(keyOrEntityID string) (netip.AddrPort, bool) {
+	return c.tracker.PeerAddrByKey(keyOrEntityID)
+}
+
+// PeerAddr returns the pinned endpoint when exactly one admitted session matches sysid.
 func (c *Component) PeerAddr(sysid uint8) (netip.AddrPort, bool) {
 	return c.tracker.PeerAddr(sysid)
 }
 
-// Peers returns a snapshot map of all admitted sysids and their pinned UDP peer endpoints.
+// PeersByKey returns a snapshot map of all admitted vehicle keys and their pinned endpoints.
+func (c *Component) PeersByKey() map[string]netip.AddrPort {
+	return c.tracker.PeersByKey()
+}
+
+// Peers returns a snapshot map of unambiguous single-session sysids and their pinned endpoints.
 func (c *Component) Peers() map[uint8]netip.AddrPort {
 	return c.tracker.Peers()
 }
 
-// ActuationTarget returns the pinned UDP endpoint and current safety state for sysid.
+// ActuationTargetByKey returns the pinned endpoint and safety state for vehicleKey or 6-part entity ID.
+func (c *Component) ActuationTargetByKey(keyOrEntityID string) (ActuationTarget, bool) {
+	return c.tracker.ActuationTargetByKey(keyOrEntityID)
+}
+
+// ActuationTargetsForSysID returns all currently admitted vehicles' actuation targets matching sysid.
+func (c *Component) ActuationTargetsForSysID(sysid uint8) []ActuationTarget {
+	return c.tracker.ActuationTargetsForSysID(sysid)
+}
+
+// ActuationTarget returns the pinned endpoint and current safety state when exactly
+// one admitted session matches sysid (failing closed when zero or >= 2 share sysid).
 func (c *Component) ActuationTarget(sysid uint8) (ActuationTarget, bool) {
 	return c.tracker.ActuationTarget(sysid)
 }
 
-// ActuationTargets returns all currently admitted vehicles' actuation targets in sysid order.
+// ActuationTargets returns all currently admitted vehicles' actuation targets in `(SysID, VehicleKey)` order.
 func (c *Component) ActuationTargets() []ActuationTarget {
 	return c.tracker.ActuationTargets()
 }
@@ -237,6 +304,9 @@ func (c *Component) ActuationTargets() []ActuationTarget {
 // ConfigureSigning enables strict MAVLink v2 message signing and verification on c.
 // Must be called before Start.
 func (c *Component) ConfigureSigning(cfg SigningConfig) error {
+	if cfg.GCSSysID == 0 {
+		cfg.GCSSysID = c.GCSSysID()
+	}
 	st, err := newSigningState(cfg)
 	if err != nil {
 		return err
@@ -260,12 +330,17 @@ func (c *Component) SigningReplayStreamCount() int {
 }
 
 // ShareSnapshot returns a value copy of the current VehicleSnapshot and its
-// active link-tier freshness timeout for sysid, if admitted.
+// active link-tier freshness timeout for the earliest-admitted live (`!linkLost`) session matching sysid.
 func (c *Component) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
 	return c.tracker.ShareSnapshot(sysid)
 }
 
-// ResolveObservation resolves an inbound operator observation against the underlying Tracker.
+// ResolveObservationByKey resolves an inbound operator observation for vehicleKey or 6-part entity ID.
+func (c *Component) ResolveObservationByKey(keyOrEntityID string, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	return c.tracker.ResolveObservationByKey(keyOrEntityID, obsRev, authorityEpoch, observedMs)
+}
+
+// ResolveObservation resolves an inbound operator observation when exactly one admitted session matches sysid.
 func (c *Component) ResolveObservation(sysid uint8, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
 	return c.tracker.ResolveObservation(sysid, obsRev, authorityEpoch, observedMs)
 }
@@ -335,10 +410,26 @@ func (c *Component) SetActuationFrameCallbacks(
 	})
 }
 
-// IngestStats reports non-blocking read-only UDP ingest, Lane 1 publish, and
+// SetActuationKeyCallbacks registers synchronous callbacks invoked on Lane 3 state
+// transitions, endpoint-keyed `#77 COMMAND_ACK` frames, and `linkLost` session evictions.
+func (c *Component) SetActuationKeyCallbacks(
+	onEvent func(TransitionEvent),
+	onAckKeyFrame func(vkey string, peer netip.AddrPort, sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time),
+	onEvict func(EvictedSession),
+) {
+	if onEvent == nil && onAckKeyFrame == nil && onEvict == nil {
+		c.actuationHooks.Store(nil)
+		return
+	}
+	c.actuationHooks.Store(&actuationCallbacks{
+		onEvent:       onEvent,
+		onAckKeyFrame: onAckKeyFrame,
+		onEvict:       onEvict,
+	})
+}
+
+// IngestStats reports non-blocking read-only datagram ingest, Lane 1 publish, and
 // read-loop wall-time processing occupancy counters accumulated by Component since startup.
-// ReadLoopBusyNs measures elapsed wall time around decode, locking, and Core NATS publish
-// (processing occupancy, including lock wait and scheduler preemption — not pure CPU time).
 type IngestStats struct {
 	UDPDatagramsRead            uint64
 	AcceptedFrames              uint64
@@ -351,7 +442,7 @@ type IngestStats struct {
 }
 
 // SetSKGHz adjusts the Lane 2 periodic SKG snapshot rate live within [MinSKGHz, MaxSKGHz]
-// (1..5 Hz) without restarting the UDP listener or losing active vehicle sessions.
+// (1..5 Hz) without restarting the transport or losing active vehicle sessions.
 func (c *Component) SetSKGHz(hz float64) error {
 	if math.IsNaN(hz) || math.IsInf(hz, 0) || hz < MinSKGHz || hz > MaxSKGHz {
 		return fmt.Errorf("mavlink: skg_hz %v out of range [%v, %v]", hz, MinSKGHz, MaxSKGHz)
@@ -375,7 +466,7 @@ func (c *Component) SKGHz() float64 {
 	return c.settings.skgHz
 }
 
-// Stats returns a non-blocking snapshot of UDP ingest, confirmed Lane 1 publish,
+// Stats returns a non-blocking snapshot of datagram ingest, confirmed Lane 1 publish,
 // publish error, and read-loop wall occupancy counters.
 func (c *Component) Stats() IngestStats {
 	bySys := make(map[uint8]uint64)
@@ -397,14 +488,14 @@ func (c *Component) Stats() IngestStats {
 }
 
 // SendFrame encodes frame as a MAVLink v2 (`0xFD`) packet (signed when signing is
-// configured) and transmits it over the bound UDP socket to peer.
+// configured) and transmits it over the active DatagramTransport to peer.
 func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
 	if !peer.IsValid() {
 		return errors.New("mavlink: invalid peer address")
 	}
-	conn := c.UDPConn()
-	if conn == nil {
-		return errors.New("mavlink: UDP socket is not running")
+	holder := c.transport.Load()
+	if holder == nil || holder.tr == nil {
+		return errors.New("mavlink: transport is not running")
 	}
 	if st := c.signing.Load(); st != nil {
 		st.sendMu.Lock()
@@ -417,15 +508,13 @@ func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
 		if c.beforeSignedWrite != nil {
 			c.beforeSignedWrite(frame, raw)
 		}
-		_, err = conn.WriteToUDPAddrPort(raw, peer)
-		return err
+		return holder.tr.WriteDatagram(raw, peer)
 	}
 	raw, err := mavcodec.EncodeFrame(frame)
 	if err != nil {
 		return err
 	}
-	_, err = conn.WriteToUDPAddrPort(raw, peer)
-	return err
+	return holder.tr.WriteDatagram(raw, peer)
 }
 
 func (c *Component) start(ctx context.Context) error {
@@ -436,23 +525,20 @@ func (c *Component) start(ctx context.Context) error {
 		return errors.New("mavlink: NATSClient dependency is required")
 	}
 
-	addrStr := net.JoinHostPort(c.settings.udpHost, strconv.Itoa(c.settings.udpPort))
-	udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
-	if err != nil {
-		return fmt.Errorf("mavlink: resolve UDP address %q: %w", addrStr, err)
+	var tr DatagramTransport
+	if c.testTransport != nil {
+		tr = c.testTransport
+	} else {
+		udpTr, err := ListenUDPTransport(c.settings.udpHost, c.settings.udpPort, c.logger, c.setsockoptIntFn)
+		if err != nil {
+			return err
+		}
+		tr = udpTr
 	}
-	conn, err := net.ListenUDP("udp", udpAddr)
-	if err != nil {
-		return fmt.Errorf("mavlink: listen UDP %q: %w", addrStr, err)
-	}
-	var boundAddr netip.Addr
-	c.conn.Store(conn)
-	if localUDP, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-		ap := localUDP.AddrPort()
-		boundAddr = ap.Addr()
+	c.transport.Store(&transportHolder{tr: tr})
+	if ap := tr.LocalAddr(); ap.IsValid() {
 		c.boundAddr.Store(&ap)
 	}
-	configureUDPSocketDSCPEF(conn, boundAddr, c.logger, c.setsockoptIntFn)
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	c.runMu.Lock()
@@ -462,7 +548,7 @@ func (c *Component) start(ctx context.Context) error {
 	c.wg.Add(3)
 	go func() {
 		defer c.wg.Done()
-		c.readLoop(runCtx, conn)
+		c.readLoop(runCtx, tr)
 	}()
 	go func() {
 		defer c.wg.Done()
@@ -486,9 +572,9 @@ func (c *Component) cleanup(ctx context.Context) error {
 	}
 
 	var closeErr error
-	if conn := c.conn.Swap(nil); conn != nil {
-		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-			closeErr = fmt.Errorf("mavlink: close UDP socket: %w", err)
+	if holder := c.transport.Swap(nil); holder != nil && holder.tr != nil {
+		if err := holder.tr.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			closeErr = fmt.Errorf("mavlink: close transport: %w", err)
 		}
 	}
 
@@ -506,10 +592,10 @@ func (c *Component) cleanup(ctx context.Context) error {
 	}
 }
 
-func (c *Component) readLoop(ctx context.Context, conn *net.UDPConn) {
+func (c *Component) readLoop(ctx context.Context, tr DatagramTransport) {
 	buf := make([]byte, udpReadBufferBytes)
 	for {
-		n, peerAddr, err := conn.ReadFromUDPAddrPort(buf)
+		n, peerAddr, err := tr.ReadDatagram(buf)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -566,6 +652,13 @@ func (c *Component) recordReadLoopProc(start time.Time) {
 	}
 }
 
+func (c *Component) lockForInbound(peerAddr netip.AddrPort, sysid uint8) *sync.Mutex {
+	if vkey, err := uxsvocab.FormatVehicleKey(peerAddr, sysid); err == nil {
+		return &c.vehicleMu[vehicleStripeIndex(vkey)]
+	}
+	return &c.vehicleMu[sysid]
+}
+
 func (c *Component) ingestDecodedFrame(
 	ctx context.Context,
 	frame mavcodec.Frame,
@@ -575,7 +668,7 @@ func (c *Component) ingestDecodedFrame(
 	sig *mavcodec.Signature,
 ) {
 	wallNow, monoNow := c.currentClocks()
-	mu := &c.sysidMu[frame.SystemID]
+	mu := c.lockForInbound(peerAddr, frame.SystemID)
 	mu.Lock()
 	var streamKey ReplayStreamKey
 	if signing != nil && sig != nil {
@@ -608,10 +701,10 @@ func (c *Component) ingestDecodedFrame(
 	c.acceptedFrames.Add(1)
 
 	for i := range outcome.Events {
-		c.publishCoreJSON(ctx, c.eventSubject(outcome.SysID), outcome.Events[i])
+		c.publishCoreJSON(ctx, c.eventSubject(outcome.VehicleKey), outcome.Events[i])
 	}
 	if outcome.Telemetry != nil {
-		if c.publishCoreJSON(ctx, c.telemetrySubject(outcome.SysID), outcome.Telemetry) {
+		if c.publishCoreJSON(ctx, c.telemetrySubject(outcome.VehicleKey), outcome.Telemetry) {
 			c.lane1FramesPublished.Add(1)
 			c.lane1FramesPublishedBySys[outcome.SysID].Add(1)
 		} else {
@@ -619,18 +712,27 @@ func (c *Component) ingestDecodedFrame(
 		}
 	}
 	if outcome.UrgentSKGSync {
-		c.publisher.NotifyUrgent(outcome.SysID)
+		c.publisher.NotifyUrgent(outcome.VehicleKey)
 	}
 	mu.Unlock()
 
 	if hooks := c.actuationHooks.Load(); hooks != nil {
+		if outcome.Evicted != nil && hooks.onEvict != nil {
+			hooks.onEvict(*outcome.Evicted)
+		}
 		if hooks.onEvent != nil {
 			for i := range outcome.Events {
 				hooks.onEvent(outcome.Events[i])
 			}
 		}
 		if outcome.CommandAck != nil {
-			if hooks.onAckFrame != nil {
+			normPeer, err := uxsvocab.NormalizeVehicleEndpoint(peerAddr)
+			if err != nil {
+				normPeer = normalizeAddrPort(peerAddr)
+			}
+			if hooks.onAckKeyFrame != nil {
+				hooks.onAckKeyFrame(outcome.VehicleKey, normPeer, outcome.SysID, outcome.CommandAckSeq, *outcome.CommandAck, wallNow)
+			} else if hooks.onAckFrame != nil {
 				hooks.onAckFrame(outcome.SysID, outcome.CommandAckSeq, *outcome.CommandAck, wallNow)
 			} else if hooks.onAck != nil {
 				hooks.onAck(outcome.SysID, *outcome.CommandAck, wallNow)
@@ -685,16 +787,16 @@ func (c *Component) tickLoop(ctx context.Context) {
 
 func (c *Component) evaluateSilenceTick(ctx context.Context) {
 	hooks := c.actuationHooks.Load()
-	for _, sysid := range c.tracker.admittedSysIDs() {
+	for _, vkey := range c.tracker.admittedVehicleKeys() {
 		wallNow, monoNow := c.currentClocks()
-		mu := &c.sysidMu[sysid]
+		mu := &c.vehicleMu[vehicleStripeIndex(vkey)]
 		mu.Lock()
-		ev, lost := c.tracker.evaluateSilenceSysIDAt(sysid, wallNow, monoNow)
+		ev, lost := c.tracker.evaluateSilenceKeyAt(vkey, wallNow, monoNow)
 		if lost {
 			if c.afterSilenceEval != nil {
 				c.afterSilenceEval(ev)
 			}
-			c.publishCoreJSON(ctx, c.eventSubject(ev.SysID), ev)
+			c.publishCoreJSON(ctx, c.eventSubject(vkey), ev)
 		}
 		mu.Unlock()
 		if lost && hooks != nil && hooks.onEvent != nil {
@@ -719,10 +821,10 @@ func (c *Component) publishCoreJSON(ctx context.Context, subject string, v any) 
 	return true
 }
 
-func (c *Component) telemetrySubject(sysid uint8) string {
-	return c.settings.telemetryPrefix + "." + strconv.FormatUint(uint64(sysid), 10)
+func (c *Component) telemetrySubject(vkey string) string {
+	return c.settings.telemetryPrefix + "." + vkey
 }
 
-func (c *Component) eventSubject(sysid uint8) string {
-	return c.settings.telemetryPrefix + ".events." + strconv.FormatUint(uint64(sysid), 10)
+func (c *Component) eventSubject(vkey string) string {
+	return c.settings.telemetryPrefix + ".events." + vkey
 }

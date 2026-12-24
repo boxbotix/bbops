@@ -13,6 +13,7 @@ import { createAnalysisSessionStore } from "./session.svelte";
 import {
   buildCausalSubgraphModel,
   buildGroundedTripleCitations,
+  buildRankedCortexHits,
   hasOnlyNonSafetyTopologyColors,
 } from "./view-model";
 
@@ -2555,5 +2556,56 @@ describe("cortex/search-client.ts, view-model.ts & CortexWorkspace.svelte", () =
       analysisSession.dispose();
       hostEl.remove();
     }
+  });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  it("orders equal-score endpoint-keyed UXS vehicle search hits deterministically by sysid regardless of ephemeral UDP source ports and tie-breaks duplicate sysids by canonical entity ID", () => {
+    const ranked = buildRankedCortexHits(
+      [
+        {
+          entityId:
+            "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p49272-s3",
+          label: null,
+          score: 0,
+          verb: "entitiesByPredicate",
+          wordRank: null,
+          vectorRank: null,
+        },
+        {
+          entityId:
+            "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p58146-s1",
+          label: null,
+          score: 0,
+          verb: "entitiesByPredicate",
+          wordRank: null,
+          vectorRank: null,
+        },
+        {
+          entityId:
+            "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+          label: null,
+          score: 0,
+          verb: "entitiesByPredicate",
+          wordRank: null,
+          vectorRank: null,
+        },
+        {
+          entityId:
+            "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p52000-s2",
+          label: null,
+          score: 0,
+          verb: "entitiesByPredicate",
+          wordRank: null,
+          vectorRank: null,
+        },
+      ],
+      () => null,
+    );
+    expect(ranked.map((r) => r.entityId)).toEqual([
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p58146-s1",
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p52000-s2",
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p49272-s3",
+    ]);
   });
 });

@@ -336,13 +336,16 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			c.SetMonoClock(opts.MonoNow)
 		}
 		if !signingKey.IsZero() {
-			_ = c.ConfigureSigning(mavlink.SigningConfig{
-				Key:    signingKey,
-				LinkID: mavlink.DefaultSigningLinkID,
-				Store:  watermarkStore,
-			})
+			if err := c.ConfigureSigning(mavlink.SigningConfig{
+				Key:      signingKey,
+				LinkID:   c.SigningLinkID(),
+				GCSSysID: c.GCSSysID(),
+				Store:    watermarkStore,
+			}); err != nil {
+				logger.Error("configure mavlink signing failed", slog.Any("error", err))
+			}
 		}
-		c.SetActuationFrameCallbacks(ctrlSvc.OnTransitionEvent, ctrlSvc.OnCommandAckFrame)
+		c.SetActuationKeyCallbacks(ctrlSvc.OnTransitionEvent, ctrlSvc.OnKeyCommandAckFrame, ctrlSvc.OnSessionEvicted)
 		rt.mavlinkIngest.Store(c)
 	}); err != nil {
 		return cleanup(err)
@@ -981,12 +984,59 @@ type runtimeMAVLinkBridge struct {
 }
 
 var (
-	_ control.TargetSource        = runtimeMAVLinkBridge{}
-	_ control.SigningStatusSource = runtimeMAVLinkBridge{}
-	_ control.ObservationResolver = runtimeMAVLinkBridge{}
-	_ control.FrameSender         = runtimeMAVLinkBridge{}
-	_ tak.VehicleSource           = runtimeMAVLinkBridge{}
+	_ control.TargetSource             = runtimeMAVLinkBridge{}
+	_ control.KeyedTargetSource        = runtimeMAVLinkBridge{}
+	_ control.SigningStatusSource      = runtimeMAVLinkBridge{}
+	_ control.StationIdentitySource    = runtimeMAVLinkBridge{}
+	_ control.ObservationResolver      = runtimeMAVLinkBridge{}
+	_ control.KeyedObservationResolver = runtimeMAVLinkBridge{}
+	_ control.FrameSender              = runtimeMAVLinkBridge{}
+	_ tak.VehicleSource                = runtimeMAVLinkBridge{}
 )
+
+func (b runtimeMAVLinkBridge) GCSSysID() uint8 {
+	if b.comp == nil {
+		return mavlink.DefaultGCSSysID
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return mavlink.DefaultGCSSysID
+	}
+	return c.GCSSysID()
+}
+
+func (b runtimeMAVLinkBridge) ActuationTargetByKey(keyOrEntityID string) (mavlink.ActuationTarget, bool) {
+	if b.comp == nil {
+		return mavlink.ActuationTarget{}, false
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return mavlink.ActuationTarget{}, false
+	}
+	return c.ActuationTargetByKey(keyOrEntityID)
+}
+
+func (b runtimeMAVLinkBridge) ActuationTargetsForSysID(sysid uint8) []mavlink.ActuationTarget {
+	if b.comp == nil {
+		return nil
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return nil
+	}
+	return c.ActuationTargetsForSysID(sysid)
+}
+
+func (b runtimeMAVLinkBridge) ResolveObservationByKey(keyOrEntityID string, obsRev, authorityEpoch uint64, observedMs int64) (uint64, bool) {
+	if b.comp == nil {
+		return 0, false
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return 0, false
+	}
+	return c.ResolveObservationByKey(keyOrEntityID, obsRev, authorityEpoch, observedMs)
+}
 
 func (b runtimeMAVLinkBridge) ActuationTarget(sysid uint8) (mavlink.ActuationTarget, bool) {
 	if b.comp == nil {

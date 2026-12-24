@@ -1338,3 +1338,107 @@ func TestCLIValidateMAVLinkSigningKeyFile(t *testing.T) {
 		}
 	}
 }
+
+// spec: host-runtime / Configurable station MAVLink signing link_id and outbound GCS sysid offline validation
+func TestRunCLIMAVLinkStationIdentityValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// 1. Valid CLI overrides: default omission, link-only 0, and paired (-mavlink-gcs-sysid 250 -mavlink-signing-link-id 7).
+	validFlagSets := [][]string{
+		{"-validate"},
+		{"-validate", "-mavlink-signing-link-id", "0"},
+		{"-validate", "-mavlink-gcs-sysid", "250", "-mavlink-signing-link-id", "7"},
+		{"-validate", "-mavlink-gcs-sysid", "1", "-mavlink-signing-link-id", "255"},
+	}
+	for _, args := range validFlagSets {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run(args, &stdout, &stderr, "dev", "sha"); code != 0 || stdout.String() != "bbops configuration valid\n" {
+			t.Fatalf("args=%v: exit=%d stdout=%q stderr=%q, want 0 valid", args, code, stdout.String(), stderr.String())
+		}
+	}
+
+	// Valid -config JSON equivalents also pass offline -validate.
+	validJSONCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
+		mav := doc["components"].(map[string]any)[host.MAVLinkIngestComponent].(map[string]any)["config"].(map[string]any)
+		mav["gcs_sysid"] = 250
+		mav["signing_link_id"] = 7
+	})
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"-validate", "-config", validJSONCfg}, &stdout, &stderr, "dev", "sha"); code != 0 {
+		t.Fatalf("valid JSON station identity -validate: code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. Out-of-range and malformed CLI flags and -config JSON values fail closed offline before creating dataDir or binding sockets.
+	badFlagSets := []struct {
+		args     []string
+		wantCode int
+	}{
+		{args: []string{"-mavlink-gcs-sysid", "0"}, wantCode: 1},
+		{args: []string{"-mavlink-gcs-sysid", "-1"}, wantCode: 1},
+		{args: []string{"-mavlink-gcs-sysid", "256"}, wantCode: 1},
+		{args: []string{"-mavlink-signing-link-id", "-1"}, wantCode: 1},
+		{args: []string{"-mavlink-signing-link-id", "256"}, wantCode: 1},
+		{args: []string{"-mavlink-gcs-sysid", "abc"}, wantCode: 2},
+		{args: []string{"-mavlink-signing-link-id", "1.5"}, wantCode: 2},
+	}
+	for _, tc := range badFlagSets {
+		stdout.Reset()
+		stderr.Reset()
+		valArgs := append([]string{"-validate"}, tc.args...)
+		if code := run(valArgs, &stdout, &stderr, "dev", "sha"); code != tc.wantCode || stdout.Len() != 0 {
+			t.Fatalf("validate args=%v: code=%d stdout=%q stderr=%q, want %d", valArgs, code, stdout.String(), stderr.String(), tc.wantCode)
+		}
+
+		dataDir := filepath.Join(t.TempDir(), "untouched-data")
+		startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stdout.Reset()
+		stderr.Reset()
+		startArgs := append([]string{"-data-dir", dataDir}, tc.args...)
+		startCode := runContext(startCtx, startArgs, &stdout, &stderr, "dev", "sha")
+		cancel()
+		if startCode != tc.wantCode {
+			t.Fatalf("startup args=%v: code=%d stderr=%q, want %d", startArgs, startCode, stderr.String(), tc.wantCode)
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("startup args=%v touched dataDir %q despite offline rejection", startArgs, dataDir)
+		}
+	}
+
+	for _, badMutate := range []func(map[string]any){
+		func(mav map[string]any) { mav["gcs_sysid"] = nil },
+		func(mav map[string]any) { mav["signing_link_id"] = nil },
+		func(mav map[string]any) { mav["gcs_sysid"] = "250" },
+		func(mav map[string]any) { mav["signing_link_id"] = "1" },
+		func(mav map[string]any) { mav["gcs_sysid"] = true },
+		func(mav map[string]any) { mav["signing_link_id"] = false },
+		func(mav map[string]any) { mav["gcs_sysid"] = 0 },
+		func(mav map[string]any) { mav["gcs_sysid"] = 256 },
+		func(mav map[string]any) { mav["signing_link_id"] = -1 },
+		func(mav map[string]any) { mav["signing_link_id"] = 256 },
+	} {
+		badCfg := writeMutatedFlowFile(t, func(doc map[string]any) {
+			mav := doc["components"].(map[string]any)[host.MAVLinkIngestComponent].(map[string]any)["config"].(map[string]any)
+			badMutate(mav)
+		})
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"-validate", "-config", badCfg}, &stdout, &stderr, "dev", "sha"); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("bad JSON -validate (%s): code=%d stdout=%q stderr=%q, want 1", badCfg, code, stdout.String(), stderr.String())
+		}
+
+		dataDir := filepath.Join(t.TempDir(), "untouched-json-data")
+		startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stdout.Reset()
+		stderr.Reset()
+		startCode := runContext(startCtx, []string{"-config", badCfg, "-data-dir", dataDir}, &stdout, &stderr, "dev", "sha")
+		cancel()
+		if startCode != 1 {
+			t.Fatalf("bad JSON startup (%s): code=%d stderr=%q, want 1", badCfg, startCode, stderr.String())
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("bad JSON startup (%s) touched dataDir %q despite offline rejection", badCfg, dataDir)
+		}
+	}
+}

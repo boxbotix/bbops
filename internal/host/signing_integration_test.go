@@ -415,3 +415,325 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 		t.Fatalf("post-restart outbound timestamp %d <= stored bound %d (rollback monotonicity violated)", sigAfterRestart.Timestamp, storedBoundBeforeRestart)
 	}
 }
+
+// spec: host-runtime / Configurable station MAVLink signing link_id and outbound GCS sysid offline validation
+// spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestHostStationIdentityAndMultiVehicleSameSysIDSigningC2(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	keyDir := t.TempDir()
+	rawKey := make([]byte, mavcodec.SigningKeySize)
+	for i := range rawKey {
+		rawKey[i] = byte(0x21 + i)
+	}
+	keyPath := writeHostSigningKey(t, keyDir, "station.key", rawKey, 0o600)
+	key, err := mavcodec.NewSigningKey(rawKey)
+	if err != nil {
+		t.Fatalf("NewSigningKey: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		overrides      PortOverrides
+		wantGCSSysID   uint8
+		wantLinkID     uint8
+		wantWMKey      string
+		multiSameSysID bool
+	}{
+		{
+			name:         "default_omission_255_1",
+			overrides:    PortOverrides{MetricsPort: -1},
+			wantGCSSysID: 255,
+			wantLinkID:   1,
+			wantWMKey:    key.Fingerprint() + ":1",
+		},
+		{
+			name: "link_only_zero_255_0",
+			overrides: PortOverrides{
+				MetricsPort:          -1,
+				MAVLinkSigningLinkID: intPtr(0),
+			},
+			wantGCSSysID: 255,
+			wantLinkID:   0,
+			wantWMKey:    key.Fingerprint() + ":0",
+		},
+		{
+			name: "paired_250_7_and_multi_vehicle_same_sysid",
+			overrides: PortOverrides{
+				MetricsPort:          -1,
+				MAVLinkGCSSysID:      intPtr(250),
+				MAVLinkSigningLinkID: intPtr(7),
+			},
+			wantGCSSysID:   250,
+			wantLinkID:     7,
+			wantWMKey:      key.Fingerprint() + ":7:sys250",
+			multiSameSysID: true,
+		},
+	}
+
+	sharedDataDir := t.TempDir()
+	httpClient := &http.Client{Timeout: 4 * time.Second}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer cancel()
+
+			baseTime := time.Date(2026, time.December, 23, 15, idx*5, 0, 0, time.UTC)
+			var clockMu sync.Mutex
+			curMono := baseTime
+			monoFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curMono
+			}
+			advanceMono := func(d time.Duration) {
+				clockMu.Lock()
+				curMono = curMono.Add(d)
+				clockMu.Unlock()
+			}
+
+			rt, startErr := StartEphemeral(ctx, Options{
+				DataDir:               sharedDataDir,
+				UIDir:                 t.TempDir(),
+				MAVLinkSigningKeyFile: keyPath,
+				Overrides:             tc.overrides,
+				Now:                   func() time.Time { return baseTime },
+				MonoNow:               monoFn,
+				Logger:                slog.New(slog.DiscardHandler),
+			}, 3)
+			if startErr != nil {
+				t.Fatalf("StartEphemeral: %v", startErr)
+			}
+			defer func() {
+				sc, sf := context.WithTimeout(context.Background(), 10*time.Second)
+				defer sf()
+				_ = rt.Stop(sc)
+			}()
+			if err := rt.WaitReady(ctx); err != nil {
+				t.Fatalf("WaitReady: %v", err)
+			}
+
+			serverUDP, err := net.ResolveUDPAddr("udp4", rt.Endpoints().MAVLinkUDPAddr)
+			if err != nil {
+				t.Fatalf("ResolveUDPAddr: %v", err)
+			}
+
+			openSignedPeer := func(peerLinkID uint8) (*net.UDPConn, string) {
+				conn, lErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+				if lErr != nil {
+					t.Fatalf("ListenUDP: %v", lErr)
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				ticks, tsErr := mavcodec.SigningTimestampFromTime(baseTime)
+				if tsErr != nil {
+					t.Fatalf("SigningTimestampFromTime: %v", tsErr)
+				}
+				if _, wErr := conn.WriteToUDP(makeHostSignedHB(t, key, peerLinkID, ticks+1, 1, 1, true, true), serverUDP); wErr != nil {
+					t.Fatalf("WriteToUDP HB: %v", wErr)
+				}
+				// Also send #31 ATTITUDE_QUATERNION so teleop attitude gate is measured.
+				attRaw, encErr := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+					Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.AttitudeQuaternion{Q1: 1},
+				}, key, peerLinkID, ticks+2)
+				if encErr != nil {
+					t.Fatalf("EncodeSignedFrame(#31): %v", encErr)
+				}
+				if _, wErr := conn.WriteToUDP(attRaw, serverUDP); wErr != nil {
+					t.Fatalf("WriteToUDP(#31): %v", wErr)
+				}
+				ap := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+				var vkey string
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rt.Endpoints().HTTPBaseURL+control.StatusFrontDoorPath, nil)
+					req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+					resp, doErr := httpClient.Do(req)
+					if doErr == nil {
+						raw, _ := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						var env control.Envelope[control.StatusResult]
+						if json.Unmarshal(raw, &env) == nil && env.Result != nil {
+							for _, v := range env.Result.Vehicles {
+								if v.Endpoint == ap.String() && v.VehicleID != "" {
+									vkey = v.VehicleID
+									break
+								}
+							}
+						}
+					}
+					if vkey != "" {
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+				if vkey == "" {
+					t.Fatalf("timed out waiting for peer %s admission in /control/status", ap)
+				}
+				return conn, vkey
+			}
+
+			postControl := func(path string, payload map[string]any) (int, []byte) {
+				raw, _ := json.Marshal(payload)
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+path, bytes.NewReader(raw))
+				req.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+				req.Header.Set("Content-Type", "application/json")
+				resp, doErr := httpClient.Do(req)
+				if doErr != nil {
+					t.Fatalf("POST %s: %v", path, doErr)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				b, _ := io.ReadAll(resp.Body)
+				return resp.StatusCode, b
+			}
+
+			readSignedMsg := func(conn *net.UDPConn, wantMsgID uint32) (mavcodec.Frame, mavcodec.Signature) {
+				buf := make([]byte, 512)
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+					n, _, rErr := conn.ReadFromUDP(buf)
+					if rErr != nil {
+						continue
+					}
+					f, sig, dErr := mavcodec.DecodeVerifiedFrame(buf[:n], key)
+					if dErr != nil {
+						t.Fatalf("DecodeVerifiedFrame: %v", dErr)
+					}
+					if f.SystemID != tc.wantGCSSysID || sig.LinkID != tc.wantLinkID {
+						t.Fatalf("outbound signed frame (SystemID=%d, LinkID=%d), want (%d, %d)",
+							f.SystemID, sig.LinkID, tc.wantGCSSysID, tc.wantLinkID)
+					}
+					if f.Message.MessageID() == wantMsgID {
+						return f, sig
+					}
+				}
+				t.Fatalf("timed out waiting for signed msgID=%d", wantMsgID)
+				return mavcodec.Frame{}, mavcodec.Signature{}
+			}
+
+			peerA, vkeyA := openSignedPeer(0)
+			var peerB *net.UDPConn
+			var vkeyB string
+			if tc.multiSameSysID {
+				peerB, vkeyB = openSignedPeer(2)
+			}
+
+			// Advance monotonic clock past 5s post-connect signing holdoff.
+			advanceMono(5100 * time.Millisecond)
+
+			if tc.multiSameSysID {
+				// Bare-sysid command MUST fail closed with 409 ambiguous_vehicle_sysid and zero packets on either peer!
+				code, body := postControl(control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": "hold-position"})
+				if code != http.StatusConflict || !strings.Contains(string(body), "ambiguous_vehicle_sysid") {
+					t.Fatalf("bare-sysid POST /control/command = (%d, %s), want 409 ambiguous_vehicle_sysid", code, string(body))
+				}
+			}
+
+			cmdPayload := map[string]any{"sysid": 1, "action": "hold-position"}
+			if tc.multiSameSysID {
+				cmdPayload = map[string]any{"vehicle_id": vkeyA, "action": "hold-position"}
+			}
+			code, body := postControl(control.CommandFrontDoorPath, cmdPayload)
+			if code != http.StatusOK {
+				t.Fatalf("POST /control/command = (%d, %s), want 200", code, string(body))
+			}
+			var cmdEnv control.Envelope[control.CommandResult]
+			if err := json.Unmarshal(body, &cmdEnv); err != nil || cmdEnv.Result == nil {
+				t.Fatalf("decode CommandResult: %v (%s)", err, string(body))
+			}
+			_, _ = readSignedMsg(peerA, mavcodec.MsgIDCommandLong)
+
+			// Send signed #77 COMMAND_ACK targeting effective station SystemID -> settles to confirmed!
+			ackTicks, _ := mavcodec.SigningTimestampFromTime(baseTime.Add(time.Second))
+			ackRaw, err := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+				Sequence: 10, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{
+					Command:         mavcodec.MAVCmdNavLoiterUnlim,
+					Result:          mavcodec.MAVResultAccepted,
+					TargetSystem:    tc.wantGCSSysID,
+					TargetComponent: mavcodec.CompIDMissionPlanner,
+				},
+			}, key, 0, ackTicks)
+			if err != nil {
+				t.Fatalf("EncodeSignedFrame(#77): %v", err)
+			}
+			if _, err := peerA.WriteToUDP(ackRaw, serverUDP); err != nil {
+				t.Fatalf("WriteToUDP(#77): %v", err)
+			}
+
+			gqlURL := rt.Endpoints().HTTPBaseURL + "/graph-gateway/graphql"
+			confirmed := false
+			confirmDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(confirmDeadline) {
+				reqBody, _ := json.Marshal(map[string]any{
+					"query":     `query($id: String!) { entity(id: $id) { entity { triples { predicate object } } } }`,
+					"variables": map[string]any{"id": cmdEnv.Result.CommandID},
+				})
+				gqlReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, gqlURL, bytes.NewReader(reqBody))
+				gqlReq.Header.Set("Content-Type", "application/json")
+				if gqlResp, doErr := httpClient.Do(gqlReq); doErr == nil {
+					gqlRaw, _ := io.ReadAll(gqlResp.Body)
+					_ = gqlResp.Body.Close()
+					var decoded struct {
+						Data struct {
+							Entity *struct {
+								Entity struct {
+									Triples []struct {
+										Predicate string `json:"predicate"`
+										Object    any    `json:"object"`
+									} `json:"triples"`
+								} `json:"entity"`
+							} `json:"entity"`
+						} `json:"data"`
+					}
+					if json.Unmarshal(gqlRaw, &decoded) == nil && decoded.Data.Entity != nil {
+						for _, tr := range decoded.Data.Entity.Entity.Triples {
+							if tr.Predicate == control.PredicateCommandPhase && tr.Object == control.PhaseConfirmed {
+								confirmed = true
+								break
+							}
+						}
+					}
+				}
+				if confirmed {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if !confirmed {
+				t.Fatalf("timed out waiting for command %s confirmed via station-targeted #77 ACK", cmdEnv.Result.CommandID)
+			}
+
+			// Also verify signed #84 teleop stamps (wantGCSSysID, wantLinkID) on target peer (peerB when multiSameSysID, else peerA).
+			teleopConn := peerA
+			teleopPayload := map[string]any{"sysid": 1, "session": "s-ident", "seq": 1, "vx": 1.2, "engage": true}
+			if tc.multiSameSysID {
+				teleopConn = peerB
+				teleopPayload = map[string]any{"vehicle_id": vkeyB, "session": "s-ident-b", "seq": 1, "vx": 1.2, "engage": true}
+			}
+			tCode, tBody := postControl(control.TeleopFrontDoorPath, teleopPayload)
+			if tCode != http.StatusOK {
+				t.Fatalf("POST /control/teleop = (%d, %s), want 200", tCode, string(tBody))
+			}
+			_, sig84 := readSignedMsg(teleopConn, mavcodec.MsgIDSetPositionTargetLocalNED)
+
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := rt.Stop(stopCtx); err != nil {
+				stopCancel()
+				t.Fatalf("rt.Stop: %v", err)
+			}
+			stopCancel()
+
+			wmStore, err := mavlink.OpenSigningWatermarkStore(filepath.Join(sharedDataDir, mavlink.DefaultSigningWatermarkFilename))
+			if err != nil {
+				t.Fatalf("OpenSigningWatermarkStore: %v", err)
+			}
+			if gotBound := wmStore.StoredBound(tc.wantWMKey); gotBound < sig84.Timestamp {
+				t.Fatalf("watermark bound for %q = %d, want >= %d", tc.wantWMKey, gotBound, sig84.Timestamp)
+			}
+		})
+	}
+}

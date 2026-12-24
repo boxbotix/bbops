@@ -2,6 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import type { SkgTriple } from "./skg.svelte";
+import { formatVehicleKey } from "../uxs";
 import {
   WS_CLOSED,
   WS_CONNECTING,
@@ -136,6 +137,8 @@ export function buildVehicleStoredPayload(
   opts: {
     org?: string;
     platform?: string;
+    endpoint?: string;
+    vehicleKey?: string;
     observedAt?: string;
     updatedAt?: string;
     hasSysStatus?: boolean;
@@ -143,7 +146,12 @@ export function buildVehicleStoredPayload(
 ): { id: string; triples: SkgTriple[]; updated_at: string } {
   const org = opts.org ?? "boxbotix";
   const platform = opts.platform ?? "local";
-  const id = `${org}.${platform}.robotics.uxs.vehicle.${sysid}`;
+  const instance =
+    opts.vehicleKey ??
+    (opts.endpoint !== undefined
+      ? (formatVehicleKey(opts.endpoint, sysid) ?? String(sysid))
+      : String(sysid));
+  const id = `${org}.${platform}.robotics.uxs.vehicle.${instance}`;
   const observedAt = opts.observedAt ?? "2026-11-24T11:00:00.250Z";
   const defaults: Record<string, unknown> = {
     "uxs.domain.kind": "quadcopter",

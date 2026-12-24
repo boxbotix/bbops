@@ -223,6 +223,11 @@ export function buildRankedCortexHits(
     if (b.score !== a.score) {
       return b.score - a.score;
     }
+    const vehA = parseVehicleEntityId(a.entityId);
+    const vehB = parseVehicleEntityId(b.entityId);
+    if (vehA !== null && vehB !== null && vehA.sysid !== vehB.sysid) {
+      return vehA.sysid - vehB.sysid;
+    }
     return a.entityId.localeCompare(b.entityId);
   });
 

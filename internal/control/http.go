@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 )
 
 const (
@@ -84,10 +86,11 @@ func (s *Service) ServeTeleop(w http.ResponseWriter, r *http.Request, shutdownCt
 }
 
 // ServeStatus handles GET /control/status after host middleware validates HTTP method,
-// same-origin Host/Origin allowlist, and runtime readiness. An optional ?sysid=<1..254>
-// query parameter filters the vehicles array to that vehicle.
+// same-origin Host/Origin allowlist, and runtime readiness. Optional ?vehicle_id=<vkey|entity_id>
+// and/or ?sysid=<1..254> query parameters filter the vehicles array.
 func (s *Service) ServeStatus(w http.ResponseWriter, r *http.Request) {
 	var filterSysID *uint8
+	var filterVehicleKey string
 	if rawSysID := strings.TrimSpace(r.URL.Query().Get("sysid")); rawSysID != "" {
 		parsed, err := strconv.ParseUint(rawSysID, 10, 8)
 		if err != nil || !isValidVehicleSysID(uint8(parsed)) {
@@ -97,8 +100,37 @@ func (s *Service) ServeStatus(w http.ResponseWriter, r *http.Request) {
 		v := uint8(parsed)
 		filterSysID = &v
 	}
+	if rawVehID := strings.TrimSpace(r.URL.Query().Get("vehicle_id")); rawVehID != "" {
+		var (
+			id  uxsvocab.VehicleIdentity
+			err error
+		)
+		if strings.Contains(rawVehID, ".") {
+			id, err = uxsvocab.ParseVehicleEntityID(rawVehID)
+		} else {
+			id, err = uxsvocab.ParseVehicleKey(rawVehID)
+		}
+		if err != nil || (id.Org != "" && (id.Org != s.org || id.Platform != s.platform)) {
+			writeControlError[StatusResult](w, http.StatusBadRequest, "invalid_vehicle_id", "vehicle_id query parameter must be a canonical vehicle key or local 6-part uxs.vehicle entity ID")
+			return
+		}
+		if filterSysID != nil && *filterSysID != id.SysID {
+			writeControlError[StatusResult](w, http.StatusBadRequest, "invalid_vehicle_id", "vehicle_id sysid does not match sysid query parameter")
+			return
+		}
+		if id.HasEndpoint {
+			filterVehicleKey = id.Key
+		} else if filterSysID == nil {
+			v := id.SysID
+			filterSysID = &v
+		}
+	}
 
-	res := s.Status(filterSysID)
+	res, err := s.StatusQuery(filterVehicleKey, filterSysID)
+	if err != nil {
+		writeControlFailure[StatusResult](w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeControlJSON(w, http.StatusOK, Envelope[StatusResult]{
 		OK:     true,

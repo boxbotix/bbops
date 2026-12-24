@@ -473,25 +473,6 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 	}
 
 	platform := rt.Platform()
-	quadID, err := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 1)
-	if err != nil {
-		_ = rt.Stop(context.Background())
-		cleanupTmp()
-		return nil, err
-	}
-	roverID, err := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 2)
-	if err != nil {
-		_ = rt.Stop(context.Background())
-		cleanupTmp()
-		return nil, err
-	}
-	boatID, err := uxsvocab.VehicleEntityID(platform.Org, platform.Platform, 3)
-	if err != nil {
-		_ = rt.Stop(context.Background())
-		cleanupTmp()
-		return nil, err
-	}
-
 	contactID := fmt.Sprintf("%s.%s.sensor.cop.vessel.harbor-buoy-7", platform.Org, platform.Platform)
 	corridorID := fmt.Sprintf("%s.%s.mission.ops.corridor.channel-north", platform.Org, platform.Platform)
 
@@ -507,7 +488,6 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 			UDPAddr:           endpoints.MAVLinkUDPAddr,
 			Org:               platform.Org,
 			Platform:          platform.Platform,
-			Vehicles:          VehicleIDs{Quadcopter: quadID, Rover: roverID, SurfaceBoat: boatID},
 			ExternalContactID: contactID,
 			CorridorEntityID:  corridorID,
 		},
@@ -524,7 +504,6 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 	}
 	var specs []*vehicleSimState
 	if opts.BenchGate4 {
-		stack.info.Vehicles = VehicleIDs{Quadcopter: quadID}
 		stack.info.ExternalContactID = ""
 		stack.info.CorridorEntityID = ""
 		specs = []*vehicleSimState{
@@ -541,7 +520,6 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 			},
 		}
 	} else if opts.Signing {
-		stack.info.Vehicles = VehicleIDs{Quadcopter: quadID}
 		stack.info.ExternalContactID = ""
 		stack.info.CorridorEntityID = ""
 		specs = []*vehicleSimState{
@@ -608,6 +586,7 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		}
 	}
 
+	var quadID, roverID, boatID string
 	for _, vs := range specs {
 		conn, listenErr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 		if listenErr != nil {
@@ -616,7 +595,22 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		}
 		vs.conn = conn
 		stack.vehicles[vs.sysid] = vs
+		ap := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+		vehID, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, ap, vs.sysid)
+		if idErr != nil {
+			_ = stack.Stop(context.Background())
+			return nil, idErr
+		}
+		switch vs.sysid {
+		case 1:
+			quadID = vehID
+		case 2:
+			roverID = vehID
+		case 3:
+			boatID = vehID
+		}
 	}
+	stack.info.Vehicles = VehicleIDs{Quadcopter: quadID, Rover: roverID, SurfaceBoat: boatID}
 	for _, vs := range specs {
 		stack.rxWg.Add(1)
 		go stack.readVehicleLoop(vs.sysid, vs.conn)
@@ -1043,7 +1037,7 @@ func (s *Stack) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 func (s *Stack) handleOutboundFrameLocked(vs *vehicleSimState, frame mavcodec.Frame, now time.Time) {
 	switch msg := frame.Message.(type) {
 	case mavcodec.Heartbeat:
-		if frame.SystemID == mavcodec.GCSSystemID && msg.Type == mavcodec.MAVTypeGCS {
+		if frame.SystemID >= 1 && msg.Type == mavcodec.MAVTypeGCS {
 			vs.gcsHeartbeatCount++
 		}
 

@@ -364,8 +364,8 @@
   }
 
   $effect(() => {
-    return traceBook.attach(telemetryStore, (sysid) =>
-      lookupMeasuredSysStatus(skgStore, sysid),
+    return traceBook.attach(telemetryStore, (sysid, vkey) =>
+      lookupMeasuredSysStatus(skgStore, vkey ?? sysid),
     );
   });
 
@@ -423,11 +423,14 @@
           ctx.fillStyle = "#090d16";
           ctx.fillRect(0, 0, cssWidth, cssHeight);
 
-          const sysid =
-            selectedVehicle?.sysid ?? poisonedOwnshipId?.sysid ?? null;
+          const traceKey = selectedVehicle
+            ? (selectedVehicle.vehicleKey ??
+              parseVehicleEntityId(selectedVehicle.id)?.vehicleKey ??
+              selectedVehicle.sysid)
+            : (poisonedOwnshipId?.vehicleKey ?? null);
           const samples =
-            sysid !== null
-              ? (traceBook.getBuffer(sysid)?.toChronologicalSamples() ?? [])
+            traceKey !== null
+              ? (traceBook.getBuffer(traceKey)?.toChronologicalSamples() ?? [])
               : [];
 
           const gap = 6;

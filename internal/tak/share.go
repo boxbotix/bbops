@@ -493,8 +493,7 @@ func EncodeVehicleCoT(org, platform string, cand ShareCandidate, now time.Time, 
 }
 
 func validateCandidateIdentity(org, platform string, cand ShareCandidate) error {
-	expectedID, err := uxsvocab.VehicleEntityID(org, platform, cand.SysID)
-	if err != nil {
+	if _, err := uxsvocab.VehicleEntityID(org, platform, cand.SysID); err != nil {
 		return fmt.Errorf("tak: invalid vehicle identity: %w", err)
 	}
 	if cand.Org != "" && cand.Org != org {
@@ -503,8 +502,11 @@ func validateCandidateIdentity(org, platform string, cand ShareCandidate) error 
 	if cand.Platform != "" && cand.Platform != platform {
 		return errors.New("tak: candidate platform does not match local authority")
 	}
-	if cand.EntityID != "" && cand.EntityID != expectedID {
-		return errors.New("tak: candidate entity_id does not match local uxs.vehicle identity")
+	if cand.EntityID != "" {
+		parsed, err := uxsvocab.ParseVehicleEntityID(cand.EntityID)
+		if err != nil || parsed.Org != org || parsed.Platform != platform || parsed.SysID != cand.SysID {
+			return errors.New("tak: candidate entity_id does not match local uxs.vehicle identity")
+		}
 	}
 	return nil
 }

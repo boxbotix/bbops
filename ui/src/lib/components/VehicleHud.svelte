@@ -15,6 +15,7 @@
   } from "$lib/hud/view-model";
   import type { VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import { telemetryLookupKey } from "$lib/uxs";
   import type { WsConnectionStatus } from "$lib/stores/ws-client";
 
   interface Props {
@@ -114,8 +115,9 @@
       return;
     }
     const nowMs = now();
+    const lookupKey = telemetryLookupKey(vehicle);
     const pose = resolveLiveVehiclePose(vehicle, {
-      fast: telemetryStore.getKinematics(vehicle.sysid),
+      fast: telemetryStore.getKinematics(lookupKey),
       telemetryStatus: telemetryStore.status,
       skgStatus,
       nowMs,
@@ -303,9 +305,10 @@
     const renderTick = (): void => {
       if (vehicle) {
         const nowMs = now();
+        const lookupKey = telemetryLookupKey(vehicle);
         const pose = resolveLiveVehiclePose(vehicle, {
-          fast: telemetryStore.getKinematics(vehicle.sysid),
-          telemetryLink: telemetryStore.getLinkState(vehicle.sysid),
+          fast: telemetryStore.getKinematics(lookupKey),
+          telemetryLink: telemetryStore.getLinkState(lookupKey),
           telemetryStatus: telemetryStore.status,
           skgStatus,
           nowMs,
