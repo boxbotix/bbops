@@ -83,7 +83,7 @@ Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly tow
 
 - **IPv4 / IPv4-mapped IPv6:** `v4-<a>-<b>-<c>-<d>-p<port>-s<sysid>` (for example `v4-127-0-0-1-p54321-s1`)
 - **Pure IPv6:** `v6-<32hex>[-z<zonehex>]-p<port>-s<sysid>`
-- **6-part SKG entity ID:** `<org>.<platform>.robotics.uxs.vehicle.<vkey>` (default `boxbotix.bbops.robotics.uxs.vehicle.<vkey>`)
+- **6-part SKG entity ID:** `<org>.<platform>.robotics.uxs.vehicle.<vkey>` (on default embedded NATS, `ConfigManager` suffixes `configs/bbops.json`'s `platform.id` to `bbops-<suffix>`, producing runtime entity IDs such as `boxbotix.bbops-8cfb57.robotics.uxs.vehicle.<vkey>`, exposed as `entity_id` in `GET /control/status`)
 - **NATS / WebSocket #1 subjects:** `bbops.telemetry.<vkey>` and `bbops.telemetry.events.<vkey>`
 
 Because sessions are isolated by `<vkey>`, multiple `bbnav sitl` bridges, `bbops-mock-sitl` swarms, or physical vehicles behind `bbrouter` ([docs/architecture/comms-topology.md](architecture/comms-topology.md)) may connect concurrently **even when they share `sysid = 1`**:
@@ -102,26 +102,41 @@ In the `bbops` UI, both `UXS #1` vehicles appear independently in `FleetFilmstri
 
 `internal/mavlink.Tracker` intentionally retains silent `link_lost` `(endpoint, sysid)` sessions (up to `512` total sessions) so last-known positions and safety faults remain visible in `ENTITY_STATES` and the COP UI. Consequently:
 
-- When you stop and restart `bbops-mock-sitl`, `-bridge-sitl`, or a vehicle process that binds an **ephemeral** UDP source port (`:0`) while `bbops` stays running, the restarted process admits under a **new** `<vkey>` alongside the retained `LINK LOST` `<vkey>` from the previous port.
-- The `bbops` browser UI always sends canonical `vehicle_id` (`<vkey>` / 6-part entity ID) on `POST /control/command` and `POST /control/teleop`, so UI actuation on the newly connected vehicle works immediately.
+- When you stop and restart `bbops-mock-sitl`, `-bridge-sitl`, or any direct vehicle sender that binds an **ephemeral** UDP source port (`:0`) while `bbops` stays running, the restarted sender admits under a **new** `<vkey>` alongside the retained `LINK LOST` `<vkey>` from the previous port.
+- The `bbops` browser UI always sends canonical `vehicle_id` (`<vkey>`) on `POST /control/command` and `POST /control/teleop`, so UI actuation on the newly connected vehicle works immediately.
 - **Direct HTTP API callers (`curl` / scripts) sending bare `{"sysid": 1, ...}` without `vehicle_id`** (or querying `GET /control/status?sysid=1` without `vehicle_id`) will receive **`HTTP 409 Conflict`** (`{"ok":false,"error":{"code":"ambiguous_vehicle_sysid","message":"multiple admitted vehicles share sysid 1; specify vehicle_id"}}`) with zero outbound UDP packets transmitted.
 - **Operator guidance:**
-  1. Discover active `<vkey>` / `entity_id` values from `GET /control/status` (`curl -s http://127.0.0.1:8080/control/status`) and pass `"vehicle_id": "<vkey>"` (or `"boxbotix.bbops.robotics.uxs.vehicle.<vkey>"`) in `/control/command`, `/control/teleop`, and `-video-config`.
-  2. Bind physical or SITL vehicles to a fixed UDP source port (`--mavlink-udp <ip>:<fixed-port>`) so restarts reuse the same `(endpoint, sysid)` `<vkey>` (`link_restored` rather than a second session).
-  3. Restart `bbops` (with a fresh `-data-dir` when clearing persisted `ENTITY_STATES` bench history) after ephemeral-port swarm churn if you specifically want bare-`sysid` API convenience.
+  1. **Copy canonical `vehicle_id` (`<vkey>`) from `GET /control/status` (`curl -s http://127.0.0.1:8080/control/status`):** Pass `"vehicle_id": "<vkey>"` (for example `"v4-127-0-0-1-p54321-s1"`) in **both** `/control/*` (`GET /control/status?vehicle_id=<vkey>`, `POST /control/command`, `POST /control/teleop`) and `-video-config`. For `/control/*` only, you may alternatively pass the **exact runtime `entity_id`** returned by `GET /control/status` (including its `bbops-<suffix>` runtime platform segment; an unsuffixed `boxbotix.bbops.robotics.uxs.vehicle.<vkey>` fails `/control/*` with `400 invalid_vehicle_id`). Avoid 6-part entity IDs in `-video-config` on the default embedded config: `bbops` currently checks 6-part `vehicle_id` authorities against declared `platform.id` (`bbops`) during `-validate` / pre-NATS load and against effective `platform.id` (`bbops-<suffix>`) after `ConfigManager` startup (`internal/host/runtime.go:145,264`), so 6-part `-video-config` entries only match both stages when `-config` explicitly pins the store's suffixed `platform.id`.
+  2. **Scope fixed-port binding to the sender socket directly visible to `bbops` (`:14550`):** A fixed local UDP port (`bbnav trunk --mavlink-udp <ip>:<fixed-port> --mavlink-peer <bbops_ip>:14550`) preserves `<vkey>` across restarts (`link_restored` instead of a second session) **only** when that process transmits directly to `bbops`. In bridged `bbnav sitl` (Section 2), `bbnav sitl` is already fixed at `:14551`, while the sender socket visible to `bbops` belongs to `bbops-mock-sitl -bridge-sitl`, which always binds ephemeral port `0` (`internal/mocksitl/bridge.go:115`; standalone `bbops-mock-sitl` swarm likewise binds port `0` per vehicle in `internal/mocksitl/swarm.go:314`). Keep `-bridge-sitl` running across `bbnav sitl` restarts so the bridge's logged `local` endpoint and `<vkey>` remain unchanged; whenever you restart `-bridge-sitl` or `bbops-mock-sitl`, rediscover the new `vehicle_id` (`<vkey>`) from `GET /control/status`.
+  3. **Reset bench session table when bare-`sysid` convenience is wanted:** Restart `bbops` (with a fresh `-data-dir` when clearing persisted `ENTITY_STATES` bench history) after ephemeral-port bridge or swarm restarts.
 
 ### Station & Per-Vehicle MAVLink v2 SHA-256 Signing `link_id` Rules (`#113`, `#114`)
 
 To run authenticated MAVLink v2 (`0xFD`, `incompat_flags = 0x01`, stdlib SHA-256 48-bit signature, `2015-01-01T00:00:00Z` `10 µs` epoch) across bench LANs or `bbrouter`:
 
-1. **Provision an owner-only (`0600`) 32-byte raw key file:**
-   ```sh
-   umask 077
-   mkdir -p ~/.bbops
-   openssl rand 32 > ~/.bbops/mavlink.key
-   chmod 0600 ~/.bbops/mavlink.key
-   ```
-   *(Files other than regular `32`-byte `0600` files fail closed during `-validate` and startup; key bytes are never written to NATS KV or logs.)*
+1. **Provision or reuse an owner-only 32-byte raw key file:**
+   - **First-time generation (atomic; refuses to overwrite an existing key):**
+     ```sh
+     (
+       umask 077
+       mkdir -p ~/.bbops && chmod 0700 ~/.bbops
+       if [ -e ~/.bbops/mavlink.key ] || [ -L ~/.bbops/mavlink.key ]; then
+         echo "Refusing to overwrite existing ~/.bbops/mavlink.key" >&2
+         exit 1
+       fi
+       tmp=$(mktemp ~/.bbops/.mavlink.key.XXXXXX) || exit 1
+       trap 'rm -f "$tmp"' EXIT INT TERM
+       openssl rand 32 > "$tmp" && chmod 0600 "$tmp" && ln "$tmp" ~/.bbops/mavlink.key
+     )
+     ```
+     *(Never run bare `> ~/.bbops/mavlink.key` against an active station key: shell `>` truncates the target file before the command runs and would destroy an already-provisioned key.)*
+   - **Reuse an existing provisioned key (leaves bytes untouched):**
+     ```sh
+     # Recommended owner-only permissions are 0600 (read-only 0400 is also accepted):
+     chmod 0600 ~/.bbops/mavlink.key
+     ./bin/bbops -validate -mavlink-signing-key-file ~/.bbops/mavlink.key
+     ```
+   *(Files other than regular `32`-byte files with zero group/other permission bits, `mode & 0o077 == 0`, fail closed during `-validate` and startup; key bytes are never written to NATS KV or logs.)*
 2. **Configure station identity and signing flags on `bbops`:**
    ```sh
    ./bin/bbops -validate \
@@ -167,7 +182,7 @@ Create `/tmp/sitl-video.json`:
 }
 ```
 
-- **`vehicle_id`:** Accepts a canonical `<vkey>` (`"v4-..."` / `"v6-..."`), a local 6-part entity ID (`"boxbotix.bbops.robotics.uxs.vehicle.<vkey>"`), or an unambiguous bare `"<sysid>"` (`"1"`..`"254"`). Each entry must resolve to a unique vehicle target; bare-`<sysid>` streams automatically report `Video: Unavailable` whenever `>= 2` admitted endpoints share that `sysid`.
+- **`vehicle_id`:** Copy the canonical `<vkey>` (`"v4-..."` / `"v6-..."`, reported as `vehicle_id` by `GET /control/status`) or use an unambiguous bare `"<sysid>"` (`"1"`..`"254"`). Each entry must resolve to a unique vehicle target; bare-`<sysid>` streams automatically close and report `Video: Unavailable` whenever `>= 2` admitted endpoints share that `sysid` (including across duplicate `bbops-mock-sitl` or `-bridge-sitl` runs or retained `link_lost` keys). On the default embedded config (`platform.id: "bbops"` → runtime `"bbops-<suffix>"`), do not put 6-part entity IDs in `-video-config`: unsuffixed `boxbotix.bbops...` passes `-validate` and fails live startup, while runtime `boxbotix.bbops-<suffix>...` fails `-validate` unless `-config` pins that suffixed `platform.id`; canonical `<vkey>` passes `-validate`, live startup, and `/control/*`. Because `-video-config` is loaded at `bbops` startup and `GET /video/streams` on browser page load, updating `/tmp/sitl-video.json` to an ephemeral-port simulator's live `<vkey>` requires keeping that simulator/bridge running, restarting `bbops` with `-video-config`, and reloading the browser page.
 - **`whep_url` & `allowed_origins`:** Must be a printable-ASCII `http://` or `https://` URL with an explicit `/` path and **zero** embedded userinfo (`user:pass@`), query parameters (`?`), fragments (`#`), or unspecified/multicast/link-local IPs. Non-loopback signaling origins MUST appear in `allowed_origins` (`http(s)://host[:port]` with no path). During signaling, the browser rejects HTTP redirects on `POST` and `DELETE` and requires a readable, credential-free, same-origin `Location` response header before accepting the SDP answer.
 
 ### Validate & Launch with SITL / Mock-SITL
@@ -182,7 +197,7 @@ With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP
 1. Open `http://127.0.0.1:8080` and select `UXS #1`:
    - In **Fleet (`G`)**, live video plays inside the inset PiP surface with status and **Pause Video** in the `Summary` tab.
    - In **Vehicle (`D`)**, aspect-preserved letterboxed video mounts on the stage (filtered by `Normal`, `NVG`, `FLIR`, and `Noir` WebGL2 sensor optics while `.safety-hud-canvas` `#22c55e`/`#f59e0b`/`#ef4444` safety colors remain invariant) with status and **Pause Video** in `.pilot-toolbar`.
-   - Switching to **Diagnostics (`B`)** or **Analysis (`K`)** automatically suspends active WebRTC peer connections.
+   - Switching to **Diagnostics (`B`)** or **Analysis (`K`)** automatically suspends active WebRTC peer connections, and switching selected vehicles (`1`–`9` in `FleetFilmstrip`) tears down and `DELETE`s the outgoing vehicle's WHEP session before negotiating the newly selected vehicle's stream (preserving any active operator **Pause Video** latch across vehicle switches).
 2. **Radio bandwidth shedding (`Pause Video` / `Resume Video`):** Clicking **Pause Video** closes the local `RTCPeerConnection` and media tracks immediately (`Video: Paused`) and sends a single best-effort redirect-free `DELETE` to the validated WHEP session `Location` URL so the vehicle/router stops transmitting RTP/WebRTC video over HaLow or 5G without disturbing `0xB1` telemetry or `/control/*` actuation. Clicking **Resume Video** initiates a fresh WHEP handshake (`Connecting` → `Live`).
 
 ---
