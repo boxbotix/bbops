@@ -88,7 +88,8 @@ export interface VideoStreamStore {
   reconcileSelection(
     selectedEntity: CopEntityState | null,
     vehicles: readonly VehicleEntityState[],
-    extraDistinctKeysForSysId?: (sysid: number) => ReadonlySet<string>,
+    extraDistinctKeysForSysId?:
+      ReadonlySet<string> | ((sysid: number) => ReadonlySet<string>),
   ): void;
   dispose(): void;
 }
@@ -350,10 +351,11 @@ export function createVideoStreamStore(
   let currentEntity: CopEntityState | null = null;
   let currentVehicles: readonly VehicleEntityState[] = [];
   let currentExtraKeysForSysId:
-    ((sysid: number) => ReadonlySet<string>) | undefined;
+    ReadonlySet<string> | ((sysid: number) => ReadonlySet<string>) | undefined;
 
   let resolvedTarget: VideoStreamDescriptor | null = null;
-  let activeStreamId: string | null = null;
+  let activeTargetKey: string | null = null;
+  let failedTargetKey: string | null = null;
   let sessionGen = 0;
   let activePc: RTCPeerConnection | null = null;
   let activeTrack: MediaStreamTrack | null = null;
@@ -387,7 +389,10 @@ export function createVideoStreamStore(
         knownKeys.add(resolveVehicleKey(v));
       }
     }
-    const extra = currentExtraKeysForSysId?.(currentEntity.sysid);
+    const extra =
+      typeof currentExtraKeysForSysId === "function"
+        ? currentExtraKeysForSysId(currentEntity.sysid)
+        : currentExtraKeysForSysId;
     if (extra) {
       for (const k of extra) {
         knownKeys.add(k);
@@ -399,7 +404,7 @@ export function createVideoStreamStore(
     return bare;
   }
 
-  function closeActiveTransport(deleteRemoteSession: boolean): void {
+  function closeActiveTransport(): void {
     sessionGen += 1;
     if (activeTimeout !== null) {
       clearTimeout(activeTimeout);
@@ -415,27 +420,32 @@ export function createVideoStreamStore(
     activePc = null;
     activeTrack = null;
     activeSessionUrl = null;
-    activeStreamId = null;
+    activeTargetKey = null;
     mediaStream = null;
     safeClosePeerConnection(pcToClose, trackToClose);
-    if (deleteRemoteSession && sessionToDelete !== null) {
+    if (sessionToDelete !== null) {
       sendBestEffortSessionDelete(sessionToDelete);
     }
   }
 
-  function startWhepSession(target: VideoStreamDescriptor): void {
+  function startWhepSession(
+    target: VideoStreamDescriptor,
+    targetKey: string,
+  ): void {
     if (
       typeof globalThis.RTCPeerConnection !== "function" ||
       typeof globalThis.fetch !== "function"
     ) {
-      closeActiveTransport(true);
+      closeActiveTransport();
+      failedTargetKey = targetKey;
       status = "unavailable";
       return;
     }
 
-    closeActiveTransport(true);
+    closeActiveTransport();
     const gen = sessionGen;
-    activeStreamId = target.id;
+    activeTargetKey = targetKey;
+    failedTargetKey = null;
     status = "connecting";
 
     let pc: RTCPeerConnection;
@@ -443,7 +453,8 @@ export function createVideoStreamStore(
       pc = new globalThis.RTCPeerConnection();
       pc.addTransceiver("video", { direction: "recvonly" });
     } catch {
-      activeStreamId = null;
+      activeTargetKey = null;
+      failedTargetKey = targetKey;
       status = "unavailable";
       return;
     }
@@ -460,7 +471,8 @@ export function createVideoStreamStore(
       if (gen !== sessionGen || disposed) {
         return;
       }
-      closeActiveTransport(true);
+      closeActiveTransport();
+      failedTargetKey = targetKey;
       status = "unavailable";
     };
 
@@ -592,7 +604,6 @@ export function createVideoStreamStore(
         const answerSdp = await resp.text();
         if (gen !== sessionGen || disposed) {
           safeClosePeerConnection(pc, candidateTrack);
-          sendBestEffortSessionDelete(validatedLocation);
           return;
         }
         if (answerSdp.trim().length === 0 || !answerSdp.includes("v=0")) {
@@ -606,7 +617,6 @@ export function createVideoStreamStore(
         });
         if (gen !== sessionGen || disposed) {
           safeClosePeerConnection(pc, candidateTrack);
-          sendBestEffortSessionDelete(validatedLocation);
           return;
         }
 
@@ -626,35 +636,49 @@ export function createVideoStreamStore(
     if (disposed) {
       return;
     }
-    resolvedTarget = resolveDescriptorForSelection();
-    hasConfiguredStream = resolvedTarget !== null;
+    const nextTarget = resolveDescriptorForSelection();
+    const nextTargetKey =
+      nextTarget !== null && currentEntity !== null
+        ? `${currentEntity.id}\0${nextTarget.id}`
+        : null;
+    resolvedTarget = nextTarget;
+    hasConfiguredStream = nextTarget !== null;
 
-    if (resolvedTarget === null) {
-      closeActiveTransport(true);
+    if (nextTarget === null || nextTargetKey === null) {
+      failedTargetKey = null;
+      closeActiveTransport();
       status = "unavailable";
       return;
     }
 
+    if (failedTargetKey !== null && failedTargetKey !== nextTargetKey) {
+      failedTargetKey = null;
+    }
+
     if (operatorPaused) {
-      closeActiveTransport(true);
+      failedTargetKey = null;
+      closeActiveTransport();
       status = "paused";
       return;
     }
 
     if (!surfaceActive) {
-      closeActiveTransport(true);
+      failedTargetKey = null;
+      closeActiveTransport();
       status = "paused";
       return;
     }
 
-    if (
-      activeStreamId === resolvedTarget.id &&
-      (status === "connecting" || status === "live")
-    ) {
+    if (failedTargetKey === nextTargetKey) {
+      status = "unavailable";
       return;
     }
 
-    startWhepSession(resolvedTarget);
+    if (activeTargetKey === nextTargetKey) {
+      return;
+    }
+
+    startWhepSession(nextTarget, nextTargetKey);
   }
 
   async function loadStreams(): Promise<void> {
@@ -728,7 +752,8 @@ export function createVideoStreamStore(
         return;
       }
       operatorPaused = true;
-      closeActiveTransport(true);
+      failedTargetKey = null;
+      closeActiveTransport();
       status = resolvedTarget !== null ? "paused" : "unavailable";
     },
     resume(): void {
@@ -736,22 +761,18 @@ export function createVideoStreamStore(
         return;
       }
       operatorPaused = false;
+      failedTargetKey = null;
       if (!streamsLoaded && !streamsLoading) {
         void loadStreams();
       }
       syncSessionState();
     },
     setSurfaceActive(active: boolean): void {
-      if (disposed) {
-        return;
-      }
-      if (surfaceActive === active) {
-        if (active && !streamsLoaded && !streamsLoading) {
-          void loadStreams();
-        }
+      if (disposed || surfaceActive === active) {
         return;
       }
       surfaceActive = active;
+      failedTargetKey = null;
       if (active && !streamsLoaded && !streamsLoading) {
         void loadStreams();
       }
@@ -760,7 +781,8 @@ export function createVideoStreamStore(
     reconcileSelection(
       selectedEntity: CopEntityState | null,
       vehicles: readonly VehicleEntityState[],
-      extraDistinctKeysForSysId?: (sysid: number) => ReadonlySet<string>,
+      extraDistinctKeysForSysId?:
+        ReadonlySet<string> | ((sysid: number) => ReadonlySet<string>),
     ): void {
       if (disposed) {
         return;
@@ -775,9 +797,10 @@ export function createVideoStreamStore(
         return;
       }
       disposed = true;
+      failedTargetKey = null;
       streamsLoadAbort?.abort();
       streamsLoadAbort = null;
-      closeActiveTransport(true);
+      closeActiveTransport();
       status = "unavailable";
     },
   };

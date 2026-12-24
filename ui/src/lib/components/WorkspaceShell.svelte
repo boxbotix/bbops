@@ -3,7 +3,7 @@
   Copyright (c) 2026 boxbotix
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     TelemetryTraceBook,
     lookupMeasuredSysStatus,
@@ -41,7 +41,7 @@
     summarizeFleetHealth,
     summarizeStreamReadiness,
   } from "$lib/hud/view-model";
-  import type { SkgStore } from "$lib/stores/skg.svelte";
+  import { isVehicleEntity, type SkgStore } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import { telemetryLookupKeyFromParts } from "$lib/uxs";
   import type {
@@ -221,25 +221,38 @@
     };
   });
 
+  function collectFallbackTelemetryKeysForSysId(
+    store: TelemetryStore,
+    sysid: number,
+  ): ReadonlySet<string> {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const keys = new Set<string>();
+    for (const [k, snap] of store.kinematicsByKeyEntries?.() ?? []) {
+      if (snap.sysid === sysid) {
+        keys.add(k);
+      }
+    }
+    return keys;
+  }
+
   $effect(() => {
     const activeStage =
       viewportStore.workspace === "cop" || viewportStore.workspace === "pilot";
-    resolvedVideoStore.setSurfaceActive(activeStage);
-    resolvedVideoStore.reconcileSelection(
-      viewportStore.selectedEntity,
-      skgStore.vehicles,
-      (sysid) => {
-        // eslint-disable-next-line svelte/prefer-svelte-reactivity
-        const keys = new Set<string>();
-        for (const [k, snap] of telemetryStore.kinematicsByKeyEntries?.() ??
-          []) {
-          if (snap.sysid === sysid) {
-            keys.add(k);
-          }
-        }
-        return keys;
-      },
-    );
+    const selected = viewportStore.selectedEntity;
+    const vehicles = skgStore.vehicles;
+    const telemetryKeysForSelectedSysId =
+      isVehicleEntity(selected) && !selected.poisoned
+        ? (telemetryStore.getVehicleKeysForSysId?.(selected.sysid) ??
+          collectFallbackTelemetryKeysForSysId(telemetryStore, selected.sysid))
+        : undefined;
+    untrack(() => {
+      resolvedVideoStore.setSurfaceActive(activeStage);
+      resolvedVideoStore.reconcileSelection(
+        selected,
+        vehicles,
+        telemetryKeysForSelectedSysId,
+      );
+    });
   });
 
   $effect(() => {

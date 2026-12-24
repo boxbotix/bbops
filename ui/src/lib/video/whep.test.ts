@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
+import { flushSync } from "svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createReactiveProbe } from "$lib/stores/rune-probe.svelte";
 import { createSkgStore } from "$lib/stores/skg.svelte";
 import {
   MockWebSocket,
@@ -688,6 +690,232 @@ describe("Zero-dependency WHEP live video store (M5 #123)", () => {
     expect(store.mediaStream).toBeNull();
     expect(deletedUrls).toContain("http://127.0.0.1:8889/session/3");
 
+    store.dispose();
+    skg.disconnect();
+  });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("issues strictly one DELETE across late POST headers, held SDP body reads, and held setRemoteDescription, without subscribing reconcileSelection to status", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("RTCPeerConnection", FakeRTCPeerConnection);
+    vi.stubGlobal("MediaStream", FakeMediaStream);
+
+    const { skg, quadAId, rover2Id } = seedSkgEntities();
+    const answerSdp =
+      "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\n";
+
+    let holdMode: "none" | "headers" | "body" | "setRemote" | "rejectRemote" =
+      "none";
+    let resolveHeldHeaders: ((resp: Response) => void) | null = null;
+    let resolveHeldBody: ((text: string) => void) | null = null;
+    let resolveHeldRemote: (() => void) | null = null;
+    let rejectHeldRemote: ((err: Error) => void) | null = null;
+    const deletedUrls: string[] = [];
+    let postSeq = 0;
+
+    class ControllablePeerConnection extends FakeRTCPeerConnection {
+      override async setRemoteDescription(
+        desc: RTCSessionDescriptionInit,
+      ): Promise<void> {
+        if (holdMode === "setRemote") {
+          await new Promise<void>((resolve) => {
+            resolveHeldRemote = resolve;
+          });
+        } else if (holdMode === "rejectRemote") {
+          await new Promise<void>((_, reject) => {
+            rejectHeldRemote = reject;
+          });
+        }
+        await super.setRemoteDescription(desc);
+      }
+    }
+    vi.stubGlobal("RTCPeerConnection", ControllablePeerConnection);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                streams: [
+                  {
+                    id: "whep-v4-127-0-0-1-p14561-s1",
+                    vehicle_key: "v4-127-0-0-1-p14561-s1",
+                    sysid: 1,
+                    has_endpoint: true,
+                    protocol: "whep",
+                    media_type: "video",
+                    whep_url: "http://127.0.0.1:8889/quad-a/whep",
+                    origin: "http://127.0.0.1:8889",
+                  },
+                  {
+                    id: "whep-v4-127-0-0-1-p14563-s2",
+                    vehicle_key: "v4-127-0-0-1-p14563-s2",
+                    sysid: 2,
+                    has_endpoint: true,
+                    protocol: "whep",
+                    media_type: "video",
+                    whep_url: "http://127.0.0.1:8889/rover-2/whep",
+                    origin: "http://127.0.0.1:8889",
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (init?.method === "POST") {
+          postSeq += 1;
+          const seq = postSeq;
+          if (holdMode === "headers") {
+            return new Promise<Response>((resolve) => {
+              resolveHeldHeaders = resolve;
+            });
+          }
+          const resp = new Response(answerSdp, {
+            status: 201,
+            headers: {
+              "Content-Type": "application/sdp",
+              Location: `/quad-a/whep/s-${seq}`,
+            },
+          });
+          if (holdMode === "body") {
+            vi.spyOn(resp, "text").mockImplementation(
+              () =>
+                new Promise<string>((resolve) => {
+                  resolveHeldBody = resolve;
+                }),
+            );
+          }
+          return Promise.resolve(resp);
+        }
+        if (init?.method === "DELETE") {
+          deletedUrls.push(url);
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }
+        return Promise.reject(new Error(`unexpected ${url}`));
+      }),
+    );
+
+    const store = createVideoStreamStore();
+    await flushMicrotasks();
+    store.setSurfaceActive(true);
+
+    // Prove reconcileSelection inside a reactive $effect does NOT subscribe to store.status changes.
+    const quadEntity = skg.getEntity(quadAId);
+    const vehiclesSnap = skg.vehicles;
+    const reconcileEffectProbe = createReactiveProbe(() => {
+      store.reconcileSelection(quadEntity, vehiclesSnap);
+    });
+    flushSync();
+    expect(reconcileEffectProbe.runs).toBe(1);
+    await flushMicrotasks();
+    const pcInitial = FakeRTCPeerConnection.instances[0]!;
+    const { track: initialTrack } = pcInitial.emitRemoteVideoTrack();
+    pcInitial.setConnected();
+    flushSync();
+    expect(store.status).toBe("live");
+    expect(reconcileEffectProbe.runs).toBe(1);
+
+    // Direct track.onended transitions Live -> Unavailable, sends 1 DELETE, and does NOT re-trigger reconcileEffectProbe!
+    initialTrack.readyState = "ended";
+    initialTrack.onended?.();
+    flushSync();
+    expect(store.status).toBe("unavailable");
+    expect(store.mediaStream).toBeNull();
+    expect(reconcileEffectProbe.runs).toBe(1);
+    expect(deletedUrls).toEqual(["http://127.0.0.1:8889/quad-a/whep/s-1"]);
+
+    // Same-target reconcileSelection keeps Unavailable latched without starting a second POST.
+    store.reconcileSelection(skg.getEntity(quadAId), skg.vehicles);
+    await flushMicrotasks();
+    expect(postSeq).toBe(1);
+    expect(store.status).toBe("unavailable");
+
+    // 1. Late headers after pause() -> strictly 1 DELETE.
+    holdMode = "headers";
+    store.resume();
+    await flushMicrotasks();
+    expect(postSeq).toBe(2);
+    store.pause();
+    resolveHeldHeaders!(
+      new Response(answerSdp, {
+        status: 201,
+        headers: {
+          "Content-Type": "application/sdp",
+          Location: "/quad-a/whep/s-2",
+        },
+      }),
+    );
+    await flushMicrotasks();
+    expect(deletedUrls).toEqual([
+      "http://127.0.0.1:8889/quad-a/whep/s-1",
+      "http://127.0.0.1:8889/quad-a/whep/s-2",
+    ]);
+
+    // 2. Held resp.text() body read after Location was stored -> pause() deletes immediately, resolving body issues ZERO duplicate DELETEs.
+    holdMode = "body";
+    store.resume();
+    await flushMicrotasks();
+    expect(postSeq).toBe(3);
+    store.pause();
+    expect(deletedUrls).toEqual([
+      "http://127.0.0.1:8889/quad-a/whep/s-1",
+      "http://127.0.0.1:8889/quad-a/whep/s-2",
+      "http://127.0.0.1:8889/quad-a/whep/s-3",
+    ]);
+    resolveHeldBody!(answerSdp);
+    await flushMicrotasks();
+    expect(deletedUrls).toHaveLength(3);
+
+    // 3. Held setRemoteDescription after Location was stored -> pause() deletes immediately, resolving setRemoteDescription issues ZERO duplicate DELETEs.
+    holdMode = "setRemote";
+    store.resume();
+    await flushMicrotasks();
+    expect(postSeq).toBe(4);
+    store.pause();
+    expect(deletedUrls).toHaveLength(4);
+    expect(deletedUrls[3]).toBe("http://127.0.0.1:8889/quad-a/whep/s-4");
+    resolveHeldRemote!();
+    await flushMicrotasks();
+    expect(deletedUrls).toHaveLength(4);
+
+    // 4. Held setRemoteDescription rejecting after pause() also issues ZERO duplicate DELETEs.
+    holdMode = "rejectRemote";
+    store.resume();
+    await flushMicrotasks();
+    expect(postSeq).toBe(5);
+    store.pause();
+    expect(deletedUrls).toHaveLength(5);
+    rejectHeldRemote!(new Error("closed peer connection"));
+    await flushMicrotasks();
+    expect(deletedUrls).toHaveLength(5);
+
+    // 5. ICE disconnection while Live transitions to latched Unavailable until target change (quadA -> rover2).
+    holdMode = "none";
+    store.resume();
+    await flushMicrotasks();
+    const pcLive =
+      FakeRTCPeerConnection.instances[
+        FakeRTCPeerConnection.instances.length - 1
+      ]!;
+    pcLive.emitRemoteVideoTrack();
+    pcLive.setConnected();
+    expect(store.status).toBe("live");
+    pcLive.iceConnectionState = "disconnected";
+    pcLive.oniceconnectionstatechange?.();
+    expect(store.status).toBe("unavailable");
+    expect(deletedUrls).toHaveLength(6);
+    store.reconcileSelection(skg.getEntity(quadAId), skg.vehicles);
+    await flushMicrotasks();
+    expect(postSeq).toBe(6);
+    store.reconcileSelection(skg.getEntity(rover2Id), skg.vehicles);
+    await flushMicrotasks();
+    expect(postSeq).toBe(7);
+
+    reconcileEffectProbe.dispose();
     store.dispose();
     skg.disconnect();
   });
