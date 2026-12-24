@@ -2589,13 +2589,29 @@ func (t *Tracker) Snapshot(sysid uint8) (uxsvocab.VehicleSnapshot, bool) {
 	return sess.snap, true
 }
 
+func (t *Tracker) earliestLiveSessionForSysIDLocked(sysid uint8) (*vehicleSession, bool) {
+	var best *vehicleSession
+	for _, s := range t.sessions {
+		if s.snap.SysID != sysid || s.linkLost {
+			continue
+		}
+		if best == nil || s.sessionGen < best.sessionGen {
+			best = s
+		}
+	}
+	if best == nil {
+		return nil, false
+	}
+	return best, true
+}
+
 // ShareSnapshot returns a value copy of the current VehicleSnapshot and the
-// active link-tier freshness timeout (LinkTimeout or SupervisoryTimeout) when
-// exactly one admitted session matches sysid (failing closed when >= 2 share sysid).
+// active link-tier freshness timeout (LinkTimeout or SupervisoryTimeout) for
+// the earliest-admitted live (`!linkLost`) session matching sysid.
 func (t *Tracker) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	sess, ok := t.uniqueSessionForSysIDLocked(sysid)
+	sess, ok := t.earliestLiveSessionForSysIDLocked(sysid)
 	if !ok {
 		return uxsvocab.VehicleSnapshot{}, 0, false
 	}

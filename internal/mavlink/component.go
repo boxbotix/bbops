@@ -330,7 +330,7 @@ func (c *Component) SigningReplayStreamCount() int {
 }
 
 // ShareSnapshot returns a value copy of the current VehicleSnapshot and its
-// active link-tier freshness timeout when exactly one admitted session matches sysid.
+// active link-tier freshness timeout for the earliest-admitted live (`!linkLost`) session matching sysid.
 func (c *Component) ShareSnapshot(sysid uint8) (uxsvocab.VehicleSnapshot, time.Duration, bool) {
 	return c.tracker.ShareSnapshot(sysid)
 }

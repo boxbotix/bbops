@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/tak"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/graph"
@@ -5448,17 +5449,22 @@ func TestInMemoryDatagramTransportMultiVehicleSameSysIDAndStationConfig(t *testi
 		t.Fatalf("Lane 2 SKG entities = %+v", seenEnt)
 	}
 
-	// Ambiguous bare sysid lookups fail closed while key lookups isolate each vehicle.
+	// Ambiguous bare sysid actuation lookups fail closed while ShareSnapshot selects
+	// the earliest-admitted live session and key lookups isolate each vehicle.
 	if _, ok := comp.ActuationTarget(1); ok {
 		t.Fatal("ambiguous comp.ActuationTarget(1) succeeded")
-	}
-	if _, _, ok := comp.ShareSnapshot(1); ok {
-		t.Fatal("ambiguous comp.ShareSnapshot(1) succeeded")
 	}
 	tgtA, okA := comp.ActuationTargetByKey(vkeyA)
 	tgtB, okB := comp.ActuationTargetByKey(vkeyB)
 	if !okA || !okB || tgtA.Domain != uxsvocab.DomainQuadcopter || tgtB.Domain != uxsvocab.DomainSurfaceBoat {
 		t.Fatalf("ActuationTargetByKey = (%+v/%v, %+v/%v)", tgtA, okA, tgtB, okB)
+	}
+	wantEarliestEntity := tgtA.EntityID
+	if tgtB.SessionGen < tgtA.SessionGen {
+		wantEarliestEntity = tgtB.EntityID
+	}
+	if shareSnap, _, ok := comp.ShareSnapshot(1); !ok || shareSnap.EntityID() != wantEarliestEntity {
+		t.Fatalf("comp.ShareSnapshot(1) = (%+v, ok=%v), want earliest-live entity %s", shareSnap, ok, wantEarliestEntity)
 	}
 
 	ackMu.Lock()
@@ -5688,4 +5694,161 @@ func TestConfigRejectsExplicitNullAndNonIntegerStationIDs(t *testing.T) {
 			t.Fatalf("NewComponent(%s) succeeded, want error", raw)
 		}
 	}
+}
+
+// spec: tak-interop / Opt-in allowlisted vehicle CoT sharing, deterministic origin UIDs, and split-horizon echo suppression
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+func TestTrackerShareSnapshotEarliestLiveAcrossPortReconnectAndTwoLivePeers(t *testing.T) {
+	newExporter := func(t *testing.T) *tak.Exporter {
+		t.Helper()
+		exp, err := tak.NewExporter("boxbotix", "bbops", tak.ResolvedSharingConfig{
+			Enabled:      true,
+			AllowSysIDs:  []uint8{1},
+			MinInterval:  time.Second,
+			StaleHorizon: 15 * time.Second,
+		}, tak.DefaultMaxEventBytes)
+		if err != nil {
+			t.Fatalf("tak.NewExporter: %v", err)
+		}
+		return exp
+	}
+
+	t.Run("port_reconnect_after_link_loss_continues_tak_cot_export", func(t *testing.T) {
+		tr, err := NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+		if err != nil {
+			t.Fatalf("NewTrackerWithTimeouts: %v", err)
+		}
+		exp := newExporter(t)
+		now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+		peer1 := netip.MustParseAddrPort("127.0.0.1:41001")
+		peer2 := netip.MustParseAddrPort("127.0.0.1:41002")
+		hbQuad := makeVehicleHB(mavcodec.DomainQuadcopter, true, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeTeleopVelocity, mavcodec.LinkTierDirectBench, uxsvocab.HealthFlags{})
+
+		// 1) Initial port 41001 emits valid CoT XML.
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbQuad}, peer1, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2,
+			Message: mavcodec.GlobalPositionInt{Lat: 377749000, Lon: -1224194000, Alt: 45000, Hdg: 9000},
+		}, peer1, now, now)
+
+		snap1, to1, ok1 := tr.ShareSnapshot(1)
+		if !ok1 || snap1.Endpoint != peer1.String() {
+			t.Fatalf("initial ShareSnapshot(1) = (%+v, %v, ok=%v), want endpoint %s", snap1, to1, ok1, peer1)
+		}
+		dec1, err := exp.Export(tak.ShareCandidateFromSnapshot(snap1, to1), now)
+		if err != nil || dec1.Outcome != tak.ShareEmit || !strings.Contains(string(dec1.Payload), `lat="37.7749000"`) {
+			t.Fatalf("initial Export = (outcome=%v err=%v payload=%s), want ShareEmit at 37.7749000", dec1.Outcome, err, string(dec1.Payload))
+		}
+
+		// 2) Port 41001 goes silent and crosses LinkTimeout -> ShareSnapshot(1) ignores linkLost session.
+		now = now.Add(3500 * time.Millisecond)
+		if lost := tr.EvaluateSilence(now); len(lost) != 1 {
+			t.Fatalf("EvaluateSilence events = %d, want 1", len(lost))
+		}
+		if _, _, okLost := tr.ShareSnapshot(1); okLost {
+			t.Fatal("expected ShareSnapshot(1) false when all sessions for sysid=1 are linkLost")
+		}
+
+		// 3) Vehicle returns on new source port 41002 while 41001 stays admitted as linkLost -> export resumes!
+		now = now.Add(100 * time.Millisecond)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbQuad}, peer2, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2,
+			Message: mavcodec.GlobalPositionInt{Lat: 377850000, Lon: -1224090000, Alt: 48000, Hdg: 12000},
+		}, peer2, now, now)
+		if tr.SessionCount() != 2 {
+			t.Fatalf("SessionCount = %d, want 2 (lost 41001 + live 41002)", tr.SessionCount())
+		}
+
+		snap2, to2, ok2 := tr.ShareSnapshot(1)
+		if !ok2 || snap2.Endpoint != peer2.String() {
+			t.Fatalf("reconnect ShareSnapshot(1) = (%+v, %v, ok=%v), want live endpoint %s", snap2, to2, ok2, peer2)
+		}
+		dec2, err := exp.Export(tak.ShareCandidateFromSnapshot(snap2, to2), now)
+		if err != nil || dec2.Outcome != tak.ShareEmit || !strings.Contains(string(dec2.Payload), `lat="37.7850000"`) {
+			t.Fatalf("reconnect Export = (outcome=%v err=%v payload=%s), want ShareEmit at 37.7850000", dec2.Outcome, err, string(dec2.Payload))
+		}
+	})
+
+	t.Run("two_live_peers_export_earliest_admitted_session_and_promote_next_live_on_silence", func(t *testing.T) {
+		tr, err := NewTrackerWithTimeouts("boxbotix", "bbops", 3*time.Second, 10*time.Second)
+		if err != nil {
+			t.Fatalf("NewTrackerWithTimeouts: %v", err)
+		}
+		exp := newExporter(t)
+		now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+
+		peerA := netip.MustParseAddrPort("127.0.0.1:42001")
+		peerB := netip.MustParseAddrPort("127.0.0.1:42002")
+		hbQuad := makeVehicleHB(mavcodec.DomainQuadcopter, true, mavcodec.AuthorityCompanionTeleop, mavcodec.ModeTeleopVelocity, mavcodec.LinkTierDirectBench, uxsvocab.HealthFlags{})
+		hbBoat := makeVehicleHB(mavcodec.DomainSurfaceBoat, true, mavcodec.AuthorityCompanionAutonomous, mavcodec.ModeAutonomousVelocity, mavcodec.LinkTierMeshSupervisory, uxsvocab.HealthFlags{})
+
+		// Admit peerA first (sessionGen=1), export initial position.
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbQuad}, peerA, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2,
+			Message: mavcodec.GlobalPositionInt{Lat: 377700000, Lon: -1224100000, Alt: 30000, Hdg: 4500},
+		}, peerA, now, now)
+		snapInit, toInit, okInit := tr.ShareSnapshot(1)
+		if !okInit || snapInit.Endpoint != peerA.String() {
+			t.Fatalf("initial ShareSnapshot(1) = (%+v, ok=%v), want %s", snapInit, okInit, peerA)
+		}
+		if decInit, err := exp.Export(tak.ShareCandidateFromSnapshot(snapInit, toInit), now); err != nil || decInit.Outcome != tak.ShareEmit {
+			t.Fatalf("initial peerA Export = (%+v, %v), want ShareEmit", decInit, err)
+		}
+
+		// Admit second live peerB with sysid=1 (sessionGen=2) while peerA stays live.
+		now = now.Add(200 * time.Millisecond)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: hbBoat}, peerB, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2,
+			Message: mavcodec.GlobalPositionInt{Lat: 378100000, Lon: -1224500000, Alt: 1000, Hdg: 18000},
+		}, peerB, now, now)
+
+		// Refresh both live peers > 1s later: ShareSnapshot(1) MUST deterministically select earliest-live peerA (sessionGen=1).
+		now = now.Add(1100 * time.Millisecond)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 3, Message: hbQuad}, peerA, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 4,
+			Message: mavcodec.GlobalPositionInt{Lat: 377710000, Lon: -1224110000, Alt: 31000, Hdg: 5000},
+		}, peerA, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 3, Message: hbBoat}, peerB, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 4,
+			Message: mavcodec.GlobalPositionInt{Lat: 378110000, Lon: -1224510000, Alt: 1000, Hdg: 18500},
+		}, peerB, now, now)
+
+		for i := 0; i < 32; i++ {
+			snapDual, toDual, okDual := tr.ShareSnapshot(1)
+			if !okDual || snapDual.Endpoint != peerA.String() || toDual != 3*time.Second {
+				t.Fatalf("iter %d: dual-live ShareSnapshot(1) = (endpoint=%q to=%v ok=%v), want earliest-live %s (3s)", i, snapDual.Endpoint, toDual, okDual, peerA)
+			}
+		}
+		snapDual, toDual, _ := tr.ShareSnapshot(1)
+		decDual, err := exp.Export(tak.ShareCandidateFromSnapshot(snapDual, toDual), now)
+		if err != nil || decDual.Outcome != tak.ShareEmit || !strings.Contains(string(decDual.Payload), `lat="37.7710000"`) || !strings.Contains(string(decDual.Payload), `type="a-f-A-M-F-Q"`) {
+			t.Fatalf("dual-live Export = (outcome=%v err=%v payload=%s), want peerA quadcopter at 37.7710000", decDual.Outcome, err, string(decDual.Payload))
+		}
+
+		// Let earliest peerA cross its 3s bench LinkTimeout while keeping peerB live -> ShareSnapshot(1) promotes peerB!
+		now = now.Add(3200 * time.Millisecond)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 5, Message: hbBoat}, peerB, now, now)
+		_ = tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 6,
+			Message: mavcodec.GlobalPositionInt{Lat: 378120000, Lon: -1224520000, Alt: 1000, Hdg: 19000},
+		}, peerB, now, now)
+		if lost := tr.EvaluateSilence(now); len(lost) != 1 || lost[0].Endpoint != peerA.String() {
+			t.Fatalf("EvaluateSilence = %+v, want only peerA link_lost", lost)
+		}
+
+		snapFailover, toFailover, okFailover := tr.ShareSnapshot(1)
+		if !okFailover || snapFailover.Endpoint != peerB.String() || toFailover != 10*time.Second {
+			t.Fatalf("post-silence ShareSnapshot(1) = (endpoint=%q to=%v ok=%v), want peerB %s (10s)", snapFailover.Endpoint, toFailover, okFailover, peerB)
+		}
+		decFailover, err := exp.Export(tak.ShareCandidateFromSnapshot(snapFailover, toFailover), now)
+		if err != nil || decFailover.Outcome != tak.ShareEmit || !strings.Contains(string(decFailover.Payload), `lat="37.8120000"`) || !strings.Contains(string(decFailover.Payload), `type="a-f-S-X"`) {
+			t.Fatalf("post-silence Export = (outcome=%v err=%v payload=%s), want peerB surface-boat at 37.8120000", decFailover.Outcome, err, string(decFailover.Payload))
+		}
+	})
 }
