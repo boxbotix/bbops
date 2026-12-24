@@ -24,6 +24,7 @@ import {
   createViewportStore,
 } from "../stores/viewport.svelte";
 import { handleViewportHotkey } from "../viewport/hotkeys";
+import { createVideoStreamStore } from "../video/whep.svelte";
 import Page from "../../routes/+page.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
 
@@ -3116,6 +3117,1279 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         );
       }
       window.history.replaceState(null, "", "/");
+    }
+  });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("renders strictly one live video control group per workspace (Fleet in ownship Summary, Vehicle in Pilot toolbar with map access preserved), mounts non-interactive surfaceSlot <video> beneath .safety-hud-canvas, and isolates external contacts and poisoned entities", async () => {
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const quad1 = {
+      ...buildVehicleStoredPayload(1, { "uxs.domain.kind": "quadcopter" }),
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+    };
+    const rover2 = {
+      ...buildVehicleStoredPayload(2, { "uxs.domain.kind": "rover" }),
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+    };
+    const contactId = "boxbotix.bbops.situational.cop.contact.ais-42";
+    const poisonedId =
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14569-s9";
+
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad1.id,
+        revision: 1,
+        payload: quad1,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: rover2.id,
+        revision: 2,
+        payload: rover2,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: contactId,
+        revision: 3,
+        payload: {
+          id: contactId,
+          triples: [
+            {
+              subject: contactId,
+              predicate: "dc.terms.title",
+              object: "Coast Guard Cutter",
+              source: "ais",
+              timestamp: "2026-12-24T12:00:00Z",
+              confidence: 1,
+            },
+            {
+              subject: contactId,
+              predicate: "cop.contact.type",
+              object: "maritime-ais",
+              source: "ais",
+              timestamp: "2026-12-24T12:00:00Z",
+              confidence: 1,
+            },
+          ],
+        },
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: poisonedId,
+        revision: 4,
+        error: "corrupt triples",
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 4,
+      }),
+    );
+
+    const origSrcObject = Object.getOwnPropertyDescriptor(
+      HTMLMediaElement.prototype,
+      "srcObject",
+    );
+    const assignedMap = new WeakMap<HTMLMediaElement, unknown>();
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return assignedMap.get(this) ?? null;
+      },
+      set(this: HTMLMediaElement, v: unknown) {
+        assignedMap.set(this, v);
+      },
+    });
+
+    const syntheticStream = { id: "whep-live-1" } as unknown as MediaStream;
+    let deletedSessions = 0;
+    class InlinePeerConnection {
+      static latest: InlinePeerConnection | null = null;
+      connectionState: RTCPeerConnectionState = "new";
+      iceConnectionState: RTCIceConnectionState = "new";
+      iceGatheringState: RTCIceGatheringState = "complete";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onicegatheringstatechange: (() => void) | null = null;
+      closed = false;
+      constructor() {
+        InlinePeerConnection.latest = this;
+      }
+      addTransceiver(): RTCRtpTransceiver {
+        return {} as RTCRtpTransceiver;
+      }
+      async createOffer(): Promise<RTCSessionDescriptionInit> {
+        return { type: "offer", sdp: "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(): Promise<void> {
+        this.ontrack?.({
+          track: {
+            kind: "video",
+            readyState: "live",
+            onended: null,
+            stop: () => {},
+          } as unknown as MediaStreamTrack,
+          streams: [syntheticStream],
+        } as unknown as RTCTrackEvent);
+        this.connectionState = "connected";
+        this.iceConnectionState = "connected";
+        this.onconnectionstatechange?.();
+      }
+      getReceivers(): RTCRtpReceiver[] {
+        return [];
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal("RTCPeerConnection", InlinePeerConnection);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return new Response(
+            JSON.stringify({
+              streams: [
+                {
+                  id: "whep-v4-127-0-0-1-p14561-s1",
+                  vehicle_key: "v4-127-0-0-1-p14561-s1",
+                  sysid: 1,
+                  has_endpoint: true,
+                  protocol: "whep",
+                  media_type: "video",
+                  whep_url: "http://127.0.0.1:8889/quad1/whep",
+                  origin: "http://127.0.0.1:8889",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST") {
+          return new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+            status: 201,
+            headers: {
+              "Content-Type": "application/sdp",
+              Location: "/quad1/whep/s1",
+            },
+          });
+        }
+        if (init?.method === "DELETE") {
+          deletedSessions += 1;
+          return new Response(null, { status: 200 });
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    const flushAsync = async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      flushSync();
+    };
+
+    const videoStore = createVideoStreamStore();
+    viewportStore.selectEntity(quad1.id);
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+      },
+    });
+    await flushAsync();
+
+    try {
+      // 1. Fleet workspace: ONE control group in ownship Summary, ZERO extra chips in .viewport-toolbar,
+      // and non-interactive PiP <video> mounted inside .viewport-surface beneath .safety-hud-canvas.
+      expect(
+        hostEl.querySelectorAll('[data-testid="cop-video-controls"]'),
+      ).toHaveLength(1);
+      expect(
+        hostEl
+          .querySelector('[data-testid="viewport-toolbar"]')
+          ?.textContent?.includes("Pause Video"),
+      ).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="cop-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+
+      const copVideoEl = hostEl.querySelector<HTMLVideoElement>(
+        '[data-testid="cop-video-element"]',
+      )!;
+      expect(copVideoEl).not.toBeNull();
+      expect(copVideoEl.getAttribute("tabindex")).toBe("-1");
+      expect(copVideoEl.getAttribute("aria-hidden")).toBe("true");
+      expect(copVideoEl.srcObject).toBe(syntheticStream);
+      expect(
+        hostEl
+          .querySelector('[data-layer="viewport-surface"]')
+          ?.contains(copVideoEl),
+      ).toBe(true);
+
+      // 2. Switch to Vehicle (PilotWorkspace): ONE control group in .pilot-toolbar, full-surface <video> in .viewport-surface,
+      // Show Map preserves Pilot map access without pausing the stream, and Pause/Resume invoke store actions.
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      expect(
+        hostEl.querySelectorAll('[data-testid="pilot-video-controls"]'),
+      ).toHaveLength(1);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).not.toBeNull();
+
+      const mapToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-surface-toggle"]',
+      )!;
+      expect(mapToggle.textContent?.trim()).toBe("Show Map");
+      mapToggle.click();
+      flushSync();
+      expect(deletedSessions).toBe(0);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).toBeNull();
+      expect(mapToggle.textContent?.trim()).toBe("Show Video");
+      mapToggle.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).not.toBeNull();
+
+      const pauseBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-video-pause-btn"]',
+      )!;
+      expect(pauseBtn.textContent?.trim()).toBe("Pause Video");
+      pauseBtn.click();
+      flushSync();
+      expect(deletedSessions).toBe(1);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Paused");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).toBeNull();
+
+      const resumeBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-video-pause-btn"]',
+      )!;
+      expect(resumeBtn.textContent?.trim()).toBe("Resume Video");
+      resumeBtn.click();
+      await flushAsync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+
+      // 3. Unconfigured Rover #2 displays Unavailable with no Pause/Resume button and tears down quad1's session.
+      viewportStore.selectEntity(rover2.id);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Unavailable");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-pause-btn"]'),
+      ).toBeNull();
+      expect(deletedSessions).toBe(2);
+
+      // 4. External contact and poisoned entity withhold ALL video controls and <video> surfaces across Vehicle and Fleet.
+      for (const isolatedId of [contactId, poisonedId]) {
+        viewportStore.selectEntity(isolatedId);
+        viewportStore.setWorkspace("pilot");
+        flushSync();
+        expect(
+          hostEl.querySelector('[data-testid="pilot-video-controls"]'),
+        ).toBeNull();
+        expect(hostEl.querySelector("video")).toBeNull();
+
+        viewportStore.setWorkspace("cop");
+        flushSync();
+        expect(
+          hostEl.querySelector('[data-testid="cop-video-controls"]'),
+        ).toBeNull();
+        expect(hostEl.querySelector("video")).toBeNull();
+      }
+
+      // 5. Diagnostics and Analysis suspend active WebRTC transport (status !== "live").
+      viewportStore.selectEntity(quad1.id);
+      viewportStore.setWorkspace("pilot");
+      await flushAsync();
+      expect(videoStore.status).toBe("live");
+      viewportStore.setWorkspace("bench");
+      flushSync();
+      expect(videoStore.status).toBe("paused");
+      expect(videoStore.mediaStream).toBeNull();
+      viewportStore.setWorkspace("cortex");
+      flushSync();
+      expect(videoStore.status).toBe("paused");
+    } finally {
+      videoStore.dispose();
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.unstubAllGlobals();
+      if (origSrcObject) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          "srcObject",
+          origSrcObject,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLMediaElement.prototype, "srcObject");
+      }
+    }
+  });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("reacts to bare-sysid telemetry key collisions across transition events, negotiation, Live, capacity eviction, reset, and exact-key controls in mounted WorkspaceShell", async () => {
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      maxVehicles: 2,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    // Graph initially contains ONLY port 14561 for sysid=1 (no second SKG entity).
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+    const keyRover2 = "v4-127-0-0-1-p14563-s2";
+    const quadA = buildVehicleStoredPayload(
+      1,
+      { "dc.terms.title": "Quad-14561" },
+      { endpoint: "127.0.0.1:14561" },
+    );
+    const quadExact = buildVehicleStoredPayload(
+      2,
+      { "dc.terms.title": "Rover-Exact-14563" },
+      { endpoint: "127.0.0.1:14563" },
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quadA.id,
+        revision: 1,
+        payload: quadA,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quadExact.id,
+        revision: 2,
+        payload: quadExact,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 2,
+      }),
+    );
+
+    const pushWs1Transition = (
+      vkey: string,
+      endpoint: string,
+      sysid: number,
+      kind: "heartbeat_edge" | "link_lost",
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${vkey}`,
+          timestamp: ts,
+          payload: {
+            vehicle_key: vkey,
+            endpoint,
+            sysid,
+            entity_id: `boxbotix.local.robotics.uxs.vehicle.${vkey}`,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 0,
+            kind,
+            reasons: ["authority"],
+            armed: kind !== "link_lost",
+            authority:
+              kind === "link_lost" ? "mcu-failsafe" : "companion-teleop",
+            companion_mode:
+              kind === "link_lost" ? "hold-position" : "teleop-velocity",
+            link_tier:
+              kind === "link_lost" ? "mesh-supervisory" : "mesh-high-rate",
+            flags: {
+              clock_sync_locked: kind !== "link_lost",
+              teleop_deadman_clamped: kind === "link_lost",
+              crsf_link_healthy: kind !== "link_lost",
+              companion_trunk_healthy: kind !== "link_lost",
+            },
+            failsafes: kind === "link_lost" ? 1 : 0,
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+
+    const pushWs1Kinematics = (
+      vkey: string,
+      endpoint: string,
+      sysid: number,
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${vkey}`,
+          timestamp: ts,
+          payload: {
+            vehicle_key: vkey,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            body_rates: [0, 0, 0],
+            ned_xyz: [1, 2, -5],
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.7749, -122.4194, 25],
+            has_global_pos: true,
+            hdg_deg: 45,
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+
+    const origSrcObject = Object.getOwnPropertyDescriptor(
+      HTMLMediaElement.prototype,
+      "srcObject",
+    );
+    const srcObjectMap = new WeakMap<HTMLMediaElement, MediaStream | null>();
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return srcObjectMap.get(this) ?? null;
+      },
+      set(this: HTMLMediaElement, val: MediaStream | null) {
+        srcObjectMap.set(this, val);
+      },
+    });
+
+    let holdSetRemote = false;
+    const heldSetRemoteQueue: Array<() => void> = [];
+    class AmbiguityPeerConnection {
+      static instances: AmbiguityPeerConnection[] = [];
+      connectionState: RTCPeerConnectionState = "new";
+      iceConnectionState: RTCIceConnectionState = "new";
+      iceGatheringState: RTCIceGatheringState = "complete";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      closed = false;
+      stoppedTracks = 0;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onicegatheringstatechange: (() => void) | null = null;
+      private trackObj: {
+        kind: string;
+        readyState: string;
+        onended: (() => void) | null;
+        stop: () => void;
+      } | null = null;
+
+      constructor() {
+        AmbiguityPeerConnection.instances.push(this);
+      }
+      addTransceiver(): RTCRtpTransceiver {
+        return {} as RTCRtpTransceiver;
+      }
+      async createOffer(): Promise<RTCSessionDescriptionInit> {
+        return { type: "offer", sdp: "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(): Promise<void> {
+        if (holdSetRemote) {
+          await new Promise<void>((resolve) => {
+            heldSetRemoteQueue.push(resolve);
+          });
+        }
+        if (this.closed) {
+          return;
+        }
+        const trackObj = {
+          kind: "video",
+          readyState: "live",
+          onended: null as (() => void) | null,
+          stop: () => {
+            trackObj.readyState = "ended";
+            this.stoppedTracks += 1;
+          },
+        };
+        this.trackObj = trackObj;
+        this.ontrack?.({
+          track: this.trackObj as unknown as MediaStreamTrack,
+          streams: [
+            {
+              id: `stream-${AmbiguityPeerConnection.instances.length}`,
+            } as unknown as MediaStream,
+          ],
+        } as unknown as RTCTrackEvent);
+        this.connectionState = "connected";
+        this.iceConnectionState = "connected";
+        this.onconnectionstatechange?.();
+      }
+      getReceivers(): RTCRtpReceiver[] {
+        return this.trackObj
+          ? ([{ track: this.trackObj }] as unknown as RTCRtpReceiver[])
+          : [];
+      }
+      close(): void {
+        this.closed = true;
+        this.connectionState = "closed";
+      }
+    }
+
+    let resolveDiscovery: ((resp: Response) => void) | null = null;
+    const postUrls: string[] = [];
+    const deletedUrls: string[] = [];
+    vi.stubGlobal("RTCPeerConnection", AmbiguityPeerConnection);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return new Promise<Response>((resolve) => {
+            resolveDiscovery = resolve;
+          });
+        }
+        if (init?.method === "POST") {
+          postUrls.push(url);
+          const idx = postUrls.length;
+          return Promise.resolve(
+            new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+              status: 201,
+              headers: {
+                "Content-Type": "application/sdp",
+                Location: `/whep/session-${idx}`,
+              },
+            }),
+          );
+        }
+        if (init?.method === "DELETE") {
+          deletedUrls.push(url);
+          return Promise.resolve(new Response(null, { status: 200 }));
+        }
+        return Promise.reject(new Error(`unexpected fetch ${url}`));
+      }),
+    );
+
+    const flushAsync = async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      flushSync();
+    };
+
+    // 1. Both sysid=1 links known via heartbeat_edge transitions BEFORE /video/streams resolves -> stays Unavailable with 0 POSTs.
+    pushWs1Transition(keyA, "127.0.0.1:14561", 1, "heartbeat_edge", 1000);
+    pushWs1Transition(keyB, "127.0.0.1:14562", 1, "heartbeat_edge", 1010);
+    viewportStore.selectEntity(quadA.id);
+
+    const videoStore = createVideoStreamStore();
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+      },
+    });
+    flushSync();
+
+    resolveDiscovery!(
+      new Response(
+        JSON.stringify({
+          streams: [
+            {
+              id: "whep-1",
+              vehicle_key: "1",
+              sysid: 1,
+              has_endpoint: false,
+              protocol: "whep",
+              media_type: "video",
+              whep_url: "http://127.0.0.1:8889/bare-1/whep",
+              origin: "http://127.0.0.1:8889",
+            },
+            {
+              id: `whep-${keyRover2}`,
+              vehicle_key: keyRover2,
+              sysid: 2,
+              has_endpoint: true,
+              protocol: "whep",
+              media_type: "video",
+              whep_url: "http://127.0.0.1:8889/exact-2/whep",
+              origin: "http://127.0.0.1:8889",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await flushAsync();
+
+    try {
+      expect(postUrls).toHaveLength(0);
+      expect(videoStore.status).toBe("unavailable");
+      expect(videoStore.hasConfiguredStream).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="cop-video-status"]')?.textContent,
+      ).toContain("Video: Unavailable");
+      expect(
+        hostEl.querySelector('[data-testid="cop-video-pause-btn"]'),
+      ).toBeNull();
+
+      // 2. telemetryStore.reset() clears the second link -> bare-1 starts negotiating;
+      // colliding transition key arriving mid-negotiation (after Location stored) closes immediately + DELETEs once.
+      holdSetRemote = true;
+      telemetryStore.reset();
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      await flushAsync();
+      expect(postUrls).toHaveLength(1);
+      expect(videoStore.status).toBe("connecting");
+      const negotiatingPc = AmbiguityPeerConnection.instances[0]!;
+      expect(negotiatingPc.closed).toBe(false);
+
+      pushWs1Transition(keyA, "127.0.0.1:14561", 1, "heartbeat_edge", 2000);
+      pushWs1Transition(keyB, "127.0.0.1:14562", 1, "link_lost", 2010);
+      flushSync();
+      expect(negotiatingPc.closed).toBe(true);
+      expect(videoStore.status).toBe("unavailable");
+      expect(videoStore.mediaStream).toBeNull();
+      expect(deletedUrls).toEqual(["http://127.0.0.1:8889/whep/session-1"]);
+      heldSetRemoteQueue.shift()?.();
+      await flushAsync();
+      expect(deletedUrls).toHaveLength(1);
+
+      // 3. Capacity eviction (maxVehicles=2) evicts link_lost keyB when rover sysid=2 kinematics arrive -> bare-1 becomes unambiguous and reaches Live!
+      holdSetRemote = false;
+      pushWs1Kinematics(keyRover2, "127.0.0.1:14563", 2, 2020);
+      await flushAsync();
+      expect(postUrls).toHaveLength(2);
+      expect(videoStore.status).toBe("live");
+      expect(videoStore.mediaStream).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="cop-video-element"]'),
+      ).not.toBeNull();
+      const livePc1 = AmbiguityPeerConnection.instances[1]!;
+
+      // 4a. Kinematics collision during Live (with ZERO SKG update) immediately closes PC, stops track, clears media, shows Unavailable, and DELETEs session-2.
+      pushWs1Kinematics(keyB, "127.0.0.1:14562", 1, 2030);
+      flushSync();
+      expect(livePc1.closed).toBe(true);
+      expect(livePc1.stoppedTracks).toBeGreaterThanOrEqual(1);
+      expect(videoStore.status).toBe("unavailable");
+      expect(videoStore.mediaStream).toBeNull();
+      expect(hostEl.querySelector("video")).toBeNull();
+      expect(deletedUrls).toEqual([
+        "http://127.0.0.1:8889/whep/session-1",
+        "http://127.0.0.1:8889/whep/session-2",
+      ]);
+
+      // 4b. Reset back to Live, then transition-only collision (heartbeat_edge only, no kinematics) also closes immediately and stays Unavailable across Fleet -> Vehicle!
+      telemetryStore.reset();
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      await flushAsync();
+      expect(postUrls).toHaveLength(3);
+      expect(videoStore.status).toBe("live");
+      const livePc2 = AmbiguityPeerConnection.instances[2]!;
+
+      pushWs1Transition(keyB, "127.0.0.1:14562", 1, "heartbeat_edge", 3000);
+      flushSync();
+      expect(livePc2.closed).toBe(true);
+      expect(videoStore.status).toBe("unavailable");
+      expect(videoStore.mediaStream).toBeNull();
+      expect(deletedUrls).toEqual([
+        "http://127.0.0.1:8889/whep/session-1",
+        "http://127.0.0.1:8889/whep/session-2",
+        "http://127.0.0.1:8889/whep/session-3",
+      ]);
+
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      expect(videoStore.status).toBe("unavailable");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Unavailable");
+      expect(hostEl.querySelector("video")).toBeNull();
+
+      // 5. Exact-key control: selecting quadExact (bound by exact endpoint key whep-v4-127-0-0-1-p14563-s2) stays Live even when a second sysid=2 peer arrives on port 14564!
+      viewportStore.selectEntity(quadExact.id);
+      await flushAsync();
+      expect(postUrls).toHaveLength(4);
+      expect(videoStore.status).toBe("live");
+      const exactPc = AmbiguityPeerConnection.instances[3]!;
+      pushWs1Kinematics(keyRover2, "127.0.0.1:14563", 2, 4000);
+      pushWs1Kinematics("v4-127-0-0-1-p14564-s2", "127.0.0.1:14564", 2, 4010);
+      pushWs1Transition(
+        "v4-127-0-0-1-p14564-s2",
+        "127.0.0.1:14564",
+        2,
+        "heartbeat_edge",
+        4020,
+      );
+      await flushAsync();
+      expect(exactPc.closed).toBe(false);
+      expect(videoStore.status).toBe("live");
+      expect(deletedUrls).toHaveLength(3);
+    } finally {
+      videoStore.dispose();
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.unstubAllGlobals();
+      if (origSrcObject) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          "srcObject",
+          origSrcObject,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLMediaElement.prototype, "srcObject");
+      }
+    }
+  });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("keeps WHEP failures latched across routine SKG refreshes in mounted WorkspaceShell and retries strictly on Resume, target change, or surface reactivation", async () => {
+    vi.useFakeTimers();
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    let kvRev = 1;
+    const quad1 = buildVehicleStoredPayload(
+      1,
+      { "dc.terms.title": "Quad-1" },
+      { endpoint: "127.0.0.1:14561" },
+    );
+    const rover2 = buildVehicleStoredPayload(
+      2,
+      { "dc.terms.title": "Rover-2" },
+      { endpoint: "127.0.0.1:14562" },
+    );
+    for (const v of [quad1, rover2]) {
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: v.id,
+          revision: kvRev++,
+          payload: v,
+        }),
+      );
+    }
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: kvRev++,
+      }),
+    );
+
+    const pushFiveGraphRefreshes = () => {
+      for (let i = 0; i < 5; i += 1) {
+        const updatedRover = buildVehicleStoredPayload(
+          2,
+          {
+            "dc.terms.title": "Rover-2",
+            "uxs.kinematics.headingdeg": 10 + i,
+          },
+          {
+            endpoint: "127.0.0.1:14562",
+            observedAt: `2026-12-24T12:00:0${i + 2}.000Z`,
+          },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: updatedRover.id,
+            revision: kvRev++,
+            payload: updatedRover,
+          }),
+        );
+        const updatedQuad = buildVehicleStoredPayload(
+          1,
+          {
+            "dc.terms.title": "Quad-1",
+            "uxs.kinematics.headingdeg": 100 + i,
+          },
+          {
+            endpoint: "127.0.0.1:14561",
+            observedAt: `2026-12-24T12:00:0${i + 2}.500Z`,
+          },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: updatedQuad.id,
+            revision: kvRev++,
+            payload: updatedQuad,
+          }),
+        );
+        flushSync();
+      }
+    };
+
+    const origSrcObject = Object.getOwnPropertyDescriptor(
+      HTMLMediaElement.prototype,
+      "srcObject",
+    );
+    const srcObjectMap = new WeakMap<HTMLMediaElement, MediaStream | null>();
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return srcObjectMap.get(this) ?? null;
+      },
+      set(this: HTMLMediaElement, val: MediaStream | null) {
+        srcObjectMap.set(this, val);
+      },
+    });
+
+    type PostBehavior =
+      | "http-503"
+      | "reject-fetch"
+      | "missing-location"
+      | "reject-sdp"
+      | "timeout"
+      | "live";
+    let postBehavior: PostBehavior = "http-503";
+
+    class LifecyclePeerConnection {
+      static instances: LifecyclePeerConnection[] = [];
+      connectionState: RTCPeerConnectionState = "new";
+      iceConnectionState: RTCIceConnectionState = "new";
+      iceGatheringState: RTCIceGatheringState = "complete";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      closed = false;
+      track: {
+        kind: string;
+        readyState: "live" | "ended";
+        onended: (() => void) | null;
+        stop: () => void;
+      } | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onicegatheringstatechange: (() => void) | null = null;
+
+      constructor() {
+        LifecyclePeerConnection.instances.push(this);
+      }
+      addTransceiver(): RTCRtpTransceiver {
+        return {} as RTCRtpTransceiver;
+      }
+      async createOffer(): Promise<RTCSessionDescriptionInit> {
+        return { type: "offer", sdp: "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(): Promise<void> {
+        if (postBehavior === "reject-sdp") {
+          throw new DOMException("Invalid SDP answer", "OperationError");
+        }
+        if (postBehavior === "timeout") {
+          // Leave connectionState="new" with no track so 10 s negotiation timeout fires!
+          return;
+        }
+        this.track = {
+          kind: "video",
+          readyState: "live",
+          onended: null,
+          stop() {
+            this.readyState = "ended";
+          },
+        };
+        this.ontrack?.({
+          track: this.track as unknown as MediaStreamTrack,
+          streams: [
+            {
+              id: `live-stream-${LifecyclePeerConnection.instances.length}`,
+            } as unknown as MediaStream,
+          ],
+        } as unknown as RTCTrackEvent);
+        this.connectionState = "connected";
+        this.iceConnectionState = "connected";
+        this.onconnectionstatechange?.();
+      }
+      getReceivers(): RTCRtpReceiver[] {
+        return this.track
+          ? ([{ track: this.track }] as unknown as RTCRtpReceiver[])
+          : [];
+      }
+      close(): void {
+        this.closed = true;
+        this.connectionState = "closed";
+      }
+    }
+
+    let postCount = 0;
+    const deletedUrls: string[] = [];
+    vi.stubGlobal("RTCPeerConnection", LifecyclePeerConnection);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return new Response(
+            JSON.stringify({
+              streams: [
+                {
+                  id: "whep-v4-127-0-0-1-p14561-s1",
+                  vehicle_key: "v4-127-0-0-1-p14561-s1",
+                  sysid: 1,
+                  has_endpoint: true,
+                  protocol: "whep",
+                  media_type: "video",
+                  whep_url: "http://127.0.0.1:8889/quad1/whep",
+                  origin: "http://127.0.0.1:8889",
+                },
+                {
+                  id: "whep-v4-127-0-0-1-p14562-s2",
+                  vehicle_key: "v4-127-0-0-1-p14562-s2",
+                  sysid: 2,
+                  has_endpoint: true,
+                  protocol: "whep",
+                  media_type: "video",
+                  whep_url: "http://127.0.0.1:8889/rover2/whep",
+                  origin: "http://127.0.0.1:8889",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST") {
+          postCount += 1;
+          const seq = postCount;
+          if (postBehavior === "http-503") {
+            return new Response("gateway unavailable", { status: 503 });
+          }
+          if (postBehavior === "reject-fetch") {
+            throw new TypeError("Failed to fetch");
+          }
+          if (postBehavior === "missing-location") {
+            return new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+              status: 201,
+              headers: { "Content-Type": "application/sdp" },
+            });
+          }
+          return new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+            status: 201,
+            headers: {
+              "Content-Type": "application/sdp",
+              Location: `/whep/s-${seq}`,
+            },
+          });
+        }
+        if (init?.method === "DELETE") {
+          deletedUrls.push(url);
+          return new Response(null, { status: 200 });
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    const flushMicro = async () => {
+      for (let i = 0; i < 25; i += 1) {
+        await Promise.resolve();
+      }
+      flushSync();
+    };
+
+    const videoStore = createVideoStreamStore();
+    viewportStore.selectEntity(quad1.id);
+    viewportStore.setWorkspace("pilot");
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+      },
+    });
+    await flushMicro();
+
+    try {
+      // 1. All 5 initial signaling/negotiation failure modes stay at strictly +1 POST across 5 SKG puts for rover2 + quad1!
+      const initialFailureModes: PostBehavior[] = [
+        "http-503",
+        "reject-fetch",
+        "missing-location",
+        "reject-sdp",
+        "timeout",
+      ];
+      let expectedPosts = 0;
+      for (const [idx, mode] of initialFailureModes.entries()) {
+        postBehavior = mode;
+        if (idx > 0) {
+          // Click explicit Resume Video button in mounted PilotWorkspace to trigger the next single attempt.
+          const resumeBtn = hostEl.querySelector<HTMLButtonElement>(
+            '[data-testid="pilot-video-pause-btn"]',
+          )!;
+          expect(resumeBtn.textContent?.trim()).toBe("Resume Video");
+          resumeBtn.click();
+        }
+        expectedPosts += 1;
+        await flushMicro();
+        if (mode === "timeout") {
+          expect(videoStore.status).toBe("connecting");
+          vi.advanceTimersByTime(10_050);
+          await flushMicro();
+        }
+
+        expect(postCount, `mode=${mode} before refreshes`).toBe(expectedPosts);
+        expect(videoStore.status, `mode=${mode}`).toBe("unavailable");
+        expect(
+          hostEl.querySelector('[data-testid="pilot-video-status"]')
+            ?.textContent,
+          `mode=${mode}`,
+        ).toContain("Video: Unavailable");
+        expect(hostEl.querySelector("video"), `mode=${mode}`).toBeNull();
+
+        // Five routine SKG puts on rover2 and quad1 (plus Fleet <-> Vehicle switch) MUST NOT trigger extra POSTs!
+        pushFiveGraphRefreshes();
+        await flushMicro();
+        viewportStore.setWorkspace("cop");
+        flushSync();
+        await flushMicro();
+        expect(
+          hostEl.querySelector('[data-testid="cop-video-status"]')?.textContent,
+          `mode=${mode} in Fleet`,
+        ).toContain("Video: Unavailable");
+        viewportStore.setWorkspace("pilot");
+        flushSync();
+        await flushMicro();
+        expect(postCount, `mode=${mode} after refreshes`).toBe(expectedPosts);
+        expect(videoStore.status, `mode=${mode} after refreshes`).toBe(
+          "unavailable",
+        );
+      }
+
+      // 2. Post-Live failure modes (peer failed, ICE disconnected, and track.onended) AFTER an intermediate Live SKG put:
+      // none may bounce back to Live on flush or across 5 subsequent SKG puts, and each recovers via one of the 3 allowed triggers!
+      postBehavior = "live";
+      const postLiveCases: Array<{
+        triggerFailure: (pc: LifecyclePeerConnection) => void;
+        recoverVia: "resume-button" | "target-change" | "surface-reactivation";
+      }> = [
+        {
+          triggerFailure: (pc) => {
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange?.();
+          },
+          recoverVia: "resume-button",
+        },
+        {
+          triggerFailure: (pc) => {
+            pc.iceConnectionState = "disconnected";
+            pc.oniceconnectionstatechange?.();
+          },
+          recoverVia: "target-change",
+        },
+        {
+          triggerFailure: (pc) => {
+            pc.track!.readyState = "ended";
+            pc.track!.onended?.();
+          },
+          recoverVia: "surface-reactivation",
+        },
+      ];
+
+      // First enter Live via Resume Video button.
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-video-pause-btn"]',
+        )!
+        .click();
+      expectedPosts += 1;
+      await flushMicro();
+      expect(videoStore.status).toBe("live");
+      expect(postCount).toBe(expectedPosts);
+
+      for (const { triggerFailure, recoverVia } of postLiveCases) {
+        // Deliver routine SKG refreshes WHILE Live (exercising the active-session guard inside WorkspaceShell's $effect!).
+        pushFiveGraphRefreshes();
+        await flushMicro();
+        expect(videoStore.status).toBe("live");
+        expect(postCount).toBe(expectedPosts);
+
+        const activePc =
+          LifecyclePeerConnection.instances[
+            LifecyclePeerConnection.instances.length - 1
+          ]!;
+        const deletesBefore = deletedUrls.length;
+
+        // Trigger runtime failure without operator input -> MUST stay Unavailable across flush AND across 5 more SKG refreshes!
+        triggerFailure(activePc);
+        flushSync();
+        await flushMicro();
+        expect(activePc.closed, `recoverVia=${recoverVia}`).toBe(true);
+        expect(deletedUrls.length, `recoverVia=${recoverVia}`).toBe(
+          deletesBefore + 1,
+        );
+        expect(videoStore.status, `recoverVia=${recoverVia}`).toBe(
+          "unavailable",
+        );
+        expect(videoStore.mediaStream, `recoverVia=${recoverVia}`).toBeNull();
+        expect(
+          hostEl.querySelector("video"),
+          `recoverVia=${recoverVia}`,
+        ).toBeNull();
+        expect(
+          hostEl.querySelector('[data-testid="pilot-video-status"]')
+            ?.textContent,
+        ).toContain("Video: Unavailable");
+        expect(postCount, `recoverVia=${recoverVia} post-failure flush`).toBe(
+          expectedPosts,
+        );
+
+        pushFiveGraphRefreshes();
+        await flushMicro();
+        expect(
+          postCount,
+          `recoverVia=${recoverVia} after 5 graph refreshes`,
+        ).toBe(expectedPosts);
+        expect(videoStore.status).toBe("unavailable");
+
+        // Now exercise the designated recovery trigger!
+        if (recoverVia === "resume-button") {
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="pilot-video-pause-btn"]',
+            )!
+            .click();
+          expectedPosts += 1;
+          await flushMicro();
+        } else if (recoverVia === "target-change") {
+          viewportStore.selectEntity(rover2.id);
+          expectedPosts += 1;
+          await flushMicro();
+          expect(videoStore.status).toBe("live");
+          viewportStore.selectEntity(quad1.id);
+          expectedPosts += 1;
+          await flushMicro();
+        } else {
+          // surface-reactivation: Vehicle -> Diagnostics (bench) -> Vehicle
+          viewportStore.setWorkspace("bench");
+          flushSync();
+          await flushMicro();
+          expect(postCount).toBe(expectedPosts);
+          viewportStore.setWorkspace("pilot");
+          expectedPosts += 1;
+          flushSync();
+          await flushMicro();
+        }
+
+        expect(videoStore.status, `recovered via ${recoverVia}`).toBe("live");
+        expect(postCount, `recovered via ${recoverVia}`).toBe(expectedPosts);
+        expect(
+          hostEl.querySelector('[data-testid="pilot-video-element"]'),
+        ).not.toBeNull();
+      }
+    } finally {
+      videoStore.dispose();
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+      if (origSrcObject) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          "srcObject",
+          origSrcObject,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLMediaElement.prototype, "srcObject");
+      }
     }
   });
 });

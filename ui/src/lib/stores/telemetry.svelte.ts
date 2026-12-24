@@ -40,6 +40,8 @@ import {
 export const DEFAULT_TELEMETRY_WS_PATH = "/ws/telemetry";
 export const DEFAULT_EVENT_RING_CAPACITY = 100;
 
+const EMPTY_VEHICLE_KEY_SET: ReadonlySet<string> = new Set<string>();
+
 export const TRANSITION_EVENT_KINDS = [
   "heartbeat_edge",
   "failsafe_increment",
@@ -145,6 +147,7 @@ export interface TelemetryStore {
   ): VehicleTelemetryLinkState | undefined;
   kinematicsEntries(): IterableIterator<[number, VehicleKinematics]>;
   kinematicsByKeyEntries?(): IterableIterator<[string, VehicleKinematics]>;
+  getVehicleKeysForSysId?(sysid: number): ReadonlySet<string>;
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
@@ -611,7 +614,10 @@ export function createTelemetryStore(
       set = new Set<string>();
       keysBySysId.set(sysid, set);
     }
-    set.add(vkey);
+    if (!set.has(vkey)) {
+      set.add(vkey);
+      linkStateVersion += 1;
+    }
   }
 
   function evictTrackedKey(victimKey: string): void {
@@ -623,10 +629,11 @@ export function createTelemetryStore(
     const hadLink = linkStateByKey.delete(victimKey);
     lastLinkTransitionTsByKey.delete(victimKey);
     clearKeySessionLatches(victimKey);
+    let removedKey = false;
     if (victimSysId !== undefined) {
       const set = keysBySysId.get(victimSysId);
       if (set) {
-        set.delete(victimKey);
+        removedKey = set.delete(victimKey);
         if (set.size === 0) {
           keysBySysId.delete(victimSysId);
         }
@@ -635,7 +642,7 @@ export function createTelemetryStore(
     if (hadKinematics) {
       vehicleCount = kinematicsByKey.size;
     }
-    if (hadLink) {
+    if (hadLink || removedKey) {
       linkStateVersion += 1;
     }
     for (const listener of vehicleEvictedListeners) {
@@ -1085,7 +1092,7 @@ export function createTelemetryStore(
   }
 
   function clearFeedState(): void {
-    const hadLinkState = linkStateByKey.size > 0;
+    const hadLinkState = linkStateByKey.size > 0 || keysBySysId.size > 0;
     kinematicsByKey.clear();
     linkStateByKey.clear();
     keysBySysId.clear();
@@ -1210,6 +1217,18 @@ export function createTelemetryStore(
     },
     kinematicsByKeyEntries() {
       return kinematicsByKey.entries();
+    },
+    getVehicleKeysForSysId(sysid: number): ReadonlySet<string> {
+      void linkStateVersion;
+      if (!isValidVehicleSysId(sysid)) {
+        return EMPTY_VEHICLE_KEY_SET;
+      }
+      const set = keysBySysId.get(sysid);
+      if (!set || set.size === 0) {
+        return EMPTY_VEHICLE_KEY_SET;
+      }
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      return new Set(set);
     },
     onKinematicsAccepted(listener: (frame: VehicleKinematics) => void) {
       kinematicsAcceptedListeners.add(listener);

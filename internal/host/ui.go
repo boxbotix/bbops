@@ -36,6 +36,7 @@ type WebSocketProxyRoutes struct {
 	GraphSearch      GraphRequester
 	Control          *control.Service
 	COPMCP           *copmcp.Server
+	Video            *resolvedVideoConfig
 	TilesDir         string
 	OGCSources       []OGCSourceConfig
 	AllowLoopbackOGC bool
@@ -178,6 +179,20 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 					return
 				}
 				serveCOPDirectorRoute(w, r, normalizedPath, wsRoutes.COPMCP, wsRoutes.ShutdownCtx)
+				return
+			}
+
+			if isReservedVideoPath(normalizedPath) {
+				if !allowlist.allowsSameOriginRequest(r) {
+					http.Error(w, "forbidden video origin", http.StatusForbidden)
+					return
+				}
+				if isReady != nil && !isReady() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("NOT READY"))
+					return
+				}
+				serveVideoStreamsRoute(w, r, normalizedPath, wsRoutes.Video)
 				return
 			}
 
@@ -624,7 +639,7 @@ func isReservedBackendPath(urlPath string) bool {
 	cleaned := strings.ToLower(path.Clean("/" + urlPath))
 	switch cleaned {
 	case "/health", "/healthz", "/readyz", "/services", "/openapi.json", "/docs",
-		"/components", "/control", "/cop", "/graph", "/graph-gateway", "/message-logger", "/storage-observability", "/tiles":
+		"/components", "/control", "/cop", "/graph", "/graph-gateway", "/message-logger", "/storage-observability", "/tiles", "/video":
 		return true
 	}
 	for _, prefix := range []string{
@@ -638,6 +653,7 @@ func isReservedBackendPath(urlPath string) bool {
 		"/message-logger/",
 		"/storage-observability/",
 		"/tiles/",
+		"/video/",
 	} {
 		if strings.HasPrefix(cleaned, prefix) {
 			return true

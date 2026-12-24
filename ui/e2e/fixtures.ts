@@ -7,6 +7,9 @@ import {
   spawn,
 } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import {
@@ -74,6 +77,16 @@ export interface CopStackFixture {
   setClockSyncLocked(sysid: number, locked: boolean): Promise<void>;
   getPeerStats(sysid: number): Promise<PeerStatsFixture>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
+}
+
+export interface WhepLoopbackStats {
+  readonly whepUrl: string;
+  readonly createdSessions: readonly string[];
+  readonly deletedSessions: readonly string[];
+}
+
+export interface WhepVideoStackFixture extends CopStackFixture {
+  getWhepStats(): WhepLoopbackStats;
 }
 
 interface HarnessReply {
@@ -360,6 +373,7 @@ export const test = base.extend<{
   copStackCustomTiles: CopStackFixture;
   benchGate4Stack: CopStackFixture;
   signingStack: CopStackFixture;
+  whepVideoStack: WhepVideoStackFixture;
 }>({
   copStack: async ({ page }, use, testInfo) => {
     await runWithStackFixture(page, testInfo, [], use);
@@ -372,6 +386,231 @@ export const test = base.extend<{
   },
   signingStack: async ({ page }, use, testInfo) => {
     await runWithStackFixture(page, testInfo, ["-signing"], use);
+  },
+  whepVideoStack: async ({ page, browser }, use, testInfo) => {
+    const senderContext = await browser.newContext();
+    const senderPage = await senderContext.newPage();
+    await senderPage.goto("about:blank");
+    await senderPage.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 180;
+      document.body.appendChild(canvas);
+      const ctx = canvas.getContext("2d")!;
+      const stream = canvas.captureStream(30);
+      const videoTrack = stream.getVideoTracks()[0] as
+        (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+      let tick = 0;
+      const paint = () => {
+        tick = (tick + 4) % 300;
+        ctx.fillStyle = "rgb(235, 210, 175)";
+        ctx.fillRect(0, 0, 160, 180);
+        ctx.fillStyle = "rgb(90, 175, 245)";
+        ctx.fillRect(160, 0, 160, 180);
+        ctx.fillStyle = "rgb(255, 255, 255)";
+        ctx.fillRect(tick, 76, 20, 28);
+        videoTrack?.requestFrame?.();
+      };
+      paint();
+      const timerId = window.setInterval(paint, 33);
+      const peers = new Map<string, RTCPeerConnection>();
+
+      const win = window as unknown as {
+        __whepAnswer: (sessionId: string, offerSdp: string) => Promise<string>;
+        __whepClose: (sessionId: string) => void;
+        __whepDisposeAll: () => void;
+      };
+
+      win.__whepAnswer = async (
+        sessionId: string,
+        offerSdp: string,
+      ): Promise<string> => {
+        const pc = new RTCPeerConnection();
+        peers.set(sessionId, pc);
+        for (const track of stream.getVideoTracks()) {
+          pc.addTrack(track, stream);
+        }
+        await pc.setRemoteDescription({ type: "offer", sdp: offerSdp });
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (pc.iceGatheringState !== "complete") {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              window.clearTimeout(fallbackTimer);
+              pc.removeEventListener("icegatheringstatechange", onState);
+              resolve();
+            };
+            const onState = () => {
+              if (pc.iceGatheringState === "complete") {
+                done();
+              }
+            };
+            const fallbackTimer = window.setTimeout(done, 400);
+            pc.addEventListener("icegatheringstatechange", onState);
+          });
+        }
+        return pc.localDescription?.sdp ?? answer.sdp ?? "";
+      };
+
+      win.__whepClose = (sessionId: string): void => {
+        const pc = peers.get(sessionId);
+        if (pc) {
+          peers.delete(sessionId);
+          try {
+            pc.close();
+          } catch {
+            // Ignore close errors.
+          }
+        }
+      };
+
+      win.__whepDisposeAll = (): void => {
+        window.clearInterval(timerId);
+        for (const pc of peers.values()) {
+          try {
+            pc.close();
+          } catch {
+            // Ignore close errors.
+          }
+        }
+        peers.clear();
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+      };
+    });
+
+    const createdSessions: string[] = [];
+    const deletedSessions: string[] = [];
+    let nextSeq = 0;
+    let whepOrigin = "";
+
+    const setCorsHeaders = (res: http.ServerResponse): void => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+      res.setHeader("Access-Control-Expose-Headers", "Location");
+    };
+
+    const whepServer = http.createServer((req, res) => {
+      setCorsHeaders(res);
+      if (req.method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === "POST" && req.url === "/quad/whep") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const offerSdp = Buffer.concat(chunks).toString("utf8");
+          const sessionId = `s-${++nextSeq}`;
+          createdSessions.push(sessionId);
+          void senderPage
+            .evaluate(
+              ({ sid, sdp }) =>
+                (
+                  window as unknown as {
+                    __whepAnswer: (
+                      id: string,
+                      offer: string,
+                    ) => Promise<string>;
+                  }
+                ).__whepAnswer(sid, sdp),
+              { sid: sessionId, sdp: offerSdp },
+            )
+            .then((answerSdp) => {
+              res.setHeader("Content-Type", "application/sdp");
+              res.setHeader(
+                "Location",
+                `${whepOrigin}/quad/whep/sessions/${sessionId}`,
+              );
+              res.writeHead(201);
+              res.end(answerSdp);
+            })
+            .catch((err: unknown) => {
+              res.writeHead(500);
+              res.end(String(err));
+            });
+        });
+        return;
+      }
+      if (
+        req.method === "DELETE" &&
+        req.url?.startsWith("/quad/whep/sessions/")
+      ) {
+        const sessionId = req.url.slice("/quad/whep/sessions/".length);
+        deletedSessions.push(sessionId);
+        void senderPage
+          .evaluate(
+            (sid) =>
+              (
+                window as unknown as { __whepClose: (id: string) => void }
+              ).__whepClose(sid),
+            sessionId,
+          )
+          .catch(() => undefined);
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      whepServer.once("error", reject);
+      whepServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const boundPort = (whepServer.address() as AddressInfo).port;
+    whepOrigin = `http://127.0.0.1:${boundPort}`;
+    const whepUrl = `${whepOrigin}/quad/whep`;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bbops-e2e-whep-"));
+    const videoConfigPath = path.join(tmpDir, "video-config.json");
+    fs.writeFileSync(
+      videoConfigPath,
+      JSON.stringify({
+        streams: [
+          {
+            vehicle_id: "1",
+            name: "Quad Front EO",
+            whep_url: whepUrl,
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+
+    try {
+      await runWithStackFixture(
+        page,
+        testInfo,
+        ["-video-config", videoConfigPath],
+        async (baseFixture) => {
+          await use({
+            ...baseFixture,
+            getWhepStats: () => ({
+              whepUrl,
+              createdSessions: [...createdSessions],
+              deletedSessions: [...deletedSessions],
+            }),
+          });
+        },
+      );
+    } finally {
+      await senderPage
+        .evaluate(() =>
+          (
+            window as unknown as { __whepDisposeAll?: () => void }
+          ).__whepDisposeAll?.(),
+        )
+        .catch(() => undefined);
+      await senderPage.close().catch(() => undefined);
+      await senderContext.close().catch(() => undefined);
+      await new Promise<void>((resolve) => whepServer.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   },
 });
 

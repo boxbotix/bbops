@@ -47,6 +47,7 @@ var (
 type Options struct {
 	UIDir             string
 	TilesDir          string
+	VideoConfigPath   string
 	DataDir           string
 	TelemetryInterval time.Duration
 	// BenchGate4 runs a single pre-EKF pose-less direct-bench vehicle (HEARTBEAT + SYS_STATUS + STATUSTEXT only)
@@ -426,6 +427,8 @@ func StartStack(ctx context.Context, opts Options) (*Stack, error) {
 		DataDir:               dataDir,
 		UIDir:                 uiDir,
 		TilesDir:              opts.TilesDir,
+		VideoConfigPath:       opts.VideoConfigPath,
+		VideoConfigFileSet:    opts.VideoConfigPath != "",
 		MAVLinkSigningKeyFile: signingKeyPath,
 		Version:               "v0.1.0-e2e",
 		Overrides: host.PortOverrides{

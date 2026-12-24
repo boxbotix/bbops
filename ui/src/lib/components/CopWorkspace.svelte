@@ -49,11 +49,24 @@
     ViewportStore,
     WorkspaceMode,
   } from "$lib/stores/viewport.svelte";
+  import {
+    type VideoStreamStatus,
+    type VideoStreamStore,
+    attachVideoStream,
+  } from "$lib/video/whep.svelte";
+
+  const VIDEO_STATUS_LABELS: Readonly<Record<VideoStreamStatus, string>> = {
+    live: "Live",
+    connecting: "Connecting",
+    paused: "Paused",
+    unavailable: "Unavailable",
+  };
 
   interface Props {
     telemetryStore: TelemetryStore;
     skgStore: SkgStore;
     viewportStore: ViewportStore;
+    videoStore?: VideoStreamStore;
     freshnessContext?: FleetFreshnessContext;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
@@ -69,6 +82,7 @@
     telemetryStore,
     skgStore,
     viewportStore,
+    videoStore,
     freshnessContext,
     now,
     onSyncHash,
@@ -656,7 +670,28 @@
       {now}
       {onSyncHash}
       onPickEntity={handleCanvasPickEntity}
-    />
+    >
+      {#snippet surfaceSlot()}
+        {#if selectedVehicle && !selectedVehicle.poisoned && videoStore?.status === "live" && videoStore.mediaStream}
+          <div
+            class="cop-video-pip"
+            data-testid="cop-video-surface"
+            aria-hidden="true"
+          >
+            <video
+              class="cop-video-el"
+              data-testid="cop-video-element"
+              muted
+              playsinline
+              autoplay
+              tabindex="-1"
+              aria-hidden="true"
+              use:attachVideoStream={videoStore.mediaStream}
+            ></video>
+          </div>
+        {/if}
+      {/snippet}
+    </TacticalCanvas>
   </div>
 
   {#if !viewportStore.lightsOut}
@@ -820,6 +855,45 @@
                     </dd>
                   </div>
                 </dl>
+
+                {#if videoStore && !selectedVehicle.poisoned}
+                  <div
+                    class="cop-video-controls"
+                    data-testid="cop-video-controls"
+                    role="group"
+                    aria-label="Vehicle live video controls"
+                  >
+                    <span
+                      class="cop-video-status"
+                      data-testid="cop-video-status"
+                      data-video-status={videoStore.status}
+                    >
+                      Video:
+                      <strong>{VIDEO_STATUS_LABELS[videoStore.status]}</strong>
+                    </span>
+                    {#if videoStore.hasConfiguredStream}
+                      {#if videoStore.status === "live" || videoStore.status === "connecting"}
+                        <button
+                          type="button"
+                          class="video-action-btn"
+                          data-testid="cop-video-pause-btn"
+                          onclick={() => videoStore.pause()}
+                        >
+                          Pause Video
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="video-action-btn"
+                          data-testid="cop-video-pause-btn"
+                          onclick={() => videoStore.resume()}
+                        >
+                          Resume Video
+                        </button>
+                      {/if}
+                    {/if}
+                  </div>
+                {/if}
 
                 <div class="jump-actions">
                   <button
@@ -1074,6 +1148,61 @@
 
   .cop-stage.lights-out {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cop-video-pip {
+    position: absolute;
+    right: 10px;
+    bottom: 36px;
+    width: min(240px, 36%);
+    aspect-ratio: 16 / 9;
+    z-index: 1;
+    background: #05080f;
+    border: 1px solid var(--ui-border-strong, #334155);
+    border-radius: 4px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .cop-video-el {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+    pointer-events: none;
+  }
+
+  .cop-video-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 7px;
+    border-radius: 4px;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-subtle, #1e293b);
+  }
+
+  .cop-video-status {
+    color: var(--ui-text-secondary, #94a3b8);
+    font-size: 10px;
+  }
+
+  .cop-video-status[data-video-status="live"] {
+    color: var(--ui-text-primary, #e2e8f0);
+  }
+
+  .video-action-btn {
+    padding: 3px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--ui-border-strong, #334155);
+    background: rgba(59, 130, 246, 0.14);
+    color: var(--ui-text-primary, #e2e8f0);
+    font: inherit;
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
   .cop-roster,

@@ -1823,4 +1823,165 @@ describe("telemetry.svelte.ts — WS #1 kinematic & transition event store", () 
     detachTrace();
     store.disconnect();
   });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("exposes reactive per-sysid vehicle key membership across kinematics, transition-only events, capacity eviction, and reset without 20 Hz thrash", () => {
+    const rig = new MockWebSocketRig();
+    const store = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      maxVehicles: 2,
+      createSocket: rig.createSocket,
+    });
+    store.connect();
+    rig.latest.serverOpen();
+
+    let observedKeys: string[] = [];
+    const probe = createReactiveProbe(() => {
+      observedKeys = Array.from(store.getVehicleKeysForSysId?.(1) ?? []).sort();
+    });
+    flushSync();
+    expect(probe.runs).toBe(1);
+    expect(observedKeys).toEqual([]);
+
+    // 1. Transition-only heartbeat_edge registers key1 and triggers reactive lookup immediately.
+    const key1 = "v4-127-0-0-1-p14561-s1";
+    const key2 = "v4-127-0-0-1-p14562-s1";
+    const key3 = "v4-127-0-0-1-p14563-s2";
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.events.${key1}`,
+        timestamp: 1000,
+        payload: {
+          vehicle_key: key1,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: `boxbotix.local.robotics.uxs.vehicle.${key1}`,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 0,
+          kind: "heartbeat_edge",
+          reasons: ["authority"],
+          armed: true,
+          authority: "companion-teleop",
+          companion_mode: "teleop-velocity",
+          link_tier: "mesh-high-rate",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: 1000,
+        },
+      }),
+    );
+    flushSync();
+    expect(probe.runs).toBe(2);
+    expect(observedKeys).toEqual([key1]);
+
+    // Defensive read-only snapshot: mutating a cast copy cannot corrupt store state.
+    const snap = store.getVehicleKeysForSysId?.(1) as Set<string>;
+    snap.add("mutated-outside");
+    expect(Array.from(store.getVehicleKeysForSysId?.(1) ?? [])).toEqual([key1]);
+
+    // Steady-state 20 Hz kinematics on an already-registered live key must NOT re-trigger membership reactivity.
+    const runsBeforeSteadyKinematics = probe.runs;
+    for (let ts = 1050; ts <= 1250; ts += 50) {
+      rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key1}`,
+          timestamp: ts,
+          payload: {
+            vehicle_key: key1,
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 31,
+            quat_wxyz: [1, 0, 0, 0],
+            body_rates: [0, 0, 0],
+            ned_xyz: [1, 2, -3],
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.7749, -122.4194, 10],
+            has_global_pos: true,
+            hdg_deg: 90,
+            timestamp: ts,
+          },
+        }),
+      );
+    }
+    flushSync();
+    expect(probe.runs).toBe(runsBeforeSteadyKinematics);
+
+    // 2. Second sysid=1 key arrives via transition event (link_lost) -> reactively reports both keys.
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.events.${key2}`,
+        timestamp: 1300,
+        payload: {
+          vehicle_key: key2,
+          endpoint: "127.0.0.1:14562",
+          sysid: 1,
+          entity_id: `boxbotix.local.robotics.uxs.vehicle.${key2}`,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["link_timeout"],
+          armed: false,
+          authority: "mcu-failsafe",
+          companion_mode: "hold-position",
+          link_tier: "mesh-supervisory",
+          flags: {
+            clock_sync_locked: false,
+            teleop_deadman_clamped: true,
+            crsf_link_healthy: false,
+            companion_trunk_healthy: false,
+          },
+          failsafes: 1,
+          timestamp: 1300,
+        },
+      }),
+    );
+    flushSync();
+    expect(observedKeys).toEqual([key1, key2]);
+
+    // 3. Capacity eviction (maxVehicles=2) evicts link_lost key2 when sysid=2 arrives -> reactively drops back to [key1].
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.${key3}`,
+        timestamp: 1400,
+        payload: {
+          vehicle_key: key3,
+          endpoint: "127.0.0.1:14563",
+          sysid: 2,
+          domain: "rover",
+          seq: 1,
+          msg_id: 31,
+          quat_wxyz: [1, 0, 0, 0],
+          body_rates: [0, 0, 0],
+          ned_xyz: [0, 0, 0],
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [37.775, -122.419, 1],
+          has_global_pos: true,
+          hdg_deg: 0,
+          timestamp: 1400,
+        },
+      }),
+    );
+    flushSync();
+    expect(observedKeys).toEqual([key1]);
+
+    // 4. reset() clears all keys and reactively notifies subscribers.
+    store.reset();
+    flushSync();
+    expect(observedKeys).toEqual([]);
+
+    probe.dispose();
+  });
 });

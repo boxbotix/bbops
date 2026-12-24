@@ -66,10 +66,11 @@ func seedDemoTilesDir() (string, error) {
 }
 
 func main() {
-	var uiDir, tilesDir string
+	var uiDir, tilesDir, videoConfigPath string
 	var seedDemoTiles, benchGate4, signing bool
 	flag.StringVar(&uiDir, "ui-dir", "", "Path to compiled SvelteKit ui/build directory")
 	flag.StringVar(&tilesDir, "tiles-dir", "", "Optional directory of offline .pmtiles archives")
+	flag.StringVar(&videoConfigPath, "video-config", "", "Optional JSON config file for per-vehicle WHEP video stream discovery")
 	flag.BoolVar(&seedDemoTiles, "seed-demo-tiles", false, "Seed temporary Terrarium DEM and custom roads vector .pmtiles directory")
 	flag.BoolVar(&benchGate4, "bench-gate4", false, "Run a single pose-less direct-bench vehicle returning MAV_RESULT_DENIED on #76 commands")
 	flag.BoolVar(&signing, "signing", false, "Run a single signed direct-bench Rover peer with an ephemeral 32-byte 0600 signing key")
@@ -89,10 +90,11 @@ func main() {
 	defer stopSignals()
 
 	stack, err := e2eharness.StartStack(ctx, e2eharness.Options{
-		UIDir:      uiDir,
-		TilesDir:   tilesDir,
-		BenchGate4: benchGate4,
-		Signing:    signing,
+		UIDir:           uiDir,
+		TilesDir:        tilesDir,
+		VideoConfigPath: videoConfigPath,
+		BenchGate4:      benchGate4,
+		Signing:         signing,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "e2eharness start failed: %v\n", err)

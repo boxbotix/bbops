@@ -30,11 +30,24 @@
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
   import { parseVehicleEntityId, telemetryLookupKeyFromParts } from "$lib/uxs";
+  import {
+    type VideoStreamStatus,
+    type VideoStreamStore,
+    attachVideoStream,
+  } from "$lib/video/whep.svelte";
+
+  const VIDEO_STATUS_LABELS: Readonly<Record<VideoStreamStatus, string>> = {
+    live: "Live",
+    connecting: "Connecting",
+    paused: "Paused",
+    unavailable: "Unavailable",
+  };
 
   interface Props {
     telemetryStore: TelemetryStore;
     skgStore: SkgStore;
     viewportStore: ViewportStore;
+    videoStore?: VideoStreamStore;
     controlClient?: ControlClient;
     freshnessContext?: FleetFreshnessContext;
     now?: () => number;
@@ -46,12 +59,26 @@
     telemetryStore,
     skgStore,
     viewportStore,
+    videoStore,
     controlClient,
     freshnessContext,
     now,
     onSyncHash,
     guardedActions,
   }: Props = $props();
+
+  let pilotSurfaceMode = $state<"video" | "map">("video");
+  let lastVideoEntityId: string | null = null;
+  $effect(() => {
+    const entityId = selectedVehicle?.id ?? null;
+    const isLive = videoStore?.status === "live";
+    if (entityId !== lastVideoEntityId) {
+      lastVideoEntityId = entityId;
+      pilotSurfaceMode = "video";
+    } else if (!isLive && pilotSurfaceMode !== "video") {
+      pilotSurfaceMode = "video";
+    }
+  });
 
   let ownedController: ActuationController | null = null;
   function getActuationController(): ActuationController {
@@ -180,7 +207,40 @@
     viewportStore.togglePilotLayout();
     onSyncHash?.(viewportStore.toUrlHash());
   }
+
+  const showOwnshipVideoControls = $derived(
+    Boolean(videoStore && selectedVehicle && !isPoisonedOwnshipSelected),
+  );
+  const showPilotLiveVideoSurface = $derived(
+    Boolean(
+      showOwnshipVideoControls &&
+      videoStore?.status === "live" &&
+      videoStore.mediaStream !== null &&
+      pilotSurfaceMode === "video",
+    ),
+  );
 </script>
+
+{#snippet pilotVideoSurfaceSlot()}
+  {#if showPilotLiveVideoSurface && videoStore?.mediaStream}
+    <div
+      class="pilot-video-surface"
+      data-testid="pilot-video-surface"
+      aria-hidden="true"
+    >
+      <video
+        class="pilot-video-el"
+        data-testid="pilot-video-element"
+        muted
+        playsinline
+        autoplay
+        tabindex="-1"
+        aria-hidden="true"
+        use:attachVideoStream={videoStore.mediaStream}
+      ></video>
+    </div>
+  {/if}
+{/snippet}
 
 <div
   class="pilot-stage"
@@ -266,20 +326,74 @@
         {/if}
       </div>
 
-      <button
-        type="button"
-        class="swap-btn"
-        data-testid="pilot-layout-toggle"
-        aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-          ? "M"
-          : undefined}
-        onclick={toggleLayout}
-      >
-        {viewportStore.characterShortcutsEnabled
-          ? "Swap Layout [M] →"
-          : "Swap Layout →"}
-        {viewportStore.pilotLayout === "map" ? "50/50 Split" : "Map-Primary"}
-      </button>
+      <div class="pilot-toolbar-right">
+        {#if showOwnshipVideoControls && videoStore}
+          <div
+            class="pilot-video-controls"
+            data-testid="pilot-video-controls"
+            role="group"
+            aria-label="Vehicle live video controls"
+          >
+            <span
+              class="video-status-pill"
+              data-testid="pilot-video-status"
+              data-video-status={videoStore.status}
+            >
+              Video: <strong>{VIDEO_STATUS_LABELS[videoStore.status]}</strong>
+            </span>
+            {#if videoStore.hasConfiguredStream}
+              {#if videoStore.status === "live" || videoStore.status === "connecting"}
+                <button
+                  type="button"
+                  class="video-ctrl-btn"
+                  data-testid="pilot-video-pause-btn"
+                  onclick={() => videoStore.pause()}
+                >
+                  Pause Video
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="video-ctrl-btn"
+                  data-testid="pilot-video-pause-btn"
+                  onclick={() => videoStore.resume()}
+                >
+                  Resume Video
+                </button>
+              {/if}
+            {/if}
+            {#if videoStore.status === "live" && videoStore.mediaStream !== null}
+              <button
+                type="button"
+                class="video-ctrl-btn"
+                data-testid="pilot-surface-toggle"
+                aria-pressed={pilotSurfaceMode === "map"}
+                onclick={() => {
+                  pilotSurfaceMode =
+                    pilotSurfaceMode === "video" ? "map" : "video";
+                }}
+              >
+                {pilotSurfaceMode === "video" ? "Show Map" : "Show Video"}
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        <button
+          type="button"
+          class="swap-btn"
+          data-testid="pilot-layout-toggle"
+          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+            ? "M"
+            : undefined}
+          onclick={toggleLayout}
+        >
+          {viewportStore.characterShortcutsEnabled
+            ? "Swap Layout [M] →"
+            : "Swap Layout →"}
+          {viewportStore.pilotLayout === "map" ? "50/50 Split" : "Map-Primary"}
+        </button>
+      </div>
     </div>
 
     {#if viewportStore.pilotLayout === "map"}
@@ -288,6 +402,7 @@
           {telemetryStore}
           {skgStore}
           {viewportStore}
+          surfaceSlot={pilotVideoSurfaceSlot}
           {now}
           {onSyncHash}
         />
@@ -370,6 +485,7 @@
             {telemetryStore}
             {skgStore}
             {viewportStore}
+            surfaceSlot={pilotVideoSurfaceSlot}
             {now}
             {onSyncHash}
           />
@@ -451,6 +567,57 @@
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .pilot-toolbar-right,
+  .pilot-video-controls {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .video-status-pill {
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-strong, #334155);
+    color: var(--ui-text-secondary, #94a3b8);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .video-status-pill[data-video-status="live"] {
+    border-color: var(--ui-border-interactive, #3b82f6);
+    color: var(--ui-text-primary, #e2e8f0);
+  }
+
+  .video-ctrl-btn {
+    padding: 4px 9px;
+    border-radius: 4px;
+    border: 1px solid var(--ui-border-strong, #334155);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #e2e8f0);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .pilot-video-surface {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    background: #05080f;
+    pointer-events: none;
+  }
+
+  .pilot-video-el {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+    pointer-events: none;
   }
 
   .pilot-map-primary {

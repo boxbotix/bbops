@@ -68,6 +68,7 @@
   } from "$lib/viewport/ned-grid";
   import { OpticsCrossfadeMachine } from "$lib/viewport/optics/crossfade";
   import {
+    type OpticsCssBox,
     type OpticsRendererStatus,
     type OpticsSourceElement,
     OpticsSurfaceRenderer,
@@ -134,6 +135,7 @@
   let draftPoints = $state.raw<readonly GeoCoord[]>([]);
   let opticsOverlayActive = $state(false);
   let opticsSourceIsSurfaceCanvas = $state(false);
+  let fullSurfaceVideoActive = $state(false);
   let opticsRendererStatus = $state<OpticsRendererStatus>("idle");
   let availableMapLayers = $state.raw<readonly string[]>([]);
   let activeClearance = $state.raw<TerrainClearanceReading | null>(null);
@@ -215,7 +217,9 @@
 
   const showGeographicMap = $derived(webglMapActive && originAnchored);
   const gridAboveOptics = $derived(
-    showGeographicMap && !opticsSourceIsSurfaceCanvas,
+    showGeographicMap &&
+      !opticsSourceIsSurfaceCanvas &&
+      !fullSurfaceVideoActive,
   );
 
   function roundWrappedBearingDeg(deg: number): number {
@@ -1580,17 +1584,14 @@
     }
   }
 
-  function resolveOpticsSource(): OpticsSourceElement | null {
-    const slotVideo =
-      viewportSurfaceEl?.querySelector<HTMLVideoElement>("video") ?? null;
-    if (
-      slotVideo &&
-      slotVideo.readyState >= 2 &&
-      slotVideo.videoWidth > 0 &&
-      slotVideo.videoHeight > 0
-    ) {
-      return slotVideo;
-    }
+  interface ResolvedOpticsInputs {
+    readonly source: OpticsSourceElement | null;
+    readonly backdropSource: HTMLCanvasElement | null;
+    readonly videoBox: OpticsCssBox | null;
+    readonly coversFullSurface: boolean;
+  }
+
+  function resolveBackdropCanvas(): HTMLCanvasElement | null {
     if (showGeographicMap && adapter instanceof MapLibreAdapter) {
       const mapCanvas = adapter.getCanvas();
       if (mapCanvas && mapCanvas.width > 0 && mapCanvas.height > 0) {
@@ -1598,6 +1599,73 @@
       }
     }
     return surfaceCanvasEl ?? null;
+  }
+
+  function measureSlotVideoState(): {
+    readonly videoEl: HTMLVideoElement;
+    readonly videoBox: OpticsCssBox | null;
+    readonly coversFullSurface: boolean;
+  } | null {
+    const slotVideo =
+      viewportSurfaceEl?.querySelector<HTMLVideoElement>("video") ?? null;
+    if (
+      !slotVideo ||
+      slotVideo.readyState < 2 ||
+      slotVideo.videoWidth <= 0 ||
+      slotVideo.videoHeight <= 0
+    ) {
+      return null;
+    }
+    const surfaceRect = viewportSurfaceEl?.getBoundingClientRect?.();
+    const videoRect = slotVideo.getBoundingClientRect?.();
+    if (
+      !surfaceRect ||
+      !videoRect ||
+      surfaceRect.width <= 0 ||
+      surfaceRect.height <= 0 ||
+      videoRect.width <= 0 ||
+      videoRect.height <= 0
+    ) {
+      return { videoEl: slotVideo, videoBox: null, coversFullSurface: true };
+    }
+    const relLeft = videoRect.left - surfaceRect.left;
+    const relTop = videoRect.top - surfaceRect.top;
+    const coversFullSurface =
+      relLeft <= 1 &&
+      relTop <= 1 &&
+      videoRect.width >= surfaceRect.width - 2 &&
+      videoRect.height >= surfaceRect.height - 2;
+    return {
+      videoEl: slotVideo,
+      videoBox: {
+        surfaceWidth: surfaceRect.width,
+        surfaceHeight: surfaceRect.height,
+        videoLeft: relLeft,
+        videoTop: relTop,
+        videoWidth: videoRect.width,
+        videoHeight: videoRect.height,
+      },
+      coversFullSurface,
+    };
+  }
+
+  function resolveOpticsInputs(): ResolvedOpticsInputs {
+    const backdrop = resolveBackdropCanvas();
+    const videoState = measureSlotVideoState();
+    if (videoState) {
+      return {
+        source: videoState.videoEl,
+        backdropSource: backdrop,
+        videoBox: videoState.videoBox,
+        coversFullSurface: videoState.coversFullSurface,
+      };
+    }
+    return {
+      source: backdrop,
+      backdropSource: null,
+      videoBox: null,
+      coversFullSurface: false,
+    };
   }
 
   onMount(() => {
@@ -1685,6 +1753,12 @@
           surfaceCanvasEl.width = surfaceCanvasEl.width;
         }
 
+        const liveSlotVideo = measureSlotVideoState();
+        const nextFullVideo = Boolean(liveSlotVideo?.coversFullSurface);
+        if (fullSurfaceVideoActive !== nextFullVideo) {
+          fullSurfaceVideoActive = nextFullVideo;
+        }
+
         if (opticsRenderer) {
           opticsCrossfade.setTarget(
             viewportStore.opticsPreset,
@@ -1692,16 +1766,27 @@
             rafTimestampMs,
           );
           const opticsFrame = opticsCrossfade.step(rafTimestampMs);
-          const opticsSource = opticsFrame.active
-            ? resolveOpticsSource()
-            : null;
+          const opticsInputs = opticsFrame.active
+            ? resolveOpticsInputs()
+            : {
+                source: null,
+                backdropSource: null,
+                videoBox: null,
+                coversFullSurface: false,
+              };
           const nextSourceIsSurfaceCanvas =
-            opticsSource !== null && opticsSource === surfaceCanvasEl;
+            (opticsInputs.source !== null &&
+              opticsInputs.source === surfaceCanvasEl) ||
+            (!opticsInputs.coversFullSurface &&
+              opticsInputs.backdropSource !== null &&
+              opticsInputs.backdropSource === surfaceCanvasEl);
           if (opticsSourceIsSurfaceCanvas !== nextSourceIsSurfaceCanvas) {
             opticsSourceIsSurfaceCanvas = nextSourceIsSurfaceCanvas;
           }
           const rendered = opticsRenderer.render({
-            source: opticsSource,
+            source: opticsInputs.source,
+            backdropSource: opticsInputs.backdropSource,
+            videoBox: opticsInputs.videoBox,
             frame: opticsFrame,
             contrast: viewportStore.opticsContrast,
             gain: viewportStore.opticsGain,

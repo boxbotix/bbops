@@ -1442,3 +1442,60 @@ func TestRunCLIMAVLinkStationIdentityValidation(t *testing.T) {
 		}
 	}
 }
+
+// spec: host-runtime / Optional per-vehicle WHEP stream configuration, offline URL and origin validation, and same-origin metadata route
+func TestRunCLIVideoConfigValidation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	validCfg := filepath.Join(t.TempDir(), "video.json")
+	if err := os.WriteFile(validCfg, []byte(`{
+  "allowed_origins": ["http://10.42.0.11:8889"],
+  "streams": [
+    {"vehicle_id": "v4-127-0-0-1-p14561-s1", "name": "Quad EO", "whep_url": "http://127.0.0.1:8889/quad/whep"},
+    {"vehicle_id": "v4-10-42-0-11-p14550-s2", "whep_url": "http://10.42.0.11:8889/rover/whep"}
+  ]
+}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(validCfg): %v", err)
+	}
+
+	if code := run([]string{"-validate", "-video-config", validCfg}, &stdout, &stderr, "dev", "sha"); code != 0 || stdout.String() != "bbops configuration valid\n" {
+		t.Fatalf("valid -video-config -validate: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	const secret = "s3cr3t_cli_whep_123"
+	unallowlistedCfg := filepath.Join(t.TempDir(), "unallowlisted.json")
+	if err := os.WriteFile(unallowlistedCfg, []byte(`{"streams":[{"vehicle_id":"1","whep_url":"http://10.42.0.11:8889/whep"}]}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(unallowlistedCfg): %v", err)
+	}
+	credentialCfg := filepath.Join(t.TempDir(), "cred.json")
+	if err := os.WriteFile(credentialCfg, []byte(`{"streams":[{"vehicle_id":"1","whep_url":"http://op:`+secret+`@127.0.0.1:8889/whep"}]}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(credentialCfg): %v", err)
+	}
+
+	for _, badPath := range []string{"", "   ", unallowlistedCfg, credentialCfg} {
+		stdout.Reset()
+		stderr.Reset()
+		if code := run([]string{"-validate", "-video-config", badPath}, &stdout, &stderr, "dev", "sha"); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("validate -video-config %q: code=%d stdout=%q stderr=%q, want 1", badPath, code, stdout.String(), stderr.String())
+		}
+		if strings.Contains(stderr.String(), secret) {
+			t.Fatalf("validate stderr leaked secret %q: %s", secret, stderr.String())
+		}
+
+		dataDir := filepath.Join(t.TempDir(), "untouched-video-data")
+		startCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stdout.Reset()
+		stderr.Reset()
+		startCode := runContext(startCtx, []string{"-data-dir", dataDir, "-video-config", badPath}, &stdout, &stderr, "dev", "sha")
+		cancel()
+		if startCode != 1 {
+			t.Fatalf("startup -video-config %q: code=%d stderr=%q, want 1", badPath, startCode, stderr.String())
+		}
+		if strings.Contains(stderr.String(), secret) {
+			t.Fatalf("startup stderr leaked secret %q: %s", secret, stderr.String())
+		}
+		if _, statErr := os.Stat(dataDir); !os.IsNotExist(statErr) {
+			t.Fatalf("startup -video-config %q touched dataDir %q despite offline rejection", badPath, dataDir)
+		}
+	}
+}
