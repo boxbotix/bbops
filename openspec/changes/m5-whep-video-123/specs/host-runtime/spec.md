@@ -1,0 +1,14 @@
+## ADDED Requirements
+
+### Requirement: Optional per-vehicle WHEP stream configuration, offline URL and origin validation, and same-origin metadata route
+`cmd/bbops` and `internal/host` SHALL validate optional `-video-config <path>` offline in `-validate` and `host.Start` before socket bind (regular JSON `<= 1 MiB`, canonical `#114` vehicle IDs, credential/query/fragment-free `http`/`https` `whep_url`, unsafe-IP blocks, `allowed_origins` for non-loopback origins, zero KV persistence) and serve readiness-gated (`503`), Host/Origin-guarded (`403`) `GET /video/streams` metadata with zero Go media relay.
+
+#### Scenario: Offline validate and host startup enforce canonical vehicle identity, credential-free URLs, and explicit non-loopback origin allowlisting
+- **WHEN** `bbops -validate` and `host.Start` evaluate omitted `-video-config`, empty `-video-config ""`, symlink/oversized/unknown-field files, invalid or duplicate `vehicle_id` targets, `whep_url` values with `user:secret@`, `?token=secret`, `#frag`, non-`http(s)` schemes, or unsafe IPs, an unallowlisted non-loopback `whep_url`, versus valid loopback and allowlisted `<vkey>` and bare-`<sysid>` entries
+- **THEN** omitted `-video-config` succeeds with zero configured streams, and every malformed, credential-bearing, unsafe-IP, duplicate, or unallowlisted non-loopback entry fails closed offline before binding any listener without leaking raw URL credentials in diagnostics
+- **AND** valid configurations pass offline validation and persist zero video entries in `ConfigManager` KV
+
+#### Scenario: Readiness-gated and same-origin-guarded video streams endpoint exposes read-only metadata with zero media relay
+- **WHEN** `bbops` boots with and without `-video-config` and clients issue pre-ready, non-`GET`/`HEAD`, cross-origin or unallowlisted-`Host` (`evil.example`), and valid same-origin `GET` and `HEAD /video/streams` (plus unknown `/video/unknown`) requests
+- **THEN** pre-ready requests return `503 Service Unavailable`, disallowed `Host` or `Origin` requests return `403 Forbidden`, non-`GET`/`HEAD` requests return `405 Method Not Allowed` (`Allow: GET, HEAD`), and unknown `/video/*` subpaths return `404` without SPA fallback
+- **AND** post-ready `GET /video/streams` returns `200 OK` (`Cache-Control: no-store`) with `{"streams":[]}` when unconfigured or deterministic OGC CS API-aligned `whep` descriptors keyed to canonical `vehicle_key` and `sysid` with zero Go media relay
