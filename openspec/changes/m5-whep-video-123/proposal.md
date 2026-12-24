@@ -12,6 +12,7 @@ Track: design (adds Requirements to `openspec/specs/host-runtime` and `openspec/
 Issue: #123
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:1fd18b7e94a0
 
 ## Why
 
