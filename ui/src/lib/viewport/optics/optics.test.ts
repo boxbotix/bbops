@@ -4,7 +4,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSeededRng } from "../../stores/test-helpers";
 import { OpticsCrossfadeMachine } from "./crossfade";
-import { OpticsSurfaceRenderer } from "./renderer";
+import {
+  OpticsSurfaceRenderer,
+  computeVideoOpticsLayout,
+  type OpticsSourceElement,
+} from "./renderer";
 import {
   FLIR_RAMPS,
   FLIR_RAMP_INDEX,
@@ -31,6 +35,7 @@ import {
 
 function createFakeWebGL2(options?: {
   throwOnTexImage2D?: Error;
+  throwOnVideoOnly?: boolean;
   failCompile?: boolean;
 }) {
   const uniforms = new Map<string, number>();
@@ -41,11 +46,28 @@ function createFakeWebGL2(options?: {
   const deleteProgram = vi.fn();
   const deleteShader = vi.fn();
   const drawArrays = vi.fn();
-  const texImage2D = vi.fn(() => {
-    if (options?.throwOnTexImage2D) {
-      throw options.throwOnTexImage2D;
-    }
-  });
+  const viewport = vi.fn();
+  const scissor = vi.fn();
+  const clearColor = vi.fn();
+  const clear = vi.fn();
+  const enable = vi.fn();
+  const disable = vi.fn();
+  const texImage2D = vi.fn(
+    (
+      _target: number,
+      _level: number,
+      _internalFormat: number,
+      _format: number,
+      _type: number,
+      src?: OpticsSourceElement,
+    ) => {
+      if (options?.throwOnTexImage2D) {
+        if (!options.throwOnVideoOnly || (src && "videoWidth" in src)) {
+          throw options.throwOnTexImage2D;
+        }
+      }
+    },
+  );
 
   const gl = {
     VERTEX_SHADER: 0x8b31,
@@ -63,6 +85,8 @@ function createFakeWebGL2(options?: {
     RGBA: 0x1908,
     UNSIGNED_BYTE: 0x1401,
     TRIANGLES: 0x0004,
+    SCISSOR_TEST: 0x0c11,
+    COLOR_BUFFER_BIT: 0x4000,
     createShader: vi.fn((type: number) => ({ kind: "shader", type })),
     shaderSource: vi.fn(),
     compileShader: vi.fn(),
@@ -81,7 +105,12 @@ function createFakeWebGL2(options?: {
     texParameteri: vi.fn(),
     activeTexture: vi.fn(),
     texImage2D,
-    viewport: vi.fn(),
+    viewport,
+    scissor,
+    clearColor,
+    clear,
+    enable,
+    disable,
     useProgram: vi.fn(),
     bindVertexArray: vi.fn(),
     getUniformLocation: vi.fn((_prog: unknown, name: string) => {
@@ -113,6 +142,12 @@ function createFakeWebGL2(options?: {
     deleteShader,
     drawArrays,
     texImage2D,
+    viewport,
+    scissor,
+    clearColor,
+    clear,
+    enable,
+    disable,
   };
 }
 
@@ -516,5 +551,144 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
     ).toBe(false);
     expect(noGlRenderer.getStatus()).toBe("webgl2-unavailable");
     noGlRenderer.dispose();
+  });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  it("preserves full-surface and non-full-bleed surfaceSlot <video> bounding boxes and native aspect ratios with retained inset backdrop optics and playable SecurityError scissor fallback", () => {
+    // 1. Hand-derived full-surface letterbox (16:9 1280x720 inside 4:3 640x480 @ DPR 1 -> 640x360 @ y=60).
+    const fullLetterbox = computeVideoOpticsLayout({
+      canvasWidth: 640,
+      canvasHeight: 480,
+      surfaceCssWidth: 640,
+      surfaceCssHeight: 480,
+      videoCssLeft: 0,
+      videoCssTop: 0,
+      videoCssWidth: 640,
+      videoCssHeight: 480,
+      videoIntrinsicWidth: 1280,
+      videoIntrinsicHeight: 720,
+    });
+    expect(fullLetterbox).toEqual({
+      outerGlRect: { x: 0, y: 0, width: 640, height: 480 },
+      contentGlRect: { x: 0, y: 60, width: 640, height: 360 },
+      coversFullSurface: true,
+    });
+
+    // 2. Hand-derived full-surface pillarbox (1:1 480x480 inside 4:3 640x480 @ DPR 1 -> 480x480 @ x=80).
+    const fullPillarbox = computeVideoOpticsLayout({
+      canvasWidth: 640,
+      canvasHeight: 480,
+      surfaceCssWidth: 640,
+      surfaceCssHeight: 480,
+      videoCssLeft: 0,
+      videoCssTop: 0,
+      videoCssWidth: 640,
+      videoCssHeight: 480,
+      videoIntrinsicWidth: 480,
+      videoIntrinsicHeight: 480,
+    });
+    expect(fullPillarbox).toEqual({
+      outerGlRect: { x: 0, y: 0, width: 640, height: 480 },
+      contentGlRect: { x: 80, y: 0, width: 480, height: 480 },
+      coversFullSurface: true,
+    });
+
+    // 3. Hand-derived non-full-bleed inset PiP (240x180 box at left=384, top=276 inside 640x480 surface @ DPR 2 = 1280x960 canvas, 16:9 320x180 video):
+    // outerGlRect: x=768, w=480, topPx=552..912 -> glY = 960 - 912 = 48, h = 360.
+    // content: 240x135 centered vertically in 240x180 (top=298.5 -> topPx=597, botPx=867 -> glY = 960 - 867 = 93, h = 270).
+    const insetLayout = computeVideoOpticsLayout({
+      canvasWidth: 1280,
+      canvasHeight: 960,
+      surfaceCssWidth: 640,
+      surfaceCssHeight: 480,
+      videoCssLeft: 384,
+      videoCssTop: 276,
+      videoCssWidth: 240,
+      videoCssHeight: 180,
+      videoIntrinsicWidth: 320,
+      videoIntrinsicHeight: 180,
+    });
+    expect(insetLayout).toEqual({
+      outerGlRect: { x: 768, y: 48, width: 480, height: 360 },
+      contentGlRect: { x: 768, y: 93, width: 480, height: 270 },
+      coversFullSurface: false,
+    });
+
+    // 4. Two-pass inset backdrop + scissored letterbox <video> render.
+    const outputCanvas = document.createElement("canvas");
+    outputCanvas.width = 1280;
+    outputCanvas.height = 960;
+    const backdropCanvas = document.createElement("canvas");
+    backdropCanvas.width = 1280;
+    backdropCanvas.height = 960;
+    const insetVideo = {
+      readyState: 3,
+      videoWidth: 320,
+      videoHeight: 180,
+    } as unknown as HTMLVideoElement;
+    const videoBox = {
+      surfaceWidth: 640,
+      surfaceHeight: 480,
+      videoLeft: 384,
+      videoTop: 276,
+      videoWidth: 240,
+      videoHeight: 180,
+    };
+
+    const fake = createFakeWebGL2();
+    const renderer = new OpticsSurfaceRenderer(outputCanvas, {
+      createContext: () => fake.gl,
+    });
+    const machine = new OpticsCrossfadeMachine({ initialPreset: "nvg" });
+
+    expect(
+      renderer.render({
+        source: insetVideo,
+        backdropSource: backdropCanvas,
+        videoBox,
+        frame: machine.step(100),
+        contrast: 1,
+        gain: 1,
+        timeSec: 0.1,
+      }),
+    ).toBe(true);
+    expect(renderer.getStatus()).toBe("active");
+    // Pass 1 blits full backdrop (0, 0, 1280, 960), Pass 2 scissors outer box and blits aspect-fitted content rect (768, 93, 480, 270).
+    expect(fake.drawArrays).toHaveBeenCalledTimes(2);
+    expect(fake.viewport).toHaveBeenNthCalledWith(1, 0, 0, 1280, 960);
+    expect(fake.scissor).toHaveBeenNthCalledWith(1, 768, 48, 480, 360);
+    expect(fake.scissor).toHaveBeenNthCalledWith(2, 768, 93, 480, 270);
+    expect(fake.viewport).toHaveBeenNthCalledWith(2, 768, 93, 480, 270);
+    renderer.dispose();
+
+    // 5. Playable-media SecurityError on inset <video> keeps backdrop filtered and scissor-clears the video box transparent (0, 0, 0, 0).
+    const taintedVideoFake = createFakeWebGL2({
+      throwOnTexImage2D: new DOMException("Tainted video", "SecurityError"),
+      throwOnVideoOnly: true,
+    });
+    const taintedInsetRenderer = new OpticsSurfaceRenderer(outputCanvas, {
+      createContext: () => taintedVideoFake.gl,
+    });
+    expect(
+      taintedInsetRenderer.render({
+        source: insetVideo,
+        backdropSource: backdropCanvas,
+        videoBox,
+        frame: machine.step(200),
+        contrast: 1,
+        gain: 1,
+        timeSec: 0.2,
+      }),
+    ).toBe(true);
+    expect(taintedInsetRenderer.getStatus()).toBe("tainted-source");
+    expect(taintedVideoFake.drawArrays).toHaveBeenCalledTimes(1);
+    expect(taintedVideoFake.scissor).toHaveBeenLastCalledWith(
+      768,
+      48,
+      480,
+      360,
+    );
+    expect(taintedVideoFake.clearColor).toHaveBeenLastCalledWith(0, 0, 0, 0);
+    taintedInsetRenderer.dispose();
   });
 });

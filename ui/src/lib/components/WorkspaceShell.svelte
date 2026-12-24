@@ -48,12 +48,17 @@
     ViewportStore,
     WorkspaceMode,
   } from "$lib/stores/viewport.svelte";
+  import {
+    type VideoStreamStore,
+    createVideoStreamStore,
+  } from "$lib/video/whep.svelte";
   import { isEditableHotkeyTarget } from "$lib/viewport/hotkeys";
 
   interface Props {
     telemetryStore: TelemetryStore;
     skgStore: SkgStore;
     viewportStore: ViewportStore;
+    videoStore?: VideoStreamStore;
     controlClient?: ControlClient;
     graphqlClient?: GraphQLClient;
     searchClient?: GraphSearchClient;
@@ -69,6 +74,7 @@
     telemetryStore,
     skgStore,
     viewportStore,
+    videoStore,
     controlClient,
     graphqlClient = createGraphQLClient(),
     searchClient = createGraphSearchClient(),
@@ -95,6 +101,18 @@
 
   const resolvedAnalysisSession = $derived.by(
     () => analysisSession ?? getShellAnalysisSession(),
+  );
+
+  let ownedVideoStore: VideoStreamStore | null = null;
+  function getShellVideoStore(): VideoStreamStore {
+    if (!ownedVideoStore) {
+      ownedVideoStore = createVideoStreamStore();
+    }
+    return ownedVideoStore;
+  }
+
+  const resolvedVideoStore = $derived.by(
+    () => videoStore ?? getShellVideoStore(),
   );
 
   let freshnessTick = $state(0);
@@ -196,7 +214,32 @@
         ownedAnalysisSession.dispose();
         ownedAnalysisSession = null;
       }
+      if (!videoStore && ownedVideoStore) {
+        ownedVideoStore.dispose();
+        ownedVideoStore = null;
+      }
     };
+  });
+
+  $effect(() => {
+    const activeStage =
+      viewportStore.workspace === "cop" || viewportStore.workspace === "pilot";
+    resolvedVideoStore.setSurfaceActive(activeStage);
+    resolvedVideoStore.reconcileSelection(
+      viewportStore.selectedEntity,
+      skgStore.vehicles,
+      (sysid) => {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity
+        const keys = new Set<string>();
+        for (const [k, snap] of telemetryStore.kinematicsByKeyEntries?.() ??
+          []) {
+          if (snap.sysid === sysid) {
+            keys.add(k);
+          }
+        }
+        return keys;
+      },
+    );
   });
 
   $effect(() => {
@@ -520,6 +563,7 @@
         {telemetryStore}
         {skgStore}
         {viewportStore}
+        videoStore={resolvedVideoStore}
         {freshnessContext}
         {now}
         {onSyncHash}
@@ -539,6 +583,7 @@
         {telemetryStore}
         {skgStore}
         {viewportStore}
+        videoStore={resolvedVideoStore}
         {controlClient}
         {freshnessContext}
         {now}

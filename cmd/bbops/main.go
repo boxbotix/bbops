@@ -96,6 +96,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		copFeeds                 = fs.String("cop-feeds", "", "optional JSON config file for external OGC CS API and multi-source COP feeds")
 		takConfig                = fs.String("tak-config", "", "optional JSON config file for outbound mTLS TAK client and opt-in vehicle position sharing (disabled by default)")
 		copilotConfig            = fs.String("copilot-config", "", "optional JSON config file for loopback-brokered Copilot session adapter (disabled by default)")
+		videoConfigPath          string
+		videoConfigFileSet       bool
 		httpPort                 = fs.Int("http-port", 0, "override service-manager HTTP port (1024..65535)")
 		telemetryWSPort          = fs.Int("telemetry-ws-port", 0, "override telemetry output/websocket port (1024..65535)")
 		graphWSPort              = fs.Int("graph-ws-port", 0, "override SKG ENTITY_STATES output/websocket port (1024..65535)")
@@ -113,6 +115,11 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	)
 	fs.Var(&mavlinkGCSSysID, "mavlink-gcs-sysid", "override station outbound MAVLink GCS system ID (1..255; default 255)")
 	fs.Var(&mavlinkSigningLinkID, "mavlink-signing-link-id", "override station outbound MAVLink v2 signing link_id (0..255; default 1)")
+	fs.Func("video-config", "optional JSON config file for per-vehicle WHEP WebRTC live video stream discovery", func(v string) error {
+		videoConfigPath = v
+		videoConfigFileSet = true
+		return nil
+	})
 	fs.Func("mavlink-signing-key-file", "optional path to 32-byte owner-only (0600) MAVLink v2 signing key file", func(v string) error {
 		mavlinkSigningKeyFile = v
 		mavlinkSigningKeyFileSet = true
@@ -150,7 +157,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 	}
 
 	if *validateOnly {
-		if _, err := host.PrepareConfig(*configPath, overrides, ver); err != nil {
+		prepared, err := host.PrepareConfig(*configPath, overrides, ver)
+		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
@@ -167,6 +175,15 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 			return 1
 		}
 		if _, err := host.ValidateCopilotConfig(*copilotConfig, nil); err != nil {
+			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
+			return 1
+		}
+		if err := host.ValidateVideoConfigFlag(
+			videoConfigPath,
+			videoConfigFileSet,
+			prepared.Effective.Platform.Org,
+			prepared.Effective.Platform.ID,
+		); err != nil {
 			_, _ = fmt.Fprintf(stderr, "validation error: %v\n", err)
 			return 1
 		}
@@ -192,6 +209,8 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer, ve
 		COPFeedsPath:             *copFeeds,
 		TAKConfigPath:            *takConfig,
 		CopilotConfigPath:        *copilotConfig,
+		VideoConfigPath:          videoConfigPath,
+		VideoConfigFileSet:       videoConfigFileSet,
 		MAVLinkSigningKeyFile:    mavlinkSigningKeyFile,
 		MAVLinkSigningKeyFileSet: mavlinkSigningKeyFileSet,
 		AllowedHosts:             allowedHosts,

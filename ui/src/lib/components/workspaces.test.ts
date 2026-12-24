@@ -24,6 +24,7 @@ import {
   createViewportStore,
 } from "../stores/viewport.svelte";
 import { handleViewportHotkey } from "../viewport/hotkeys";
+import { createVideoStreamStore } from "../video/whep.svelte";
 import Page from "../../routes/+page.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
 
@@ -3116,6 +3117,367 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         );
       }
       window.history.replaceState(null, "", "/");
+    }
+  });
+
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  it("renders strictly one live video control group per workspace (Fleet in ownship Summary, Vehicle in Pilot toolbar with map access preserved), mounts non-interactive surfaceSlot <video> beneath .safety-hud-canvas, and isolates external contacts and poisoned entities", async () => {
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const quad1 = {
+      ...buildVehicleStoredPayload(1, { "uxs.domain.kind": "quadcopter" }),
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+    };
+    const rover2 = {
+      ...buildVehicleStoredPayload(2, { "uxs.domain.kind": "rover" }),
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+    };
+    const contactId = "boxbotix.bbops.situational.cop.contact.ais-42";
+    const poisonedId =
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14569-s9";
+
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad1.id,
+        revision: 1,
+        payload: quad1,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: rover2.id,
+        revision: 2,
+        payload: rover2,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: contactId,
+        revision: 3,
+        payload: {
+          id: contactId,
+          triples: [
+            {
+              subject: contactId,
+              predicate: "dc.terms.title",
+              object: "Coast Guard Cutter",
+              source: "ais",
+              timestamp: "2026-12-24T12:00:00Z",
+              confidence: 1,
+            },
+            {
+              subject: contactId,
+              predicate: "cop.contact.type",
+              object: "maritime-ais",
+              source: "ais",
+              timestamp: "2026-12-24T12:00:00Z",
+              confidence: 1,
+            },
+          ],
+        },
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: poisonedId,
+        revision: 4,
+        error: "corrupt triples",
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 4,
+      }),
+    );
+
+    const origSrcObject = Object.getOwnPropertyDescriptor(
+      HTMLMediaElement.prototype,
+      "srcObject",
+    );
+    const assignedMap = new WeakMap<HTMLMediaElement, unknown>();
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return assignedMap.get(this) ?? null;
+      },
+      set(this: HTMLMediaElement, v: unknown) {
+        assignedMap.set(this, v);
+      },
+    });
+
+    const syntheticStream = { id: "whep-live-1" } as unknown as MediaStream;
+    let deletedSessions = 0;
+    class InlinePeerConnection {
+      static latest: InlinePeerConnection | null = null;
+      connectionState: RTCPeerConnectionState = "new";
+      iceConnectionState: RTCIceConnectionState = "new";
+      iceGatheringState: RTCIceGatheringState = "complete";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onicegatheringstatechange: (() => void) | null = null;
+      closed = false;
+      constructor() {
+        InlinePeerConnection.latest = this;
+      }
+      addTransceiver(): RTCRtpTransceiver {
+        return {} as RTCRtpTransceiver;
+      }
+      async createOffer(): Promise<RTCSessionDescriptionInit> {
+        return { type: "offer", sdp: "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(): Promise<void> {
+        this.ontrack?.({
+          track: {
+            kind: "video",
+            readyState: "live",
+            onended: null,
+            stop: () => {},
+          } as unknown as MediaStreamTrack,
+          streams: [syntheticStream],
+        } as unknown as RTCTrackEvent);
+        this.connectionState = "connected";
+        this.iceConnectionState = "connected";
+        this.onconnectionstatechange?.();
+      }
+      getReceivers(): RTCRtpReceiver[] {
+        return [];
+      }
+      close(): void {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal("RTCPeerConnection", InlinePeerConnection);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return new Response(
+            JSON.stringify({
+              streams: [
+                {
+                  id: "whep-v4-127-0-0-1-p14561-s1",
+                  vehicle_key: "v4-127-0-0-1-p14561-s1",
+                  sysid: 1,
+                  has_endpoint: true,
+                  protocol: "whep",
+                  media_type: "video",
+                  whep_url: "http://127.0.0.1:8889/quad1/whep",
+                  origin: "http://127.0.0.1:8889",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST") {
+          return new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+            status: 201,
+            headers: {
+              "Content-Type": "application/sdp",
+              Location: "/quad1/whep/s1",
+            },
+          });
+        }
+        if (init?.method === "DELETE") {
+          deletedSessions += 1;
+          return new Response(null, { status: 200 });
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+
+    const flushAsync = async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      flushSync();
+    };
+
+    const videoStore = createVideoStreamStore();
+    viewportStore.selectEntity(quad1.id);
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+      },
+    });
+    await flushAsync();
+
+    try {
+      // 1. Fleet workspace: ONE control group in ownship Summary, ZERO extra chips in .viewport-toolbar,
+      // and non-interactive PiP <video> mounted inside .viewport-surface beneath .safety-hud-canvas.
+      expect(
+        hostEl.querySelectorAll('[data-testid="cop-video-controls"]'),
+      ).toHaveLength(1);
+      expect(
+        hostEl
+          .querySelector('[data-testid="viewport-toolbar"]')
+          ?.textContent?.includes("Pause Video"),
+      ).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="cop-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+
+      const copVideoEl = hostEl.querySelector<HTMLVideoElement>(
+        '[data-testid="cop-video-element"]',
+      )!;
+      expect(copVideoEl).not.toBeNull();
+      expect(copVideoEl.getAttribute("tabindex")).toBe("-1");
+      expect(copVideoEl.getAttribute("aria-hidden")).toBe("true");
+      expect(copVideoEl.srcObject).toBe(syntheticStream);
+      expect(
+        hostEl
+          .querySelector('[data-layer="viewport-surface"]')
+          ?.contains(copVideoEl),
+      ).toBe(true);
+
+      // 2. Switch to Vehicle (PilotWorkspace): ONE control group in .pilot-toolbar, full-surface <video> in .viewport-surface,
+      // Show Map preserves Pilot map access without pausing the stream, and Pause/Resume invoke store actions.
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      expect(
+        hostEl.querySelectorAll('[data-testid="pilot-video-controls"]'),
+      ).toHaveLength(1);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).not.toBeNull();
+
+      const mapToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-surface-toggle"]',
+      )!;
+      expect(mapToggle.textContent?.trim()).toBe("Show Map");
+      mapToggle.click();
+      flushSync();
+      expect(deletedSessions).toBe(0);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).toBeNull();
+      expect(mapToggle.textContent?.trim()).toBe("Show Video");
+      mapToggle.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).not.toBeNull();
+
+      const pauseBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-video-pause-btn"]',
+      )!;
+      expect(pauseBtn.textContent?.trim()).toBe("Pause Video");
+      pauseBtn.click();
+      flushSync();
+      expect(deletedSessions).toBe(1);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Paused");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).toBeNull();
+
+      const resumeBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-video-pause-btn"]',
+      )!;
+      expect(resumeBtn.textContent?.trim()).toBe("Resume Video");
+      resumeBtn.click();
+      await flushAsync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Live");
+
+      // 3. Unconfigured Rover #2 displays Unavailable with no Pause/Resume button and tears down quad1's session.
+      viewportStore.selectEntity(rover2.id);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-status"]')?.textContent,
+      ).toContain("Video: Unavailable");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-pause-btn"]'),
+      ).toBeNull();
+      expect(deletedSessions).toBe(2);
+
+      // 4. External contact and poisoned entity withhold ALL video controls and <video> surfaces across Vehicle and Fleet.
+      for (const isolatedId of [contactId, poisonedId]) {
+        viewportStore.selectEntity(isolatedId);
+        viewportStore.setWorkspace("pilot");
+        flushSync();
+        expect(
+          hostEl.querySelector('[data-testid="pilot-video-controls"]'),
+        ).toBeNull();
+        expect(hostEl.querySelector("video")).toBeNull();
+
+        viewportStore.setWorkspace("cop");
+        flushSync();
+        expect(
+          hostEl.querySelector('[data-testid="cop-video-controls"]'),
+        ).toBeNull();
+        expect(hostEl.querySelector("video")).toBeNull();
+      }
+
+      // 5. Diagnostics and Analysis suspend active WebRTC transport (status !== "live").
+      viewportStore.selectEntity(quad1.id);
+      viewportStore.setWorkspace("pilot");
+      await flushAsync();
+      expect(videoStore.status).toBe("live");
+      viewportStore.setWorkspace("bench");
+      flushSync();
+      expect(videoStore.status).toBe("paused");
+      expect(videoStore.mediaStream).toBeNull();
+      viewportStore.setWorkspace("cortex");
+      flushSync();
+      expect(videoStore.status).toBe("paused");
+    } finally {
+      videoStore.dispose();
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.unstubAllGlobals();
+      if (origSrcObject) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          "srcObject",
+          origSrcObject,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLMediaElement.prototype, "srcObject");
+      }
     }
   });
 });

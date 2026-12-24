@@ -21,6 +21,41 @@ export type OpticsRendererStatus =
 
 export type OpticsSourceElement = HTMLCanvasElement | HTMLVideoElement;
 
+export interface OpticsPixelRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface OpticsCssBox {
+  readonly surfaceWidth: number;
+  readonly surfaceHeight: number;
+  readonly videoLeft: number;
+  readonly videoTop: number;
+  readonly videoWidth: number;
+  readonly videoHeight: number;
+}
+
+export interface VideoOpticsLayoutInput {
+  readonly canvasWidth: number;
+  readonly canvasHeight: number;
+  readonly surfaceCssWidth: number;
+  readonly surfaceCssHeight: number;
+  readonly videoCssLeft: number;
+  readonly videoCssTop: number;
+  readonly videoCssWidth: number;
+  readonly videoCssHeight: number;
+  readonly videoIntrinsicWidth: number;
+  readonly videoIntrinsicHeight: number;
+}
+
+export interface VideoOpticsLayoutResult {
+  readonly outerGlRect: OpticsPixelRect;
+  readonly contentGlRect: OpticsPixelRect;
+  readonly coversFullSurface: boolean;
+}
+
 export interface OpticsUniformLocations {
   readonly source: WebGLUniformLocation | null;
   readonly fromPreset: WebGLUniformLocation | null;
@@ -35,6 +70,8 @@ export interface OpticsUniformLocations {
 
 export interface OpticsRenderParams {
   readonly source: OpticsSourceElement | null;
+  readonly backdropSource?: HTMLCanvasElement | null;
+  readonly videoBox?: OpticsCssBox | null;
   readonly frame: OpticsCrossfadeFrame;
   readonly contrast: number;
   readonly gain: number;
@@ -47,16 +84,127 @@ export interface OpticsSurfaceRendererOptions {
   ) => WebGL2RenderingContext | null;
 }
 
-function isSourceReady(source: OpticsSourceElement | null): boolean {
+const GL_SCISSOR_TEST_CONST = 0x0c11;
+const GL_COLOR_BUFFER_BIT_CONST = 0x00004000;
+
+function isVideoElement(
+  source: OpticsSourceElement | null | undefined,
+): source is HTMLVideoElement {
+  return Boolean(source && "videoWidth" in source);
+}
+
+function isSourceReady(
+  source: OpticsSourceElement | null | undefined,
+): source is OpticsSourceElement {
   if (!source) {
     return false;
   }
-  if ("videoWidth" in source) {
+  if (isVideoElement(source)) {
     return (
       source.readyState >= 2 && source.videoWidth > 0 && source.videoHeight > 0
     );
   }
   return source.width > 0 && source.height > 0;
+}
+
+function toBottomLeftGlRect(
+  cssLeft: number,
+  cssTop: number,
+  cssWidth: number,
+  cssHeight: number,
+  scaleX: number,
+  scaleY: number,
+  canvasW: number,
+  canvasH: number,
+): OpticsPixelRect {
+  const x0 = Math.max(0, Math.min(canvasW, Math.round(cssLeft * scaleX)));
+  const x1 = Math.max(
+    x0,
+    Math.min(canvasW, Math.round((cssLeft + cssWidth) * scaleX)),
+  );
+  const topPx = Math.max(0, Math.min(canvasH, Math.round(cssTop * scaleY)));
+  const botPx = Math.max(
+    topPx,
+    Math.min(canvasH, Math.round((cssTop + cssHeight) * scaleY)),
+  );
+  return {
+    x: x0,
+    y: canvasH - botPx,
+    width: x1 - x0,
+    height: botPx - topPx,
+  };
+}
+
+/**
+ * Computes WebGL bottom-left outer scissor and aspect-ratio-fitted (`object-fit: contain`)
+ * content viewport rectangles in device pixels for a `<video>` mounted inside `.viewport-surface`.
+ */
+export function computeVideoOpticsLayout(
+  input: VideoOpticsLayoutInput,
+): VideoOpticsLayoutResult {
+  const cw = Math.max(1, Math.round(input.canvasWidth));
+  const ch = Math.max(1, Math.round(input.canvasHeight));
+  const sw = input.surfaceCssWidth > 0 ? input.surfaceCssWidth : cw;
+  const sh = input.surfaceCssHeight > 0 ? input.surfaceCssHeight : ch;
+  const scaleX = cw / sw;
+  const scaleY = ch / sh;
+
+  const hasExplicitBox = input.videoCssWidth > 0 && input.videoCssHeight > 0;
+  const rawLeft = hasExplicitBox ? input.videoCssLeft : 0;
+  const rawTop = hasExplicitBox ? input.videoCssTop : 0;
+  const rawRight = hasExplicitBox
+    ? input.videoCssLeft + input.videoCssWidth
+    : sw;
+  const rawBottom = hasExplicitBox
+    ? input.videoCssTop + input.videoCssHeight
+    : sh;
+
+  const clampedLeft = Math.max(0, Math.min(sw, rawLeft));
+  const clampedRight = Math.max(clampedLeft, Math.min(sw, rawRight));
+  const clampedTop = Math.max(0, Math.min(sh, rawTop));
+  const clampedBottom = Math.max(clampedTop, Math.min(sh, rawBottom));
+  const boxW = clampedRight - clampedLeft;
+  const boxH = clampedBottom - clampedTop;
+
+  const vw = Math.max(1, input.videoIntrinsicWidth);
+  const vh = Math.max(1, input.videoIntrinsicHeight);
+  const fitScale = boxW > 0 && boxH > 0 ? Math.min(boxW / vw, boxH / vh) : 0;
+  const contentW = vw * fitScale;
+  const contentH = vh * fitScale;
+  const contentLeft = clampedLeft + (boxW - contentW) * 0.5;
+  const contentTop = clampedTop + (boxH - contentH) * 0.5;
+
+  const outerGlRect = toBottomLeftGlRect(
+    clampedLeft,
+    clampedTop,
+    boxW,
+    boxH,
+    scaleX,
+    scaleY,
+    cw,
+    ch,
+  );
+  const contentGlRect = toBottomLeftGlRect(
+    contentLeft,
+    contentTop,
+    contentW,
+    contentH,
+    scaleX,
+    scaleY,
+    cw,
+    ch,
+  );
+  const coversFullSurface =
+    outerGlRect.x <= 1 &&
+    outerGlRect.y <= 1 &&
+    outerGlRect.width >= cw - 2 &&
+    outerGlRect.height >= ch - 2;
+
+  return {
+    outerGlRect,
+    contentGlRect,
+    coversFullSurface,
+  };
 }
 
 function defaultCreateWebGL2Context(
@@ -81,9 +229,11 @@ function defaultCreateWebGL2Context(
 /**
  * Lazy standalone WebGL2 post-process blit renderer mounted strictly inside
  * `.viewport-surface` beneath `.safety-hud-canvas`.
- * Allocates zero WebGL2 resources while idle in `normal` mode, catches tainted
- * cross-origin `<video>` SecurityError faults cleanly, degrades safely when
- * WebGL2 is unavailable, and releases all GL resources on dispose().
+ * Allocates zero WebGL2 resources while idle in `normal` mode, preserves `<video>`
+ * CSS layout boxes and native `videoWidth / videoHeight` aspect-ratio letterboxing
+ * (retaining an inset backdrop pass for uncovered map pixels), falls back to
+ * unfiltered playable video when `texImage2D` throws `SecurityError`, degrades
+ * safely when WebGL2 is unavailable, and releases all GL resources on dispose().
  */
 export class OpticsSurfaceRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -227,53 +377,13 @@ export class OpticsSurfaceRenderer {
     return shader;
   }
 
-  render(params: OpticsRenderParams): boolean {
-    if (this.status === "disposed") {
-      return false;
-    }
-    if (!params.frame.active) {
-      if (this.status === "active" || this.status === "tainted-source") {
-        this.status = "idle";
-      }
-      return false;
-    }
-    if (!isSourceReady(params.source)) {
-      return false;
-    }
-    if (!this.ensureInitialized()) {
-      return false;
-    }
-    const gl = this.gl;
-    const program = this.program;
-    const texture = this.texture;
-    const vao = this.vao;
-    const uniforms = this.uniforms;
-    if (!gl || !program || !texture || !vao || !uniforms || !params.source) {
-      return false;
-    }
-
-    const width = Math.max(1, this.canvas.width);
-    const height = Math.max(1, this.canvas.height);
-    gl.viewport(0, 0, width, height);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    try {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        params.source,
-      );
-    } catch {
-      // Cross-origin tainted <video>/<canvas> throws SecurityError: degrade cleanly.
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      this.status = "tainted-source";
-      return false;
-    }
-
+  private bindUniforms(
+    gl: WebGL2RenderingContext,
+    program: WebGLProgram,
+    vao: WebGLVertexArrayObject,
+    uniforms: OpticsUniformLocations,
+    params: OpticsRenderParams,
+  ): void {
     gl.useProgram(program);
     gl.bindVertexArray(vao);
     gl.uniform1i(uniforms.source, 0);
@@ -288,8 +398,165 @@ export class OpticsSurfaceRenderer {
     gl.uniform1f(uniforms.contrast, clampOpticsContrast(params.contrast));
     gl.uniform1f(uniforms.gain, clampOpticsGain(params.gain));
     gl.uniform1f(uniforms.timeSec, params.timeSec);
+  }
 
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  render(params: OpticsRenderParams): boolean {
+    if (this.status === "disposed") {
+      return false;
+    }
+    if (!params.frame.active) {
+      if (this.status === "active" || this.status === "tainted-source") {
+        this.status = "idle";
+      }
+      return false;
+    }
+    const primaryReady = isSourceReady(params.source);
+    const backdropReady = isSourceReady(params.backdropSource ?? null);
+    if (!primaryReady && !backdropReady) {
+      return false;
+    }
+    if (!this.ensureInitialized()) {
+      return false;
+    }
+    const gl = this.gl;
+    const program = this.program;
+    const texture = this.texture;
+    const vao = this.vao;
+    const uniforms = this.uniforms;
+    if (!gl || !program || !texture || !vao || !uniforms) {
+      return false;
+    }
+
+    const width = Math.max(1, this.canvas.width);
+    const height = Math.max(1, this.canvas.height);
+    const scissorCap = gl.SCISSOR_TEST ?? GL_SCISSOR_TEST_CONST;
+    const colorBit = gl.COLOR_BUFFER_BIT ?? GL_COLOR_BUFFER_BIT_CONST;
+
+    // Canvas-only path (MapLibre or NedGrid surface without playable <video>).
+    if (!primaryReady || !isVideoElement(params.source)) {
+      const canvasSource = primaryReady
+        ? params.source
+        : params.backdropSource!;
+      gl.disable?.(scissorCap);
+      gl.viewport(0, 0, width, height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      try {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          canvasSource,
+        );
+      } catch {
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        this.status = "tainted-source";
+        return false;
+      }
+      this.bindUniforms(gl, program, vao, uniforms, params);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.status = "active";
+      return true;
+    }
+
+    // Playable <video> path: compute CSS outer box + intrinsic aspect-ratio content box.
+    const videoEl = params.source;
+    const layout = computeVideoOpticsLayout({
+      canvasWidth: width,
+      canvasHeight: height,
+      surfaceCssWidth: params.videoBox?.surfaceWidth ?? width,
+      surfaceCssHeight: params.videoBox?.surfaceHeight ?? height,
+      videoCssLeft: params.videoBox?.videoLeft ?? 0,
+      videoCssTop: params.videoBox?.videoTop ?? 0,
+      videoCssWidth: params.videoBox?.videoWidth ?? 0,
+      videoCssHeight: params.videoBox?.videoHeight ?? 0,
+      videoIntrinsicWidth: videoEl.videoWidth,
+      videoIntrinsicHeight: videoEl.videoHeight,
+    });
+
+    this.bindUniforms(gl, program, vao, uniforms, params);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+
+    // Pass 1: Retain inset backdrop pass when <video> does not cover the full surface.
+    let renderedBackdrop = false;
+    gl.disable?.(scissorCap);
+    if (!layout.coversFullSurface && backdropReady && params.backdropSource) {
+      gl.viewport(0, 0, width, height);
+      try {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          params.backdropSource,
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        renderedBackdrop = true;
+      } catch {
+        gl.clearColor?.(0, 0, 0, 0);
+        gl.clear?.(colorBit);
+      }
+    } else if (!layout.coversFullSurface) {
+      gl.clearColor?.(0, 0, 0, 0);
+      gl.clear?.(colorBit);
+    }
+
+    const outer = layout.outerGlRect;
+    const content = layout.contentGlRect;
+    if (outer.width <= 0 || outer.height <= 0) {
+      gl.bindVertexArray(null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.status = renderedBackdrop ? "active" : "idle";
+      return renderedBackdrop;
+    }
+
+    // Pass 2: Scissor the <video> outer box to opaque letterbox matte (#05080f)
+    // and blit the optics-filtered <video> into its exact aspect-ratio content viewport.
+    try {
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        videoEl,
+      );
+    } catch {
+      // Playable media texture-upload failure (SecurityError): fall back to unfiltered video.
+      if (renderedBackdrop) {
+        gl.enable?.(scissorCap);
+        gl.scissor?.(outer.x, outer.y, outer.width, outer.height);
+        gl.clearColor?.(0, 0, 0, 0);
+        gl.clear?.(colorBit);
+        gl.disable?.(scissorCap);
+      } else {
+        gl.disable?.(scissorCap);
+        gl.clearColor?.(0, 0, 0, 0);
+        gl.clear?.(colorBit);
+      }
+      gl.bindVertexArray(null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.status = "tainted-source";
+      return renderedBackdrop;
+    }
+
+    gl.enable?.(scissorCap);
+    gl.scissor?.(outer.x, outer.y, outer.width, outer.height);
+    gl.clearColor?.(0.02, 0.031, 0.059, 1);
+    gl.clear?.(colorBit);
+
+    if (content.width > 0 && content.height > 0) {
+      gl.scissor?.(content.x, content.y, content.width, content.height);
+      gl.viewport(content.x, content.y, content.width, content.height);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.disable?.(scissorCap);
     gl.bindVertexArray(null);
     gl.bindTexture(gl.TEXTURE_2D, null);
 

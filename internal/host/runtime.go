@@ -62,6 +62,8 @@ type Options struct {
 	TAKConfig                *tak.Config
 	CopilotConfigPath        string
 	CopilotConfig            *copmcp.CopilotConfig
+	VideoConfigPath          string
+	VideoConfigFileSet       bool
 	MAVLinkSigningKeyFile    string
 	MAVLinkSigningKeyFileSet bool
 	AllowedHosts             []string
@@ -137,6 +139,15 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		return nil, err
 	}
 	resolvedCopilotCfg, err := ValidateCopilotConfig(opts.CopilotConfigPath, opts.CopilotConfig)
+	if err != nil {
+		return nil, err
+	}
+	resolvedVideoCfg, err := loadVideoConfig(
+		opts.VideoConfigPath,
+		opts.VideoConfigFileSet,
+		prepared.Effective.Platform.Org,
+		prepared.Effective.Platform.ID,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +260,9 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 	rt.platform = types.PlatformMeta{
 		Org:      effectiveCfg.Platform.Org,
 		Platform: effectiveCfg.Platform.ID,
+	}
+	if err := resolvedVideoCfg.verifyPlatform(rt.platform.Org, rt.platform.Platform); err != nil {
+		return cleanup(err)
 	}
 
 	if opts.afterEndpointSnapshot != nil {
@@ -422,6 +436,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 		GraphSearch:      client.RequestClassified,
 		Control:          ctrlSvc,
 		COPMCP:           copMCPSrv,
+		Video:            resolvedVideoCfg,
 		TilesDir:         opts.TilesDir,
 		OGCSources:       opts.OGCSources,
 		AllowLoopbackOGC: opts.AllowLoopbackUpstream,

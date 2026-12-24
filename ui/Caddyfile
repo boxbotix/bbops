@@ -103,6 +103,18 @@
 		reverse_proxy {$BACKEND_HOST:backend:8080}
 	}
 
+	handle /video {
+		reverse_proxy {$BACKEND_HOST:backend:8080} {
+			header_up Host {http.request.hostport}
+		}
+	}
+
+	handle /video/* {
+		reverse_proxy {$BACKEND_HOST:backend:8080} {
+			header_up Host {http.request.hostport}
+		}
+	}
+
 	# Prometheus metrics
 	handle /metrics {
 		reverse_proxy {$METRICS_HOST:backend:9090}
