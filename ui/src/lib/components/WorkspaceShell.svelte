@@ -332,6 +332,12 @@
   );
   const freshnessContext = $derived<FleetFreshnessContext>({
     telemetryStatus: telemetryStore.status,
+    telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+    telemetryEvents: telemetryStore.events,
+    hasCurrentTelemetrySessionSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionSample
+        ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+        : true,
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
@@ -685,6 +691,7 @@
       <CortexWorkspace
         {skgStore}
         {viewportStore}
+        {collisionIndex}
         {graphqlClient}
         {searchClient}
         analysisSession={resolvedAnalysisSession}

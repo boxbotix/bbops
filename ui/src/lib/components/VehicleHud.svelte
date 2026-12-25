@@ -11,6 +11,7 @@
     formatHudVehicleLabel,
     formatLinkTierBadge,
     formatVehicleHudReadouts,
+    overlayLatestTelemetryTransition,
     quaternionToEulerDeg,
     resolveLiveVehiclePose,
     resolveVehicleEndpoint,
@@ -49,14 +50,25 @@
   let lastReadoutDiscreteKey = "";
   let lastReadoutRefreshMs: number | null = null;
 
+  const effectiveVehicle = $derived(
+    vehicle
+      ? overlayLatestTelemetryTransition(
+          vehicle,
+          telemetryStore.events,
+          collisionIndex,
+        )
+      : null,
+  );
   const linkBadge = $derived(
-    vehicle ? formatLinkTierBadge(vehicle.linkTier) : null,
+    effectiveVehicle ? formatLinkTierBadge(effectiveVehicle.linkTier) : null,
   );
   const hudTitle = $derived(
-    vehicle ? formatHudVehicleLabel(vehicle, collisionIndex) : null,
+    effectiveVehicle
+      ? formatHudVehicleLabel(effectiveVehicle, collisionIndex)
+      : null,
   );
   const hudEndpoint = $derived(
-    vehicle ? resolveVehicleEndpoint(vehicle) : null,
+    effectiveVehicle ? resolveVehicleEndpoint(effectiveVehicle) : null,
   );
 
   function isSameReadout(
@@ -129,7 +141,11 @@
     const lookupKey = telemetryLookupKey(vehicle);
     const pose = resolveLiveVehiclePose(vehicle, {
       fast: telemetryStore.getKinematics(lookupKey),
+      telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetrySessionFresh:
+        telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus,
       nowMs,
     });
@@ -321,6 +337,9 @@
           fast: telemetryStore.getKinematics(lookupKey),
           telemetryLink: telemetryStore.getLinkState(lookupKey),
           telemetryStatus: telemetryStore.status,
+          telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+          telemetrySessionFresh:
+            telemetryStore.hasCurrentSessionSample?.(lookupKey),
           skgStatus,
           nowMs,
         });

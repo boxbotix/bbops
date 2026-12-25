@@ -5601,65 +5601,160 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       reason: "vehicle data stale",
     });
 
-    // 4. Exhaustive 64-case reference-model check for button-derived live-video stale lock copy.
+    // 4. Exhaustive 64-case literal truth-table check for button-derived live-video stale lock copy (zero shared predicates with production code).
     expect(formatCompactObservationAge(6_200)).toBe("6s");
-    let emptyActionCases = 0;
-    let partialActionCases = 0;
-    for (let mask = 0; mask < 64; mask += 1) {
-      const canIssueStandardCommand = Boolean(mask & 1);
-      const canEmergencyDisarm = Boolean(mask & 2);
-      const armed = Boolean(mask & 4);
-      const isCommandPending = Boolean(mask & 8);
-      const submittingAction = mask & 16 ? "disarm" : null;
-      const signingMotionBlocked = Boolean(mask & 32);
-
+    const H = ["Hold Position"] as const;
+    const HD = ["Hold Position", "Disarm"] as const;
+    const D = ["Disarm"] as const;
+    const HTM = ["Hold Position", "Teleop Mode", "Auto Mode"] as const;
+    const HTMD = [
+      "Hold Position",
+      "Teleop Mode",
+      "Auto Mode",
+      "Disarm",
+    ] as const;
+    const AHTM = ["Arm", "Hold Position", "Teleop Mode", "Auto Mode"] as const;
+    const AHTMD = [
+      "Arm",
+      "Hold Position",
+      "Teleop Mode",
+      "Auto Mode",
+      "Disarm",
+    ] as const;
+    const NONE = [] as const;
+    // Columns: [mask, arm, holdPosition, teleopMode, autoMode, disarm, enabledLabels]
+    // Bits: 1=canIssueStandardCommand, 2=canEmergencyDisarm, 4=armed, 8=isCommandPending, 16=submittingDisarm, 32=signingMotionBlocked
+    const EXPECTED_64_BUTTON_MATRIX: ReadonlyArray<
+      readonly [
+        number,
+        boolean,
+        boolean,
+        boolean,
+        boolean,
+        boolean,
+        readonly string[],
+      ]
+    > = [
+      [0, false, false, false, false, false, NONE],
+      [1, true, true, true, true, false, AHTM],
+      [2, false, false, false, false, true, D],
+      [3, true, true, true, true, true, AHTMD],
+      [4, false, false, false, false, false, NONE],
+      [5, false, true, true, true, false, HTM],
+      [6, false, false, false, false, true, D],
+      [7, false, true, true, true, true, HTMD],
+      [8, false, false, false, false, false, NONE],
+      [9, false, false, false, false, false, NONE],
+      [10, false, false, false, false, true, D],
+      [11, false, false, false, false, true, D],
+      [12, false, false, false, false, false, NONE],
+      [13, false, false, false, false, false, NONE],
+      [14, false, false, false, false, true, D],
+      [15, false, false, false, false, true, D],
+      [16, false, false, false, false, false, NONE],
+      [17, true, true, true, true, false, AHTM],
+      [18, false, false, false, false, false, NONE],
+      [19, true, true, true, true, false, AHTM],
+      [20, false, false, false, false, false, NONE],
+      [21, false, true, true, true, false, HTM],
+      [22, false, false, false, false, false, NONE],
+      [23, false, true, true, true, false, HTMD.slice(0, 3)],
+      [24, false, false, false, false, false, NONE],
+      [25, false, false, false, false, false, NONE],
+      [26, false, false, false, false, false, NONE],
+      [27, false, false, false, false, false, NONE],
+      [28, false, false, false, false, false, NONE],
+      [29, false, false, false, false, false, NONE],
+      [30, false, false, false, false, false, NONE],
+      [31, false, false, false, false, false, NONE],
+      [32, false, false, false, false, false, NONE],
+      [33, false, true, false, false, false, H],
+      [34, false, false, false, false, true, D],
+      [35, false, true, false, false, true, HD],
+      [36, false, false, false, false, false, NONE],
+      [37, false, true, false, false, false, H],
+      [38, false, false, false, false, true, D],
+      [39, false, true, false, false, true, HD],
+      [40, false, false, false, false, false, NONE],
+      [41, false, false, false, false, false, NONE],
+      [42, false, false, false, false, true, D],
+      [43, false, false, false, false, true, D],
+      [44, false, false, false, false, false, NONE],
+      [45, false, false, false, false, false, NONE],
+      [46, false, false, false, false, true, D],
+      [47, false, false, false, false, true, D],
+      [48, false, false, false, false, false, NONE],
+      [49, false, true, false, false, false, H],
+      [50, false, false, false, false, false, NONE],
+      [51, false, true, false, false, false, H],
+      [52, false, false, false, false, false, NONE],
+      [53, false, true, false, false, false, H],
+      [54, false, false, false, false, false, NONE],
+      [55, false, true, false, false, false, H],
+      [56, false, false, false, false, false, NONE],
+      [57, false, false, false, false, false, NONE],
+      [58, false, false, false, false, false, NONE],
+      [59, false, false, false, false, false, NONE],
+      [60, false, false, false, false, false, NONE],
+      [61, false, false, false, false, false, NONE],
+      [62, false, false, false, false, false, NONE],
+      [63, false, false, false, false, false, NONE],
+    ];
+    expect(EXPECTED_64_BUTTON_MATRIX).toHaveLength(64);
+    for (const [
+      mask,
+      expArm,
+      expHold,
+      expTeleop,
+      expAuto,
+      expDisarm,
+      expectedLabels,
+    ] of EXPECTED_64_BUTTON_MATRIX) {
       const actual = deriveControlButtonEnablement({
-        canIssueStandardCommand,
-        canEmergencyDisarm,
-        armed,
-        isCommandPending,
-        submittingAction,
-        signingMotionBlocked,
+        canIssueStandardCommand: Boolean(mask & 1),
+        canEmergencyDisarm: Boolean(mask & 2),
+        armed: Boolean(mask & 4),
+        isCommandPending: Boolean(mask & 8),
+        submittingAction: mask & 16 ? "disarm" : null,
+        signingMotionBlocked: Boolean(mask & 32),
       });
-
-      // Independent per-button oracle matching ControlPanel.svelte button gates:
-      const expectedLabels: string[] = [];
-      if (
-        canIssueStandardCommand &&
-        !armed &&
-        !isCommandPending &&
-        !signingMotionBlocked
-      ) {
-        expectedLabels.push("Arm");
-      }
-      if (canIssueStandardCommand && !isCommandPending) {
-        expectedLabels.push("Hold Position");
-      }
-      if (
-        canIssueStandardCommand &&
-        !isCommandPending &&
-        !signingMotionBlocked
-      ) {
-        expectedLabels.push("Teleop Mode", "Auto Mode");
-      }
-      if (canEmergencyDisarm && submittingAction !== "disarm") {
-        expectedLabels.push("Disarm");
-      }
-      expect(actual.enabledLabels).toEqual(expectedLabels);
+      expect(actual).toEqual({
+        arm: expArm,
+        holdPosition: expHold,
+        teleopMode: expTeleop,
+        autoMode: expAuto,
+        disarm: expDisarm,
+        enabledLabels: [...expectedLabels],
+      });
 
       const copy = formatLiveVideoStaleCopy(6_000, actual.enabledLabels);
       if (expectedLabels.length === 0) {
-        emptyActionCases += 1;
         expect(copy).toBe("Video live · vehicle data 6s old · controls locked");
       } else {
-        partialActionCases += 1;
         expect(copy).toBe(
           `Video live · vehicle data 6s old · manual control locked (${expectedLabels.join(", ")} available)`,
         );
       }
     }
-    expect(emptyActionCases).toBeGreaterThan(10);
-    expect(partialActionCases).toBeGreaterThan(10);
+
+    // Unique-peer filmstrip and faulted entries preserve <host:port> endpoint metadata for hover tooltips.
+    const uniqueFaulted = makeSampleVehicle({
+      ...unique1,
+      authority: "mcu-failsafe",
+    });
+    const uniqueStrip = buildFilmstripItems([uniqueFaulted], [], undefined, {
+      nowMs,
+    });
+    expect(uniqueStrip[0]?.secondaryLabel).toBe("#1 · P4 · ARMED");
+    expect(uniqueStrip[0]?.endpoint).toBe("127.0.0.1:14561");
+    expect(uniqueStrip[0]?.tooltipLabel).toBe(
+      "Falcon · #1 · P4 · ARMED (127.0.0.1:14561)",
+    );
+    const uniqueFaultEntries = buildFaultedOwnshipEntries([uniqueFaulted], {
+      nowMs,
+    });
+    expect(uniqueFaultEntries[0]?.targetTag).toBe("UXS #1");
+    expect(uniqueFaultEntries[0]?.endpoint).toBe("127.0.0.1:14561");
 
     // 5. Distinct-key stream readiness stays Live across fresh P4 faults, degrades on silence, and never infers from retained counts.
     const telemetryStore = createTelemetryStore({
@@ -5749,5 +5844,143 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       "Vehicle data 6s old (0/2 live)",
     );
     telemetryStore.disconnect();
+
+    // 6. Bare WS1 reconnect excludes pre-disconnect retained samples inside both 4s (sitl-local) and 11s (mesh-supervisory)
+    //    windows until a post-reconnect packet arrives, while preserving independently fresh WS2 fallback!
+    let reconnectClockMs = nowMs;
+    const ws1Rig = new MockWebSocketRig();
+    const liveTelStore = createTelemetryStore({
+      now: () => reconnectClockMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    liveTelStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+
+    const sitlP4 = makeSampleVehicle({
+      ...unique1,
+      authority: "mcu-failsafe",
+      linkTier: "sitl-local",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const supP2 = makeSampleVehicle({
+      ...unique2,
+      linkTier: "mesh-supervisory",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const emitKin = (key: string, endpoint: string, sysid: number) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [1, 2, -10],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.7749, -122.4194, 20],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: reconnectClockMs,
+          },
+        }),
+      );
+    };
+    emitKin("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1);
+    emitKin("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2);
+
+    // Drop WS1 and WS2 at +50 ms, reopen ONLY WS1 at +650 ms (inside 4s window) and check at +10,500 ms (inside 15s supervisory window).
+    reconnectClockMs = nowMs + 50;
+    ws1Rig.latest.serverDrop(1006, "dropped");
+    reconnectClockMs = nowMs + 650;
+    liveTelStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+    expect(liveTelStore.status).toBe("connected");
+    // Retained samples remain known in store, but neither has a post-reconnect packet while WS2 is reconnecting!
+    for (const probeMs of [nowMs + 650, nowMs + 3_500, nowMs + 10_500]) {
+      reconnectClockMs = probeMs;
+      const bareReconnectCounts = measureDistinctTelemetryFreshness(
+        [sitlP4, supP2],
+        liveTelStore,
+        {
+          telemetryStatus: liveTelStore.status,
+          telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+          skgStatus: "reconnecting",
+          skgSynced: false,
+          nowMs: probeMs,
+        },
+      );
+      expect(bareReconnectCounts.freshTelemetryVehicleCount).toBe(0);
+      expect(bareReconnectCounts.knownVehicleCount).toBe(2);
+    }
+
+    // Independently fresh WS2 fallback remains Live (2) even before any post-reconnect WS1 packet arrives!
+    reconnectClockMs = nowMs + 1_500;
+    const ws2FallbackCounts = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(ws2FallbackCounts.freshTelemetryVehicleCount).toBe(2);
+    expect(ws2FallbackCounts.knownVehicleCount).toBe(2);
+
+    // Now return WS2 to reconnecting at +10,500 ms and deliver a fresh post-reconnect WS1 packet for vehicle #2, then #1!
+    reconnectClockMs = nowMs + 10_500;
+    emitKin("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2);
+    const afterFirstPostReconnectPkt = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(afterFirstPostReconnectPkt).toEqual({
+      freshTelemetryVehicleCount: 1,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: "10s",
+    });
+
+    emitKin("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1);
+    const afterBothPostReconnectPkts = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(afterBothPostReconnectPkts).toEqual({
+      freshTelemetryVehicleCount: 2,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: null,
+    });
+    liveTelStore.disconnect();
   });
 });

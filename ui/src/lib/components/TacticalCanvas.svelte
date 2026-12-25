@@ -171,6 +171,9 @@
       fast: telemetryStore.getKinematics(lookupKey),
       telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetrySessionFresh:
+        telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus: skgStore.status,
       nowMs,
     });

@@ -4,7 +4,9 @@
 import type { PathSearchResult } from "../graphql";
 import {
   type VehicleCollisionIndex,
+  doesVehicleCollide,
   formatVehicleTargetTag,
+  resolveVehicleEndpoint,
 } from "../hud/view-model";
 import {
   type SkgTopologyModel,
@@ -47,6 +49,7 @@ export interface AnalysisResultProvenance {
 
 export interface AnalysisProvenanceSummary {
   readonly headline: string;
+  readonly tooltip?: string;
   readonly scopeLabel: string;
   readonly submittedSelectionLabel: string;
   readonly earlierSelectionMismatch: boolean;
@@ -98,6 +101,7 @@ export interface GroundedTripleCitation {
 export interface RankedCortexEntityView {
   readonly entityId: string;
   readonly displayLabel: string;
+  readonly tooltipLabel: string;
   readonly entityKind: CopEntityState["kind"] | "path-neighbor";
   readonly scoreLabel: string;
   readonly verbBadge: CortexHitSource;
@@ -110,6 +114,37 @@ export function isCortexQueryTier(value: unknown): value is CortexQueryTier {
     typeof value === "string" &&
     (CORTEX_QUERY_TIERS as readonly string[]).includes(value)
   );
+}
+
+export function resolveAnalysisEntityEndpoint(
+  entityId: string | null | undefined,
+  entityLookup: (id: string) => CopEntityState | null,
+): string | null {
+  if (!entityId) {
+    return null;
+  }
+  const parsed = parseVehicleEntityId(entityId);
+  const entity = entityLookup(entityId);
+  if (entity?.kind === "uxs-vehicle") {
+    return resolveVehicleEndpoint(entity);
+  }
+  return parsed?.endpoint ?? null;
+}
+
+export function formatAnalysisEntityTooltip(
+  entityId: string | null | undefined,
+  entityLookup: (id: string) => CopEntityState | null,
+  collisionIndex?: VehicleCollisionIndex | null,
+): string | undefined {
+  if (!entityId) {
+    return undefined;
+  }
+  const label = formatAnalysisEntityRef(entityId, entityLookup, collisionIndex);
+  const endpoint = resolveAnalysisEntityEndpoint(entityId, entityLookup);
+  if (endpoint && !label.includes(endpoint)) {
+    return `${label} (${endpoint})`;
+  }
+  return label;
 }
 
 export function formatAnalysisEntityRef(
@@ -229,8 +264,31 @@ export function summarizeAnalysisProvenance(
     notes.push("query edited since run");
   }
 
+  const headline = notes.join(" · ");
+  const endpointNotes: string[] = [];
+  const seenEndpoints = new Set<string>();
+  for (const id of [
+    provenance.scopeEntityId,
+    provenance.submittedSelectionId,
+    currentSelectedEntityId,
+  ]) {
+    if (!id) {
+      continue;
+    }
+    const ep = resolveAnalysisEntityEndpoint(id, entityLookup);
+    if (ep && !headline.includes(ep) && !seenEndpoints.has(`${id}:${ep}`)) {
+      seenEndpoints.add(`${id}:${ep}`);
+      endpointNotes.push(
+        `${formatAnalysisEntityRef(id, entityLookup, collisionIndex)}: ${ep}`,
+      );
+    }
+  }
+
   return {
-    headline: notes.join(" · "),
+    headline,
+    ...(endpointNotes.length > 0
+      ? { tooltip: `${headline} (${endpointNotes.join("; ")})` }
+      : { tooltip: headline }),
     scopeLabel,
     submittedSelectionLabel,
     earlierSelectionMismatch,
@@ -246,6 +304,7 @@ export function summarizeAnalysisProvenance(
 export function buildRankedCortexHits(
   hits: readonly CortexSearchHit[],
   entityLookup: (id: string) => CopEntityState | null,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): readonly RankedCortexEntityView[] {
   const dedup = new Map<string, CortexSearchHit>();
   for (const hit of hits) {
@@ -269,11 +328,33 @@ export function buildRankedCortexHits(
 
   return ordered.map((hit) => {
     const entity = entityLookup(hit.entityId);
-    const displayLabel =
+    const parsedVeh = parseVehicleEntityId(hit.entityId);
+    const baseLabel =
       hit.label ??
       (entity
         ? shortEntityLabel(entity.id, entity.title)
         : shortEntityLabel(hit.entityId));
+    let displayLabel = baseLabel;
+    const endpoint = resolveAnalysisEntityEndpoint(hit.entityId, entityLookup);
+    if (parsedVeh !== null && endpoint) {
+      const collides = doesVehicleCollide(
+        {
+          id: hit.entityId,
+          sysid: parsedVeh.sysid,
+          vehicleKey: parsedVeh.vehicleKey,
+          endpoint,
+          title: entity?.title ?? hit.label,
+        },
+        collisionIndex,
+      );
+      if (collides && !baseLabel.includes(endpoint)) {
+        displayLabel = `${baseLabel} · ${endpoint}`;
+      }
+    }
+    const tooltipLabel =
+      endpoint && !displayLabel.includes(endpoint)
+        ? `${displayLabel} (${endpoint})`
+        : displayLabel;
     const hitRevision =
       typeof hit.indexedRevision === "number" && hit.indexedRevision > 0
         ? hit.indexedRevision
@@ -281,6 +362,7 @@ export function buildRankedCortexHits(
     return {
       entityId: hit.entityId,
       displayLabel,
+      tooltipLabel,
       entityKind: entity?.kind ?? "path-neighbor",
       scoreLabel: hit.score > 0 ? hit.score.toFixed(3) : "match",
       verbBadge: hit.verb,
@@ -301,6 +383,7 @@ export function buildCausalSubgraphModel(
   activeMatchIds: Iterable<string>,
   pathResults: readonly PathSearchResult[],
   selectedEntityId: string | null = null,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): SkgTopologyModel {
   const entityList = Array.from(allEntities);
   const scopeIds = new Set<string>(activeMatchIds);
@@ -326,7 +409,55 @@ export function buildCausalSubgraphModel(
       ? entityList.filter((entity) => scopeIds.has(entity.id))
       : entityList.slice(0, 24);
 
-  return buildSkgTopologyModel(scopedEntities, pathResults);
+  const baseModel = buildSkgTopologyModel(scopedEntities, pathResults);
+  if (
+    !collisionIndex ||
+    (collisionIndex.collidingSysIds.size === 0 &&
+      collisionIndex.collidingTitles.size === 0)
+  ) {
+    return baseModel;
+  }
+  const byId = new Map<string, CopEntityState>();
+  for (const entity of entityList) {
+    byId.set(entity.id, entity);
+  }
+  const nodes = baseModel.nodes.map((node) => {
+    const parsed = parseVehicleEntityId(node.id);
+    if (!parsed) {
+      return node;
+    }
+    const entity = byId.get(node.id);
+    const endpoint =
+      (entity?.kind === "uxs-vehicle"
+        ? resolveVehicleEndpoint(entity)
+        : null) ??
+      parsed.endpoint ??
+      null;
+    if (!endpoint) {
+      return node;
+    }
+    const collides = doesVehicleCollide(
+      {
+        id: node.id,
+        sysid: parsed.sysid,
+        vehicleKey: parsed.vehicleKey,
+        endpoint,
+        title: entity?.title,
+      },
+      collisionIndex,
+    );
+    if (!collides || node.label.includes(endpoint)) {
+      return node;
+    }
+    return {
+      ...node,
+      label: `${node.label} (${endpoint})`,
+    };
+  });
+  return {
+    nodes,
+    edges: baseModel.edges,
+  };
 }
 
 /**

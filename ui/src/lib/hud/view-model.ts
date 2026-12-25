@@ -5,6 +5,7 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  formatVehicleKey,
   isEndpointVehicleKey,
   isFiniteNumber,
   parseEndpointVehicleKey,
@@ -23,6 +24,7 @@ import {
 } from "../stores/skg.svelte";
 import type {
   TelemetryStore,
+  TransitionEvent,
   VehicleTelemetryLinkState,
 } from "../stores/telemetry.svelte";
 import type { WsConnectionStatus } from "../stores/ws-client";
@@ -429,6 +431,12 @@ export function formatVehicleTargetTag(
   return `UXS #${vehicle.sysid}`;
 }
 
+export function formatRosterVehicleBaseLabel(
+  vehicle: Pick<VehicleEntityState, "sysid" | "domain" | "title">,
+): string {
+  return `#${vehicle.sysid} ${vehicle.title ?? vehicle.domain}`;
+}
+
 export function formatRosterVehicleLabel(
   vehicle: Pick<
     VehicleEntityState,
@@ -436,12 +444,139 @@ export function formatRosterVehicleLabel(
   >,
   collisionIndex?: VehicleCollisionIndex | null,
 ): string {
-  const base = `#${vehicle.sysid} ${vehicle.title ?? vehicle.domain}`;
+  const base = formatRosterVehicleBaseLabel(vehicle);
   const endpoint = resolveVehicleEndpoint(vehicle);
   if (endpoint && doesVehicleCollide(vehicle, collisionIndex)) {
     return `${base} · ${endpoint}`;
   }
   return base;
+}
+
+function resolveTransitionVehicleKey(ev: TransitionEvent): string {
+  if (typeof ev.vehicle_key === "string" && ev.vehicle_key.length > 0) {
+    return ev.vehicle_key;
+  }
+  const parsedEntity = parseVehicleEntityId(ev.entity_id);
+  if (parsedEntity !== null) {
+    return parsedEntity.vehicleKey;
+  }
+  if (typeof ev.endpoint === "string" && ev.endpoint.length > 0) {
+    const fromEndpoint = formatVehicleKey(ev.endpoint, ev.sysid);
+    if (fromEndpoint !== null) {
+      return fromEndpoint;
+    }
+  }
+  return String(ev.sysid);
+}
+
+export function findLatestVehicleTransitionEvent(
+  events: readonly TransitionEvent[] | null | undefined,
+  vehicle: Pick<VehicleEntityState, "id" | "sysid" | "vehicleKey" | "endpoint">,
+  collisionIndex?: VehicleCollisionIndex | null,
+): TransitionEvent | null {
+  if (!events || events.length === 0) {
+    return null;
+  }
+  const vkey = resolveVehicleKey(vehicle);
+  const endpointKeyed = isEndpointVehicleKey(vkey);
+  const sysidCollides = Boolean(
+    collisionIndex?.collidingSysIds.has(vehicle.sysid),
+  );
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev || ev.sysid !== vehicle.sysid) {
+      continue;
+    }
+    if (
+      ev.kind !== "heartbeat_edge" &&
+      ev.kind !== "failsafe_increment" &&
+      ev.kind !== "link_lost" &&
+      ev.kind !== "link_restored"
+    ) {
+      continue;
+    }
+    if (endpointKeyed) {
+      const evKey = resolveTransitionVehicleKey(ev);
+      if (isEndpointVehicleKey(evKey)) {
+        if (evKey !== vkey) {
+          continue;
+        }
+      } else if (sysidCollides) {
+        continue;
+      }
+    }
+    return ev;
+  }
+  return null;
+}
+
+/**
+ * Overlays a causally newer WS #1 Lane 3 TransitionEvent (`heartbeat_edge`,
+ * `failsafe_increment`, `link_lost`, `link_restored`) onto a WS #2
+ * `VehicleEntityState` using the same per-key `timestamp >= stateObservedAt`
+ * ordering as `resolveLiveActuationSafety`, keeping authority, arming, link
+ * tier, health flags, and failsafe counters consistent across selected and
+ * unselected vehicles in banners, summaries, rosters, filmstrips, and fleet
+ * fault aggregation.
+ */
+export function overlayLatestTelemetryTransition(
+  vehicle: VehicleEntityState,
+  events?: readonly TransitionEvent[] | null,
+  collisionIndex?: VehicleCollisionIndex | null,
+): VehicleEntityState {
+  if (vehicle.poisoned || !events || events.length === 0) {
+    return vehicle;
+  }
+  const latestEv = findLatestVehicleTransitionEvent(
+    events,
+    vehicle,
+    collisionIndex,
+  );
+  if (!latestEv) {
+    return vehicle;
+  }
+  const skgStateMs = vehicle.stateObservedAt
+    ? Date.parse(vehicle.stateObservedAt)
+    : Number.NaN;
+  const useEventOverlay =
+    Number.isNaN(skgStateMs) || latestEv.timestamp >= skgStateMs;
+  if (!useEventOverlay) {
+    return vehicle;
+  }
+  const sameFlags =
+    vehicle.healthFlags.clock_sync_locked ===
+      latestEv.flags.clock_sync_locked &&
+    vehicle.healthFlags.teleop_deadman_clamped ===
+      latestEv.flags.teleop_deadman_clamped &&
+    vehicle.healthFlags.crsf_link_healthy ===
+      latestEv.flags.crsf_link_healthy &&
+    vehicle.healthFlags.companion_trunk_healthy ===
+      latestEv.flags.companion_trunk_healthy;
+  const sameFailsafes = vehicle.sysStatus.failsafes === latestEv.failsafes;
+  if (
+    vehicle.authority === latestEv.authority &&
+    vehicle.armed === latestEv.armed &&
+    vehicle.companionMode === latestEv.companion_mode &&
+    vehicle.linkTier === latestEv.link_tier &&
+    sameFlags &&
+    sameFailsafes
+  ) {
+    return vehicle;
+  }
+  return {
+    ...vehicle,
+    authority: latestEv.authority,
+    armed: latestEv.armed,
+    companionMode: latestEv.companion_mode,
+    linkTier: latestEv.link_tier,
+    healthFlags: latestEv.flags,
+    sysStatus: sameFailsafes
+      ? vehicle.sysStatus
+      : {
+          ...vehicle.sysStatus,
+          failsafes: latestEv.failsafes,
+        },
+  };
 }
 
 export function formatHudVehicleLabel(
@@ -773,6 +908,8 @@ export interface LiveVehiclePoseOptions {
   };
   readonly telemetryLink?: VehicleTelemetryLinkState;
   readonly telemetryStatus?: string;
+  readonly telemetryLastDisconnectedAt?: number | null;
+  readonly telemetrySessionFresh?: boolean;
   readonly skgStatus?: string;
   readonly nowMs?: number;
 }
@@ -1157,9 +1294,17 @@ export function resolveLiveVehiclePose(
     fast !== undefined && isFiniteNumber(fast.receivedAtMs)
       ? nowMs - fast.receivedAtMs
       : Number.POSITIVE_INFINITY;
+  const ws1InCurrentSession =
+    options.telemetrySessionFresh !== undefined
+      ? options.telemetrySessionFresh
+      : fast !== undefined &&
+        (options.telemetryLastDisconnectedAt === undefined ||
+          options.telemetryLastDisconnectedAt === null ||
+          fast.receivedAtMs > options.telemetryLastDisconnectedAt);
   const ws1Fresh =
     fast !== undefined &&
     ws1Connected &&
+    ws1InCurrentSession &&
     !ws1LinkLost &&
     ws1ElapsedMs >= -WS1_KINEMATICS_FRESH_MS &&
     ws1ElapsedMs <= WS1_KINEMATICS_FRESH_MS;
@@ -1476,6 +1621,11 @@ export function evaluateVehicleSafetySeverity(
 
 export interface FleetFreshnessContext {
   readonly telemetryStatus?: WsConnectionStatus | string;
+  readonly telemetryLastDisconnectedAt?: number | null;
+  readonly telemetryEvents?: readonly TransitionEvent[];
+  readonly hasCurrentTelemetrySessionSample?: (
+    keyOrSysId: number | string,
+  ) => boolean;
   readonly telemetryLink?: VehicleTelemetryLinkState;
   readonly getTelemetryLink?: (
     sysid: number,
@@ -1577,17 +1727,28 @@ export function buildVehicleBannerView(
   freshness: VehicleFreshnessView | null = null,
   context?: FleetFreshnessContext,
 ): VehicleBannerView {
-  const isStale = freshness !== null && !freshness.fresh;
-  const vkey = resolveVehicleKey(vehicle);
+  const overlaidVehicle = overlayLatestTelemetryTransition(
+    vehicle,
+    context?.telemetryEvents,
+    context?.collisionIndex,
+  );
+  const resolvedFreshness =
+    freshness ??
+    (context
+      ? resolveVehicleFreshnessFromContext(overlaidVehicle, context)
+      : null);
+  const isStale = resolvedFreshness !== null && !resolvedFreshness.fresh;
+  const vkey = resolveVehicleKey(overlaidVehicle);
   const activeForVehicle =
     context?.activeControlState?.vehicleKey === vkey
       ? context.activeControlState
       : null;
-  const effectiveAuthority = activeForVehicle?.authority ?? vehicle.authority;
+  const effectiveAuthority =
+    activeForVehicle?.authority ?? overlaidVehicle.authority;
   const effectiveVehicle =
-    effectiveAuthority === vehicle.authority
-      ? vehicle
-      : { ...vehicle, authority: effectiveAuthority };
+    effectiveAuthority === overlaidVehicle.authority
+      ? overlaidVehicle
+      : { ...overlaidVehicle, authority: effectiveAuthority };
   const overallSafety = evaluateVehicleSafetySeverity(effectiveVehicle, {
     isStale,
   });
@@ -1596,25 +1757,31 @@ export function buildVehicleBannerView(
   const p2Readiness: P2ReadinessState =
     effectiveAuthority === "companion-teleop"
       ? (activeForVehicle?.p2Readiness ??
-        deriveFallbackP2Readiness(effectiveVehicle, freshness))
+        deriveFallbackP2Readiness(effectiveVehicle, resolvedFreshness))
       : { state: "unknown" };
   return {
     kind: "uxs-vehicle",
-    entityId: vehicle.id,
-    sysid: vehicle.sysid,
-    targetTag: formatVehicleTargetTag(vehicle, context?.collisionIndex),
-    endpoint: resolveVehicleEndpoint(vehicle),
-    domain: vehicle.domain,
-    poisoned: vehicle.poisoned,
-    poisonError: vehicle.poisonError,
+    entityId: effectiveVehicle.id,
+    sysid: effectiveVehicle.sysid,
+    targetTag: formatVehicleTargetTag(
+      effectiveVehicle,
+      context?.collisionIndex,
+    ),
+    endpoint: resolveVehicleEndpoint(effectiveVehicle),
+    domain: effectiveVehicle.domain,
+    poisoned: effectiveVehicle.poisoned,
+    poisonError: effectiveVehicle.poisonError,
     authorityBadge: formatAuthorityBadge(effectiveAuthority, { p2Readiness }),
-    armedBadge: formatArmedBadge(vehicle.armed, hasSafetyIssue),
-    linkBadge: formatLinkTierBadge(vehicle.linkTier),
-    healthStrip: buildHealthStrip(vehicle.healthFlags, vehicle.sysStatus),
-    freshness,
+    armedBadge: formatArmedBadge(effectiveVehicle.armed, hasSafetyIssue),
+    linkBadge: formatLinkTierBadge(effectiveVehicle.linkTier),
+    healthStrip: buildHealthStrip(
+      effectiveVehicle.healthFlags,
+      effectiveVehicle.sysStatus,
+    ),
+    freshness: resolvedFreshness,
     freshnessDisplayLabel: resolveStaleBannerFreshnessLabel(
       effectiveVehicle,
-      freshness,
+      resolvedFreshness,
       context,
     ),
   };
@@ -1908,6 +2075,7 @@ interface FleetFaultCandidate {
 export function summarizeFleetFaults(
   entities: Iterable<CopEntityState>,
   collisionIndex?: VehicleCollisionIndex | null,
+  telemetryEvents?: readonly TransitionEvent[] | null,
 ): FleetFaultSummary {
   const entityList = Array.from(entities);
   const resolvedCollisions =
@@ -1915,13 +2083,18 @@ export function summarizeFleetFaults(
   const byId = new Map<string, FleetFaultCandidate>();
   for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
-      byId.set(entity.id, {
-        id: entity.id,
-        sysid: entity.sysid,
-        endpoint: entity.endpoint,
-        vehicleKey: entity.vehicleKey,
-        title: entity.title,
-        fault: evaluateActiveVehicleFault(entity),
+      const effectiveEntity = overlayLatestTelemetryTransition(
+        entity,
+        telemetryEvents,
+        resolvedCollisions,
+      );
+      byId.set(effectiveEntity.id, {
+        id: effectiveEntity.id,
+        sysid: effectiveEntity.sysid,
+        endpoint: effectiveEntity.endpoint,
+        vehicleKey: effectiveEntity.vehicleKey,
+        title: effectiveEntity.title,
+        fault: evaluateActiveVehicleFault(effectiveEntity),
       });
     } else if (entity.poisoned) {
       const parsed = parseVehicleEntityId(entity.id);
@@ -2013,12 +2186,28 @@ export function measureDistinctTelemetryFreshness(
   entities: Iterable<CopEntityState>,
   telemetryStore: Pick<TelemetryStore, "status" | "getLinkState"> &
     Partial<
-      Pick<TelemetryStore, "kinematicsByKeyEntries" | "kinematicsEntries">
+      Pick<
+        TelemetryStore,
+        | "kinematicsByKeyEntries"
+        | "kinematicsEntries"
+        | "lastDisconnectedAt"
+        | "hasCurrentSessionSample"
+      >
     >,
   context: FleetFreshnessContext = {},
 ): DistinctTelemetryFreshnessCounts {
   const nowMs = context.nowMs ?? Date.now();
   const ws1Connected = normalizeWsStatus(telemetryStore.status) === "connected";
+  const lastDisconnectedAt =
+    context.telemetryLastDisconnectedAt !== undefined
+      ? context.telemetryLastDisconnectedAt
+      : (telemetryStore.lastDisconnectedAt ?? null);
+  const resolvedCollisions =
+    context.collisionIndex ??
+    buildVehicleCollisionIndex(
+      Array.from(entities),
+      context.getTelemetryKeysForSysId,
+    );
 
   const skgByKey = new Map<
     string,
@@ -2031,11 +2220,16 @@ export function measureDistinctTelemetryFreshness(
 
   for (const entity of entities) {
     if (entity.kind === "uxs-vehicle") {
-      const vkey = resolveVehicleKey(entity);
+      const effectiveEntity = overlayLatestTelemetryTransition(
+        entity,
+        context.telemetryEvents,
+        resolvedCollisions,
+      );
+      const vkey = resolveVehicleKey(effectiveEntity);
       skgByKey.set(vkey, {
-        sysid: entity.sysid,
-        linkTier: entity.linkTier,
-        freshness: resolveVehicleFreshnessFromContext(entity, context),
+        sysid: effectiveEntity.sysid,
+        linkTier: effectiveEntity.linkTier,
+        freshness: resolveVehicleFreshnessFromContext(effectiveEntity, context),
       });
     } else if (entity.poisoned) {
       const parsed = parseVehicleEntityId(entity.id);
@@ -2094,12 +2288,27 @@ export function measureDistinctTelemetryFreshness(
     const thresholdMs = resolveVehicleFreshnessThresholdMs(
       skgEntry?.linkTier ?? "sitl-local",
     );
-    const ws1ElapsedMs =
+    const rawWs1ReceivedAtMs =
       ws1Entry !== undefined && isFiniteNumber(ws1Entry.receivedAtMs)
-        ? nowMs - ws1Entry.receivedAtMs
-        : null;
+        ? ws1Entry.receivedAtMs
+        : link?.lastPacketReceivedAtMs !== null &&
+            link?.lastPacketReceivedAtMs !== undefined &&
+            isFiniteNumber(link.lastPacketReceivedAtMs)
+          ? link.lastPacketReceivedAtMs
+          : null;
+    const ws1ElapsedMs =
+      rawWs1ReceivedAtMs !== null ? nowMs - rawWs1ReceivedAtMs : null;
+    const ws1InCurrentSession =
+      rawWs1ReceivedAtMs !== null &&
+      (context.hasCurrentTelemetrySessionSample
+        ? context.hasCurrentTelemetrySessionSample(lookupKey)
+        : typeof telemetryStore.hasCurrentSessionSample === "function"
+          ? telemetryStore.hasCurrentSessionSample(lookupKey)
+          : lastDisconnectedAt === null ||
+            rawWs1ReceivedAtMs > lastDisconnectedAt);
     const ws1Fresh =
       ws1Connected &&
+      ws1InCurrentSession &&
       !link?.linkLost &&
       ws1ElapsedMs !== null &&
       ws1ElapsedMs >= -thresholdMs &&
@@ -2330,7 +2539,11 @@ export function summarizeFleetHealth(
   const resolvedCollisions =
     context.collisionIndex ??
     buildVehicleCollisionIndex(entityList, context.getTelemetryKeysForSysId);
-  const faultSummary = summarizeFleetFaults(entityList, resolvedCollisions);
+  const faultSummary = summarizeFleetFaults(
+    entityList,
+    resolvedCollisions,
+    context.telemetryEvents,
+  );
   const skgStatus = normalizeWsStatus(context.skgStatus ?? "connected");
   const skgSynced = context.skgSynced ?? true;
   const hasEverSynced =
@@ -2352,11 +2565,19 @@ export function summarizeFleetHealth(
 
   for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
-      const freshness = resolveVehicleFreshnessFromContext(entity, context);
-      const fault = evaluateActiveVehicleFault(entity);
-      ownshipEntries.set(entity.id, {
-        sysid: entity.sysid,
-        id: entity.id,
+      const effectiveEntity = overlayLatestTelemetryTransition(
+        entity,
+        context.telemetryEvents,
+        resolvedCollisions,
+      );
+      const freshness = resolveVehicleFreshnessFromContext(
+        effectiveEntity,
+        context,
+      );
+      const fault = evaluateActiveVehicleFault(effectiveEntity);
+      ownshipEntries.set(effectiveEntity.id, {
+        sysid: effectiveEntity.sysid,
+        id: effectiveEntity.id,
         fresh: freshness.fresh,
         ageMs: freshness.ageMs,
         hasFault: fault.severity !== null,
@@ -2560,6 +2781,7 @@ export interface FaultedOwnshipEntryView {
   readonly id: string;
   readonly sysid: number;
   readonly targetTag: string;
+  readonly endpoint: string | null;
   readonly statusLabel: string;
   readonly protocolLabel: string | null;
   readonly staleLabel: string | null;
@@ -2587,26 +2809,38 @@ export function buildFaultedOwnshipEntries(
   const rows: FaultedOwnshipEntryView[] = [];
   for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
-      const fault = evaluateActiveVehicleFault(entity);
+      const effectiveEntity = overlayLatestTelemetryTransition(
+        entity,
+        freshnessContext?.telemetryEvents,
+        collisionIndex,
+      );
+      const fault = evaluateActiveVehicleFault(effectiveEntity);
       if (fault.severity !== null) {
         const freshView = freshnessContext
-          ? resolveVehicleFreshnessFromContext(entity, freshnessContext)
+          ? resolveVehicleFreshnessFromContext(
+              effectiveEntity,
+              freshnessContext,
+            )
           : null;
-        const authBadge = formatAuthorityBadge(entity.authority, {
-          p2Readiness: deriveFallbackP2Readiness(entity, freshView),
+        const authBadge = formatAuthorityBadge(effectiveEntity.authority, {
+          p2Readiness: deriveFallbackP2Readiness(effectiveEntity, freshView),
         });
         rows.push({
-          id: entity.id,
-          sysid: entity.sysid,
-          targetTag: formatVehicleTargetTag(entity, collisionIndex),
+          id: effectiveEntity.id,
+          sysid: effectiveEntity.sysid,
+          targetTag: formatVehicleTargetTag(effectiveEntity, collisionIndex),
+          endpoint: resolveVehicleEndpoint(effectiveEntity),
           statusLabel: authBadge.label,
           protocolLabel: authBadge.protocolLabel,
           staleLabel:
             freshView && !freshView.fresh ? freshView.statusLabel : null,
           freshness: freshView,
-          poisoned: entity.poisoned,
+          poisoned: effectiveEntity.poisoned,
           chips: extractAbnormalHealthChips(
-            buildHealthStrip(entity.healthFlags, entity.sysStatus),
+            buildHealthStrip(
+              effectiveEntity.healthFlags,
+              effectiveEntity.sysStatus,
+            ),
           ),
         });
       }
@@ -2634,6 +2868,7 @@ export function buildFaultedOwnshipEntries(
             },
             collisionIndex,
           ),
+          endpoint: parsed.endpoint ?? null,
           statusLabel: "Decode error",
           protocolLabel: "decode-error",
           staleLabel:
@@ -2655,6 +2890,8 @@ export interface FilmstripItemView {
   readonly kind: "uxs-vehicle" | "external-contact";
   readonly primaryLabel: string;
   readonly secondaryLabel: string;
+  readonly endpoint?: string | null;
+  readonly tooltipLabel?: string;
   readonly safetySeverity: SafetyBadgeSeverity | null;
   readonly contactFeedStatus: CopFeedStatus | null;
   readonly stale?: boolean;
@@ -2732,7 +2969,11 @@ export function buildFilmstripItems(
   for (const entry of orderedOwnship) {
     const shortcutKey = items.length < 9 ? String(items.length + 1) : null;
     if ("decoded" in entry) {
-      const vehicle = entry.decoded;
+      const vehicle = overlayLatestTelemetryTransition(
+        entry.decoded,
+        freshnessContext?.telemetryEvents,
+        collisionIndex,
+      );
       const collides = doesVehicleCollide(vehicle, collisionIndex);
       const authCode = formatAuthorityBadge(vehicle.authority).code;
       const activeFault = evaluateActiveVehicleFault(vehicle);
@@ -2753,14 +2994,24 @@ export function buildFilmstripItems(
           : stale
             ? freshness.ageLabel
             : null;
+      const primaryLabel = vehicle.title ?? `UXS #${vehicle.sysid}`;
+      const secondaryLabel = staleDetail
+        ? `${baseSecondary} · LAST KNOWN (${staleDetail})`
+        : baseSecondary;
+      const tooltipLabel =
+        endpoint &&
+        !primaryLabel.includes(endpoint) &&
+        !secondaryLabel.includes(endpoint)
+          ? `${primaryLabel} · ${secondaryLabel} (${endpoint})`
+          : `${primaryLabel} · ${secondaryLabel}`;
       items.push({
         entityId: vehicle.id,
         shortcutKey,
         kind: "uxs-vehicle",
-        primaryLabel: vehicle.title ?? `UXS #${vehicle.sysid}`,
-        secondaryLabel: staleDetail
-          ? `${baseSecondary} · LAST KNOWN (${staleDetail})`
-          : baseSecondary,
+        primaryLabel,
+        secondaryLabel,
+        endpoint,
+        tooltipLabel,
         safetySeverity:
           activeFault.severity ??
           (vehicle.armed ? (stale ? "warning" : "success") : "nominal"),
@@ -2793,18 +3044,29 @@ export function buildFilmstripItems(
           : stale
             ? pFresh.ageLabel
             : null;
+      const endpoint = parsedPoisoned?.endpoint ?? null;
       const pPrefix =
-        collides && parsedPoisoned?.endpoint
-          ? `#${entry.sysid} · ${parsedPoisoned.endpoint}`
+        collides && endpoint
+          ? `#${entry.sysid} · ${endpoint}`
           : `#${entry.sysid}`;
+      const primaryLabel = entry.poisonedEntity.title ?? `UXS #${entry.sysid}`;
+      const secondaryLabel = staleDetail
+        ? `${pPrefix} · POISONED · LAST KNOWN (${staleDetail})`
+        : `${pPrefix} · POISONED`;
+      const tooltipLabel =
+        endpoint &&
+        !primaryLabel.includes(endpoint) &&
+        !secondaryLabel.includes(endpoint)
+          ? `${primaryLabel} · ${secondaryLabel} (${endpoint})`
+          : `${primaryLabel} · ${secondaryLabel}`;
       items.push({
         entityId: entry.id,
         shortcutKey,
         kind: "uxs-vehicle",
-        primaryLabel: entry.poisonedEntity.title ?? `UXS #${entry.sysid}`,
-        secondaryLabel: staleDetail
-          ? `${pPrefix} · POISONED · LAST KNOWN (${staleDetail})`
-          : `${pPrefix} · POISONED`,
+        primaryLabel,
+        secondaryLabel,
+        endpoint,
+        tooltipLabel,
         safetySeverity: "error",
         contactFeedStatus: null,
         stale,
@@ -2815,12 +3077,16 @@ export function buildFilmstripItems(
 
   for (const contact of orderedContacts) {
     const shortcutKey = items.length < 9 ? String(items.length + 1) : null;
+    const primaryLabel = contact.title ?? contact.id;
+    const secondaryLabel = `EXT · ${contact.source ?? "unknown"} · ${contact.feedStatus}`;
     items.push({
       entityId: contact.id,
       shortcutKey,
       kind: "external-contact",
-      primaryLabel: contact.title ?? contact.id,
-      secondaryLabel: `EXT · ${contact.source ?? "unknown"} · ${contact.feedStatus}`,
+      primaryLabel,
+      secondaryLabel,
+      endpoint: null,
+      tooltipLabel: `${primaryLabel} · ${secondaryLabel}`,
       safetySeverity: null,
       contactFeedStatus: contact.feedStatus,
       stale:

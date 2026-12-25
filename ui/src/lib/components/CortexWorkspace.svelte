@@ -24,10 +24,15 @@
     buildGroundedTripleCitations,
     buildRankedCortexHits,
     formatAnalysisEntityRef,
+    formatAnalysisEntityTooltip,
+    resolveAnalysisEntityEndpoint,
     summarizeAnalysisProvenance,
   } from "$lib/cortex/view-model";
   import type { GraphQLClient } from "$lib/graphql";
-  import { buildVehicleCollisionIndex } from "$lib/hud/view-model";
+  import {
+    type VehicleCollisionIndex,
+    buildVehicleCollisionIndex,
+  } from "$lib/hud/view-model";
   import {
     SKG_EDGE_PALETTE,
     drawSkgNodeHover,
@@ -56,6 +61,7 @@
   interface Props {
     skgStore: SkgStore;
     viewportStore: ViewportStore;
+    collisionIndex?: VehicleCollisionIndex | null;
     graphqlClient: GraphQLClient;
     searchClient?: GraphSearchClient;
     analysisSession?: AnalysisSessionStore;
@@ -89,6 +95,7 @@
   let {
     skgStore,
     viewportStore,
+    collisionIndex: externalCollisionIndex = null,
     graphqlClient,
     searchClient = createGraphSearchClient(),
     analysisSession,
@@ -129,11 +136,12 @@
 
   const lookupEntity = (id: string) => skgStore.getEntity(id);
   const collisionIndex = $derived(
-    buildVehicleCollisionIndex(skgStore.entities.values()),
+    externalCollisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values()),
   );
 
   const rankedHits = $derived(
-    buildRankedCortexHits(session.rawHits, lookupEntity),
+    buildRankedCortexHits(session.rawHits, lookupEntity, collisionIndex),
   );
 
   const causalSubgraph = $derived(
@@ -142,6 +150,7 @@
       rankedHits.map((h) => h.entityId),
       session.pathResults,
       session.inspectedEntityId,
+      collisionIndex,
     ),
   );
 
@@ -184,6 +193,15 @@
         )
       : "none",
   );
+  const inspectedEntityTooltip = $derived(
+    session.inspectedEntityId
+      ? formatAnalysisEntityTooltip(
+          session.inspectedEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
+      : undefined,
+  );
 
   const currentSelectionLabel = $derived(
     viewportStore.selectedEntityId
@@ -194,6 +212,47 @@
         )
       : "none",
   );
+  const currentSelectionTooltip = $derived(
+    viewportStore.selectedEntityId
+      ? formatAnalysisEntityTooltip(
+          viewportStore.selectedEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
+      : undefined,
+  );
+  const activeContextEntityId = $derived(
+    session.inspectedEntityId ?? viewportStore.selectedEntityId,
+  );
+  const activeContextEntityLabel = $derived(
+    activeContextEntityId
+      ? formatAnalysisEntityRef(
+          activeContextEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
+      : null,
+  );
+  const activeContextEntityTooltip = $derived(
+    activeContextEntityId
+      ? formatAnalysisEntityTooltip(
+          activeContextEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
+      : undefined,
+  );
+
+  function formatSubgraphNodeTooltip(
+    nodeId: string,
+    nodeLabel: string,
+  ): string {
+    const endpoint = resolveAnalysisEntityEndpoint(nodeId, lookupEntity);
+    if (endpoint && !nodeLabel.includes(endpoint)) {
+      return `${nodeLabel} (${endpoint})`;
+    }
+    return nodeLabel;
+  }
 
   const inspectionDiverged = $derived(
     session.inspectedEntityId !== viewportStore.selectedEntityId &&
@@ -431,6 +490,7 @@
       data-earlier-selection={provenanceSummary.earlierSelectionMismatch
         ? "true"
         : "false"}
+      title={provenanceSummary.tooltip}
       role="status"
     >
       <span>{provenanceSummary.headline}</span>
@@ -441,6 +501,9 @@
     <div
       class="divergence-banner"
       data-testid="cortex-inspection-divergence"
+      title={[inspectedEntityTooltip, currentSelectionTooltip]
+        .filter(Boolean)
+        .join(" · ") || undefined}
       role="status"
     >
       <span>
@@ -450,6 +513,7 @@
         type="button"
         class="sync-btn"
         data-testid="cortex-sync-selection-btn"
+        title={currentSelectionTooltip}
         onclick={() => session.syncInspectionToSelection()}
       >
         {viewportStore.selectedEntityId
@@ -505,6 +569,7 @@
                 class:selected={session.inspectedEntityId === hit.entityId}
                 data-testid="cortex-hit-item"
                 data-entity-id={hit.entityId}
+                title={hit.tooltipLabel}
                 onclick={() => session.selectHit(hit.entityId)}
               >
                 <span class="hit-top">
@@ -573,6 +638,7 @@
                     type="button"
                     class="fallback-node-btn"
                     data-node-color={node.color}
+                    title={formatSubgraphNodeTooltip(node.id, node.label)}
                     onclick={() => session.selectHit(node.id)}
                   >
                     <span class="node-swatch" style:background={node.color}
@@ -595,6 +661,15 @@
     >
       <div class="col-head">
         <strong>GROUNDED PROVENANCE ({citations.length})</strong>
+        {#if activeContextEntityLabel}
+          <span
+            class="muted"
+            data-testid="cortex-target-context"
+            title={activeContextEntityTooltip}
+          >
+            {activeContextEntityLabel}
+          </span>
+        {/if}
       </div>
 
       {#if session.answerSummary}
@@ -604,7 +679,11 @@
       {/if}
 
       {#if session.inspectedEntityId !== null && inspectedEntity === null}
-        <p class="unavailable-note" data-testid="cortex-entity-unavailable">
+        <p
+          class="unavailable-note"
+          data-testid="cortex-entity-unavailable"
+          title={inspectedEntityTooltip}
+        >
           Entity {inspectedEntityLabel} ({session.inspectedEntityId}) is
           unavailable in live Fleet data — grounded SKG triple citations cannot
           be resolved.

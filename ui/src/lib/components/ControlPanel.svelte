@@ -12,6 +12,7 @@
     type DiscreteCommandPhase,
     type TeleopFrame,
     createActuationController,
+    resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
   } from "$lib/control/actuation.svelte";
   import {
@@ -29,11 +30,7 @@
   } from "$lib/hud/view-model";
   import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
-  import {
-    parseEndpointVehicleKey,
-    parseVehicleEntityId,
-    resolveVehicleKey,
-  } from "$lib/uxs";
+  import { resolveVehicleKey } from "$lib/uxs";
 
   interface Props {
     vehicle: VehicleEntityState;
@@ -127,6 +124,7 @@
   let currentNorthMps = $state("1.5");
   let currentEastMps = $state("1.2");
   let activePointerId: number | null = null;
+  let engagePointerDownActive = false;
   let suppressPadBlur = false;
   let activeButtonKey: string | null = null;
   let buttonKeyConsumed = false;
@@ -137,6 +135,21 @@
     readonly sysid: number;
     readonly session: string | null;
   } | null = null;
+
+  function cancelPendingToggleIntent(): void {
+    if (pendingToggleIntent !== null) {
+      pendingToggleIntent = {
+        kind: "cancelled",
+        vehicleKey: pendingToggleIntent.vehicleKey,
+        sysid: pendingToggleIntent.sysid,
+        session: null,
+      };
+    }
+    if (activeButtonKey !== null) {
+      buttonKeyConsumed = true;
+    }
+    suppressPadBlur = false;
+  }
 
   $effect(() => {
     if (!safety.isSitlLocal && sitlLabOpen) {
@@ -165,16 +178,17 @@
       if (!insideSitlDrawer) {
         ev.stopPropagation();
       }
+      cancelPendingToggleIntent();
       void controller.disengageTeleop({ sendZero: true });
     };
     const onWindowBlur = (): void => {
+      cancelPendingToggleIntent();
       controller.handleFocusLoss();
     };
     const onWindowKeyUp = (ev: KeyboardEvent): void => {
       if (
         activeButtonKey !== null &&
         !buttonKeyReleased &&
-        !buttonKeyConsumed &&
         isSameEngageButtonKey(ev.key, activeButtonKey)
       ) {
         onEngageButtonKeyUp(ev);
@@ -182,8 +196,9 @@
       controller.handlePadKeyUp(ev);
     };
     const clearReleasedPointerIntent = (): void => {
+      engagePointerDownActive = false;
       setTimeout(() => {
-        if (activeButtonKey === null) {
+        if (activeButtonKey === null && !engagePointerDownActive) {
           pendingToggleIntent = null;
           suppressPadBlur = false;
         }
@@ -194,6 +209,7 @@
         typeof document !== "undefined" &&
         document.visibilityState === "hidden"
       ) {
+        cancelPendingToggleIntent();
         controller.handleFocusLoss();
       }
     };
@@ -337,33 +353,107 @@
     return "Manual control locked";
   });
 
-  const commandTargetTag = $derived.by(() => {
+  const commandTargetIdentity = $derived.by(() => {
     const cmd = controller.latestCommand;
     if (!cmd) {
-      return targetTag;
+      return {
+        tag: targetTag,
+        endpoint: vehicleEndpoint,
+        tooltip:
+          vehicleEndpoint && !targetTag.includes(vehicleEndpoint)
+            ? `${targetTag} (${vehicleEndpoint})`
+            : undefined,
+      };
     }
-    const cmdEndpoint =
-      cmd.peer ??
-      (cmd.target ? parseVehicleEntityId(cmd.target)?.endpoint : undefined) ??
-      (cmd.vehicleKey
-        ? parseEndpointVehicleKey(cmd.vehicleKey)?.endpoint
-        : undefined) ??
-      (cmd.sysid === vehicle.sysid
-        ? (vehicleEndpoint ?? undefined)
-        : undefined);
-    return formatVehicleTargetTag(
+    const resolved = resolveCommandRecordEndpoint(cmd);
+    const sysidCollides = resolvedCollisionIndex.collidingSysIds.has(cmd.sysid);
+    const matchedVehicle =
+      resolved.vehicleKey !== null
+        ? resolved.vehicleKey === vehicleKey
+          ? vehicle
+          : (skgStore.vehicles.find(
+              (v) => resolveVehicleKey(v) === resolved.vehicleKey,
+            ) ?? null)
+        : !sysidCollides && cmd.sysid === vehicle.sysid
+          ? vehicle
+          : !sysidCollides
+            ? (skgStore.vehicles.find((v) => v.sysid === cmd.sysid) ?? null)
+            : null;
+    const effectiveEndpoint =
+      resolved.endpoint ??
+      (!sysidCollides && matchedVehicle
+        ? resolveVehicleEndpoint(matchedVehicle)
+        : null);
+    const tag = formatVehicleTargetTag(
       {
-        id:
-          cmd.target ?? (cmd.sysid === vehicle.sysid ? vehicle.id : undefined),
+        id: resolved.targetEntityId ?? matchedVehicle?.id,
         sysid: cmd.sysid,
         vehicleKey:
-          cmd.vehicleKey ??
-          (cmd.sysid === vehicle.sysid ? vehicleKey : undefined),
-        endpoint: cmdEndpoint,
-        title: cmd.sysid === vehicle.sysid ? vehicle.title : undefined,
+          resolved.vehicleKey ??
+          (!sysidCollides && matchedVehicle
+            ? resolveVehicleKey(matchedVehicle)
+            : undefined),
+        endpoint: effectiveEndpoint ?? undefined,
+        title: matchedVehicle?.title,
       },
       resolvedCollisionIndex,
     );
+    const tooltip =
+      effectiveEndpoint && !tag.includes(effectiveEndpoint)
+        ? `${tag} (${effectiveEndpoint})`
+        : undefined;
+    return { tag, endpoint: effectiveEndpoint, tooltip };
+  });
+
+  const commandTargetTag = $derived(commandTargetIdentity.tag);
+
+  const signingAvailabilityClause = $derived.by(() => {
+    const labels = buttonStates.enabledLabels;
+    if (labels.length === 0) {
+      return "discrete commands locked";
+    }
+    if (labels.length === 1) {
+      return `${labels[0]} remains available`;
+    }
+    if (labels.length === 2) {
+      return `${labels[0]} and ${labels[1]} remain available`;
+    }
+    return `${labels.join(", ")} remain available`;
+  });
+
+  const preemptionBannerCopy = $derived.by(() => {
+    const latch = controller.preemptionLatch;
+    if (!latch) {
+      if (safety.authority === "direct-crsf-override") {
+        return "RC pilot override · ground station locked (P1 DirectCrsfOverride)";
+      }
+      return safety.canEmergencyDisarm
+        ? "Vehicle failsafe active · manual control unavailable — emergency Disarm remains available (P4 McuFailsafe)"
+        : "Vehicle failsafe active · manual control unavailable (P4 McuFailsafe)";
+    }
+    const canResumeNow = safety.canEngageTeleop && !signingMotionBlocked;
+    if (latch.source === "direct-crsf-override") {
+      if (safety.authority === "direct-crsf-override") {
+        return latch.message;
+      }
+      return canResumeNow
+        ? "Prior RC pilot override ended · manual control remained disengaged — click Engage Teleop to resume (P1 DirectCrsfOverride)"
+        : "Prior RC pilot override ended · manual control was preempted (P1 DirectCrsfOverride)";
+    }
+    if (latch.source === "mcu-failsafe") {
+      if (safety.authority === "mcu-failsafe") {
+        return latch.message;
+      }
+      return canResumeNow
+        ? "Prior vehicle failsafe cleared · manual control remained disengaged — click Engage Teleop to resume (P4 McuFailsafe)"
+        : "Prior vehicle failsafe cleared · manual control was preempted (P4 McuFailsafe)";
+    }
+    if (safety.linkLost) {
+      return latch.message;
+    }
+    return canResumeNow
+      ? `Prior ${targetTag} link loss cleared · teleop remained disengaged — click Engage Teleop to resume`
+      : `Prior ${targetTag} link loss cleared · teleop was disengaged`;
   });
 
   let lastReportedKey = "";
@@ -450,10 +540,15 @@
       return;
     }
     if (buttonKeyConsumed || ev.key === "Enter") {
+      if (buttonKeyConsumed && (ev.key === " " || ev.key === "Spacebar")) {
+        ev.preventDefault();
+      }
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      pendingToggleIntent = null;
+      if (!engagePointerDownActive) {
+        pendingToggleIntent = null;
+      }
       suppressPadBlur = false;
       return;
     }
@@ -465,7 +560,9 @@
         activeButtonKey = null;
         buttonKeyConsumed = false;
         buttonKeyReleased = false;
-        pendingToggleIntent = null;
+        if (!engagePointerDownActive) {
+          pendingToggleIntent = null;
+        }
         suppressPadBlur = false;
       }
     }, 0);
@@ -484,6 +581,13 @@
   async function toggleTeleopEngagement(): Promise<void> {
     if (activeButtonKey !== null) {
       if (buttonKeyConsumed) {
+        if (buttonKeyReleased) {
+          activeButtonKey = null;
+          buttonKeyConsumed = false;
+          buttonKeyReleased = false;
+          pendingToggleIntent = null;
+        }
+        suppressPadBlur = false;
         return;
       }
       if (buttonKeyReleased) {
@@ -613,7 +717,10 @@
   }
 
   function onPadKeyDown(ev: KeyboardEvent): void {
-    controller.handlePadKeyDown(ev);
+    const handled = controller.handlePadKeyDown(ev);
+    if (handled && !controller.engaged) {
+      cancelPendingToggleIntent();
+    }
   }
 
   function onPadKeyUp(ev: KeyboardEvent): void {
@@ -734,14 +841,7 @@
           </span>
         {/if}
       </div>
-      <span>
-        {controller.preemptionLatch?.message ??
-          (safety.authority === "direct-crsf-override"
-            ? "RC pilot override · ground station locked (P1 DirectCrsfOverride)"
-            : safety.canEmergencyDisarm
-              ? "Vehicle failsafe active · manual control unavailable — emergency Disarm remains available (P4 McuFailsafe)"
-              : "Vehicle failsafe active · manual control unavailable (P4 McuFailsafe)")}
-      </span>
+      <span>{preemptionBannerCopy}</span>
     </div>
   {/if}
 
@@ -756,8 +856,7 @@
       {#if controller.signingMotionGateReason === "status_pending"}
         <strong>SIGNED C2 · CHECKING WARMUP</strong>
         <span>
-          Awaiting host signing warmup status — Hold Position and Disarm remain
-          available.
+          Awaiting host signing warmup status — {signingAvailabilityClause}.
         </span>
       {:else if controller.signingMotionGateReason === "warmup_holdoff"}
         <strong>
@@ -766,14 +865,13 @@
           ).toFixed(1)}s
         </strong>
         <span>
-          5-second post-connect holdoff active — Hold Position and Disarm remain
-          available immediately.
+          5-second post-connect holdoff active — {signingAvailabilityClause}.
         </span>
       {:else}
         <strong>SIGNED C2 · CLOCK UNLOCKED</strong>
         <span>
           Vehicle clock sync is unlocked — Arm, mode changes, and velocity
-          commands are blocked; Hold Position and Disarm remain available.
+          commands are blocked; {signingAvailabilityClause}.
         </span>
       {/if}
     </div>
@@ -859,10 +957,7 @@
           <span
             class="cmd-target"
             data-testid="control-command-target"
-            title={vehicleEndpoint &&
-            !commandTargetTag.includes(vehicleEndpoint)
-              ? `${commandTargetTag} (${vehicleEndpoint})`
-              : undefined}
+            title={commandTargetIdentity.tooltip}
           >
             {commandTargetTag}
           </span>
@@ -925,6 +1020,7 @@
             (!safety.canEngageTeleop || signingMotionBlocked)}
           onpointerdown={(ev) => {
             if (ev.button === 0) {
+              engagePointerDownActive = true;
               activeButtonKey = null;
               buttonKeyConsumed = false;
               buttonKeyReleased = false;
@@ -932,7 +1028,7 @@
             }
           }}
           onmousedown={(ev) => {
-            if (ev.button === 0 && pendingToggleIntent === null) {
+            if (ev.button === 0 && !engagePointerDownActive) {
               activeButtonKey = null;
               buttonKeyConsumed = false;
               buttonKeyReleased = false;
@@ -943,6 +1039,7 @@
           onkeyup={onEngageButtonKeyUp}
           onblur={onEngageButtonBlur}
           onpointercancel={() => {
+            engagePointerDownActive = false;
             pendingToggleIntent = null;
             suppressPadBlur = false;
           }}

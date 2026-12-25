@@ -496,7 +496,17 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       { timeout: 15_000 },
     );
 
-    // 2. Fresh P4 trunk-pull burst keeps Telemetry: Live (3) while surfacing plain-English P4 (zero P0).
+    // 2. Fresh P4 trunk-pull burst keeps Telemetry: Live (3) while surfacing plain-English P4 (zero P0),
+    //    and unique-peer <host:port> tooltips remain available across Filmstrip, Exceptions, Diagnostics, and Analysis!
+    const extractEndpointFromEntityId = (entityId: string): string => {
+      const m = /\.v4-127-0-0-1-p(\d+)-s1$/.exec(entityId);
+      if (!m) {
+        throw new Error(`unexpected colliding entityId ${entityId}`);
+      }
+      return `127.0.0.1:${m[1]}`;
+    };
+    const peer1Endpoint = extractEndpointFromEntityId(info.vehicles.quadcopter);
+
     await triggerTrunkPull(1);
     await expect(banner.getByTestId("authority-badge")).toHaveText(
       "Vehicle failsafe active · manual control unavailable",
@@ -510,6 +520,41 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       "Telemetry: Live (3)",
     );
     await expect(page.locator("body")).not.toContainText("P0 MCU FAILSAFE");
+
+    const uniquePeer1Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+    );
+    await expect(uniquePeer1Card).toHaveAttribute(
+      "title",
+      new RegExp(
+        `\\(${peer1Endpoint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)$`,
+      ),
+    );
+
+    // Check unique-peer endpoint tooltips on Fleet Exceptions, Diagnostics, and Analysis before returning to Vehicle workspace.
+    await page.getByTestId("workspace-tab-cop").click();
+    await page.getByTestId("cop-solo-tab-alerts").click();
+    await expect(page.locator(".exception-select").first()).toHaveAttribute(
+      "title",
+      `UXS #1 (${peer1Endpoint}) · P4 McuFailsafe · mcu-failsafe`,
+    );
+    await page.getByTestId("workspace-tab-bench").click();
+    await expect(page.getByTestId("bench-scope-target")).toHaveAttribute(
+      "title",
+      `UXS #1 · quadcopter (${peer1Endpoint})`,
+    );
+    await page.getByTestId("workspace-tab-cortex").click();
+    await expect(page.getByTestId("cortex-target-context")).toHaveAttribute(
+      "title",
+      new RegExp(
+        `\\(${peer1Endpoint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)$`,
+      ),
+    );
+    await page.getByTestId("workspace-tab-pilot").click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
 
     // 3. Pause UXS #1 telemetry while WHEP video remains Live -> Telemetry degrades to Partial (2/3 live),
     //    retains last-known P4 fault, and once link_lost locks all buttons shows "Video live · vehicle data <N>s old · controls locked".
@@ -546,14 +591,6 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     // 4. Spawn colliding sysid=1 peer on a second loopback UDP port and verify <host:port> across
     //    FleetFilmstrip, Fleet Roster, AuthorityBanner, VehicleHud, ControlPanel, and #76 -> #77 COMMAND ACCEPTED.
     const peer2EntityId = await spawnCollidingPeer(1);
-    const extractEndpointFromEntityId = (entityId: string): string => {
-      const m = /\.v4-127-0-0-1-p(\d+)-s1$/.exec(entityId);
-      if (!m) {
-        throw new Error(`unexpected colliding entityId ${entityId}`);
-      }
-      return `127.0.0.1:${m[1]}`;
-    };
-    const peer1Endpoint = extractEndpointFromEntityId(info.vehicles.quadcopter);
     const peer2Endpoint = extractEndpointFromEntityId(peer2EntityId);
     expect(peer1Endpoint).not.toBe(peer2Endpoint);
 
@@ -595,11 +632,18 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       `UXS #1 · ${peer2Endpoint}`,
     );
 
-    // Switch to Fleet workspace and verify Roster + Summary disambiguate <host:port>, plus zero horizontal overflow at 1024x768 and 200% zoom (512x384, 720x450).
+    // Switch to Fleet workspace and verify Roster + Summary disambiguate <host:port> without clipping the endpoint element
+    // across 1024x768 (196px rail, both panels open), 1440x900 (220px rail, both panels open), and 200% zoom (720x450, 512x384),
+    // including 160-character vehicle names and full IPv6 [2001:db8:85a3:0:0:8a2e:370:7334]:14563 endpoints!
     await page.getByTestId("workspace-tab-cop").click();
+    await page.getByTestId("cop-solo-tab-summary").click();
     const rosterToggle = page.getByTestId("cop-roster-toggle");
+    const inspectorToggle = page.getByTestId("cop-inspector-toggle");
     if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
       await rosterToggle.click();
+    }
+    if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+      await inspectorToggle.click();
     }
     const rosterPanel = page.getByTestId("cop-roster");
     await expect(rosterPanel).toContainText(peer1Endpoint);
@@ -608,13 +652,179 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       `UXS #1 · ${peer2Endpoint}`,
     );
 
+    const assertRosterEndpointsUnclipped = async (
+      expectedEndpoints: readonly string[],
+    ) => {
+      const metrics = await page.evaluate(() => {
+        const els = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '[data-testid="cop-roster-endpoint"]',
+          ),
+        );
+        return els.map((el) => {
+          const btn = el.closest("button");
+          const elRect = el.getBoundingClientRect();
+          const btnRect = btn?.getBoundingClientRect() ?? elRect;
+          const style = window.getComputedStyle(el);
+          return {
+            text: el.textContent?.trim() ?? "",
+            clientWidth: el.clientWidth,
+            scrollWidth: el.scrollWidth,
+            clientHeight: el.clientHeight,
+            scrollHeight: el.scrollHeight,
+            rectWidth: elRect.width,
+            rectHeight: elRect.height,
+            withinButtonHoriz:
+              elRect.left >= btnRect.left - 1 &&
+              elRect.right <= btnRect.right + 1,
+            textOverflow: style.textOverflow,
+          };
+        });
+      });
+      expect(metrics.map((m) => m.text)).toEqual(
+        expect.arrayContaining([...expectedEndpoints]),
+      );
+      for (const m of metrics) {
+        expect(m.clientWidth).toBeGreaterThan(40);
+        expect(m.clientHeight).toBeGreaterThan(10);
+        expect(m.scrollWidth).toBeLessThanOrEqual(m.clientWidth + 1);
+        expect(m.scrollHeight).toBeLessThanOrEqual(m.clientHeight + 1);
+        expect(m.withinButtonHoriz).toBe(true);
+        expect(m.textOverflow).not.toBe("ellipsis");
+      }
+    };
+
     for (const vp of [
       { width: 1024, height: 768 },
-      { width: 512, height: 384 },
+      { width: 1440, height: 900 },
       { width: 720, height: 450 },
+      { width: 512, height: 384 },
     ]) {
       await page.setViewportSize(vp);
       await page.waitForTimeout(100);
+      if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+        await rosterToggle.click();
+      }
+      if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+        await inspectorToggle.click();
+      }
+      await assertRosterEndpointsUnclipped([peer1Endpoint, peer2Endpoint]);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    // Inject a 160-character callsign + full IPv6 colliding sysid=1 peer over /ws/graph and verify zero endpoint clipping across all 4 viewports!
+    const ipv6Endpoint = "[2001:db8:85a3::8a2e:370:7334]:14563";
+    const ipv6EntityId = `${info.org}.${info.platform}.robotics.uxs.vehicle.v6-20010db885a3000000008a2e03707334-p14563-s1`;
+    const longName160 = "CALLSIGN-LONG-MARITIME-PATROL-"
+      .repeat(6)
+      .slice(0, 160);
+    let activeGraphRoute: { send(data: string): void } | null = null;
+    await page.routeWebSocket("**/ws/graph", (ws) => {
+      const server = ws.connectToServer();
+      activeGraphRoute = ws;
+      ws.onMessage((msg) => {
+        if (typeof msg === "string") {
+          server.send(msg);
+        }
+      });
+      server.onMessage((msg) => {
+        if (typeof msg === "string") {
+          ws.send(msg);
+        }
+      });
+    });
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.reload();
+    await expect
+      .poll(() => activeGraphRoute !== null, { timeout: 10_000 })
+      .toBe(true);
+    await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+      "Live · synced",
+      { timeout: 10_000 },
+    );
+
+    const nowIso = new Date().toISOString();
+    const mkTriple = (subject: string, predicate: string, object: unknown) => ({
+      subject,
+      predicate,
+      object,
+      source: "e2e",
+      timestamp: nowIso,
+      confidence: 1,
+    });
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: ipv6EntityId,
+        revision: 99_999,
+        payload: {
+          id: ipv6EntityId,
+          updated_at: nowIso,
+          triples: [
+            mkTriple(ipv6EntityId, "dc.terms.title", longName160),
+            mkTriple(ipv6EntityId, "uxs.domain.kind", "quadcopter"),
+            mkTriple(ipv6EntityId, "uxs.authority.state", "companion-teleop"),
+            mkTriple(ipv6EntityId, "uxs.mode.companion", "teleop-velocity"),
+            mkTriple(ipv6EntityId, "uxs.link.tier", "mesh-high-rate"),
+            mkTriple(ipv6EntityId, "uxs.health.armed", true),
+            mkTriple(ipv6EntityId, "uxs.health.flags", {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            }),
+            mkTriple(ipv6EntityId, "uxs.health.failsafes", 0),
+            mkTriple(ipv6EntityId, "uxs.health.crcerrors", 0),
+            mkTriple(ipv6EntityId, "uxs.health.loopdtus", 1000),
+            mkTriple(ipv6EntityId, "uxs.health.maxloopdtus", 1200),
+            mkTriple(ipv6EntityId, "uxs.health.rttus", 650),
+            mkTriple(ipv6EntityId, "uxs.attitude.quaternion", [1, 0, 0, 0]),
+            mkTriple(ipv6EntityId, "uxs.attitude.rates", [0.01, -0.02, 0.03]),
+            mkTriple(ipv6EntityId, "uxs.kinematics.ned", [12, -8, -18]),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vx", 1.5),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vy", -0.4),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vz", 0.0),
+            mkTriple(ipv6EntityId, "uxs.kinematics.headingdeg", 90),
+            mkTriple(ipv6EntityId, "geo.location.latitude", 30.2672),
+            mkTriple(ipv6EntityId, "geo.location.longitude", -97.7431),
+            mkTriple(ipv6EntityId, "geo.location.altitude", 150),
+            mkTriple(ipv6EntityId, "entity.indexing.profile", "signal"),
+            mkTriple(ipv6EntityId, "uxs.observation.timestamp", nowIso),
+          ],
+        },
+      }),
+    );
+
+    await page.getByTestId("workspace-tab-cop").click();
+    await expect(rosterToggle).toContainText("Roster (", { timeout: 5_000 });
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${ipv6EntityId}"]`,
+      ),
+    ).toHaveCount(1, { timeout: 5_000 });
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+        await rosterToggle.click();
+      }
+      if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+        await inspectorToggle.click();
+      }
+      await assertRosterEndpointsUnclipped([
+        peer1Endpoint,
+        peer2Endpoint,
+        ipv6Endpoint,
+      ]);
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );

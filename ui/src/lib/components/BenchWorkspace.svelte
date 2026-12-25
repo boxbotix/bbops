@@ -28,6 +28,8 @@
     buildHealthStrip,
     buildVehicleCollisionIndex,
     formatVehicleTargetTag,
+    overlayLatestTelemetryTransition,
+    resolveVehicleEndpoint,
   } from "$lib/hud/view-model";
   import { formatTransitionEvent } from "$lib/skg/graphology-adapter";
   import {
@@ -68,7 +70,7 @@
   let lastTransientKey = "";
 
   const selectedEntity = $derived(viewportStore.selectedEntity);
-  const selectedVehicle = $derived(
+  const rawSelectedVehicle = $derived(
     isVehicleEntity(selectedEntity) ? selectedEntity : null,
   );
   const selectedContact = $derived(
@@ -86,10 +88,26 @@
       telemetryStore.getVehicleKeysForSysId?.(sysid),
     ),
   );
+  const selectedVehicle = $derived(
+    rawSelectedVehicle
+      ? overlayLatestTelemetryTransition(
+          rawSelectedVehicle,
+          telemetryStore.events,
+          collisionIndex,
+        )
+      : null,
+  );
   const selectedTargetTag = $derived(
     selectedVehicle
       ? formatVehicleTargetTag(selectedVehicle, collisionIndex)
       : null,
+  );
+  const selectedVehicleEndpoint = $derived(
+    selectedVehicle ? resolveVehicleEndpoint(selectedVehicle) : null,
+  );
+  const poisonedEndpoint = $derived(poisonedOwnshipId?.endpoint ?? null);
+  const commandableEndpoint = $derived(
+    commandableVehicle ? resolveVehicleEndpoint(commandableVehicle) : null,
   );
   const poisonedTargetTag = $derived(
     poisonedOwnshipId
@@ -176,6 +194,44 @@
       collisionIndex,
     );
   });
+  const dormantEndpoint = $derived.by(() => {
+    if (!dormantDraft) {
+      return null;
+    }
+    return (
+      selectedVehicle?.endpoint ??
+      parseVehicleEntityId(dormantDraft.entityId)?.endpoint ??
+      null
+    );
+  });
+  const withheldEndpoint = $derived.by(() => {
+    if (selectedVehicleEndpoint) {
+      return selectedVehicleEndpoint;
+    }
+    if (poisonedEndpoint) {
+      return poisonedEndpoint;
+    }
+    if (viewportStore.selectedEntityId) {
+      return (
+        parseVehicleEntityId(viewportStore.selectedEntityId)?.endpoint ?? null
+      );
+    }
+    return null;
+  });
+
+  function formatBenchEndpointTooltip(
+    text: string | null | undefined,
+    endpoint: string | null,
+  ): string | undefined {
+    if (!text) {
+      return undefined;
+    }
+    if (endpoint && !text.includes(endpoint)) {
+      return `${text} (${endpoint})`;
+    }
+    return text;
+  }
+
   const withheldTargetTag = $derived.by(() => {
     if (selectedTargetTag) {
       return selectedTargetTag;
@@ -596,7 +652,14 @@
         {/each}
       </div>
     {:else if poisonedOwnshipId}
-      <span class="bar-muted" data-testid="bench-poisoned-notice">
+      <span
+        class="bar-muted"
+        data-testid="bench-poisoned-notice"
+        title={formatBenchEndpointTooltip(
+          `${poisonedTargetTag} is POISONED`,
+          poisonedEndpoint,
+        )}
+      >
         {poisonedTargetTag} is POISONED — 0xB1 MCU diagnostics failed to decode.
       </span>
     {:else if contactSummary}
@@ -631,7 +694,21 @@
     >
       <div class="panel-head">
         <strong>20 HZ TELEMETRY OSCILLOSCOPE (15 S RING · 300 SAMPLES)</strong>
-        <span class="muted">
+        <span
+          class="muted"
+          data-testid="bench-scope-target"
+          title={selectedVehicle && !selectedVehicle.poisoned
+            ? formatBenchEndpointTooltip(
+                `${selectedTargetTag} · ${selectedVehicle.domain}`,
+                selectedVehicleEndpoint,
+              )
+            : poisonedOwnshipId
+              ? formatBenchEndpointTooltip(
+                  `${poisonedTargetTag} · POISONED`,
+                  poisonedEndpoint,
+                )
+              : undefined}
+        >
           {#if selectedVehicle && !selectedVehicle.poisoned}
             {selectedTargetTag} · {selectedVehicle.domain}
           {:else if poisonedOwnshipId}
@@ -683,6 +760,10 @@
           <p
             class="provenance-headline"
             data-testid="bench-provenance-headline"
+            title={formatBenchEndpointTooltip(
+              provenanceCopy.headline,
+              commandableEndpoint,
+            )}
           >
             {provenanceCopy.headline}
           </p>
@@ -866,7 +947,12 @@
           data-target-sysid={commandableVehicle.sysid}
         >
           <div class="summary-head">
-            <strong>
+            <strong
+              title={formatBenchEndpointTooltip(
+                `LOCAL DRAFT SUMMARY · TARGET ${commandableTargetTag} (${commandableVehicle.domain})`,
+                commandableEndpoint,
+              )}
+            >
               LOCAL DRAFT SUMMARY · TARGET {commandableTargetTag} ({commandableVehicle.domain})
             </strong>
             <span class="muted">
@@ -876,7 +962,14 @@
             </span>
           </div>
           {#if stagedDiffs.length === 0}
-            <p class="summary-empty" data-testid="bench-change-summary-empty">
+            <p
+              class="summary-empty"
+              data-testid="bench-change-summary-empty"
+              title={formatBenchEndpointTooltip(
+                `No local parameter changes staged for ${commandableTargetTag}.`,
+                commandableEndpoint,
+              )}
+            >
               No local parameter changes staged for {commandableTargetTag}.
             </p>
           {:else}
@@ -931,11 +1024,25 @@
           {provenanceCopy.unavailableApplyNotice}
         </p>
       {:else}
-        <p class="withheld-note" data-testid="bench-tuning-withheld">
+        <p
+          class="withheld-note"
+          data-testid="bench-tuning-withheld"
+          title={formatBenchEndpointTooltip(
+            withheldExplanation,
+            withheldEndpoint,
+          )}
+        >
           {withheldExplanation}
         </p>
         {#if dormantDraft}
-          <div class="dormant-draft-box" data-testid="bench-dormant-draft">
+          <div
+            class="dormant-draft-box"
+            data-testid="bench-dormant-draft"
+            title={formatBenchEndpointTooltip(
+              dormantTargetTag,
+              dormantEndpoint,
+            )}
+          >
             <span>
               Dormant local draft retained for {dormantTargetTag} ({dormantDraft
                 .diffs.length} staged vs. {dormantDraft.baselineSource ===

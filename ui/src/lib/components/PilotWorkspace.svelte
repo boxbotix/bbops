@@ -23,6 +23,7 @@
     evaluateVehicleFreshness,
     extractAbnormalHealthChips,
     formatLiveVideoStaleCopy,
+    overlayLatestTelemetryTransition,
   } from "$lib/hud/view-model";
   import {
     type SkgStore,
@@ -169,26 +170,38 @@
     selectedContact ? buildExternalContactSummary(selectedContact) : null,
   );
 
+  const effectiveSelectedVehicle = $derived(
+    selectedVehicle
+      ? overlayLatestTelemetryTransition(
+          selectedVehicle,
+          freshnessContext?.telemetryEvents ?? telemetryStore.events,
+          collisionIndex,
+        )
+      : null,
+  );
+
   const selectedFreshness = $derived.by(() => {
     if (!freshnessContext) {
       return null;
     }
-    if (selectedVehicle) {
+    if (effectiveSelectedVehicle) {
       const vkey =
-        selectedVehicle.vehicleKey ??
-        parseVehicleEntityId(selectedVehicle.id)?.vehicleKey ??
-        String(selectedVehicle.sysid);
-      return evaluateVehicleFreshness(selectedVehicle, {
+        effectiveSelectedVehicle.vehicleKey ??
+        parseVehicleEntityId(effectiveSelectedVehicle.id)?.vehicleKey ??
+        String(effectiveSelectedVehicle.sysid);
+      return evaluateVehicleFreshness(effectiveSelectedVehicle, {
         telemetryLink:
           freshnessContext.telemetryLink ??
           (freshnessContext.getTelemetryLinkByKey
             ? freshnessContext.getTelemetryLinkByKey(
                 vkey,
-                selectedVehicle.sysid,
+                effectiveSelectedVehicle.sysid,
               )
-            : freshnessContext.getTelemetryLink?.(selectedVehicle.sysid)) ??
+            : freshnessContext.getTelemetryLink?.(
+                effectiveSelectedVehicle.sysid,
+              )) ??
           telemetryStore.getLinkState(
-            telemetryLookupKeyFromParts(vkey, selectedVehicle.sysid),
+            telemetryLookupKeyFromParts(vkey, effectiveSelectedVehicle.sysid),
           ),
         telemetryStatus:
           freshnessContext.telemetryStatus ?? telemetryStore.status,
@@ -224,11 +237,11 @@
   });
 
   const abnormalChips = $derived(
-    selectedVehicle
+    effectiveSelectedVehicle
       ? extractAbnormalHealthChips(
           buildHealthStrip(
-            selectedVehicle.healthFlags,
-            selectedVehicle.sysStatus,
+            effectiveSelectedVehicle.healthFlags,
+            effectiveSelectedVehicle.sysStatus,
           ),
         )
       : [],
@@ -272,7 +285,7 @@
       isPoisonedOwnshipSelected ||
       selectedFreshness.staleReason === "link_lost" ||
       selectedFreshness.staleReason === "fleet_disconnected" ||
-      selectedVehicle?.authority === "direct-crsf-override";
+      effectiveSelectedVehicle?.authority === "direct-crsf-override";
     if (guaranteedAllLocked) {
       return formatLiveVideoStaleCopy(selectedFreshness.ageMs, []);
     }

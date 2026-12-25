@@ -148,6 +148,7 @@ export interface TelemetryStore {
   kinematicsEntries(): IterableIterator<[number, VehicleKinematics]>;
   kinematicsByKeyEntries?(): IterableIterator<[string, VehicleKinematics]>;
   getVehicleKeysForSysId?(sysid: number): ReadonlySet<string>;
+  hasCurrentSessionSample?(keyOrSysId: number | string): boolean;
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
@@ -599,6 +600,9 @@ export function createTelemetryStore(
   let droppedOutOfOrder = 0;
   let malformedFrames = 0;
   let hasEstablishedOnce = false;
+  let connectionEpoch = 0;
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const packetConnectionEpochByKey = new Map<string, number>();
 
   let status = $state<WsConnectionStatus>("disconnected");
   let vehicleCount = $state(0);
@@ -628,6 +632,7 @@ export function createTelemetryStore(
     const hadKinematics = kinematicsByKey.delete(victimKey);
     const hadLink = linkStateByKey.delete(victimKey);
     lastLinkTransitionTsByKey.delete(victimKey);
+    packetConnectionEpochByKey.delete(victimKey);
     clearKeySessionLatches(victimKey);
     let removedKey = false;
     if (victimSysId !== undefined) {
@@ -784,6 +789,7 @@ export function createTelemetryStore(
     registerVehicleKey(vkey, sysid);
     const entry = linkStateByKey.get(vkey);
     if (entry === undefined) {
+      packetConnectionEpochByKey.set(vkey, connectionEpoch);
       linkStateByKey.set(vkey, {
         ...(endpoint !== undefined ? { vehicleKey: vkey, endpoint } : {}),
         sysid,
@@ -804,6 +810,9 @@ export function createTelemetryStore(
       entry.linkLost &&
       entry.linkLostTimestamp !== null &&
       packetTimestamp < entry.linkLostTimestamp;
+    if (!predatesActiveLoss) {
+      packetConnectionEpochByKey.set(vkey, connectionEpoch);
+    }
     if (
       !predatesActiveLoss &&
       (entry.lastPacketTimestamp === null ||
@@ -1097,6 +1106,7 @@ export function createTelemetryStore(
     linkStateByKey.clear();
     keysBySysId.clear();
     lastLinkTransitionTsByKey.clear();
+    packetConnectionEpochByKey.clear();
     clearAllSessionLatches();
     eventRing.fill(undefined);
     ringWriteIdx = 0;
@@ -1104,6 +1114,7 @@ export function createTelemetryStore(
     droppedOutOfOrder = 0;
     malformedFrames = 0;
     hasEstablishedOnce = false;
+    connectionEpoch = 0;
     vehicleCount = 0;
     if (hadLinkState) {
       linkStateVersion += 1;
@@ -1139,6 +1150,7 @@ export function createTelemetryStore(
     onDisconnect(info) {
       clearAllSessionLatches();
       if (info.wasConnected) {
+        connectionEpoch += 1;
         lastDisconnectedAt = info.timestamp;
       }
     },
@@ -1217,6 +1229,13 @@ export function createTelemetryStore(
     },
     kinematicsByKeyEntries() {
       return kinematicsByKey.entries();
+    },
+    hasCurrentSessionSample(keyOrSysId: number | string) {
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return (
+        resolved !== undefined &&
+        packetConnectionEpochByKey.get(resolved) === connectionEpoch
+      );
     },
     getVehicleKeysForSysId(sysid: number): ReadonlySet<string> {
       void linkStateVersion;
