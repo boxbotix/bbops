@@ -33,14 +33,21 @@
     aria-label="UXS vehicle authority and safety health"
   >
     <div class="banner-primary">
-      <span class="entity-tag">
-        UXS #{presentation.sysid} · {presentation.domain}
+      <span
+        class="entity-tag"
+        title={presentation.endpoint
+          ? `${presentation.targetTag} · ${presentation.domain} (${presentation.endpoint})`
+          : `${presentation.targetTag} · ${presentation.domain}`}
+      >
+        {presentation.targetTag} · {presentation.domain}
       </span>
 
       <span
         class="safety-badge severity-{presentation.authorityBadge.severity}"
         data-testid="authority-badge"
         data-authority={presentation.authorityBadge.authority}
+        data-authority-code={presentation.authorityBadge.code}
+        title={presentation.authorityBadge.protocolLabel}
       >
         {presentation.authorityBadge.label}
       </span>
@@ -62,10 +69,11 @@
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
           title={presentation.freshness.lastObservedAt
-            ? `Last observed ${presentation.freshness.lastObservedAt}`
-            : undefined}
+            ? `${presentation.freshness.statusLabel} · Last observed ${presentation.freshness.lastObservedAt}`
+            : presentation.freshness.statusLabel}
         >
-          {presentation.freshness.statusLabel}
+          {presentation.freshnessDisplayLabel ??
+            presentation.freshness.statusLabel}
         </span>
       {/if}
 
@@ -103,7 +111,14 @@
     aria-label="Poisoned UXS vehicle warning"
   >
     <div class="banner-primary">
-      <span class="entity-tag">UXS #{presentation.sysid}</span>
+      <span
+        class="entity-tag"
+        title={presentation.endpoint
+          ? `${presentation.targetTag} (${presentation.endpoint})`
+          : presentation.targetTag}
+      >
+        {presentation.targetTag}
+      </span>
       <span class="safety-badge severity-error" data-testid="poisoned-badge">
         POISONED{presentation.poisonError
           ? `: ${presentation.poisonError}`
@@ -114,8 +129,10 @@
           class="safety-badge severity-warning"
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
+          title={presentation.freshness.statusLabel}
         >
-          {presentation.freshness.statusLabel}
+          {presentation.freshnessDisplayLabel ??
+            presentation.freshness.statusLabel}
         </span>
       {/if}
     </div>
@@ -206,6 +223,32 @@
   .banner.compact {
     padding: 4px 10px;
     background: var(--ui-surface-elevated, #172033);
+  }
+
+  @media (min-width: 721px) {
+    .vehicle-banner.compact {
+      overflow: hidden;
+    }
+
+    .vehicle-banner.compact .banner-primary {
+      flex-wrap: nowrap;
+      overflow: hidden;
+    }
+
+    .vehicle-banner.compact .entity-tag {
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+
+    .vehicle-banner.compact .safety-badge {
+      flex: 0 1 auto;
+      min-width: 0;
+    }
+
+    .vehicle-banner.compact [data-testid="armed-badge"],
+    .vehicle-banner.compact [data-testid="banner-link-tier"] {
+      flex-shrink: 0;
+    }
   }
 
   .banner-primary,

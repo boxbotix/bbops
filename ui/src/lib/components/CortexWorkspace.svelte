@@ -27,6 +27,7 @@
     summarizeAnalysisProvenance,
   } from "$lib/cortex/view-model";
   import type { GraphQLClient } from "$lib/graphql";
+  import { buildVehicleCollisionIndex } from "$lib/hud/view-model";
   import {
     SKG_EDGE_PALETTE,
     drawSkgNodeHover,
@@ -127,6 +128,9 @@
   let isUnmounted = false;
 
   const lookupEntity = (id: string) => skgStore.getEntity(id);
+  const collisionIndex = $derived(
+    buildVehicleCollisionIndex(skgStore.entities.values()),
+  );
 
   const rankedHits = $derived(
     buildRankedCortexHits(session.rawHits, lookupEntity),
@@ -167,18 +171,27 @@
       session.activeTier,
       viewportStore.selectedEntityId,
       lookupEntity,
+      collisionIndex,
     ),
   );
 
   const inspectedEntityLabel = $derived(
     session.inspectedEntityId
-      ? formatAnalysisEntityRef(session.inspectedEntityId, lookupEntity)
+      ? formatAnalysisEntityRef(
+          session.inspectedEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
       : "none",
   );
 
   const currentSelectionLabel = $derived(
     viewportStore.selectedEntityId
-      ? formatAnalysisEntityRef(viewportStore.selectedEntityId, lookupEntity)
+      ? formatAnalysisEntityRef(
+          viewportStore.selectedEntityId,
+          lookupEntity,
+          collisionIndex,
+        )
       : "none",
   );
 

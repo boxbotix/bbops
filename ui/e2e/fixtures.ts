@@ -76,6 +76,7 @@ export interface CopStackFixture {
   injectForgedAndReplay(sysid: number): Promise<void>;
   setClockSyncLocked(sysid: number, locked: boolean): Promise<void>;
   getPeerStats(sysid: number): Promise<PeerStatsFixture>;
+  spawnCollidingPeer(sysid: number): Promise<string>;
   upsertExternalContact(contact: ExternalContactFixtureInput): Promise<void>;
 }
 
@@ -94,6 +95,7 @@ interface HarnessReply {
   ok?: boolean;
   error?: string;
   ready?: boolean;
+  entity_id?: string;
   peer_stats?: PeerStatsFixture;
 }
 
@@ -348,6 +350,18 @@ async function runWithStackFixture(
           throw new Error("e2eharness getPeerStats returned no peer_stats");
         }
         return reply.peer_stats;
+      },
+      spawnCollidingPeer: async (sysid) => {
+        const reply = await harness.sendCommand({
+          action: "spawnCollidingPeer",
+          sysid,
+        });
+        if (!reply.entity_id) {
+          throw new Error(
+            "e2eharness spawnCollidingPeer returned no entity_id",
+          );
+        }
+        return reply.entity_id;
       },
       upsertExternalContact: async (contact) => {
         await harness.sendCommand({ action: "upsertExternalContact", contact });

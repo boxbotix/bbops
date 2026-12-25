@@ -1360,12 +1360,16 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           ?.getAttribute("data-fleet-state"),
       ).toBe("empty");
       expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Connected · waiting for vehicles");
+      expect(
         hostEl.querySelector('[data-testid="fleet-health-badge"]')?.textContent,
-      ).toContain("No vehicles detected");
+      ).toContain("Connected · waiting for vehicles");
       expect(
         hostEl.querySelector('[data-testid="cop-exceptions-empty"]')
           ?.textContent,
-      ).toContain("No ownship UXS vehicles detected.");
+      ).toContain("Connected · waiting for vehicles.");
 
       // 3. Ingest two live fault-free vehicles: Quad #1 (sitl-local, ARMED) + Boat #2 (mesh-supervisory, DISARMED).
       const quad1 = buildVehicleStoredPayload(
@@ -2741,7 +2745,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).toMatch(/^\d+px$/);
       expect(
         hostEl.querySelector('[data-testid="fleet-health-badge"]')?.textContent,
-      ).toContain("No vehicles detected");
+      ).toContain("Connected · waiting for vehicles");
 
       // Populate 14 UXS vehicles (including overlong 140-char title + multiple active faults) and 3 external contacts (17 total).
       const longTitle =
@@ -2840,7 +2844,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(
         hostEl.querySelector('[data-testid="cop-summary-authority"]')
           ?.textContent,
-      ).toContain("P2");
+      ).toContain("Manual mode selected");
+      expect(
+        hostEl
+          .querySelector('[data-testid="cop-summary-authority"]')
+          ?.getAttribute("title"),
+      ).toBe("P2 CompanionTeleop · companion-teleop");
       expect(
         hostEl.querySelector('[data-testid="cop-summary-propulsion"]')
           ?.textContent,
@@ -4390,6 +4399,1015 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       } else {
         Reflect.deleteProperty(HTMLMediaElement.prototype, "srcObject");
       }
+    }
+  });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("carries <host:port> across Roster, headers, ControlPanel, and confirmations on collisions, aligns P2 readiness with Engage Teleop, releases once on Escape inside SITL drawer, and matches live-video stale lock copy to the 5 buttons across pending/Disarm/signing/P4 transitions (#137)", async () => {
+    vi.useFakeTimers();
+    let clockMs = Date.parse("2026-12-25T12:15:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+
+    // Real reactive WHEP VideoStreamStore backed by in-memory stubbed WebRTC/fetch for v4-127-0-0-1-p14561-s1.
+    const syntheticStream = { id: "whep-137" } as unknown as MediaStream;
+    class StubWhepPeerConnection {
+      connectionState: RTCPeerConnectionState = "new";
+      iceConnectionState: RTCIceConnectionState = "new";
+      iceGatheringState: RTCIceGatheringState = "complete";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      oniceconnectionstatechange: (() => void) | null = null;
+      onicegatheringstatechange: (() => void) | null = null;
+      addTransceiver(): RTCRtpTransceiver {
+        return {} as RTCRtpTransceiver;
+      }
+      async createOffer(): Promise<RTCSessionDescriptionInit> {
+        return { type: "offer", sdp: "v=0\r\nm=video 9 RTP/SAVPF 96\r\n" };
+      }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = d;
+      }
+      async setRemoteDescription(): Promise<void> {
+        this.ontrack?.({
+          track: {
+            kind: "video",
+            readyState: "live",
+            onended: null,
+            stop: () => {},
+          } as unknown as MediaStreamTrack,
+          streams: [syntheticStream],
+        } as unknown as RTCTrackEvent);
+        this.connectionState = "connected";
+        this.iceConnectionState = "connected";
+        this.onconnectionstatechange?.();
+      }
+      getReceivers(): RTCRtpReceiver[] {
+        return [];
+      }
+      close(): void {}
+    }
+    vi.stubGlobal("RTCPeerConnection", StubWhepPeerConnection);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/video/streams") {
+          return new Response(
+            JSON.stringify({
+              streams: [
+                {
+                  id: "whep-v4-127-0-0-1-p14561-s1",
+                  vehicle_key: "v4-127-0-0-1-p14561-s1",
+                  sysid: 1,
+                  has_endpoint: true,
+                  protocol: "whep",
+                  media_type: "video",
+                  whep_url: "http://127.0.0.1:8889/quad1/whep",
+                  origin: "http://127.0.0.1:8889",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (init?.method === "POST") {
+          return new Response("v=0\r\nm=video 9 RTP/SAVPF 96\r\n", {
+            status: 201,
+            headers: {
+              "Content-Type": "application/sdp",
+              Location: "/quad1/whep/s1",
+            },
+          });
+        }
+        if (init?.method === "DELETE") {
+          return new Response(null, { status: 200 });
+        }
+        throw new Error(`unexpected fetch ${url}`);
+      }),
+    );
+    const videoStore = createVideoStreamStore();
+
+    const teleopCalls: Array<Record<string, unknown>> = [];
+    const commandCalls: Array<Record<string, unknown>> = [];
+    let holdCommandPromise = false;
+    const resolvers: {
+      heldCommand:
+        | ((res: {
+            ok: true;
+            result: {
+              command_id: string;
+              sysid: number;
+              vehicle_id?: string;
+              cmd_id: number;
+              action: string;
+              phase: "pending";
+              detail: string;
+              issued_ms: number;
+            };
+          }) => void)
+        | null;
+      stalledRenewal:
+        | ((res: {
+            ok: true;
+            result: {
+              sysid: number;
+              vehicle_id?: string;
+              lease_active: boolean;
+              expires_ms: number;
+            };
+          }) => void)
+        | null;
+    } = {
+      heldCommand: null,
+      stalledRenewal: null,
+    };
+    let signingActiveOnHost = false;
+    let signingHoldoffMs = 0;
+    let signingClockLocked = true;
+    let stallRenewal = false;
+    let cmdSeq = 0;
+
+    const controlClient = {
+      async submitCommand(req: {
+        sysid: number;
+        vehicle_id?: string;
+        action: string;
+      }) {
+        commandCalls.push({ ...req });
+        cmdSeq += 1;
+        const commandId = `boxbotix.local.robotics.uxs.command.s${req.sysid}t100nbootc${cmdSeq}`;
+        const wire = {
+          ok: true as const,
+          result: {
+            command_id: commandId,
+            sysid: req.sysid,
+            ...(req.vehicle_id ? { vehicle_id: req.vehicle_id } : {}),
+            cmd_id: req.action === "disarm" ? 400 : 17,
+            action: req.action,
+            phase: "pending" as const,
+            detail: "Awaiting #77 COMMAND_ACK",
+            issued_ms: clockMs,
+          },
+        };
+        if (holdCommandPromise) {
+          return await new Promise<typeof wire>((resolve) => {
+            resolvers.heldCommand = resolve;
+          });
+        }
+        return wire;
+      },
+      async submitTeleop(req: {
+        sysid: number;
+        vehicle_id?: string;
+        engage?: boolean;
+        stop?: boolean;
+      }) {
+        teleopCalls.push({ ...req });
+        if (stallRenewal && !req.engage && !req.stop) {
+          return await new Promise<{
+            ok: true;
+            result: {
+              sysid: number;
+              vehicle_id?: string;
+              lease_active: boolean;
+              expires_ms: number;
+            };
+          }>((resolve) => {
+            resolvers.stalledRenewal = resolve;
+          });
+        }
+        return {
+          ok: true as const,
+          result: {
+            sysid: req.sysid,
+            ...(req.vehicle_id ? { vehicle_id: req.vehicle_id } : {}),
+            lease_active: !req.stop,
+            expires_ms: clockMs + 240,
+          },
+        };
+      },
+      async getStatus(sysid?: number, vehicleId?: string) {
+        return {
+          ok: true as const,
+          result: {
+            signing_active: signingActiveOnHost,
+            holdoff_ms: 5000,
+            server_now_ms: clockMs,
+            vehicles:
+              sysid !== undefined
+                ? [
+                    {
+                      ...(vehicleId ? { vehicle_id: vehicleId } : {}),
+                      sysid,
+                      signing_active: signingActiveOnHost,
+                      clock_sync_locked: signingClockLocked,
+                      link_lost: false,
+                      holdoff_remaining_ms: signingHoldoffMs,
+                    },
+                  ]
+                : [],
+          },
+        };
+      },
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+        controlClient: controlClient as never,
+        now: () => clockMs,
+      },
+    });
+
+    const flushMicro = async () => {
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+      flushSync();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    };
+
+    const readEnabledButtonLabels = (): string[] => {
+      const pairs: ReadonlyArray<[string, string]> = [
+        ["cmd-arm", "Arm"],
+        ["cmd-hold-position", "Hold Position"],
+        ["cmd-mode-teleop", "Teleop Mode"],
+        ["cmd-mode-autonomous", "Auto Mode"],
+        ["cmd-disarm", "Disarm"],
+      ];
+      return pairs
+        .filter(([tid]) => {
+          const btn = hostEl.querySelector(
+            `[data-testid="${tid}"]`,
+          ) as HTMLButtonElement | null;
+          return Boolean(btn && !btn.disabled);
+        })
+        .map(([, label]) => label);
+    };
+
+    try {
+      Object.defineProperty(window, "innerWidth", {
+        value: 1440,
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: 900,
+        configurable: true,
+      });
+      window.dispatchEvent(new Event("resize"));
+
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1Rig.latest.serverOpen();
+      ws2Rig.latest.serverOpen();
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 0,
+        }),
+      );
+      flushSync();
+
+      // 1. Synced with zero vehicles -> Connected · waiting for vehicles (never Live (0) or FLEET NOMINAL).
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Connected · waiting for vehicles");
+      expect(
+        hostEl.querySelector('[data-testid="fleet-health-badge"]')?.textContent,
+      ).toContain("Connected · waiting for vehicles");
+
+      // 2. Ingest two live vehicles colliding on sysid=1 across 127.0.0.1:14561 and 127.0.0.1:14562!
+      const putVehicle = (
+        endpoint: string,
+        sysid: number,
+        overrides: Record<string, unknown>,
+        rev: number,
+        obsMs = clockMs,
+      ) => {
+        const obsIso = new Date(obsMs).toISOString();
+        const payload = buildVehicleStoredPayload(
+          sysid,
+          {
+            "uxs.domain.kind": "quadcopter",
+            "uxs.authority.state": "companion-teleop",
+            "uxs.link.tier": "sitl-local",
+            "uxs.health.armed": true,
+            "uxs.health.crcerrors": 0,
+            ...overrides,
+          },
+          { endpoint, observedAt: obsIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: payload.id,
+            revision: rev,
+            payload,
+          }),
+        );
+        return payload;
+      };
+
+      let rev = 1;
+      const vehA = putVehicle(
+        "127.0.0.1:14561",
+        1,
+        { "dc.terms.title": "UXS-1" },
+        rev++,
+      );
+      const vehB = putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": false,
+        },
+        rev++,
+      );
+      flushSync();
+
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Live (2)");
+
+      // Roster & Filmstrip disambiguate both #1 vehicles by <host:port>.
+      const rosterTexts = Array.from(
+        hostEl.querySelectorAll('[data-testid="cop-roster-vehicle"]'),
+      ).map((el) => el.textContent ?? "");
+      expect(rosterTexts[0]).toContain("#1 UXS-1 · 127.0.0.1:14561");
+      expect(rosterTexts[1]).toContain("#1 UXS-1 · 127.0.0.1:14562");
+
+      // Select vehA in Fleet: ControlPanel is unmounted, so armed fresh P2 uses neutral "Manual mode selected" (unknown signing eligibility).
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="vehicle-authority-banner"]')
+          ?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561 · quadcopter");
+      expect(
+        hostEl
+          .querySelector('[data-testid="authority-badge"]')
+          ?.textContent?.trim(),
+      ).toBe("Manual mode selected");
+      expect(
+        hostEl
+          .querySelector('[data-testid="authority-badge"]')
+          ?.getAttribute("title"),
+      ).toBe("P2 CompanionTeleop · companion-teleop");
+      expect(
+        hostEl.querySelector('[data-testid="cop-summary-identity"]')
+          ?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561");
+
+      // Diagnostics header, provenance, and draft summary carry <host:port> on collision.
+      viewportStore.setWorkspace("bench");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="bench-workspace"]')?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561 · quadcopter");
+      expect(
+        hostEl.querySelector('[data-testid="bench-provenance-headline"]')
+          ?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561");
+      expect(
+        hostEl.querySelector('[data-testid="bench-change-summary"]')
+          ?.textContent,
+      ).toContain("TARGET UXS #1 · 127.0.0.1:14561 (quadcopter)");
+
+      // 3. Switch to Vehicle (PilotWorkspace): check P2 authority vs actual Engage Teleop button across disarmed Bench, supervisory, signing warmup, ready, engaged, Escape inside SITL drawer, and renewal!
+      viewportStore.selectEntity(vehB.id); // disarmed direct-bench P2
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      await flushMicro();
+
+      const engageBtn = () =>
+        hostEl.querySelector(
+          '[data-testid="teleop-engage-btn"]',
+        ) as HTMLButtonElement | null;
+      const topbarAuth = () =>
+        hostEl
+          .querySelector('[data-testid="authority-badge"]')
+          ?.textContent?.trim() ?? "";
+
+      // Disarmed Bench: Engage disabled -> "Manual mode selected · disarmed" (never "Manual control ready").
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(topbarAuth()).toBe("Manual mode selected · disarmed");
+      expect(
+        hostEl.querySelector('[data-testid="vehicle-hud"]')?.textContent,
+      ).toContain("SYS#1 · 127.0.0.1:14562 · quadcopter");
+      expect(
+        hostEl.querySelector('[data-testid="control-panel"]')?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14562 · quadcopter");
+
+      // Supervisory P2 on vehB -> Engage collapsed -> "Manual mode selected · supervisory link".
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.link.tier": "mesh-supervisory",
+          "uxs.health.armed": true,
+        },
+        rev++,
+      );
+      flushSync();
+      expect(engageBtn()).toBeNull();
+      expect(topbarAuth()).toBe("Manual mode selected · supervisory link");
+
+      // Switch to armed sitl-local vehA with host signing warmup active (after WS #1 reconnect re-fetches /control/status) -> Engage disabled -> "Manual mode selected · signing warmup".
+      signingActiveOnHost = true;
+      signingHoldoffMs = 3_000;
+      viewportStore.selectEntity(vehA.id);
+      ws1Rig.latest.serverDrop(1006, "reconnect");
+      await vi.advanceTimersByTimeAsync(600);
+      ws1Rig.latest.serverOpen();
+      flushSync();
+      await flushMicro();
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(topbarAuth()).toBe("Manual mode selected · signing warmup");
+
+      // Clear signing warmup -> Engage enabled -> "Manual control ready"!
+      signingActiveOnHost = false;
+      signingHoldoffMs = 0;
+      ws1Rig.latest.serverDrop(1006, "reconnect");
+      await vi.advanceTimersByTimeAsync(600);
+      ws1Rig.latest.serverOpen();
+      flushSync();
+      await flushMicro();
+      expect(engageBtn()?.disabled).toBe(false);
+      expect(topbarAuth()).toBe("Manual control ready");
+
+      // Engage teleop on vehA -> "Manual control active · Esc to release" in BOTH topbar and ControlPanel!
+      engageBtn()!.click();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+      expect(
+        hostEl.querySelector('[data-testid="control-engagement-banner"]')
+          ?.textContent,
+      ).toContain("Manual control active · Esc to release");
+
+      // Open SITL drawer, focus inside #sitl-lab-drawer, verify movement key 'w' outside padEl stays scoped (0 motion),
+      // and press unmodified Escape inside #sitl-lab-drawer: releases teleop ONCE AND closes drawer + returns focus to sitl-lab-toggle!
+      const sitlToggle = hostEl.querySelector(
+        '[data-testid="sitl-lab-toggle"]',
+      ) as HTMLButtonElement;
+      sitlToggle.focus();
+      sitlToggle.click();
+      flushSync();
+      const sitlDrawer = hostEl.querySelector(
+        '[data-testid="sitl-lab-drawer"]',
+      ) as HTMLElement;
+      expect(sitlDrawer).not.toBeNull();
+      const sitlBlackoutBtn = sitlDrawer.querySelector(
+        '[data-testid="sitl-blackout-btn"]',
+      ) as HTMLButtonElement;
+      sitlBlackoutBtn.focus();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+
+      // Movement key inside SITL drawer does NOT drive teleop axes.
+      sitlBlackoutBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "w",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="teleop-axes-readout"]')
+          ?.textContent,
+      ).toContain("vx: 0.0 m/s");
+
+      const stopCountBeforeEsc = teleopCalls.filter(
+        (c) => c.stop === true,
+      ).length;
+      const escInsideDrawer = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      sitlBlackoutBtn.dispatchEvent(escInsideDrawer);
+      await flushMicro();
+
+      expect(teleopCalls.filter((c) => c.stop === true).length).toBe(
+        stopCountBeforeEsc + 1,
+      );
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+      expect(
+        hostEl.querySelector('[data-testid="sitl-lab-drawer"]'),
+      ).toBeNull();
+      expect(document.activeElement).toBe(sitlToggle);
+      expect(topbarAuth()).toBe("Manual control ready");
+
+      // Re-engage and stall renewal past 240ms confirmed lease window -> leaseRenewalPending: "Manual mode selected · awaiting lease renewal".
+      stallRenewal = true;
+      engageBtn()!.click();
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+      clockMs += 250;
+      await vi.advanceTimersByTimeAsync(250);
+      flushSync();
+      expect(topbarAuth()).toBe(
+        "Manual mode selected · awaiting lease renewal",
+      );
+      stallRenewal = false;
+      resolvers.stalledRenewal?.({
+        ok: true,
+        result: {
+          sysid: 1,
+          vehicle_id: "v4-127-0-0-1-p14561-s1",
+          lease_active: true,
+          expires_ms: clockMs + 240,
+        },
+      });
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+
+      // 4. Live WHEP video + observation_timeout before link_lost:
+      //    - Active teleop zeros and disengages and requires explicit re-engagement;
+      //    - Compare stale live-video message directly against the 5 buttons across:
+      //      (a) armed idle, (b) during Disarm submission, (c) pending Disarm,
+      //      (d) pending standard command armed vs disarmed + later #77 ACK without fabricated PREEMPTED,
+      //      (e) signing blocking motion while Hold Position remains available.
+      await flushMicro();
+      expect(videoStore.status).toBe("live");
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(1_050);
+      flushSync();
+      await flushMicro();
+
+      // Teleop zeroed and disengaged on observation_timeout; vehA (sitl-local, 4s threshold) is stale (6s) while vehB (mesh-supervisory, 11s threshold) is still fresh -> Telemetry: Partial (1/2 live).
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(topbarAuth()).toBe("Manual mode selected · vehicle data stale");
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Partial (1/2 live)");
+
+      const readLiveVideoNotices = () => ({
+        banner:
+          hostEl
+            .querySelector('[data-testid="vehicle-freshness-badge"]')
+            ?.textContent?.trim() ?? "",
+        pilot:
+          hostEl
+            .querySelector('[data-testid="pilot-freshness-chip"]')
+            ?.textContent?.trim() ?? "",
+        pad:
+          hostEl
+            .querySelector('[data-testid="teleop-pad-hint"]')
+            ?.textContent?.trim() ?? "",
+      });
+
+      // (a) Before Disarm submission (armed P2, observation_timeout, !linkLost): 4 buttons enabled -> exact match!
+      expect(readEnabledButtonLabels()).toEqual([
+        "Hold Position",
+        "Teleop Mode",
+        "Auto Mode",
+        "Disarm",
+      ]);
+      expect(readLiveVideoNotices()).toEqual({
+        banner:
+          "Video live · vehicle data 6s old · manual control locked (Hold Position, Teleop Mode, Auto Mode, Disarm available)",
+        pilot:
+          "Video live · vehicle data 6s old · manual control locked (Hold Position, Teleop Mode, Auto Mode, Disarm available)",
+        pad: "Video live · vehicle data 6s old · manual control locked (Hold Position, Teleop Mode, Auto Mode, Disarm available)",
+      });
+
+      // (b) During Disarm HTTP submission (submittingAction === "disarm"): ALL 5 buttons disabled -> "controls locked"!
+      holdCommandPromise = true;
+      (
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
+      ).click();
+      flushSync();
+      expect(readEnabledButtonLabels()).toEqual([]);
+      expect(readLiveVideoNotices()).toEqual({
+        banner: "Video live · vehicle data 6s old · controls locked",
+        pilot: "Video live · vehicle data 6s old · controls locked",
+        pad: "Video live · vehicle data 6s old · controls locked",
+      });
+
+      // (c) After Disarm HTTP submission resolves to pending (vehicle still armed): only Disarm enabled -> "(Disarm available)" while PENDING status with <host:port> is retained!
+      holdCommandPromise = false;
+      const disarmPendingId = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
+      resolvers.heldCommand?.({
+        ok: true,
+        result: {
+          command_id: disarmPendingId,
+          sysid: 1,
+          vehicle_id: "v4-127-0-0-1-p14561-s1",
+          cmd_id: 400,
+          action: "disarm",
+          phase: "pending",
+          detail: "Awaiting #77 COMMAND_ACK",
+          issued_ms: clockMs,
+        },
+      });
+      await flushMicro();
+      expect(readEnabledButtonLabels()).toEqual(["Disarm"]);
+      expect(readLiveVideoNotices().pad).toBe(
+        "Video live · vehicle data 6s old · manual control locked (Disarm available)",
+      );
+      expect(
+        hostEl.querySelector('[data-testid="control-command-status"]')
+          ?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561");
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-phase"),
+      ).toBe("pending");
+
+      // Settle Disarm via #77 COMMAND_ACK (ackresult=0) on ENTITY_STATES -> COMMAND ACCEPTED with disambiguated target!
+      const emitCommandEntity = (
+        id: string,
+        action: string,
+        phase: string,
+        ackResult: number,
+        detail: string,
+      ) => {
+        const tsIso = new Date(clockMs).toISOString();
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: id,
+            revision: rev++,
+            payload: {
+              id,
+              triples: [
+                {
+                  subject: id,
+                  predicate: "uxs.command.sysid",
+                  object: 1,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.target",
+                  object: vehA.id,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.peer",
+                  object: "127.0.0.1:14561",
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.cmdid",
+                  object: action === "disarm" ? 400 : 17,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.action",
+                  object: action,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.phase",
+                  object: phase,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.ackresult",
+                  object: ackResult,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.detail",
+                  object: detail,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.issuedms",
+                  object: clockMs,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+                {
+                  subject: id,
+                  predicate: "uxs.command.updatedms",
+                  object: clockMs,
+                  source: "control",
+                  timestamp: tsIso,
+                  confidence: 1,
+                },
+              ],
+            },
+          }),
+        );
+      };
+      emitCommandEntity(disarmPendingId, "disarm", "confirmed", 0, "Accepted");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="control-command-status"]')
+          ?.textContent,
+      ).toContain("COMMAND ACCEPTED");
+      expect(
+        hostEl.querySelector('[data-testid="control-command-target"]')
+          ?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561");
+
+      // (d) Refresh vehA live, issue Hold Position (pending), then cross observation_timeout BEFORE link_lost,
+      //     both while ARMED (only Disarm enabled) and while DISARMED (0 buttons enabled -> controls locked),
+      //     and verify pending evidence settles to COMMAND ACCEPTED on later #77 ACK without fabricated PREEMPTED!
+      putVehicle("127.0.0.1:14561", 1, { "dc.terms.title": "UXS-1" }, rev++);
+      flushSync();
+      (
+        hostEl.querySelector(
+          '[data-testid="cmd-hold-position"]',
+        ) as HTMLButtonElement
+      ).click();
+      await flushMicro();
+      const holdArmedId = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-phase"),
+      ).toBe("pending");
+
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(1_050);
+      flushSync();
+      // Armed + pending Hold Position on observation_timeout: NOT preempted, only Disarm enabled; vehB (>11s) is now also stale -> (0/2 live)!
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("(0/2 live)");
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-phase"),
+      ).toBe("pending");
+      expect(readEnabledButtonLabels()).toEqual(["Disarm"]);
+      expect(readLiveVideoNotices().pad).toBe(
+        "Video live · vehicle data 6s old · manual control locked (Disarm available)",
+      );
+
+      // Later #77 ACK resolves Hold Position to COMMAND ACCEPTED despite stale timeout!
+      emitCommandEntity(
+        holdArmedId,
+        "hold-position",
+        "confirmed",
+        0,
+        "Accepted",
+      );
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="control-command-status"]')
+          ?.textContent,
+      ).toContain("COMMAND ACCEPTED");
+
+      // Now disarmed + pending Hold Position across observation_timeout -> 0 buttons enabled -> "controls locked", then settles on ACK!
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        { "dc.terms.title": "UXS-1", "uxs.health.armed": false },
+        rev++,
+      );
+      flushSync();
+      (
+        hostEl.querySelector(
+          '[data-testid="cmd-hold-position"]',
+        ) as HTMLButtonElement
+      ).click();
+      await flushMicro();
+      const holdDisarmedId = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(1_050);
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-phase"),
+      ).toBe("pending");
+      expect(readEnabledButtonLabels()).toEqual([]);
+      expect(readLiveVideoNotices().pad).toBe(
+        "Video live · vehicle data 6s old · controls locked",
+      );
+      emitCommandEntity(
+        holdDisarmedId,
+        "hold-position",
+        "confirmed",
+        0,
+        "Accepted",
+      );
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="control-command-status"]')
+          ?.textContent,
+      ).toContain("COMMAND ACCEPTED");
+
+      // (e) Signing blocking motion while Hold Position remains available (disarmed -> Hold Position only; armed -> Hold Position, Disarm).
+      signingActiveOnHost = true;
+      signingHoldoffMs = 4_000;
+      ws1Rig.latest.serverDrop(1006, "reconnect-signing");
+      await vi.advanceTimersByTimeAsync(600);
+      ws1Rig.latest.serverOpen();
+      flushSync();
+      await flushMicro();
+      expect(readEnabledButtonLabels()).toEqual(["Hold Position"]);
+      expect(readLiveVideoNotices().pad).toContain(
+        "manual control locked (Hold Position available)",
+      );
+
+      // 5. Fresh P4 burst keeps Telemetry: Live (2) while surfacing fleet fault & plain-English P4 (zero P0),
+      //    followed by silence degrading Telemetry and retaining last-known P4 fault BOTH with and without live video!
+      signingActiveOnHost = false;
+      signingHoldoffMs = 0;
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "mcu-failsafe",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 1,
+        },
+        rev++,
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": false,
+        },
+        rev++,
+      );
+      flushSync();
+
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Live (2)");
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 1 FLEET FAULT (UXS #1 · 127.0.0.1:14561 · P4)");
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+      expect(
+        hostEl.querySelector('[data-testid="control-preemption-banner"]')
+          ?.textContent,
+      ).toContain("Vehicle failsafe active · manual control unavailable");
+      expect(hostEl.textContent).not.toContain("P0 MCU FAILSAFE");
+
+      // Emit link_lost on vehA while live video stays active -> Telemetry degrades to Partial (1/2 live),
+      // ALL 5 buttons lock -> "Video live · vehicle data ... · controls locked", and P4 LAST KNOWN fault is retained!
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(1_050);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 9,
+            msg_id: 0,
+            kind: "link_lost",
+            reasons: ["link_timeout"],
+            armed: true,
+            authority: "mcu-failsafe",
+            companion_mode: "hold-position",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: true,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: false,
+            },
+            failsafes: 1,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": false,
+        },
+        rev++,
+      );
+      flushSync();
+
+      expect(
+        hostEl.querySelector('[data-testid="stream-pill-telemetry"]')
+          ?.textContent,
+      ).toContain("Telemetry: Partial (1/2 live)");
+      expect(readEnabledButtonLabels()).toEqual([]);
+      expect(readLiveVideoNotices().pad).toBe(
+        "Video live · vehicle data 6s old · controls locked",
+      );
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("LAST KNOWN");
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+
+      // Pause video -> retained P4 fault & LAST KNOWN · 7s ago remain visible without video!
+      videoStore.pause();
+      clockMs += 1_000;
+      await vi.advanceTimersByTimeAsync(1_000);
+      flushSync();
+      await flushMicro();
+      expect(videoStore.status).toBe("paused");
+      expect(
+        hostEl.querySelector('[data-testid="vehicle-freshness-badge"]')
+          ?.textContent,
+      ).toContain("LAST KNOWN · 7s ago");
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("LAST KNOWN");
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      videoStore.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
     }
   });
 });

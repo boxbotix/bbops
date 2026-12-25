@@ -424,7 +424,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     const authBanner = page.getByTestId("vehicle-authority-banner");
     await expect(authBanner).toContainText("UXS #1 · quadcopter");
     await expect(page.getByTestId("authority-badge")).toHaveText(
-      "P2 CompanionTeleop",
+      "Manual mode selected",
+    );
+    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+      "title",
+      "P2 CompanionTeleop · companion-teleop",
     );
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
     await expect(page.getByTestId("banner-link-tier")).toHaveText("SITL");
@@ -615,7 +619,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       .toContain(`sel=${info.vehicles.rover}`);
     await expect(authBanner).toContainText("UXS #2 · rover");
     await expect(page.getByTestId("authority-badge")).toHaveText(
-      "P3 CompanionAutonomous",
+      "Autonomous mode active",
+    );
+    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+      "title",
+      "P3 CompanionAutonomous · companion-autonomous",
     );
     await expect(page.getByTestId("cortex-provenance-column")).toContainText(
       "GROUNDED PROVENANCE (23)",
@@ -731,8 +739,12 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     await expect(authBanner).toContainText("UXS #1 · quadcopter");
     await expect(page.getByTestId("authority-badge")).toHaveText(
-      "P1 DirectCrsfOverride",
+      "RC pilot override · ground station locked",
       { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+      "title",
+      "P1 DirectCrsfOverride · direct-crsf-override",
     );
     await expect(page.getByTestId("authority-badge")).toHaveClass(
       /severity-warning/,
@@ -910,7 +922,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
     await expect(page.getByTestId("fleet-nominal-badge")).toHaveCount(0);
 
-    // 2. Empty ENTITY_STATES sync (0 ownship vehicles) -> explicit "No vehicles detected", never FLEET NOMINAL.
+    // 2. Empty ENTITY_STATES sync (0 ownship vehicles) -> explicit "Connected · waiting for vehicles", never FLEET NOMINAL.
     heldGraphSockets.at(-1)!.send(
       JSON.stringify({
         type: "synced",
@@ -922,7 +934,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "Fleet data: Live · synced",
     );
     await expect(page.getByTestId("fleet-health-badge")).toHaveText(
-      "No vehicles detected",
+      "Connected · waiting for vehicles",
     );
     await expect(page.getByTestId("fleet-nominal-badge")).toHaveCount(0);
 
@@ -1923,7 +1935,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
 
     await expect(page.getByTestId("fleet-health-badge")).toHaveText(
-      "No vehicles detected",
+      "Connected · waiting for vehicles",
     );
     await expect(page.getByTestId("cop-workspace")).toHaveAttribute(
       "data-layout-tier",
@@ -1962,8 +1974,12 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(page.getByTestId("cop-summary-identity")).toContainText(
       "UXS #1",
     );
-    await expect(page.getByTestId("cop-summary-authority")).toContainText(
-      /P[1-4]/,
+    await expect(page.getByTestId("cop-summary-authority")).toHaveText(
+      "Manual mode selected",
+    );
+    await expect(page.getByTestId("cop-summary-authority")).toHaveAttribute(
+      "title",
+      "P2 CompanionTeleop · companion-teleop",
     );
     await expect(page.getByTestId("cop-summary-propulsion")).toHaveText(
       /^(ARMED|DISARMED)$/,

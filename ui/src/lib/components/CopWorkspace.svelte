@@ -16,12 +16,15 @@
     buildExternalContactSummary,
     buildFaultedOwnshipEntries,
     buildVehicleBannerView,
+    buildVehicleCollisionIndex,
     closeCopPanelOnEscape,
     computeFlightMetrics,
     evaluateVehicleFreshness,
     evaluateVehicleSafetySeverity,
+    formatRosterVehicleLabel,
     resolveCopPanelLayout,
     resolveLiveVehiclePose,
+    resolveVehicleEndpoint,
     revealCopInspectorOnSelect,
     selectBannerPresentation,
     selectCopSoloSection,
@@ -173,6 +176,13 @@
     }
   });
 
+  const collisionIndex = $derived(
+    freshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
+        telemetryStore.getVehicleKeysForSysId?.(sysid),
+      ),
+  );
+
   const resolvedFreshnessContext = $derived<FleetFreshnessContext | undefined>(
     freshnessContext
       ? {
@@ -189,6 +199,18 @@
                 telemetryStore.getLinkState(
                   telemetryLookupKeyFromParts(vkey, sysid),
                 )),
+          getTelemetryKeysForSysId:
+            freshnessContext.getTelemetryKeysForSysId ??
+            ((sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid)),
+          collisionIndex,
+          selectedVideoLive:
+            freshnessContext.selectedVideoLive ??
+            Boolean(
+              isVehicleEntity(viewportStore.selectedEntity) &&
+              !viewportStore.selectedEntity.poisoned &&
+              videoStore?.status === "live",
+            ),
+          activeControlState: freshnessContext.activeControlState,
           skgStatus: freshnessContext.skgStatus ?? skgStore.status,
           skgSynced: freshnessContext.skgSynced ?? skgStore.synced,
           skgLastSyncedRevision:
@@ -233,7 +255,11 @@
 
   const vehicleSummary = $derived(
     selectedVehicle
-      ? buildVehicleBannerView(selectedVehicle, selectedFreshness)
+      ? buildVehicleBannerView(
+          selectedVehicle,
+          selectedFreshness,
+          resolvedFreshnessContext ?? { collisionIndex },
+        )
       : null,
   );
   const poisonedSummary = $derived.by(() => {
@@ -585,7 +611,7 @@
               {:else if fleetHealth.state === "unavailable"}
                 Fleet data stream offline.
               {:else}
-                No vehicles detected.
+                Connected · waiting for vehicles.
               {/if}
             </p>
           {:else}
@@ -596,6 +622,11 @@
                 {@const sev = evaluateVehicleSafetySeverity(vehicle, {
                   isStale,
                 })}
+                {@const rosterLabel = formatRosterVehicleLabel(
+                  vehicle,
+                  collisionIndex,
+                )}
+                {@const rosterEndpoint = resolveVehicleEndpoint(vehicle)}
                 <li>
                   <button
                     type="button"
@@ -605,13 +636,15 @@
                     data-testid="cop-roster-vehicle"
                     data-entity-id={vehicle.id}
                     data-stale={isStale ? "true" : "false"}
-                    title={`#${vehicle.sysid} ${vehicle.title ?? vehicle.domain}`}
+                    title={rosterEndpoint &&
+                    !rosterLabel.includes(rosterEndpoint)
+                      ? `${rosterLabel} · ${rosterEndpoint}`
+                      : rosterLabel}
                     onclick={() => handleSelectEntity(vehicle.id)}
                   >
                     <span class="dot vehicle-dot severity-{sev}"></span>
                     <span class="roster-title">
-                      #{vehicle.sysid}
-                      {vehicle.title ?? vehicle.domain}
+                      {rosterLabel}
                     </span>
                     <span class="roster-sub">
                       {vehicle.domain} · {vehicle.armed
@@ -804,7 +837,13 @@
             {#if activeSection === "summary"}
               {#if vehicleSummary && selectedVehicle}
                 <div class="summary-header" data-testid="cop-summary-identity">
-                  <strong>UXS #{vehicleSummary.sysid}</strong>
+                  <strong
+                    title={vehicleSummary.endpoint
+                      ? `${vehicleSummary.targetTag} (${vehicleSummary.endpoint})`
+                      : vehicleSummary.targetTag}
+                  >
+                    {vehicleSummary.targetTag}
+                  </strong>
                   <span class="muted">{vehicleSummary.domain}</span>
                 </div>
                 {#if selectedVehicle.title}
@@ -820,7 +859,10 @@
                 <dl class="kv-grid">
                   <div>
                     <dt>Authority</dt>
-                    <dd data-testid="cop-summary-authority">
+                    <dd
+                      data-testid="cop-summary-authority"
+                      title={vehicleSummary.authorityBadge.protocolLabel}
+                    >
                       {vehicleSummary.authorityBadge.label}
                     </dd>
                   </div>
@@ -836,9 +878,15 @@
                   </div>
                   <div>
                     <dt>Freshness</dt>
-                    <dd data-testid="cop-summary-freshness">
-                      {selectedFreshness && !selectedFreshness.fresh
+                    <dd
+                      data-testid="cop-summary-freshness"
+                      title={selectedFreshness && !selectedFreshness.fresh
                         ? selectedFreshness.statusLabel
+                        : undefined}
+                    >
+                      {selectedFreshness && !selectedFreshness.fresh
+                        ? (vehicleSummary.freshnessDisplayLabel ??
+                          selectedFreshness.statusLabel)
                         : "LIVE"}
                     </dd>
                   </div>
@@ -935,7 +983,7 @@
                 </div>
               {:else if poisonedSummary}
                 <div class="summary-header" data-testid="cop-summary-identity">
-                  <strong>UXS #{poisonedSummary.sysid}</strong>
+                  <strong>{poisonedSummary.targetTag}</strong>
                   <span class="chip-error">POISONED</span>
                 </div>
                 <dl class="kv-grid">
@@ -1042,9 +1090,10 @@
                       <button
                         type="button"
                         class="exception-select"
+                        title={entry.protocolLabel ?? undefined}
                         onclick={() => handleSelectEntity(entry.id)}
                       >
-                        <strong>UXS #{entry.sysid}</strong>
+                        <strong>{entry.targetTag}</strong>
                         <span>{entry.statusLabel}</span>
                       </button>
                       {#if entry.staleLabel}

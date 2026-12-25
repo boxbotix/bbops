@@ -26,6 +26,8 @@
   import {
     buildExternalContactSummary,
     buildHealthStrip,
+    buildVehicleCollisionIndex,
+    formatVehicleTargetTag,
   } from "$lib/hud/view-model";
   import { formatTransitionEvent } from "$lib/skg/graphology-adapter";
   import {
@@ -79,6 +81,35 @@
     selectedEntity?.poisoned ? parseVehicleEntityId(selectedEntity.id) : null,
   );
   const commandableVehicle = $derived(viewportStore.selectedCommandableVehicle);
+  const collisionIndex = $derived(
+    buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
+      telemetryStore.getVehicleKeysForSysId?.(sysid),
+    ),
+  );
+  const selectedTargetTag = $derived(
+    selectedVehicle
+      ? formatVehicleTargetTag(selectedVehicle, collisionIndex)
+      : null,
+  );
+  const poisonedTargetTag = $derived(
+    poisonedOwnshipId
+      ? formatVehicleTargetTag(
+          {
+            id: selectedEntity?.id,
+            sysid: poisonedOwnshipId.sysid,
+            vehicleKey: poisonedOwnshipId.vehicleKey,
+            endpoint: poisonedOwnshipId.endpoint,
+            title: selectedEntity?.title,
+          },
+          collisionIndex,
+        )
+      : null,
+  );
+  const commandableTargetTag = $derived(
+    commandableVehicle
+      ? formatVehicleTargetTag(commandableVehicle, collisionIndex)
+      : null,
+  );
 
   $effect(() => {
     for (const vehicle of skgStore.vehicles) {
@@ -117,6 +148,7 @@
           activeTuningView.sysid,
           activeTuningView.domain,
           activeTuningView.baselineSource,
+          commandableTargetTag ?? `UXS #${activeTuningView.sysid}`,
         )
       : null,
   );
@@ -128,6 +160,45 @@
         )
       : null,
   );
+  const dormantTargetTag = $derived.by(() => {
+    if (!dormantDraft) {
+      return null;
+    }
+    const parsed = parseVehicleEntityId(dormantDraft.entityId);
+    return formatVehicleTargetTag(
+      {
+        id: dormantDraft.entityId,
+        sysid: dormantDraft.sysid,
+        vehicleKey: parsed?.vehicleKey,
+        endpoint: selectedVehicle?.endpoint ?? parsed?.endpoint,
+        title: selectedEntity?.title,
+      },
+      collisionIndex,
+    );
+  });
+  const withheldTargetTag = $derived.by(() => {
+    if (selectedTargetTag) {
+      return selectedTargetTag;
+    }
+    if (poisonedTargetTag) {
+      return poisonedTargetTag;
+    }
+    if (viewportStore.selectedEntityId) {
+      const parsed = parseVehicleEntityId(viewportStore.selectedEntityId);
+      if (parsed) {
+        return formatVehicleTargetTag(
+          {
+            id: viewportStore.selectedEntityId,
+            sysid: parsed.sysid,
+            vehicleKey: parsed.vehicleKey,
+            endpoint: parsed.endpoint,
+          },
+          collisionIndex,
+        );
+      }
+    }
+    return null;
+  });
   const withheldExplanation = $derived(
     describeWithheldTuningState({
       selectedEntityId: viewportStore.selectedEntityId,
@@ -136,6 +207,7 @@
       selectedEntityPoisoned: Boolean(selectedEntity?.poisoned),
       selectedVehicleSysId:
         selectedVehicle?.sysid ?? poisonedOwnshipId?.sysid ?? null,
+      selectedVehicleTargetTag: withheldTargetTag,
       skgSynced: skgStore.synced,
       skgLastSyncedRevision: skgStore.lastSyncedRevision,
     }),
@@ -525,8 +597,7 @@
       </div>
     {:else if poisonedOwnshipId}
       <span class="bar-muted" data-testid="bench-poisoned-notice">
-        UXS #{poisonedOwnshipId.sysid} is POISONED — 0xB1 MCU diagnostics failed to
-        decode.
+        {poisonedTargetTag} is POISONED — 0xB1 MCU diagnostics failed to decode.
       </span>
     {:else if contactSummary}
       <span class="bar-muted" data-testid="bench-contact-notice">
@@ -562,9 +633,9 @@
         <strong>20 HZ TELEMETRY OSCILLOSCOPE (15 S RING · 300 SAMPLES)</strong>
         <span class="muted">
           {#if selectedVehicle && !selectedVehicle.poisoned}
-            UXS #{selectedVehicle.sysid} · {selectedVehicle.domain}
+            {selectedTargetTag} · {selectedVehicle.domain}
           {:else if poisonedOwnshipId}
-            UXS #{poisonedOwnshipId.sysid} · POISONED
+            {poisonedTargetTag} · POISONED
           {:else}
             STANDBY
           {/if}
@@ -796,7 +867,7 @@
         >
           <div class="summary-head">
             <strong>
-              LOCAL DRAFT SUMMARY · TARGET UXS #{commandableVehicle.sysid} ({commandableVehicle.domain})
+              LOCAL DRAFT SUMMARY · TARGET {commandableTargetTag} ({commandableVehicle.domain})
             </strong>
             <span class="muted">
               {baselineSource === "vehicle-reported"
@@ -806,7 +877,7 @@
           </div>
           {#if stagedDiffs.length === 0}
             <p class="summary-empty" data-testid="bench-change-summary-empty">
-              No local parameter changes staged for UXS #{commandableVehicle.sysid}.
+              No local parameter changes staged for {commandableTargetTag}.
             </p>
           {:else}
             <ul
@@ -866,7 +937,7 @@
         {#if dormantDraft}
           <div class="dormant-draft-box" data-testid="bench-dormant-draft">
             <span>
-              Dormant local draft retained for UXS #{dormantDraft.sysid} ({dormantDraft
+              Dormant local draft retained for {dormantTargetTag} ({dormantDraft
                 .diffs.length} staged vs. {dormantDraft.baselineSource ===
               "vehicle-reported"
                 ? "vehicle-reported baseline"

@@ -14,16 +14,37 @@
     createActuationController,
     resolveLiveActuationSafety,
   } from "$lib/control/actuation.svelte";
-  import type { FleetFreshnessContext } from "$lib/hud/view-model";
+  import {
+    type ActiveVehicleControlPanelState,
+    type FleetFreshnessContext,
+    type P2ReadinessState,
+    type VehicleCollisionIndex,
+    buildVehicleCollisionIndex,
+    deriveControlButtonEnablement,
+    formatAuthorityBadge,
+    formatCompactObservationAge,
+    formatLiveVideoStaleCopy,
+    formatVehicleTargetTag,
+    resolveVehicleEndpoint,
+  } from "$lib/hud/view-model";
   import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
-  import { resolveVehicleKey } from "$lib/uxs";
+  import {
+    parseEndpointVehicleKey,
+    parseVehicleEntityId,
+    resolveVehicleKey,
+  } from "$lib/uxs";
 
   interface Props {
     vehicle: VehicleEntityState;
     telemetryStore: TelemetryStore;
     skgStore: SkgStore;
     freshnessContext?: FleetFreshnessContext;
+    collisionIndex?: VehicleCollisionIndex | null;
+    videoLive?: boolean;
+    onControlStateChange?: (
+      next: ActiveVehicleControlPanelState | null,
+    ) => void;
     client?: ControlClient;
     controller?: ActuationController;
     now?: () => number;
@@ -34,6 +55,9 @@
     telemetryStore,
     skgStore,
     freshnessContext,
+    collisionIndex = null,
+    videoLive = false,
+    onControlStateChange,
     client,
     controller: externalController,
     now,
@@ -96,7 +120,9 @@
 
   let padEl: HTMLDivElement | undefined = $state();
   let engageBtnEl: HTMLButtonElement | undefined = $state();
+  let frameSelectEl: HTMLSelectElement | undefined = $state();
   let sitlToggleEl: HTMLButtonElement | undefined = $state();
+  let sitlDrawerEl: HTMLDivElement | undefined = $state();
   let sitlLabOpen = $state(false);
   let currentNorthMps = $state("1.5");
   let currentEastMps = $state("1.2");
@@ -119,6 +145,28 @@
   });
 
   onMount(() => {
+    const onWindowEscapeCapture = (ev: KeyboardEvent): void => {
+      if (
+        ev.key !== "Escape" ||
+        ev.repeat ||
+        ev.ctrlKey ||
+        ev.metaKey ||
+        ev.altKey ||
+        ev.shiftKey ||
+        !controller.engaged
+      ) {
+        return;
+      }
+      const targetNode = ev.target instanceof Node ? ev.target : null;
+      const insideSitlDrawer = Boolean(
+        sitlLabOpen && targetNode && sitlDrawerEl?.contains(targetNode),
+      );
+      ev.preventDefault();
+      if (!insideSitlDrawer) {
+        ev.stopPropagation();
+      }
+      void controller.disengageTeleop({ sendZero: true });
+    };
     const onWindowBlur = (): void => {
       controller.handleFocusLoss();
     };
@@ -149,17 +197,20 @@
         controller.handleFocusLoss();
       }
     };
+    window.addEventListener("keydown", onWindowEscapeCapture, true);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keyup", onWindowKeyUp);
     window.addEventListener("pointerup", clearReleasedPointerIntent);
     window.addEventListener("mouseup", clearReleasedPointerIntent);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      window.removeEventListener("keydown", onWindowEscapeCapture, true);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keyup", onWindowKeyUp);
       window.removeEventListener("pointerup", clearReleasedPointerIntent);
       window.removeEventListener("mouseup", clearReleasedPointerIntent);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      onControlStateChange?.(null);
       if (!externalController && ownedController) {
         ownedController.dispose();
         ownedController = null;
@@ -171,6 +222,164 @@
     controller.submittingAction !== null ||
       controller.latestCommand?.phase === "pending",
   );
+
+  const resolvedCollisionIndex = $derived(
+    collisionIndex ??
+      freshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
+        telemetryStore.getVehicleKeysForSysId?.(sysid),
+      ),
+  );
+
+  const targetTag = $derived(
+    formatVehicleTargetTag(vehicle, resolvedCollisionIndex),
+  );
+  const vehicleEndpoint = $derived(resolveVehicleEndpoint(vehicle));
+
+  const buttonStates = $derived(
+    deriveControlButtonEnablement({
+      canIssueStandardCommand: safety.canIssueStandardCommand,
+      canEmergencyDisarm: safety.canEmergencyDisarm,
+      armed: safety.armed,
+      isCommandPending,
+      submittingAction: controller.submittingAction,
+      signingMotionBlocked,
+    }),
+  );
+
+  const p2Readiness = $derived.by<P2ReadinessState>(() => {
+    if (safety.authority !== "companion-teleop") {
+      return { state: "unknown" };
+    }
+    if (controller.engaged && controller.engagedVehicleKey === vehicleKey) {
+      return { state: "engaged" };
+    }
+    if (safety.isSupervisoryOnly) {
+      return { state: "locked", reason: "supervisory link" };
+    }
+    if (controller.leaseRenewalPending) {
+      return { state: "locked", reason: "awaiting lease renewal" };
+    }
+    if (safety.linkLost) {
+      return { state: "locked", reason: "link lost" };
+    }
+    if (!safety.fresh) {
+      return { state: "locked", reason: "vehicle data stale" };
+    }
+    if (!safety.armed) {
+      return { state: "locked", reason: "disarmed" };
+    }
+    if (controller.signingMotionGateReason !== null) {
+      switch (controller.signingMotionGateReason) {
+        case "status_pending":
+          return { state: "locked", reason: "checking signing" };
+        case "warmup_holdoff":
+          return { state: "locked", reason: "signing warmup" };
+        case "clock_sync_unlocked":
+          return { state: "locked", reason: "clock unlocked" };
+      }
+    }
+    if (safety.canEngageTeleop) {
+      return { state: "ready" };
+    }
+    return { state: "locked" };
+  });
+
+  const resolvedVideoLive = $derived(
+    Boolean(videoLive || freshnessContext?.selectedVideoLive),
+  );
+
+  const padOverlayCopy = $derived.by(() => {
+    if (controller.leaseRenewalPending) {
+      return "Awaiting teleop lease renewal confirmation…";
+    }
+    if (!safety.fresh || safety.linkLost) {
+      if (resolvedVideoLive) {
+        return formatLiveVideoStaleCopy(
+          safety.ageMs,
+          buttonStates.enabledLabels,
+        );
+      }
+      const compactAge = formatCompactObservationAge(safety.ageMs);
+      if (buttonStates.enabledLabels.length === 0) {
+        if (safety.linkLost && compactAge === null) {
+          return "Vehicle link lost · controls locked";
+        }
+        return `Vehicle data ${compactAge ?? "age unknown"} old · controls locked`;
+      }
+      return `Vehicle data ${compactAge ?? "age unknown"} old · manual control locked (${buttonStates.enabledLabels.join(", ")} available)`;
+    }
+    if (safety.authority === "mcu-failsafe") {
+      return "Vehicle failsafe active · manual control unavailable";
+    }
+    if (safety.authority === "direct-crsf-override") {
+      return "RC pilot override · ground station locked";
+    }
+    if (!safety.armed) {
+      return "Arm vehicle to enable velocity teleop";
+    }
+    if (safety.authority === "companion-autonomous") {
+      return "Autonomous mode active · switch to Teleop Mode to engage";
+    }
+    if (controller.signingMotionGateReason !== null) {
+      switch (controller.signingMotionGateReason) {
+        case "status_pending":
+          return "Checking signed control warmup · manual control locked";
+        case "warmup_holdoff":
+          return "Signed post-connect warmup active · manual control locked";
+        case "clock_sync_unlocked":
+          return "Vehicle clock unlocked · manual control locked";
+      }
+    }
+    if (safety.canEngageTeleop) {
+      return "Click Engage Teleop to unlock velocity pad";
+    }
+    return "Manual control locked";
+  });
+
+  const commandTargetTag = $derived.by(() => {
+    const cmd = controller.latestCommand;
+    if (!cmd) {
+      return targetTag;
+    }
+    const cmdEndpoint =
+      cmd.peer ??
+      (cmd.target ? parseVehicleEntityId(cmd.target)?.endpoint : undefined) ??
+      (cmd.vehicleKey
+        ? parseEndpointVehicleKey(cmd.vehicleKey)?.endpoint
+        : undefined) ??
+      (cmd.sysid === vehicle.sysid
+        ? (vehicleEndpoint ?? undefined)
+        : undefined);
+    return formatVehicleTargetTag(
+      {
+        id:
+          cmd.target ?? (cmd.sysid === vehicle.sysid ? vehicle.id : undefined),
+        sysid: cmd.sysid,
+        vehicleKey:
+          cmd.vehicleKey ??
+          (cmd.sysid === vehicle.sysid ? vehicleKey : undefined),
+        endpoint: cmdEndpoint,
+        title: cmd.sysid === vehicle.sysid ? vehicle.title : undefined,
+      },
+      resolvedCollisionIndex,
+    );
+  });
+
+  let lastReportedKey = "";
+  $effect(() => {
+    const nextState: ActiveVehicleControlPanelState = {
+      vehicleKey,
+      authority: safety.authority,
+      p2Readiness,
+      enabledActionLabels: buttonStates.enabledLabels,
+    };
+    const nextKey = `${nextState.vehicleKey}|${nextState.authority ?? ""}|${nextState.p2Readiness.state}:${nextState.p2Readiness.state === "locked" ? (nextState.p2Readiness.reason ?? "") : ""}|${nextState.enabledActionLabels.join(",")}`;
+    if (nextKey !== lastReportedKey) {
+      lastReportedKey = nextKey;
+      onControlStateChange?.(nextState);
+    }
+  });
 
   function formatPhaseLabel(
     phase: DiscreteCommandPhase,
@@ -308,13 +517,17 @@
     if (intent?.kind === "engage") {
       if (controller.engaged) {
         await tick();
-        padEl?.focus({ preventScroll: true });
+        if (controller.engaged) {
+          padEl?.focus({ preventScroll: true });
+        }
         return;
       }
       const ok = await controller.engageTeleop(vehicle, freshnessContext);
-      if (ok) {
+      if (ok && controller.engaged) {
         await tick();
-        padEl?.focus({ preventScroll: true });
+        if (controller.engaged) {
+          padEl?.focus({ preventScroll: true });
+        }
       }
       return;
     }
@@ -323,9 +536,11 @@
       return;
     }
     const ok = await controller.engageTeleop(vehicle, freshnessContext);
-    if (ok) {
+    if (ok && controller.engaged) {
       await tick();
-      padEl?.focus({ preventScroll: true });
+      if (controller.engaged) {
+        padEl?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -405,14 +620,23 @@
     controller.handlePadKeyUp(ev);
   }
 
+  function isRetainedEngagementFocusTarget(
+    target: EventTarget | null,
+  ): boolean {
+    if (!(target instanceof Node)) {
+      return false;
+    }
+    return Boolean(
+      engageBtnEl?.contains(target) ||
+      frameSelectEl?.contains(target) ||
+      sitlToggleEl?.contains(target) ||
+      sitlDrawerEl?.contains(target),
+    );
+  }
+
   function onPadBlur(ev: FocusEvent): void {
     activePointerId = null;
-    if (
-      suppressPadBlur ||
-      (engageBtnEl &&
-        ev.relatedTarget instanceof Node &&
-        engageBtnEl.contains(ev.relatedTarget))
-    ) {
+    if (suppressPadBlur || isRetainedEngagementFocusTarget(ev.relatedTarget)) {
       suppressPadBlur = false;
       controller.clearHeldMovement();
       return;
@@ -430,7 +654,15 @@
   }
 
   function handleSitlDrawerKeydown(ev: KeyboardEvent): void {
-    if (ev.key === "Escape" && sitlLabOpen) {
+    if (
+      ev.key === "Escape" &&
+      !ev.repeat &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey &&
+      sitlLabOpen
+    ) {
       ev.preventDefault();
       ev.stopPropagation();
       sitlLabOpen = false;
@@ -461,7 +693,13 @@
   <header class="panel-header">
     <div class="header-title">
       <span class="eyebrow">GUARDED ACTUATION</span>
-      <strong>UXS #{vehicle.sysid} · {vehicle.domain}</strong>
+      <strong
+        title={vehicleEndpoint && !targetTag.includes(vehicleEndpoint)
+          ? `${targetTag} · ${vehicle.domain} (${vehicleEndpoint})`
+          : undefined}
+      >
+        {targetTag} · {vehicle.domain}
+      </strong>
     </div>
     <span
       class="tier-pill"
@@ -474,9 +712,18 @@
   </header>
 
   {#if controller.preemptionLatch || safety.isHardwarePreempted}
+    {@const preemptSource =
+      controller.preemptionLatch?.source ?? safety.authority}
+    {@const preemptProtocolTitle =
+      preemptSource === "direct-crsf-override"
+        ? "P1 DirectCrsfOverride · direct-crsf-override"
+        : preemptSource === "mcu-failsafe"
+          ? "P4 McuFailsafe · mcu-failsafe"
+          : "LINK LOST"}
     <div
       class="preemption-banner"
       data-testid="control-preemption-banner"
+      title={preemptProtocolTitle}
       role="alert"
     >
       <div class="preempt-head">
@@ -490,8 +737,10 @@
       <span>
         {controller.preemptionLatch?.message ??
           (safety.authority === "direct-crsf-override"
-            ? "P1 RC PILOT OVERRIDE holds actuator authority"
-            : "P0 MCU FAILSAFE holds actuator authority")}
+            ? "RC pilot override · ground station locked (P1 DirectCrsfOverride)"
+            : safety.canEmergencyDisarm
+              ? "Vehicle failsafe active · manual control unavailable — emergency Disarm remains available (P4 McuFailsafe)"
+              : "Vehicle failsafe active · manual control unavailable (P4 McuFailsafe)")}
       </span>
     </div>
   {/if}
@@ -553,10 +802,7 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-arm"
-      disabled={!safety.canIssueStandardCommand ||
-        safety.armed ||
-        isCommandPending ||
-        signingMotionBlocked}
+      disabled={!buttonStates.arm}
       onclick={() => sendAction("arm")}
     >
       Arm
@@ -565,7 +811,7 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-hold-position"
-      disabled={!safety.canIssueStandardCommand || isCommandPending}
+      disabled={!buttonStates.holdPosition}
       onclick={() => sendAction("hold-position")}
     >
       Hold Position
@@ -574,9 +820,7 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-mode-teleop"
-      disabled={!safety.canIssueStandardCommand ||
-        isCommandPending ||
-        signingMotionBlocked}
+      disabled={!buttonStates.teleopMode}
       onclick={() => sendAction("mode-teleop")}
     >
       Teleop Mode
@@ -585,9 +829,7 @@
       type="button"
       class="cmd-btn"
       data-testid="cmd-mode-autonomous"
-      disabled={!safety.canIssueStandardCommand ||
-        isCommandPending ||
-        signingMotionBlocked}
+      disabled={!buttonStates.autoMode}
       onclick={() => sendAction("mode-autonomous")}
     >
       Auto Mode
@@ -596,8 +838,7 @@
       type="button"
       class="cmd-btn danger"
       data-testid="cmd-disarm"
-      disabled={!safety.canEmergencyDisarm ||
-        controller.submittingAction === "disarm"}
+      disabled={!buttonStates.disarm}
       onclick={() => sendAction("disarm")}
     >
       Disarm
@@ -614,7 +855,20 @@
       aria-live="polite"
     >
       <div class="cmd-status-head">
-        <span class="cmd-action">{controller.latestCommand.action}</span>
+        <span class="cmd-action-group">
+          <span
+            class="cmd-target"
+            data-testid="control-command-target"
+            title={vehicleEndpoint &&
+            !commandTargetTag.includes(vehicleEndpoint)
+              ? `${commandTargetTag} (${vehicleEndpoint})`
+              : undefined}
+          >
+            {commandTargetTag}
+          </span>
+          <span class="cmd-sep" aria-hidden="true">·</span>
+          <span class="cmd-action">{controller.latestCommand.action}</span>
+        </span>
         <strong>
           {formatPhaseLabel(
             controller.latestCommand.phase,
@@ -646,6 +900,7 @@
         <label class="frame-label">
           <span>Frame</span>
           <select
+            bind:this={frameSelectEl}
             class="frame-select"
             data-testid="teleop-frame-select"
             data-has-attitude={canUseBodyNed ? "true" : "false"}
@@ -697,6 +952,18 @@
         </button>
       </div>
 
+      {#if controller.engaged}
+        <div
+          class="engagement-banner"
+          data-testid="control-engagement-banner"
+          title="P2 CompanionTeleop · companion-teleop"
+          role="status"
+          aria-live="polite"
+        >
+          Manual control active · Esc to release
+        </div>
+      {/if}
+
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <div
         bind:this={padEl}
@@ -724,14 +991,12 @@
           aria-hidden="true"
         ></div>
         {#if !controller.engaged}
-          <span class="pad-overlay-hint">
-            {controller.leaseRenewalPending
-              ? "Awaiting teleop lease renewal confirmation…"
-              : safety.canEngageTeleop
-                ? "Click Engage Teleop to unlock velocity pad"
-                : !safety.armed
-                  ? "Arm vehicle to enable velocity teleop"
-                  : `Teleop locked (${safety.authority})`}
+          <span
+            class="pad-overlay-hint"
+            data-testid="teleop-pad-hint"
+            title={formatAuthorityBadge(safety.authority).protocolLabel}
+          >
+            {padOverlayCopy}
           </span>
         {/if}
       </div>
@@ -765,6 +1030,7 @@
       {#if sitlLabOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <div
+          bind:this={sitlDrawerEl}
           id="sitl-lab-drawer"
           class="sitl-drawer"
           data-testid="sitl-lab-drawer"
@@ -1013,9 +1279,28 @@
 
   .cmd-status-head {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .cmd-action-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .cmd-target {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+
+  .cmd-sep {
+    color: #94a3b8;
   }
 
   .cmd-action {
@@ -1091,6 +1376,17 @@
   .engage-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  .engagement-banner {
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid var(--status-success, #22c55e);
+    background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
+    color: var(--status-success, #22c55e);
+    font-size: 0.71rem;
+    font-weight: 700;
+    text-align: center;
   }
 
   .velocity-pad {

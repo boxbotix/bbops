@@ -289,6 +289,23 @@ func TestStartStackStreamsMultiDomainTelemetryEdgesAndPathSearch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertExternalContact full provenance: %v", err)
 	}
+
+	if _, err := stack.SpawnCollidingPeer(ctx, 0); err == nil {
+		t.Fatal("expected SpawnCollidingPeer(0) to reject sysid < 1")
+	}
+	if _, err := stack.SpawnCollidingPeer(ctx, 255); err == nil {
+		t.Fatal("expected SpawnCollidingPeer(255) to reject sysid > 254")
+	}
+	collidingID, err := stack.SpawnCollidingPeer(ctx, 1)
+	if err != nil {
+		t.Fatalf("SpawnCollidingPeer(1): %v", err)
+	}
+	if collidingID == "" || collidingID == info.Vehicles.Quadcopter ||
+		!strings.HasPrefix(collidingID, info.Org+"."+info.Platform+".robotics.uxs.vehicle.v4-127-0-0-1-p") ||
+		!strings.HasSuffix(collidingID, "-s1") {
+		t.Fatalf("SpawnCollidingPeer(1) = %q, expected distinct endpoint-qualified vehicle.v4-127-0-0-1-p*-s1 entity (primary=%q)",
+			collidingID, info.Vehicles.Quadcopter)
+	}
 }
 
 // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness

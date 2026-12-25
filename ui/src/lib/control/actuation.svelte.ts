@@ -5,7 +5,10 @@ import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type { FleetFreshnessContext } from "../hud/view-model";
 import {
+  buildVehicleCollisionIndex,
   evaluateVehicleFreshness,
+  formatAuthorityBadge,
+  formatVehicleTargetTag,
   resolveLiveVehiclePose,
 } from "../hud/view-model";
 import type {
@@ -211,6 +214,7 @@ export interface LiveActuationSafety {
   readonly linkTier: LinkTier;
   readonly linkLost: boolean;
   readonly fresh: boolean;
+  readonly ageMs: number | null;
   readonly statusLabel: string;
   readonly stateObservedMs: number | null;
   readonly observationRev?: number;
@@ -1003,6 +1007,7 @@ export function resolveLiveActuationSafety(
     linkTier,
     linkLost,
     fresh: freshness.fresh,
+    ageMs: freshness.ageMs,
     statusLabel: freshness.statusLabel,
     stateObservedMs,
     ...(observationRev !== undefined ? { observationRev } : {}),
@@ -1414,9 +1419,35 @@ export function createActuationController(
     );
   }
 
-  function expireConfirmedLeaseLocal(sysid: number): void {
+  function formatControllerTargetTag(
+    sysid: number,
+    vkey?: string | null,
+    vehicle?: VehicleEntityState | null,
+  ): string {
+    const resolvedKey =
+      vkey ?? engagedVehicleKey ?? activeVehicleKey ?? String(sysid);
+    const resolvedVeh = resolveLiveVehicleForKey(resolvedKey, vehicle);
+    const collisionIndex =
+      lastFreshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
+        telemetryStore.getVehicleKeysForSysId?.(s),
+      );
+    return formatVehicleTargetTag(
+      {
+        id: resolvedVeh?.id,
+        sysid,
+        vehicleKey: resolvedKey,
+        endpoint: resolvedVeh?.endpoint,
+        title: resolvedVeh?.title,
+      },
+      collisionIndex,
+    );
+  }
+
+  function expireConfirmedLeaseLocal(sysid: number, vkey?: string): void {
+    const targetTag = formatControllerTargetTag(sysid, vkey);
     clearEngagedSessionLocal();
-    lastError = `UXS #${sysid} teleop lease expired — click Engage Teleop to resume`;
+    lastError = `${targetTag} teleop lease expired — click Engage Teleop to resume`;
   }
 
   function scheduleLeaseExpiryTimer(
@@ -1576,7 +1607,7 @@ export function createActuationController(
       if (activeVehicleKey === vkey) {
         activeClockSyncLocked = liveSafety.clockSyncLocked;
       }
-      lastError = signingMotionGateMessage(sysid, gateReason);
+      lastError = signingMotionGateMessage(sysid, gateReason, vkey);
       void disengageTeleop({ sendZero: true });
       return false;
     }
@@ -1588,21 +1619,22 @@ export function createActuationController(
         vkey,
         sysid,
         "direct-crsf-override",
-        "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
+        "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
       );
     } else if (liveSafety.authority === "mcu-failsafe") {
       applyPreemptionEdge(
         vkey,
         sysid,
         "mcu-failsafe",
-        "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
+        "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
       );
     } else if (liveSafety.linkLost) {
+      const liveTargetTag = formatControllerTargetTag(sysid, vkey);
       applyPreemptionEdge(
         vkey,
         sysid,
         "link-lost",
-        `UXS #${sysid} link lost — teleop disengaged`,
+        `${liveTargetTag} link lost — teleop disengaged`,
       );
     } else if (
       liveSafety.isSupervisoryOnly ||
@@ -1611,7 +1643,8 @@ export function createActuationController(
     ) {
       clearEngagedSessionLocal();
     } else {
-      lastError = `UXS #${sysid} telemetry is stale (${liveSafety.statusLabel}) — teleop disengaged`;
+      const liveTargetTag = formatControllerTargetTag(sysid, vkey);
+      lastError = `${liveTargetTag} telemetry is stale (${liveSafety.statusLabel}) — teleop disengaged`;
       void disengageTeleop({ sendZero: true });
     }
     return false;
@@ -2143,18 +2176,20 @@ export function createActuationController(
   function signingMotionGateMessage(
     sysid: number,
     reason: SigningMotionGateReason,
+    vkey?: string,
   ): string {
+    const targetTag = formatControllerTargetTag(sysid, vkey);
     switch (reason) {
       case "status_pending":
-        return `UXS #${sysid} awaiting current signing warmup status (Hold Position and Disarm remain available)`;
+        return `${targetTag} awaiting current signing warmup status (Hold Position and Disarm remain available)`;
       case "warmup_holdoff": {
         const remSec = (activeHoldoffRemainingMsAt(perfNow()) / 1000).toFixed(
           1,
         );
-        return `UXS #${sysid} signed post-connect warmup active (${remSec}s remaining; Hold Position and Disarm remain available)`;
+        return `${targetTag} signed post-connect warmup active (${remSec}s remaining; Hold Position and Disarm remain available)`;
       }
       case "clock_sync_unlocked":
-        return `UXS #${sysid} clock sync is unlocked — signed start, mode, and velocity commands are blocked (Hold Position and Disarm remain available)`;
+        return `${targetTag} clock sync is unlocked — signed start, mode, and velocity commands are blocked (Hold Position and Disarm remain available)`;
     }
   }
 
@@ -2532,11 +2567,12 @@ export function createActuationController(
       }
 
       if (ev.kind === "link_lost") {
+        const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
         applyPreemptionEdge(
           evKey,
           ev.sysid,
           "link-lost",
-          `UXS #${ev.sysid} link lost — teleop disengaged`,
+          `${evTargetTag} link lost — teleop disengaged`,
         );
         return;
       }
@@ -2545,7 +2581,7 @@ export function createActuationController(
           evKey,
           ev.sysid,
           "direct-crsf-override",
-          "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
+          "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
         );
         return;
       }
@@ -2554,7 +2590,7 @@ export function createActuationController(
           evKey,
           ev.sysid,
           "mcu-failsafe",
-          "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
+          "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
         );
         return;
       }
@@ -2569,10 +2605,15 @@ export function createActuationController(
 
       if (engagedVehicleKey === evKey && signingActive) {
         if (ev.kind === "link_restored") {
-          lastError = signingMotionGateMessage(ev.sysid, "status_pending");
+          lastError = signingMotionGateMessage(
+            ev.sysid,
+            "status_pending",
+            evKey,
+          );
           void disengageTeleop({ sendZero: true });
         } else if (!ev.flags.clock_sync_locked) {
-          lastError = `UXS #${ev.sysid} clock sync unlocked — teleop disengaged`;
+          const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
+          lastError = `${evTargetTag} clock sync unlocked — teleop disengaged`;
           void disengageTeleop({ sendZero: true });
         }
       }
@@ -2804,26 +2845,31 @@ export function createActuationController(
         }
       }
 
+      const recTargetTag = formatControllerTargetTag(
+        vehicle.sysid,
+        vkey,
+        vehicle,
+      );
       if (safety.authority === "direct-crsf-override") {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "direct-crsf-override",
-          "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
+          "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
         );
       } else if (safety.authority === "mcu-failsafe") {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "mcu-failsafe",
-          "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
+          "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
         );
       } else if (safety.linkLost && engagedVehicleKey === vkey) {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "link-lost",
-          `UXS #${vehicle.sysid} link lost — teleop disengaged`,
+          `${recTargetTag} link lost — teleop disengaged`,
         );
       } else if (
         engagedVehicleKey === vkey &&
@@ -2833,7 +2879,7 @@ export function createActuationController(
       ) {
         clearEngagedSessionLocal();
       } else if (engagedVehicleKey === vkey && !safety.fresh) {
-        lastError = `UXS #${vehicle.sysid} telemetry is stale (${safety.statusLabel}) — teleop disengaged`;
+        lastError = `${recTargetTag} telemetry is stale (${safety.statusLabel}) — teleop disengaged`;
         void disengageTeleop({ sendZero: true });
       } else if (engagedVehicleKey === vkey) {
         const reconcileGateReason = computeSigningMotionGateReasonForKey(
@@ -2844,10 +2890,11 @@ export function createActuationController(
           lastError = signingMotionGateMessage(
             vehicle.sysid,
             reconcileGateReason,
+            vkey,
           );
           void disengageTeleop({ sendZero: true });
         } else if (leaseAccepted && !hasSessionOrRenewalWindow()) {
-          expireConfirmedLeaseLocal(vehicle.sysid);
+          expireConfirmedLeaseLocal(vehicle.sysid, vkey);
         }
       }
     });
@@ -2865,21 +2912,25 @@ export function createActuationController(
     }
     const vkey = resolveVehicleKey(vehicle);
     const safety = reconcileVehicle(vehicle, freshnessContext);
+    const targetTag = formatControllerTargetTag(vehicle.sysid, vkey, vehicle);
     if (!safety || !safety.canEngageTeleop) {
+      const authView = formatAuthorityBadge(
+        safety?.authority ?? vehicle.authority,
+      );
       lastError = safety?.isSupervisoryOnly
         ? "Continuous #84 velocity teleop is disabled on mesh-supervisory links"
         : safety?.linkLost
-          ? `UXS #${vehicle.sysid} link is silent (LINK LOST)`
+          ? `${targetTag} link is silent (LINK LOST)`
           : safety && !safety.fresh
-            ? `UXS #${vehicle.sysid} telemetry is stale (${safety.statusLabel})`
+            ? `${targetTag} telemetry is stale (${safety.statusLabel})`
             : !safety?.armed
-              ? `UXS #${vehicle.sysid} must be ARMED before engaging velocity teleop`
-              : `UXS #${vehicle.sysid} authority is ${safety?.authority ?? vehicle.authority} (companion-teleop required)`;
+              ? `${targetTag} must be ARMED before engaging velocity teleop`
+              : `${targetTag} authority is ${authView.label} (${authView.protocolLabel}; manual mode required)`;
       return false;
     }
     const gateReason = computeSigningMotionGateReason();
     if (gateReason !== null) {
-      lastError = signingMotionGateMessage(vehicle.sysid, gateReason);
+      lastError = signingMotionGateMessage(vehicle.sysid, gateReason, vkey);
       return false;
     }
 

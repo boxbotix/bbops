@@ -67,7 +67,7 @@ bbnav trunk \
      - Link tier badge: **`Bench`** (`direct-bench`),
      - Vehicle domain (`quadcopter`, `rover`, or `surface-boat`),
      - **`Clock: LOCKED`** and **`Trunk: OK`** in **Diagnostics**,
-     - Active `ControlAuthority` (for example **`P2 CompanionTeleop`**),
+     - Active `ControlAuthority` led in plain English (for example **`Manual mode selected · disarmed`** while disarmed in `Vehicle`, or **`Manual mode selected`** / **`Manual control ready`** when armed and eligible, with **`P2 CompanionTeleop · companion-teleop`** in the badge tooltip),
      - **`DISARMED`**, and companion mode in **Analysis → Grounded Provenance** (`uxs.mode.companion`).
    - Wait at least `10 s` with zero `#31`/`#32`/`#33` pose frames and confirm the vehicle stays live (never `STALE` or `LINK LOST`).
 
@@ -77,16 +77,16 @@ bbnav trunk \
 
 3. **Instant RC-override transition burst (`P1 DirectCrsfOverride`):**
    - Flip the physical RC transmitter override switch on, then off.
-   - Verify the authority banner transitions immediately to **`P1 DirectCrsfOverride`** (and records the Lane 3 `heartbeat_edge` in the **Diagnostics** transition timeline), then returns to **`P2 CompanionTeleop`**.
+   - Verify the authority banner transitions immediately to **`RC pilot override · ground station locked`** (tooltip **`P1 DirectCrsfOverride · direct-crsf-override`**, recording the Lane 3 `heartbeat_edge` in the **Diagnostics** transition timeline), then returns to **`Manual mode selected · disarmed`** (**`P2 CompanionTeleop`**).
 
 4. **Instant companion trunk-pull transition burst (`P4 McuFailsafe`):**
    - Pull (or interrupt) the CM5↔ARK FPV UART trunk link, then reconnect it.
-   - Verify **`Trunk: FAULT`** and **`P4 McuFailsafe`** surface immediately in the **Vehicle** abnormal strip, authority banner, and **Diagnostics** transition timeline without waiting for the periodic SKG tick, then recover to **`Trunk: OK`** once reconnected.
+   - Verify **`Trunk: FAULT`** and **`Vehicle failsafe active · manual control unavailable`** (tooltip **`P4 McuFailsafe · mcu-failsafe`**, keeping `Telemetry` **`Live`** while the burst datagrams arrive) surface immediately in the **Vehicle** abnormal strip, authority banner, and **Diagnostics** transition timeline without waiting for the periodic SKG tick, then recover to **`Trunk: OK`** once reconnected.
 
 5. **Keyless-LAN unsigned `#76 COMMAND_LONG` → wire `#77 COMMAND_ACK (MAV_RESULT_DENIED)`:**
-   - Ensure the vehicle is in an authority state that transmits `#76` on the wire (see Section 4 below; **`P2 CompanionTeleop`, disarmed** is the standard Bench Gate 4 state).
+   - Ensure the vehicle is in an authority state that transmits `#76` on the wire (see Section 4 below; **`P2 CompanionTeleop`, disarmed** — shown as **`Manual mode selected · disarmed`** — is the standard Bench Gate 4 state).
    - Click **`Hold Position`** in **Vehicle → Guarded Actuation**.
-   - Verify the command status badge transitions `PENDING` → **`REJECTED`** with `Denied by vehicle` (`MAV_RESULT_DENIED`) detail, while vehicle state (`DISARMED`, `P2 CompanionTeleop`, `Bench`, selection, and `Local NED`) remains completely unmutated.
+   - Verify the command status badge transitions `PENDING` → **`REJECTED`** with `Denied by vehicle` (`MAV_RESULT_DENIED`) detail, while vehicle state (`DISARMED`, `Manual mode selected · disarmed` / `P2 CompanionTeleop`, `Bench`, selection, and `Local NED`) remains completely unmutated.
 
 ---
 

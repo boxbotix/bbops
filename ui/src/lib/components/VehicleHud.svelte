@@ -6,11 +6,14 @@
   import { onMount } from "svelte";
   import {
     type ResolvedVehiclePose,
+    type VehicleCollisionIndex,
     type VehicleHudReadoutView,
+    formatHudVehicleLabel,
     formatLinkTierBadge,
     formatVehicleHudReadouts,
     quaternionToEulerDeg,
     resolveLiveVehiclePose,
+    resolveVehicleEndpoint,
     shouldRefreshHudReadout,
   } from "$lib/hud/view-model";
   import type { VehicleEntityState } from "$lib/stores/skg.svelte";
@@ -21,6 +24,7 @@
   interface Props {
     telemetryStore: TelemetryStore;
     vehicle: VehicleEntityState | null;
+    collisionIndex?: VehicleCollisionIndex | null;
     skgStatus?: WsConnectionStatus;
     now?: () => number;
   }
@@ -28,6 +32,7 @@
   let {
     telemetryStore,
     vehicle,
+    collisionIndex = null,
     skgStatus,
     now = () => Date.now(),
   }: Props = $props();
@@ -46,6 +51,12 @@
 
   const linkBadge = $derived(
     vehicle ? formatLinkTierBadge(vehicle.linkTier) : null,
+  );
+  const hudTitle = $derived(
+    vehicle ? formatHudVehicleLabel(vehicle, collisionIndex) : null,
+  );
+  const hudEndpoint = $derived(
+    vehicle ? resolveVehicleEndpoint(vehicle) : null,
   );
 
   function isSameReadout(
@@ -357,8 +368,13 @@
 >
   {#if vehicle && linkBadge}
     <header class="hud-header">
-      <span class="hud-title">
-        SYS#{vehicle.sysid} · {vehicle.domain}
+      <span
+        class="hud-title"
+        title={hudEndpoint && hudTitle && !hudTitle.includes(hudEndpoint)
+          ? `${hudTitle} (${hudEndpoint})`
+          : undefined}
+      >
+        {hudTitle}
       </span>
       <span class="hud-badges">
         {#if isStale}

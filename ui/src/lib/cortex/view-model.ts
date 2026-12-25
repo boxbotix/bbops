@@ -3,6 +3,10 @@
 
 import type { PathSearchResult } from "../graphql";
 import {
+  type VehicleCollisionIndex,
+  formatVehicleTargetTag,
+} from "../hud/view-model";
+import {
   type SkgTopologyModel,
   buildSkgTopologyModel,
   formatEntityTriples,
@@ -111,6 +115,7 @@ export function isCortexQueryTier(value: unknown): value is CortexQueryTier {
 export function formatAnalysisEntityRef(
   entityId: string | null | undefined,
   entityLookup: (id: string) => CopEntityState | null,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): string {
   if (!entityId) {
     return "Fleet-wide";
@@ -118,9 +123,21 @@ export function formatAnalysisEntityRef(
   const parsed = parseVehicleEntityId(entityId);
   const entity = entityLookup(entityId);
   if (parsed) {
+    const tag = formatVehicleTargetTag(
+      {
+        id: entityId,
+        sysid: parsed.sysid,
+        vehicleKey: parsed.vehicleKey,
+        endpoint:
+          (entity?.kind === "uxs-vehicle" ? entity.endpoint : undefined) ??
+          parsed.endpoint,
+        title: entity?.title,
+      },
+      collisionIndex,
+    );
     return entity?.title && entity.title !== entityId
-      ? `UXS #${parsed.sysid} (${entity.title})`
-      : `UXS #${parsed.sysid}`;
+      ? `${tag} (${entity.title})`
+      : tag;
   }
   return entity
     ? shortEntityLabel(entity.id, entity.title)
@@ -130,14 +147,23 @@ export function formatAnalysisEntityRef(
 function formatRetrievalScopeLabel(
   scope: AnalysisRetrievalScope,
   entityLookup: (id: string) => CopEntityState | null,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): string {
   switch (scope.kind) {
     case "fleet":
       return "Fleet-wide";
     case "entity":
-      return formatAnalysisEntityRef(scope.entityId, entityLookup);
+      return formatAnalysisEntityRef(
+        scope.entityId,
+        entityLookup,
+        collisionIndex,
+      );
     case "hybrid-local-and-fleet": {
-      const localLabel = formatAnalysisEntityRef(scope.entityId, entityLookup);
+      const localLabel = formatAnalysisEntityRef(
+        scope.entityId,
+        entityLookup,
+        collisionIndex,
+      );
       return `local lexical (${localLabel}) + fleet-wide neural`;
     }
   }
@@ -149,6 +175,7 @@ export function summarizeAnalysisProvenance(
   liveTier: CortexQueryTier,
   currentSelectedEntityId: string | null,
   entityLookup: (id: string) => CopEntityState | null,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): AnalysisProvenanceSummary | null {
   if (!provenance) {
     return null;
@@ -156,9 +183,14 @@ export function summarizeAnalysisProvenance(
   const scopeLabel = formatRetrievalScopeLabel(
     provenance.retrievalScope,
     entityLookup,
+    collisionIndex,
   );
   const submittedSelectionLabel = provenance.submittedSelectionId
-    ? formatAnalysisEntityRef(provenance.submittedSelectionId, entityLookup)
+    ? formatAnalysisEntityRef(
+        provenance.submittedSelectionId,
+        entityLookup,
+        collisionIndex,
+      )
     : "none";
   const selectionNote = provenance.submittedSelectionId
     ? parseVehicleEntityId(provenance.submittedSelectionId)
@@ -185,7 +217,11 @@ export function summarizeAnalysisProvenance(
   const notes: string[] = [base];
   if (earlierSelectionMismatch) {
     const currentLabel = currentSelectedEntityId
-      ? formatAnalysisEntityRef(currentSelectedEntityId, entityLookup)
+      ? formatAnalysisEntityRef(
+          currentSelectedEntityId,
+          entityLookup,
+          collisionIndex,
+        )
       : "none";
     notes.push(`earlier selection (current: ${currentLabel})`);
   }

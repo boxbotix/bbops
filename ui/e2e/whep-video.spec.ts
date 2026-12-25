@@ -357,4 +357,271 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  test("verifies active teleop Escape release inside SITL drawer, fresh P4 keeping Telemetry Live, live-video stale lock copy, and colliding <host:port> target disambiguation across Roster, headers, ControlPanel, and confirmations (#137)", async ({
+    whepVideoStack,
+  }) => {
+    test.setTimeout(120_000);
+    const {
+      page,
+      info,
+      pageErrors,
+      consoleErrors,
+      triggerTrunkPull,
+      restoreTrunkHealth,
+      setPeriodicPaused,
+      spawnCollidingPeer,
+    } = whepVideoStack;
+
+    const teleopPosts: Array<{
+      sysid?: number;
+      engage?: boolean;
+      stop?: boolean;
+    }> = [];
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/control/teleop"
+      ) {
+        try {
+          const parsed = JSON.parse(req.postData() ?? "{}") as {
+            sysid?: number;
+            engage?: boolean;
+            stop?: boolean;
+          };
+          teleopPosts.push(parsed);
+        } catch {
+          // Ignore malformed payloads.
+        }
+      }
+    });
+
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto(
+      `${info.baseURL}/#mode=pilot&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+
+    const banner = page.getByTestId("vehicle-authority-banner").first();
+    const controlPanel = page.getByTestId("control-panel");
+    const engageBtn = controlPanel.getByTestId("teleop-engage-btn");
+    await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control ready",
+    );
+
+    // Pause software WebRTC video during the 240ms-lease teleop Escape check so 30fps SwiftShader VP8
+    // encode/decode does not starve renewal timers, then resume live video for the stale-telemetry check.
+    const videoPauseBtn = page.getByTestId("pilot-video-pause-btn");
+    await videoPauseBtn.click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Paused",
+    );
+
+    // 1. Open SITL drawer, engage teleop -> "Manual control active · Esc to release", focus inside drawer,
+    //    and press unmodified Escape: releases teleop ONCE, closes drawer, and returns focus to sitl-lab-toggle.
+    const sitlToggle = controlPanel.getByTestId("sitl-lab-toggle");
+    await sitlToggle.click();
+    const sitlDrawer = controlPanel.getByTestId("sitl-lab-drawer");
+    await expect(sitlDrawer).toBeVisible();
+    const sitlBlackoutBtn = sitlDrawer.getByTestId("sitl-blackout-btn");
+
+    // Let SwiftShader complete initial MapLibre/HUD canvas paint/GC before starting the 240ms teleop lease.
+    await page.waitForTimeout(250);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const expiredBanner = page.getByTestId("control-error-banner");
+      if (await expiredBanner.isVisible()) {
+        await expiredBanner.getByRole("button", { name: "Dismiss" }).click();
+      }
+      await engageBtn.click();
+      try {
+        await expect(controlPanel).toHaveAttribute("data-engaged", "true", {
+          timeout: 2_000,
+        });
+        break;
+      } catch (err) {
+        if (attempt === 3) {
+          throw err;
+        }
+      }
+    }
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control active · Esc to release",
+    );
+    await expect(
+      controlPanel.getByTestId("control-engagement-banner"),
+    ).toContainText("Manual control active · Esc to release");
+
+    await sitlBlackoutBtn.focus();
+    await expect(controlPanel).toHaveAttribute("data-engaged", "true");
+
+    const stopsBeforeEsc = teleopPosts.filter((p) => p.stop === true).length;
+    await page.keyboard.press("Escape");
+    await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
+      timeout: 3_000,
+    });
+    await expect(sitlDrawer).toHaveCount(0);
+    await expect(sitlToggle).toBeFocused();
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control ready",
+    );
+    await expect
+      .poll(() => teleopPosts.filter((p) => p.stop === true).length, {
+        timeout: 3_000,
+      })
+      .toBe(stopsBeforeEsc + 1);
+
+    // Resume live WHEP video before testing fresh P4 burst and live-video telemetry aging.
+    await videoPauseBtn.click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+
+    // 2. Fresh P4 trunk-pull burst keeps Telemetry: Live (3) while surfacing plain-English P4 (zero P0).
+    await triggerTrunkPull(1);
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Vehicle failsafe active · manual control unavailable",
+      { timeout: 5_000 },
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+      "title",
+      "P4 McuFailsafe · mcu-failsafe",
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+    );
+    await expect(page.locator("body")).not.toContainText("P0 MCU FAILSAFE");
+
+    // 3. Pause UXS #1 telemetry while WHEP video remains Live -> Telemetry degrades to Partial (2/3 live),
+    //    retains last-known P4 fault, and once link_lost locks all buttons shows "Video live · vehicle data <N>s old · controls locked".
+    await setPeriodicPaused(1, true);
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Partial (2/3 live)",
+      { timeout: 12_000 },
+    );
+    await expect(banner.getByTestId("vehicle-freshness-badge")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+      { timeout: 12_000 },
+    );
+    await expect(page.getByTestId("pilot-freshness-chip")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+    );
+    await expect(controlPanel.getByTestId("teleop-pad-hint")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Vehicle failsafe active · manual control unavailable",
+    );
+
+    // Restore UXS #1 telemetry and trunk health.
+    await setPeriodicPaused(1, false);
+    await restoreTrunkHealth(1);
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+      { timeout: 10_000 },
+    );
+
+    // 4. Spawn colliding sysid=1 peer on a second loopback UDP port and verify <host:port> across
+    //    FleetFilmstrip, Fleet Roster, AuthorityBanner, VehicleHud, ControlPanel, and #76 -> #77 COMMAND ACCEPTED.
+    const peer2EntityId = await spawnCollidingPeer(1);
+    const extractEndpointFromEntityId = (entityId: string): string => {
+      const m = /\.v4-127-0-0-1-p(\d+)-s1$/.exec(entityId);
+      if (!m) {
+        throw new Error(`unexpected colliding entityId ${entityId}`);
+      }
+      return `127.0.0.1:${m[1]}`;
+    };
+    const peer1Endpoint = extractEndpointFromEntityId(info.vehicles.quadcopter);
+    const peer2Endpoint = extractEndpointFromEntityId(peer2EntityId);
+    expect(peer1Endpoint).not.toBe(peer2Endpoint);
+
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (4)",
+      { timeout: 10_000 },
+    );
+    const peer1Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+    );
+    const peer2Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${peer2EntityId}"]`,
+    );
+    await expect(peer1Card).toContainText(`#1 · ${peer1Endpoint}`);
+    await expect(peer2Card).toContainText(`#1 · ${peer2Endpoint}`);
+
+    // Select colliding peer 2 (disarmed Bench P2) in Vehicle workspace and issue Hold Position -> COMMAND ACCEPTED naming peer2Endpoint!
+    await peer2Card.click();
+    await expect(banner).toContainText(
+      `UXS #1 · ${peer2Endpoint} · quadcopter`,
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual mode selected · disarmed",
+    );
+    await expect(page.getByTestId("vehicle-hud")).toContainText(
+      `SYS#1 · ${peer2Endpoint} · quadcopter`,
+    );
+    await expect(controlPanel).toContainText(
+      `UXS #1 · ${peer2Endpoint} · quadcopter`,
+    );
+
+    await controlPanel.getByTestId("cmd-hold-position").click();
+    const cmdStatus = controlPanel.getByTestId("control-command-status");
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 10_000,
+    });
+    await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
+    await expect(controlPanel.getByTestId("control-command-target")).toHaveText(
+      `UXS #1 · ${peer2Endpoint}`,
+    );
+
+    // Switch to Fleet workspace and verify Roster + Summary disambiguate <host:port>, plus zero horizontal overflow at 1024x768 and 200% zoom (512x384, 720x450).
+    await page.getByTestId("workspace-tab-cop").click();
+    const rosterToggle = page.getByTestId("cop-roster-toggle");
+    if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+      await rosterToggle.click();
+    }
+    const rosterPanel = page.getByTestId("cop-roster");
+    await expect(rosterPanel).toContainText(peer1Endpoint);
+    await expect(rosterPanel).toContainText(peer2Endpoint);
+    await expect(page.getByTestId("cop-summary-identity")).toContainText(
+      `UXS #1 · ${peer2Endpoint}`,
+    );
+
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 512, height: 384 },
+      { width: 720, height: 450 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

@@ -5,7 +5,9 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  isEndpointVehicleKey,
   isFiniteNumber,
+  parseEndpointVehicleKey,
   parseVehicleEntityId,
   resolveVehicleKey,
 } from "../uxs";
@@ -19,7 +21,10 @@ import {
   type VehicleSysStatus,
   evaluateExternalContactFreshness,
 } from "../stores/skg.svelte";
-import type { VehicleTelemetryLinkState } from "../stores/telemetry.svelte";
+import type {
+  TelemetryStore,
+  VehicleTelemetryLinkState,
+} from "../stores/telemetry.svelte";
 import type { WsConnectionStatus } from "../stores/ws-client";
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -60,15 +65,64 @@ export interface FlightMetricsView {
   readonly altitudeRelM: number;
 }
 
+export type P2ReadinessState =
+  | { readonly state: "engaged" }
+  | { readonly state: "ready" }
+  | { readonly state: "locked"; readonly reason?: string }
+  | { readonly state: "unknown" };
+
+export interface AuthorityBadgeOptions {
+  readonly p2Readiness?: P2ReadinessState;
+}
+
 export interface AuthorityBadgeView {
   readonly code: "P1" | "P2" | "P3" | "P4";
   readonly authority: ControlAuthority;
-  readonly label:
-    | "P1 DirectCrsfOverride"
-    | "P2 CompanionTeleop"
-    | "P3 CompanionAutonomous"
-    | "P4 McuFailsafe";
+  readonly label: string;
+  readonly protocolLabel:
+    | "P1 DirectCrsfOverride · direct-crsf-override"
+    | "P2 CompanionTeleop · companion-teleop"
+    | "P3 CompanionAutonomous · companion-autonomous"
+    | "P4 McuFailsafe · mcu-failsafe";
   readonly severity: SafetyBadgeSeverity;
+}
+
+export interface VehicleCollisionIndex {
+  readonly collidingSysIds: ReadonlySet<number>;
+  readonly collidingTitles: ReadonlySet<string>;
+}
+
+export interface VehicleIdentityInput {
+  readonly id?: string;
+  readonly sysid: number;
+  readonly vehicleKey?: string;
+  readonly endpoint?: string;
+  readonly title?: string | null;
+}
+
+export interface ActiveVehicleControlPanelState {
+  readonly vehicleKey: string;
+  readonly authority?: ControlAuthority;
+  readonly p2Readiness: P2ReadinessState;
+  readonly enabledActionLabels: readonly string[];
+}
+
+export interface ControlButtonEnablementInput {
+  readonly canIssueStandardCommand: boolean;
+  readonly canEmergencyDisarm: boolean;
+  readonly armed: boolean;
+  readonly isCommandPending: boolean;
+  readonly submittingAction: string | null;
+  readonly signingMotionBlocked: boolean;
+}
+
+export interface ControlButtonEnablement {
+  readonly arm: boolean;
+  readonly holdPosition: boolean;
+  readonly teleopMode: boolean;
+  readonly autoMode: boolean;
+  readonly disarm: boolean;
+  readonly enabledLabels: readonly string[];
 }
 
 export interface LinkTierBadgeView {
@@ -93,6 +147,8 @@ export interface VehicleBannerView {
   readonly kind: "uxs-vehicle";
   readonly entityId: string;
   readonly sysid: number;
+  readonly targetTag: string;
+  readonly endpoint: string | null;
   readonly domain: VehicleEntityState["domain"];
   readonly poisoned: boolean;
   readonly poisonError: string | null;
@@ -101,14 +157,18 @@ export interface VehicleBannerView {
   readonly linkBadge: LinkTierBadgeView;
   readonly healthStrip: readonly HealthChipView[];
   readonly freshness: VehicleFreshnessView | null;
+  readonly freshnessDisplayLabel: string | null;
 }
 
 export interface PoisonedVehicleBannerView {
   readonly kind: "poisoned-uxs-vehicle";
   readonly entityId: string;
   readonly sysid: number;
+  readonly targetTag: string;
+  readonly endpoint: string | null;
   readonly poisonError: string | null;
   readonly freshness: VehicleFreshnessView | null;
+  readonly freshnessDisplayLabel: string | null;
 }
 
 export interface ExternalContactSummaryView {
@@ -203,36 +263,349 @@ export function computeFlightMetrics(
   return { groundspeedMps, climbRateMps, altitudeRelM };
 }
 
+function normalizeCollisionTitle(
+  title: string | null | undefined,
+  entityId?: string,
+): string | null {
+  if (typeof title !== "string") {
+    return null;
+  }
+  const trimmed = title.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  if (entityId !== undefined && trimmed === entityId.trim().toLowerCase()) {
+    return null;
+  }
+  return trimmed;
+}
+
+const EMPTY_COLLIDING_SYSIDS: ReadonlySet<number> = new Set<number>();
+const EMPTY_COLLIDING_TITLES: ReadonlySet<string> = new Set<string>();
+export const EMPTY_VEHICLE_COLLISION_INDEX: VehicleCollisionIndex = {
+  collidingSysIds: EMPTY_COLLIDING_SYSIDS,
+  collidingTitles: EMPTY_COLLIDING_TITLES,
+};
+
+export function vehicleCollisionIndexSignature(
+  index: VehicleCollisionIndex,
+): string {
+  if (index.collidingSysIds.size === 0 && index.collidingTitles.size === 0) {
+    return "";
+  }
+  const sysPart = Array.from(index.collidingSysIds)
+    .sort((a, b) => a - b)
+    .join(",");
+  const titlePart = Array.from(index.collidingTitles).sort().join("\0");
+  return `${sysPart}|${titlePart}`;
+}
+
+export function buildVehicleCollisionIndex(
+  entities?: Iterable<CopEntityState> | null,
+  getTelemetryKeysForSysId?: (sysid: number) => Iterable<string> | undefined,
+): VehicleCollisionIndex {
+  const keysBySysId = new Map<number, Set<string>>();
+  const idsByTitle = new Map<string, Set<string>>();
+
+  const recordSysIdKey = (sysid: number, key: string): void => {
+    let set = keysBySysId.get(sysid);
+    if (!set) {
+      set = new Set<string>();
+      keysBySysId.set(sysid, set);
+    }
+    set.add(key);
+  };
+
+  const recordTitleId = (normTitle: string | null, entityId: string): void => {
+    if (!normTitle) {
+      return;
+    }
+    let set = idsByTitle.get(normTitle);
+    if (!set) {
+      set = new Set<string>();
+      idsByTitle.set(normTitle, set);
+    }
+    set.add(entityId);
+  };
+
+  if (entities) {
+    for (const entity of entities) {
+      if (entity.kind === "uxs-vehicle") {
+        recordSysIdKey(entity.sysid, resolveVehicleKey(entity));
+        recordTitleId(
+          normalizeCollisionTitle(entity.title, entity.id),
+          entity.id,
+        );
+      } else if (entity.poisoned) {
+        const parsed = parseVehicleEntityId(entity.id);
+        if (parsed !== null) {
+          recordSysIdKey(parsed.sysid, parsed.vehicleKey);
+          recordTitleId(
+            normalizeCollisionTitle(entity.title, entity.id),
+            entity.id,
+          );
+        }
+      }
+    }
+  }
+
+  if (getTelemetryKeysForSysId) {
+    for (const [sysid, set] of keysBySysId) {
+      const extraKeys = getTelemetryKeysForSysId(sysid);
+      if (extraKeys) {
+        for (const k of extraKeys) {
+          if (typeof k === "string" && k.length > 0) {
+            set.add(k);
+          }
+        }
+      }
+    }
+  }
+
+  const collidingSysIds = new Set<number>();
+  for (const [sysid, set] of keysBySysId) {
+    if (set.size > 1) {
+      collidingSysIds.add(sysid);
+    }
+  }
+
+  const collidingTitles = new Set<string>();
+  for (const [title, set] of idsByTitle) {
+    if (set.size > 1) {
+      collidingTitles.add(title);
+    }
+  }
+
+  if (collidingSysIds.size === 0 && collidingTitles.size === 0) {
+    return EMPTY_VEHICLE_COLLISION_INDEX;
+  }
+
+  return { collidingSysIds, collidingTitles };
+}
+
+export function resolveVehicleEndpoint(
+  vehicle: VehicleIdentityInput,
+): string | null {
+  if (typeof vehicle.endpoint === "string" && vehicle.endpoint.length > 0) {
+    return vehicle.endpoint;
+  }
+  if (typeof vehicle.id === "string" && vehicle.id.length > 0) {
+    const parsedId = parseVehicleEntityId(vehicle.id);
+    if (parsedId?.endpoint) {
+      return parsedId.endpoint;
+    }
+  }
+  if (typeof vehicle.vehicleKey === "string" && vehicle.vehicleKey.length > 0) {
+    const parsedKey = parseEndpointVehicleKey(vehicle.vehicleKey);
+    if (parsedKey?.endpoint) {
+      return parsedKey.endpoint;
+    }
+  }
+  return null;
+}
+
+export function doesVehicleCollide(
+  vehicle: VehicleIdentityInput,
+  collisionIndex?: VehicleCollisionIndex | null,
+): boolean {
+  if (!collisionIndex) {
+    return false;
+  }
+  if (collisionIndex.collidingSysIds.has(vehicle.sysid)) {
+    return true;
+  }
+  const normTitle = normalizeCollisionTitle(vehicle.title, vehicle.id);
+  return normTitle !== null && collisionIndex.collidingTitles.has(normTitle);
+}
+
+export function formatVehicleTargetTag(
+  vehicle: VehicleIdentityInput,
+  collisionIndex?: VehicleCollisionIndex | null,
+): string {
+  const endpoint = resolveVehicleEndpoint(vehicle);
+  if (endpoint && doesVehicleCollide(vehicle, collisionIndex)) {
+    return `UXS #${vehicle.sysid} · ${endpoint}`;
+  }
+  return `UXS #${vehicle.sysid}`;
+}
+
+export function formatRosterVehicleLabel(
+  vehicle: Pick<
+    VehicleEntityState,
+    "id" | "sysid" | "domain" | "title" | "endpoint" | "vehicleKey"
+  >,
+  collisionIndex?: VehicleCollisionIndex | null,
+): string {
+  const base = `#${vehicle.sysid} ${vehicle.title ?? vehicle.domain}`;
+  const endpoint = resolveVehicleEndpoint(vehicle);
+  if (endpoint && doesVehicleCollide(vehicle, collisionIndex)) {
+    return `${base} · ${endpoint}`;
+  }
+  return base;
+}
+
+export function formatHudVehicleLabel(
+  vehicle: Pick<
+    VehicleEntityState,
+    "id" | "sysid" | "domain" | "title" | "endpoint" | "vehicleKey"
+  >,
+  collisionIndex?: VehicleCollisionIndex | null,
+): string {
+  const endpoint = resolveVehicleEndpoint(vehicle);
+  if (endpoint && doesVehicleCollide(vehicle, collisionIndex)) {
+    return `SYS#${vehicle.sysid} · ${endpoint} · ${vehicle.domain}`;
+  }
+  return `SYS#${vehicle.sysid} · ${vehicle.domain}`;
+}
+
+export function deriveControlButtonEnablement(
+  input: ControlButtonEnablementInput,
+): ControlButtonEnablement {
+  const arm =
+    input.canIssueStandardCommand &&
+    !input.armed &&
+    !input.isCommandPending &&
+    !input.signingMotionBlocked;
+  const holdPosition = input.canIssueStandardCommand && !input.isCommandPending;
+  const teleopMode =
+    input.canIssueStandardCommand &&
+    !input.isCommandPending &&
+    !input.signingMotionBlocked;
+  const autoMode =
+    input.canIssueStandardCommand &&
+    !input.isCommandPending &&
+    !input.signingMotionBlocked;
+  const disarm =
+    input.canEmergencyDisarm && input.submittingAction !== "disarm";
+
+  const enabledLabels: string[] = [];
+  if (arm) enabledLabels.push("Arm");
+  if (holdPosition) enabledLabels.push("Hold Position");
+  if (teleopMode) enabledLabels.push("Teleop Mode");
+  if (autoMode) enabledLabels.push("Auto Mode");
+  if (disarm) enabledLabels.push("Disarm");
+
+  return {
+    arm,
+    holdPosition,
+    teleopMode,
+    autoMode,
+    disarm,
+    enabledLabels,
+  };
+}
+
+export function formatCompactObservationAge(
+  ageMs: number | null | undefined,
+): string | null {
+  if (ageMs === null || ageMs === undefined || !isFiniteNumber(ageMs)) {
+    return null;
+  }
+  const full = formatObservationAge(ageMs);
+  return full.endsWith(" ago") ? full.slice(0, -4) : full;
+}
+
+export function formatLiveVideoStaleCopy(
+  ageMs: number | null | undefined,
+  enabledActionLabels: readonly string[],
+): string {
+  const compactAge = formatCompactObservationAge(ageMs);
+  const ageClause = compactAge ? `${compactAge} old` : "age unknown";
+  if (enabledActionLabels.length === 0) {
+    return `Video live · vehicle data ${ageClause} · controls locked`;
+  }
+  return `Video live · vehicle data ${ageClause} · manual control locked (${enabledActionLabels.join(", ")} available)`;
+}
+
+export function deriveFallbackP2Readiness(
+  vehicle: Pick<VehicleEntityState, "armed" | "linkTier" | "poisoned">,
+  freshness: VehicleFreshnessView | null,
+): P2ReadinessState {
+  if (vehicle.poisoned) {
+    return { state: "locked", reason: "decode error" };
+  }
+  if (freshness !== null && !freshness.fresh) {
+    if (
+      freshness.staleReason === "link_lost" ||
+      freshness.staleReason === "fleet_disconnected"
+    ) {
+      return { state: "locked", reason: "link lost" };
+    }
+    return { state: "locked", reason: "vehicle data stale" };
+  }
+  if (vehicle.linkTier === "mesh-supervisory") {
+    return { state: "locked", reason: "supervisory link" };
+  }
+  if (!vehicle.armed) {
+    return { state: "locked", reason: "disarmed" };
+  }
+  return { state: "unknown" };
+}
+
 export function formatAuthorityBadge(
   authority: ControlAuthority,
+  options?: AuthorityBadgeOptions,
 ): AuthorityBadgeView {
   switch (authority) {
     case "direct-crsf-override":
       return {
         code: "P1",
         authority,
-        label: "P1 DirectCrsfOverride",
+        label: "RC pilot override · ground station locked",
+        protocolLabel: "P1 DirectCrsfOverride · direct-crsf-override",
         severity: "warning",
       };
-    case "companion-teleop":
+    case "companion-teleop": {
+      const readiness = options?.p2Readiness;
+      if (readiness?.state === "engaged") {
+        return {
+          code: "P2",
+          authority,
+          label: "Manual control active · Esc to release",
+          protocolLabel: "P2 CompanionTeleop · companion-teleop",
+          severity: "success",
+        };
+      }
+      if (readiness?.state === "ready") {
+        return {
+          code: "P2",
+          authority,
+          label: "Manual control ready",
+          protocolLabel: "P2 CompanionTeleop · companion-teleop",
+          severity: "nominal",
+        };
+      }
+      if (readiness?.state === "locked" && readiness.reason) {
+        return {
+          code: "P2",
+          authority,
+          label: `Manual mode selected · ${readiness.reason}`,
+          protocolLabel: "P2 CompanionTeleop · companion-teleop",
+          severity: "nominal",
+        };
+      }
       return {
         code: "P2",
         authority,
-        label: "P2 CompanionTeleop",
+        label: "Manual mode selected",
+        protocolLabel: "P2 CompanionTeleop · companion-teleop",
         severity: "nominal",
       };
+    }
     case "companion-autonomous":
       return {
         code: "P3",
         authority,
-        label: "P3 CompanionAutonomous",
+        label: "Autonomous mode active",
+        protocolLabel: "P3 CompanionAutonomous · companion-autonomous",
         severity: "nominal",
       };
     case "mcu-failsafe":
       return {
         code: "P4",
         authority,
-        label: "P4 McuFailsafe",
+        label: "Vehicle failsafe active · manual control unavailable",
+        protocolLabel: "P4 McuFailsafe · mcu-failsafe",
         severity: "error",
       };
   }
@@ -1111,6 +1484,12 @@ export interface FleetFreshnessContext {
     vehicleKey: string,
     sysid: number,
   ) => VehicleTelemetryLinkState | undefined;
+  readonly getTelemetryKeysForSysId?: (
+    sysid: number,
+  ) => Iterable<string> | undefined;
+  readonly collisionIndex?: VehicleCollisionIndex;
+  readonly selectedVideoLive?: boolean;
+  readonly activeControlState?: ActiveVehicleControlPanelState | null;
   readonly skgStatus?: WsConnectionStatus | string;
   readonly skgSynced?: boolean;
   readonly skgLastSyncedRevision?: number | null;
@@ -1156,26 +1535,88 @@ function resolvePoisonedVehicleFreshnessFromContext(
   });
 }
 
+function resolveStaleBannerFreshnessLabel(
+  vehicle: Pick<
+    VehicleEntityState,
+    "id" | "sysid" | "vehicleKey" | "authority" | "poisoned"
+  >,
+  freshness: VehicleFreshnessView | null,
+  context?: FleetFreshnessContext,
+): string | null {
+  if (!freshness || freshness.fresh) {
+    return null;
+  }
+  if (!context?.selectedVideoLive) {
+    return freshness.statusLabel;
+  }
+  const vkey = resolveVehicleKey(vehicle);
+  if (context.activeControlState?.vehicleKey === vkey) {
+    return formatLiveVideoStaleCopy(
+      freshness.ageMs,
+      context.activeControlState.enabledActionLabels,
+    );
+  }
+  const effectiveAuthority =
+    context.activeControlState?.vehicleKey === vkey &&
+    context.activeControlState.authority
+      ? context.activeControlState.authority
+      : vehicle.authority;
+  const guaranteedAllControlsLocked =
+    vehicle.poisoned ||
+    freshness.staleReason === "link_lost" ||
+    freshness.staleReason === "fleet_disconnected" ||
+    effectiveAuthority === "direct-crsf-override";
+  if (guaranteedAllControlsLocked) {
+    return formatLiveVideoStaleCopy(freshness.ageMs, []);
+  }
+  return freshness.statusLabel;
+}
+
 export function buildVehicleBannerView(
   vehicle: VehicleEntityState,
   freshness: VehicleFreshnessView | null = null,
+  context?: FleetFreshnessContext,
 ): VehicleBannerView {
   const isStale = freshness !== null && !freshness.fresh;
-  const overallSafety = evaluateVehicleSafetySeverity(vehicle, { isStale });
+  const vkey = resolveVehicleKey(vehicle);
+  const activeForVehicle =
+    context?.activeControlState?.vehicleKey === vkey
+      ? context.activeControlState
+      : null;
+  const effectiveAuthority = activeForVehicle?.authority ?? vehicle.authority;
+  const effectiveVehicle =
+    effectiveAuthority === vehicle.authority
+      ? vehicle
+      : { ...vehicle, authority: effectiveAuthority };
+  const overallSafety = evaluateVehicleSafetySeverity(effectiveVehicle, {
+    isStale,
+  });
   const hasSafetyIssue =
     overallSafety === "error" || overallSafety === "warning";
+  const p2Readiness: P2ReadinessState =
+    effectiveAuthority === "companion-teleop"
+      ? (activeForVehicle?.p2Readiness ??
+        deriveFallbackP2Readiness(effectiveVehicle, freshness))
+      : { state: "unknown" };
   return {
     kind: "uxs-vehicle",
     entityId: vehicle.id,
     sysid: vehicle.sysid,
+    targetTag: formatVehicleTargetTag(vehicle, context?.collisionIndex),
+    endpoint: resolveVehicleEndpoint(vehicle),
     domain: vehicle.domain,
     poisoned: vehicle.poisoned,
     poisonError: vehicle.poisonError,
-    authorityBadge: formatAuthorityBadge(vehicle.authority),
+    authorityBadge: formatAuthorityBadge(effectiveAuthority, { p2Readiness }),
     armedBadge: formatArmedBadge(vehicle.armed, hasSafetyIssue),
     linkBadge: formatLinkTierBadge(vehicle.linkTier),
     healthStrip: buildHealthStrip(vehicle.healthFlags, vehicle.sysStatus),
     freshness,
+    freshnessDisplayLabel: resolveStaleBannerFreshnessLabel(
+      effectiveVehicle,
+      freshness,
+      context,
+    ),
   };
 }
 
@@ -1252,7 +1693,7 @@ export function selectBannerPresentation(
     const freshness = freshnessContext
       ? resolveVehicleFreshnessFromContext(entity, freshnessContext)
       : null;
-    return buildVehicleBannerView(entity, freshness);
+    return buildVehicleBannerView(entity, freshness, freshnessContext);
   }
   if (entity.kind === "external-contact") {
     return buildExternalContactSummary(entity, freshnessContext?.nowMs);
@@ -1268,12 +1709,30 @@ export function selectBannerPresentation(
             parsed.vehicleKey,
           )
         : null;
+      const identity: VehicleIdentityInput = {
+        id: entity.id,
+        sysid: parsed.sysid,
+        vehicleKey: parsed.vehicleKey,
+        endpoint: parsed.endpoint,
+        title: entity.title,
+      };
       return {
         kind: "poisoned-uxs-vehicle",
         entityId: entity.id,
         sysid: parsed.sysid,
+        targetTag: formatVehicleTargetTag(
+          identity,
+          freshnessContext?.collisionIndex,
+        ),
+        endpoint: resolveVehicleEndpoint(identity),
         poisonError: entity.poisonError,
         freshness,
+        freshnessDisplayLabel:
+          freshness && !freshness.fresh
+            ? freshnessContext?.selectedVideoLive
+              ? formatLiveVideoStaleCopy(freshness.ageMs, [])
+              : freshness.statusLabel
+            : null,
       };
     }
   }
@@ -1434,6 +1893,9 @@ export interface FleetFaultSummary {
 interface FleetFaultCandidate {
   readonly id: string;
   readonly sysid: number;
+  readonly endpoint?: string;
+  readonly vehicleKey?: string;
+  readonly title?: string | null;
   readonly fault: ActiveVehicleFault;
 }
 
@@ -1445,13 +1907,20 @@ interface FleetFaultCandidate {
  */
 export function summarizeFleetFaults(
   entities: Iterable<CopEntityState>,
+  collisionIndex?: VehicleCollisionIndex | null,
 ): FleetFaultSummary {
+  const entityList = Array.from(entities);
+  const resolvedCollisions =
+    collisionIndex ?? buildVehicleCollisionIndex(entityList);
   const byId = new Map<string, FleetFaultCandidate>();
-  for (const entity of entities) {
+  for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
       byId.set(entity.id, {
         id: entity.id,
         sysid: entity.sysid,
+        endpoint: entity.endpoint,
+        vehicleKey: entity.vehicleKey,
+        title: entity.title,
         fault: evaluateActiveVehicleFault(entity),
       });
     } else if (entity.poisoned) {
@@ -1460,6 +1929,9 @@ export function summarizeFleetFaults(
         byId.set(entity.id, {
           id: entity.id,
           sysid: parsed.sysid,
+          endpoint: parsed.endpoint,
+          vehicleKey: parsed.vehicleKey,
+          title: entity.title,
           fault: { severity: "error", reason: "POISONED" },
         });
       }
@@ -1491,7 +1963,7 @@ export function summarizeFleetFaults(
   const primary = firstError ?? firstWarning;
   const firstFaultLabel =
     primary !== null && primary.fault.reason !== null
-      ? `UXS #${primary.sysid} · ${primary.fault.reason}`
+      ? `${formatVehicleTargetTag(primary, resolvedCollisions)} · ${primary.fault.reason}`
       : null;
 
   return {
@@ -1522,11 +1994,138 @@ export interface StreamReadinessSummary {
 
 export interface StreamReadinessOptions {
   readonly telemetryStatus: WsConnectionStatus;
-  readonly telemetryVehicleCount: number;
+  readonly freshTelemetryVehicleCount: number;
+  readonly knownVehicleCount: number;
+  readonly oldestStaleAgeLabel?: string | null;
   readonly skgStatus: WsConnectionStatus;
   readonly skgSynced: boolean;
   readonly skgLastSyncedRevision?: number | null;
   readonly skgEntityCount?: number;
+}
+
+export interface DistinctTelemetryFreshnessCounts {
+  readonly freshTelemetryVehicleCount: number;
+  readonly knownVehicleCount: number;
+  readonly oldestStaleAgeLabel: string | null;
+}
+
+export function measureDistinctTelemetryFreshness(
+  entities: Iterable<CopEntityState>,
+  telemetryStore: Pick<TelemetryStore, "status" | "getLinkState"> &
+    Partial<
+      Pick<TelemetryStore, "kinematicsByKeyEntries" | "kinematicsEntries">
+    >,
+  context: FleetFreshnessContext = {},
+): DistinctTelemetryFreshnessCounts {
+  const nowMs = context.nowMs ?? Date.now();
+  const ws1Connected = normalizeWsStatus(telemetryStore.status) === "connected";
+
+  const skgByKey = new Map<
+    string,
+    {
+      readonly sysid: number;
+      readonly linkTier: LinkTier;
+      readonly freshness: VehicleFreshnessView;
+    }
+  >();
+
+  for (const entity of entities) {
+    if (entity.kind === "uxs-vehicle") {
+      const vkey = resolveVehicleKey(entity);
+      skgByKey.set(vkey, {
+        sysid: entity.sysid,
+        linkTier: entity.linkTier,
+        freshness: resolveVehicleFreshnessFromContext(entity, context),
+      });
+    } else if (entity.poisoned) {
+      const parsed = parseVehicleEntityId(entity.id);
+      if (parsed !== null && !skgByKey.has(parsed.vehicleKey)) {
+        skgByKey.set(parsed.vehicleKey, {
+          sysid: parsed.sysid,
+          linkTier: "sitl-local",
+          freshness: resolvePoisonedVehicleFreshnessFromContext(
+            entity,
+            parsed.sysid,
+            context,
+            parsed.vehicleKey,
+          ),
+        });
+      }
+    }
+  }
+
+  const ws1ByKey = new Map<
+    string,
+    {
+      readonly sysid: number;
+      readonly receivedAtMs: number;
+    }
+  >();
+  if (typeof telemetryStore.kinematicsByKeyEntries === "function") {
+    for (const [k, snap] of telemetryStore.kinematicsByKeyEntries()) {
+      ws1ByKey.set(k, { sysid: snap.sysid, receivedAtMs: snap.receivedAtMs });
+    }
+  } else if (typeof telemetryStore.kinematicsEntries === "function") {
+    for (const [sysid, snap] of telemetryStore.kinematicsEntries()) {
+      const key =
+        typeof snap.vehicle_key === "string" && snap.vehicle_key.length > 0
+          ? snap.vehicle_key
+          : String(sysid);
+      ws1ByKey.set(key, { sysid: snap.sysid, receivedAtMs: snap.receivedAtMs });
+    }
+  }
+
+  const allKeys = new Set<string>([...skgByKey.keys(), ...ws1ByKey.keys()]);
+  let freshCount = 0;
+  let oldestStaleAgeMs: number | null = null;
+
+  for (const key of allKeys) {
+    const skgEntry = skgByKey.get(key);
+    const ws1Entry = ws1ByKey.get(key);
+    const sysid = skgEntry?.sysid ?? ws1Entry?.sysid ?? 0;
+    const lookupKey = isEndpointVehicleKey(key) ? key : sysid;
+    const link =
+      context.telemetryLink ??
+      (context.getTelemetryLinkByKey
+        ? context.getTelemetryLinkByKey(key, sysid)
+        : context.getTelemetryLink?.(sysid)) ??
+      telemetryStore.getLinkState(lookupKey);
+
+    const thresholdMs = resolveVehicleFreshnessThresholdMs(
+      skgEntry?.linkTier ?? "sitl-local",
+    );
+    const ws1ElapsedMs =
+      ws1Entry !== undefined && isFiniteNumber(ws1Entry.receivedAtMs)
+        ? nowMs - ws1Entry.receivedAtMs
+        : null;
+    const ws1Fresh =
+      ws1Connected &&
+      !link?.linkLost &&
+      ws1ElapsedMs !== null &&
+      ws1ElapsedMs >= -thresholdMs &&
+      ws1ElapsedMs <= thresholdMs;
+    const skgFresh = Boolean(skgEntry?.freshness.fresh) && !link?.linkLost;
+
+    if (ws1Fresh || skgFresh) {
+      freshCount += 1;
+    } else {
+      const candidateAgeMs =
+        skgEntry?.freshness.ageMs ??
+        (ws1ElapsedMs !== null ? Math.max(0, ws1ElapsedMs) : null);
+      if (
+        candidateAgeMs !== null &&
+        (oldestStaleAgeMs === null || candidateAgeMs > oldestStaleAgeMs)
+      ) {
+        oldestStaleAgeMs = candidateAgeMs;
+      }
+    }
+  }
+
+  return {
+    freshTelemetryVehicleCount: freshCount,
+    knownVehicleCount: allKeys.size,
+    oldestStaleAgeLabel: formatCompactObservationAge(oldestStaleAgeMs),
+  };
 }
 
 function normalizeWsStatus(
@@ -1545,7 +2144,8 @@ function normalizeWsStatus(
 
 /**
  * Formats operator-facing stream readiness pills (`Telemetry` and `Fleet data`)
- * while keeping technical WebSocket labels (`WS1`, `WS2`) in secondary details.
+ * from required distinct-key fresh and known vehicle counts while keeping
+ * technical WebSocket labels (`WS1`, `WS2`) in secondary details.
  */
 export function summarizeStreamReadiness(
   options: StreamReadinessOptions,
@@ -1557,18 +2157,60 @@ export function summarizeStreamReadiness(
     (options.skgLastSyncedRevision !== undefined &&
       options.skgLastSyncedRevision !== null);
   const entityCount = options.skgEntityCount ?? 0;
+  const knownCount = isFiniteNumber(options.knownVehicleCount)
+    ? Math.max(0, Math.trunc(options.knownVehicleCount))
+    : 0;
+  const freshCount = isFiniteNumber(options.freshTelemetryVehicleCount)
+    ? Math.max(
+        0,
+        Math.min(knownCount, Math.trunc(options.freshTelemetryVehicleCount)),
+      )
+    : 0;
 
   let telemetry: StreamReadinessPill;
   switch (ws1Status) {
     case "connected":
-      telemetry = {
-        stream: "ws1",
-        label: "Telemetry",
-        status: ws1Status,
-        tone: "connected",
-        stateLabel: `Live (${options.telemetryVehicleCount})`,
-        detailLabel: `WS1 (/ws/telemetry) · connected · ${options.telemetryVehicleCount} kinematic streams`,
-      };
+      if (knownCount === 0) {
+        telemetry = {
+          stream: "ws1",
+          label: "Telemetry",
+          status: ws1Status,
+          tone: "connected",
+          stateLabel: "Connected · waiting for vehicles",
+          detailLabel:
+            "WS1 (/ws/telemetry) · connected · 0 known vehicle streams",
+        };
+      } else if (freshCount === knownCount) {
+        telemetry = {
+          stream: "ws1",
+          label: "Telemetry",
+          status: ws1Status,
+          tone: "connected",
+          stateLabel: `Live (${freshCount})`,
+          detailLabel: `WS1 (/ws/telemetry) · connected · ${freshCount}/${knownCount} live vehicle streams`,
+        };
+      } else if (freshCount === 0) {
+        const ageText = options.oldestStaleAgeLabel
+          ? `${options.oldestStaleAgeLabel} old`
+          : "stale";
+        telemetry = {
+          stream: "ws1",
+          label: "Telemetry",
+          status: ws1Status,
+          tone: "degraded",
+          stateLabel: `Vehicle data ${ageText} (0/${knownCount} live)`,
+          detailLabel: `WS1 (/ws/telemetry) · connected · 0/${knownCount} live vehicle streams`,
+        };
+      } else {
+        telemetry = {
+          stream: "ws1",
+          label: "Telemetry",
+          status: ws1Status,
+          tone: "degraded",
+          stateLabel: `Partial (${freshCount}/${knownCount} live)`,
+          detailLabel: `WS1 (/ws/telemetry) · connected · ${freshCount}/${knownCount} live vehicle streams`,
+        };
+      }
       break;
     case "connecting":
       telemetry = {
@@ -1685,7 +2327,10 @@ export function summarizeFleetHealth(
   context: FleetFreshnessContext = {},
 ): FleetHealthSummary {
   const entityList = Array.from(entities);
-  const faultSummary = summarizeFleetFaults(entityList);
+  const resolvedCollisions =
+    context.collisionIndex ??
+    buildVehicleCollisionIndex(entityList, context.getTelemetryKeysForSysId);
+  const faultSummary = summarizeFleetFaults(entityList, resolvedCollisions);
   const skgStatus = normalizeWsStatus(context.skgStatus ?? "connected");
   const skgSynced = context.skgSynced ?? true;
   const hasEverSynced =
@@ -1830,8 +2475,8 @@ export function summarizeFleetHealth(
       return {
         ...faultSummary,
         state: "empty",
-        badgeLabel: "No vehicles detected",
-        exceptionsEmptyCopy: "No ownship UXS vehicles detected.",
+        badgeLabel: "Connected · waiting for vehicles",
+        exceptionsEmptyCopy: "Connected · waiting for vehicles.",
         freshVehicleCount: 0,
         staleVehicleCount: 0,
         hasStaleFaultContext: false,
@@ -1914,7 +2559,9 @@ export function extractAbnormalHealthChips(
 export interface FaultedOwnshipEntryView {
   readonly id: string;
   readonly sysid: number;
+  readonly targetTag: string;
   readonly statusLabel: string;
+  readonly protocolLabel: string | null;
   readonly staleLabel: string | null;
   readonly freshness: VehicleFreshnessView | null;
   readonly poisoned: boolean;
@@ -1930,18 +2577,30 @@ export function buildFaultedOwnshipEntries(
   entities: Iterable<CopEntityState>,
   freshnessContext?: FleetFreshnessContext,
 ): readonly FaultedOwnshipEntryView[] {
+  const entityList = Array.from(entities);
+  const collisionIndex =
+    freshnessContext?.collisionIndex ??
+    buildVehicleCollisionIndex(
+      entityList,
+      freshnessContext?.getTelemetryKeysForSysId,
+    );
   const rows: FaultedOwnshipEntryView[] = [];
-  for (const entity of entities) {
+  for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
       const fault = evaluateActiveVehicleFault(entity);
       if (fault.severity !== null) {
         const freshView = freshnessContext
           ? resolveVehicleFreshnessFromContext(entity, freshnessContext)
           : null;
+        const authBadge = formatAuthorityBadge(entity.authority, {
+          p2Readiness: deriveFallbackP2Readiness(entity, freshView),
+        });
         rows.push({
           id: entity.id,
           sysid: entity.sysid,
-          statusLabel: entity.authority,
+          targetTag: formatVehicleTargetTag(entity, collisionIndex),
+          statusLabel: authBadge.label,
+          protocolLabel: authBadge.protocolLabel,
           staleLabel:
             freshView && !freshView.fresh ? freshView.statusLabel : null,
           freshness: freshView,
@@ -1965,7 +2624,18 @@ export function buildFaultedOwnshipEntries(
         rows.push({
           id: entity.id,
           sysid: parsed.sysid,
-          statusLabel: "decode-error",
+          targetTag: formatVehicleTargetTag(
+            {
+              id: entity.id,
+              sysid: parsed.sysid,
+              vehicleKey: parsed.vehicleKey,
+              endpoint: parsed.endpoint,
+              title: entity.title,
+            },
+            collisionIndex,
+          ),
+          statusLabel: "Decode error",
+          protocolLabel: "decode-error",
           staleLabel:
             freshView && !freshView.fresh ? freshView.statusLabel : null,
           freshness: freshView,
@@ -2045,10 +2715,15 @@ export function buildFilmstripItems(
   const orderedOwnship = Array.from(ownshipById.values()).sort(
     (a, b) => a.sysid - b.sysid || a.id.localeCompare(b.id),
   );
-  const sysidCounts = new Map<number, number>();
-  for (const entry of orderedOwnship) {
-    sysidCounts.set(entry.sysid, (sysidCounts.get(entry.sysid) ?? 0) + 1);
-  }
+  const collisionEntities: CopEntityState[] = orderedOwnship.map((entry) =>
+    "decoded" in entry ? entry.decoded : entry.poisonedEntity,
+  );
+  const collisionIndex =
+    freshnessContext?.collisionIndex ??
+    buildVehicleCollisionIndex(
+      collisionEntities,
+      freshnessContext?.getTelemetryKeysForSysId,
+    );
   const orderedContacts = Array.from(contacts).sort((a, b) =>
     a.id.localeCompare(b.id),
   );
@@ -2056,9 +2731,9 @@ export function buildFilmstripItems(
   const items: FilmstripItemView[] = [];
   for (const entry of orderedOwnship) {
     const shortcutKey = items.length < 9 ? String(items.length + 1) : null;
-    const duplicateSysId = (sysidCounts.get(entry.sysid) ?? 0) > 1;
     if ("decoded" in entry) {
       const vehicle = entry.decoded;
+      const collides = doesVehicleCollide(vehicle, collisionIndex);
       const authCode = formatAuthorityBadge(vehicle.authority).code;
       const activeFault = evaluateActiveVehicleFault(vehicle);
       const freshness = freshnessContext
@@ -2066,10 +2741,9 @@ export function buildFilmstripItems(
         : null;
       const stale = freshness !== null && !freshness.fresh;
       const armLabel = vehicle.armed ? "ARMED" : "DISARMED";
-      const endpoint =
-        vehicle.endpoint ?? parseVehicleEntityId(vehicle.id)?.endpoint;
+      const endpoint = resolveVehicleEndpoint(vehicle);
       const idPrefix =
-        duplicateSysId && endpoint
+        collides && endpoint
           ? `#${vehicle.sysid} · ${endpoint}`
           : `#${vehicle.sysid}`;
       const baseSecondary = `${idPrefix} · ${authCode} · ${armLabel}`;
@@ -2096,6 +2770,14 @@ export function buildFilmstripItems(
       });
     } else {
       const parsedPoisoned = parseVehicleEntityId(entry.id);
+      const pIdentity: VehicleIdentityInput = {
+        id: entry.id,
+        sysid: entry.sysid,
+        vehicleKey: parsedPoisoned?.vehicleKey,
+        endpoint: parsedPoisoned?.endpoint,
+        title: entry.poisonedEntity.title,
+      };
+      const collides = doesVehicleCollide(pIdentity, collisionIndex);
       const pFresh = freshnessContext
         ? resolvePoisonedVehicleFreshnessFromContext(
             entry.poisonedEntity,
@@ -2112,7 +2794,7 @@ export function buildFilmstripItems(
             ? pFresh.ageLabel
             : null;
       const pPrefix =
-        duplicateSysId && parsedPoisoned?.endpoint
+        collides && parsedPoisoned?.endpoint
           ? `#${entry.sysid} · ${parsedPoisoned.endpoint}`
           : `#${entry.sysid}`;
       items.push({
