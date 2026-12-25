@@ -92,7 +92,7 @@
     rawSelectedVehicle
       ? overlayLatestTelemetryTransition(
           rawSelectedVehicle,
-          telemetryStore.events,
+          telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events,
           collisionIndex,
         )
       : null,

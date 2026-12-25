@@ -108,6 +108,12 @@
           sysid: pendingToggleIntent.sysid,
           session: null,
         };
+        if (engagePointerDownActive || pointerSequencePendingClick) {
+          pointerIntentConsumed = true;
+        }
+        if (activeButtonKey !== null) {
+          buttonKeyConsumed = true;
+        }
         suppressPadBlur = false;
       }
     }
@@ -125,6 +131,8 @@
   let currentEastMps = $state("1.2");
   let activePointerId: number | null = null;
   let engagePointerDownActive = false;
+  let pointerSequencePendingClick = false;
+  let pointerIntentConsumed = false;
   let suppressPadBlur = false;
   let activeButtonKey: string | null = null;
   let buttonKeyConsumed = false;
@@ -144,6 +152,9 @@
         sysid: pendingToggleIntent.sysid,
         session: null,
       };
+    }
+    if (engagePointerDownActive || pointerSequencePendingClick) {
+      pointerIntentConsumed = true;
     }
     if (activeButtonKey !== null) {
       buttonKeyConsumed = true;
@@ -165,9 +176,12 @@
         ev.ctrlKey ||
         ev.metaKey ||
         ev.altKey ||
-        ev.shiftKey ||
-        !controller.engaged
+        ev.shiftKey
       ) {
+        return;
+      }
+      if (!controller.engaged) {
+        cancelPendingToggleIntent();
         return;
       }
       const targetNode = ev.target instanceof Node ? ev.target : null;
@@ -196,11 +210,18 @@
       controller.handlePadKeyUp(ev);
     };
     const clearReleasedPointerIntent = (): void => {
-      engagePointerDownActive = false;
+      if (engagePointerDownActive) {
+        engagePointerDownActive = false;
+        pointerSequencePendingClick = true;
+      }
       setTimeout(() => {
-        if (activeButtonKey === null && !engagePointerDownActive) {
-          pendingToggleIntent = null;
-          suppressPadBlur = false;
+        if (!engagePointerDownActive) {
+          pointerSequencePendingClick = false;
+          pointerIntentConsumed = false;
+          if (activeButtonKey === null) {
+            pendingToggleIntent = null;
+            suppressPadBlur = false;
+          }
         }
       }, 0);
     };
@@ -520,16 +541,24 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      pendingToggleIntent = null;
+      if (!engagePointerDownActive && !pointerSequencePendingClick) {
+        pendingToggleIntent = null;
+      }
     }
     if (ev.repeat || activeButtonKey !== null) {
       ev.preventDefault();
       return;
     }
     activeButtonKey = ev.key;
-    buttonKeyConsumed = false;
     buttonKeyReleased = false;
-    captureEngageToggleIntent();
+    if (pendingToggleIntent?.kind === "cancelled") {
+      buttonKeyConsumed = true;
+      return;
+    }
+    buttonKeyConsumed = false;
+    if (pendingToggleIntent === null) {
+      captureEngageToggleIntent();
+    }
   }
 
   function onEngageButtonKeyUp(ev: KeyboardEvent): void {
@@ -546,10 +575,10 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      if (!engagePointerDownActive) {
+      if (!engagePointerDownActive && !pointerSequencePendingClick) {
         pendingToggleIntent = null;
+        suppressPadBlur = false;
       }
-      suppressPadBlur = false;
       return;
     }
     ev.preventDefault();
@@ -560,10 +589,10 @@
         activeButtonKey = null;
         buttonKeyConsumed = false;
         buttonKeyReleased = false;
-        if (!engagePointerDownActive) {
+        if (!engagePointerDownActive && !pointerSequencePendingClick) {
           pendingToggleIntent = null;
+          suppressPadBlur = false;
         }
-        suppressPadBlur = false;
       }
     }, 0);
   }
@@ -573,21 +602,32 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      pendingToggleIntent = null;
-      suppressPadBlur = false;
+      if (!engagePointerDownActive && !pointerSequencePendingClick) {
+        pendingToggleIntent = null;
+        suppressPadBlur = false;
+      }
     }
   }
 
   async function toggleTeleopEngagement(): Promise<void> {
+    const pointerBlocked = pointerIntentConsumed;
+    if (engagePointerDownActive) {
+      pointerIntentConsumed = true;
+    } else {
+      pointerSequencePendingClick = false;
+      pointerIntentConsumed = false;
+    }
     if (activeButtonKey !== null) {
       if (buttonKeyConsumed) {
         if (buttonKeyReleased) {
           activeButtonKey = null;
           buttonKeyConsumed = false;
           buttonKeyReleased = false;
-          pendingToggleIntent = null;
         }
-        suppressPadBlur = false;
+        if (activeButtonKey === null && !engagePointerDownActive) {
+          pendingToggleIntent = null;
+          suppressPadBlur = false;
+        }
         return;
       }
       if (buttonKeyReleased) {
@@ -598,9 +638,21 @@
         buttonKeyConsumed = true;
       }
     }
+    if (pointerBlocked) {
+      if (activeButtonKey === null && !engagePointerDownActive) {
+        pendingToggleIntent = null;
+        suppressPadBlur = false;
+      }
+      return;
+    }
     suppressPadBlur = false;
     const intent = pendingToggleIntent;
-    pendingToggleIntent = null;
+    if (
+      intent?.kind !== "cancelled" ||
+      (activeButtonKey === null && !engagePointerDownActive)
+    ) {
+      pendingToggleIntent = null;
+    }
     if (
       intent?.kind === "cancelled" ||
       (intent?.kind === "engage" && intent.vehicleKey !== vehicleKey)
@@ -1021,17 +1073,28 @@
           onpointerdown={(ev) => {
             if (ev.button === 0) {
               engagePointerDownActive = true;
-              activeButtonKey = null;
-              buttonKeyConsumed = false;
-              buttonKeyReleased = false;
-              captureEngageToggleIntent();
+              pointerSequencePendingClick = false;
+              if (pendingToggleIntent?.kind === "cancelled") {
+                pointerIntentConsumed = true;
+              } else {
+                pointerIntentConsumed = false;
+                if (pendingToggleIntent === null) {
+                  captureEngageToggleIntent();
+                }
+              }
             }
           }}
           onmousedown={(ev) => {
-            if (ev.button === 0 && !engagePointerDownActive) {
-              activeButtonKey = null;
-              buttonKeyConsumed = false;
-              buttonKeyReleased = false;
+            if (
+              ev.button === 0 &&
+              !engagePointerDownActive &&
+              !pointerSequencePendingClick &&
+              !pointerIntentConsumed &&
+              activeButtonKey === null &&
+              pendingToggleIntent === null
+            ) {
+              pointerSequencePendingClick = true;
+              pointerIntentConsumed = false;
               captureEngageToggleIntent();
             }
           }}
@@ -1040,8 +1103,12 @@
           onblur={onEngageButtonBlur}
           onpointercancel={() => {
             engagePointerDownActive = false;
-            pendingToggleIntent = null;
-            suppressPadBlur = false;
+            pointerSequencePendingClick = false;
+            pointerIntentConsumed = false;
+            if (activeButtonKey === null) {
+              pendingToggleIntent = null;
+              suppressPadBlur = false;
+            }
           }}
           onclick={() => void toggleTeleopEngagement()}
         >

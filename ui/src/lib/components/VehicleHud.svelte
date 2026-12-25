@@ -54,7 +54,7 @@
     vehicle
       ? overlayLatestTelemetryTransition(
           vehicle,
-          telemetryStore.events,
+          telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events,
           collisionIndex,
         )
       : null,
@@ -144,8 +144,10 @@
       telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
       telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetrySessionFresh:
-        telemetryStore.hasCurrentSessionSample?.(lookupKey),
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus,
       nowMs,
     });

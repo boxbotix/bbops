@@ -174,7 +174,9 @@
     selectedVehicle
       ? overlayLatestTelemetryTransition(
           selectedVehicle,
-          freshnessContext?.telemetryEvents ?? telemetryStore.events,
+          freshnessContext?.telemetryEvents ??
+            telemetryStore.safetyEventsSnapshot?.() ??
+            telemetryStore.events,
           collisionIndex,
         )
       : null,

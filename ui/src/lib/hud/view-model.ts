@@ -306,16 +306,29 @@ export function buildVehicleCollisionIndex(
   entities?: Iterable<CopEntityState> | null,
   getTelemetryKeysForSysId?: (sysid: number) => Iterable<string> | undefined,
 ): VehicleCollisionIndex {
-  const keysBySysId = new Map<number, Set<string>>();
+  const skgEntitiesBySysId = new Map<number, Set<string>>();
+  const endpointKeysBySysId = new Map<number, Set<string>>();
   const idsByTitle = new Map<string, Set<string>>();
 
-  const recordSysIdKey = (sysid: number, key: string): void => {
-    let set = keysBySysId.get(sysid);
-    if (!set) {
-      set = new Set<string>();
-      keysBySysId.set(sysid, set);
+  const recordSkgSysIdEntity = (
+    sysid: number,
+    entityId: string,
+    key: string,
+  ): void => {
+    let entitySet = skgEntitiesBySysId.get(sysid);
+    if (!entitySet) {
+      entitySet = new Set<string>();
+      skgEntitiesBySysId.set(sysid, entitySet);
     }
-    set.add(key);
+    entitySet.add(`${entityId}\0${key}`);
+    if (isEndpointVehicleKey(key)) {
+      let epSet = endpointKeysBySysId.get(sysid);
+      if (!epSet) {
+        epSet = new Set<string>();
+        endpointKeysBySysId.set(sysid, epSet);
+      }
+      epSet.add(key);
+    }
   };
 
   const recordTitleId = (normTitle: string | null, entityId: string): void => {
@@ -333,7 +346,11 @@ export function buildVehicleCollisionIndex(
   if (entities) {
     for (const entity of entities) {
       if (entity.kind === "uxs-vehicle") {
-        recordSysIdKey(entity.sysid, resolveVehicleKey(entity));
+        recordSkgSysIdEntity(
+          entity.sysid,
+          entity.id,
+          resolveVehicleKey(entity),
+        );
         recordTitleId(
           normalizeCollisionTitle(entity.title, entity.id),
           entity.id,
@@ -341,7 +358,7 @@ export function buildVehicleCollisionIndex(
       } else if (entity.poisoned) {
         const parsed = parseVehicleEntityId(entity.id);
         if (parsed !== null) {
-          recordSysIdKey(parsed.sysid, parsed.vehicleKey);
+          recordSkgSysIdEntity(parsed.sysid, entity.id, parsed.vehicleKey);
           recordTitleId(
             normalizeCollisionTitle(entity.title, entity.id),
             entity.id,
@@ -352,12 +369,21 @@ export function buildVehicleCollisionIndex(
   }
 
   if (getTelemetryKeysForSysId) {
-    for (const [sysid, set] of keysBySysId) {
+    for (const sysid of skgEntitiesBySysId.keys()) {
       const extraKeys = getTelemetryKeysForSysId(sysid);
       if (extraKeys) {
         for (const k of extraKeys) {
-          if (typeof k === "string" && k.length > 0) {
-            set.add(k);
+          if (
+            typeof k === "string" &&
+            k.length > 0 &&
+            isEndpointVehicleKey(k)
+          ) {
+            let epSet = endpointKeysBySysId.get(sysid);
+            if (!epSet) {
+              epSet = new Set<string>();
+              endpointKeysBySysId.set(sysid, epSet);
+            }
+            epSet.add(k);
           }
         }
       }
@@ -365,8 +391,9 @@ export function buildVehicleCollisionIndex(
   }
 
   const collidingSysIds = new Set<number>();
-  for (const [sysid, set] of keysBySysId) {
-    if (set.size > 1) {
+  for (const [sysid, entitySet] of skgEntitiesBySysId) {
+    const endpointCount = endpointKeysBySysId.get(sysid)?.size ?? 0;
+    if (entitySet.size > 1 || endpointCount > 1) {
       collidingSysIds.add(sysid);
     }
   }
@@ -469,6 +496,33 @@ function resolveTransitionVehicleKey(ev: TransitionEvent): string {
   return String(ev.sysid);
 }
 
+export function doesTransitionEventMatchVehicle(
+  ev: TransitionEvent,
+  vkey: string,
+  sysid: number,
+  sysidCollides = false,
+): boolean {
+  if (ev.sysid !== sysid) {
+    return false;
+  }
+  if (
+    ev.kind !== "heartbeat_edge" &&
+    ev.kind !== "failsafe_increment" &&
+    ev.kind !== "link_lost" &&
+    ev.kind !== "link_restored"
+  ) {
+    return false;
+  }
+  const evKey = resolveTransitionVehicleKey(ev);
+  if (isEndpointVehicleKey(vkey)) {
+    if (isEndpointVehicleKey(evKey)) {
+      return evKey === vkey;
+    }
+    return !sysidCollides;
+  }
+  return !sysidCollides;
+}
+
 export function findLatestVehicleTransitionEvent(
   events: readonly TransitionEvent[] | null | undefined,
   vehicle: Pick<VehicleEntityState, "id" | "sysid" | "vehicleKey" | "endpoint">,
@@ -478,36 +532,23 @@ export function findLatestVehicleTransitionEvent(
     return null;
   }
   const vkey = resolveVehicleKey(vehicle);
-  const endpointKeyed = isEndpointVehicleKey(vkey);
   const sysidCollides = Boolean(
     collisionIndex?.collidingSysIds.has(vehicle.sysid),
   );
-  for (let i = events.length - 1; i >= 0; i -= 1) {
+  let best: TransitionEvent | null = null;
+  for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    if (!ev || ev.sysid !== vehicle.sysid) {
-      continue;
-    }
     if (
-      ev.kind !== "heartbeat_edge" &&
-      ev.kind !== "failsafe_increment" &&
-      ev.kind !== "link_lost" &&
-      ev.kind !== "link_restored"
+      !ev ||
+      !doesTransitionEventMatchVehicle(ev, vkey, vehicle.sysid, sysidCollides)
     ) {
       continue;
     }
-    if (endpointKeyed) {
-      const evKey = resolveTransitionVehicleKey(ev);
-      if (isEndpointVehicleKey(evKey)) {
-        if (evKey !== vkey) {
-          continue;
-        }
-      } else if (sysidCollides) {
-        continue;
-      }
+    if (best === null || ev.timestamp >= best.timestamp) {
+      best = ev;
     }
-    return ev;
   }
-  return null;
+  return best;
 }
 
 /**
@@ -910,6 +951,7 @@ export interface LiveVehiclePoseOptions {
   readonly telemetryStatus?: string;
   readonly telemetryLastDisconnectedAt?: number | null;
   readonly telemetrySessionFresh?: boolean;
+  readonly telemetryKinematicsSessionFresh?: boolean;
   readonly skgStatus?: string;
   readonly nowMs?: number;
 }
@@ -1294,9 +1336,13 @@ export function resolveLiveVehiclePose(
     fast !== undefined && isFiniteNumber(fast.receivedAtMs)
       ? nowMs - fast.receivedAtMs
       : Number.POSITIVE_INFINITY;
+  const resolvedSessionFresh =
+    options.telemetryKinematicsSessionFresh !== undefined
+      ? options.telemetryKinematicsSessionFresh
+      : options.telemetrySessionFresh;
   const ws1InCurrentSession =
-    options.telemetrySessionFresh !== undefined
-      ? options.telemetrySessionFresh
+    resolvedSessionFresh !== undefined
+      ? resolvedSessionFresh
       : fast !== undefined &&
         (options.telemetryLastDisconnectedAt === undefined ||
           options.telemetryLastDisconnectedAt === null ||
@@ -1626,6 +1672,12 @@ export interface FleetFreshnessContext {
   readonly hasCurrentTelemetrySessionSample?: (
     keyOrSysId: number | string,
   ) => boolean;
+  readonly hasCurrentTelemetryKinematicsSample?: (
+    keyOrSysId: number | string,
+  ) => boolean;
+  readonly hasCurrentTelemetryLinkSample?: (
+    keyOrSysId: number | string,
+  ) => boolean;
   readonly telemetryLink?: VehicleTelemetryLinkState;
   readonly getTelemetryLink?: (
     sysid: number,
@@ -1857,10 +1909,7 @@ export function selectBannerPresentation(
     return null;
   }
   if (entity.kind === "uxs-vehicle") {
-    const freshness = freshnessContext
-      ? resolveVehicleFreshnessFromContext(entity, freshnessContext)
-      : null;
-    return buildVehicleBannerView(entity, freshness, freshnessContext);
+    return buildVehicleBannerView(entity, null, freshnessContext);
   }
   if (entity.kind === "external-contact") {
     return buildExternalContactSummary(entity, freshnessContext?.nowMs);
@@ -2192,10 +2241,13 @@ export function measureDistinctTelemetryFreshness(
         | "kinematicsEntries"
         | "lastDisconnectedAt"
         | "hasCurrentSessionSample"
+        | "hasCurrentSessionKinematics"
+        | "hasCurrentSessionLinkReceipt"
       >
     >,
   context: FleetFreshnessContext = {},
 ): DistinctTelemetryFreshnessCounts {
+  const entityList = Array.from(entities);
   const nowMs = context.nowMs ?? Date.now();
   const ws1Connected = normalizeWsStatus(telemetryStore.status) === "connected";
   const lastDisconnectedAt =
@@ -2204,10 +2256,7 @@ export function measureDistinctTelemetryFreshness(
       : (telemetryStore.lastDisconnectedAt ?? null);
   const resolvedCollisions =
     context.collisionIndex ??
-    buildVehicleCollisionIndex(
-      Array.from(entities),
-      context.getTelemetryKeysForSysId,
-    );
+    buildVehicleCollisionIndex(entityList, context.getTelemetryKeysForSysId);
 
   const skgByKey = new Map<
     string,
@@ -2218,7 +2267,7 @@ export function measureDistinctTelemetryFreshness(
     }
   >();
 
-  for (const entity of entities) {
+  for (const entity of entityList) {
     if (entity.kind === "uxs-vehicle") {
       const effectiveEntity = overlayLatestTelemetryTransition(
         entity,
@@ -2288,31 +2337,62 @@ export function measureDistinctTelemetryFreshness(
     const thresholdMs = resolveVehicleFreshnessThresholdMs(
       skgEntry?.linkTier ?? "sitl-local",
     );
-    const rawWs1ReceivedAtMs =
+    const kinReceivedAtMs =
       ws1Entry !== undefined && isFiniteNumber(ws1Entry.receivedAtMs)
         ? ws1Entry.receivedAtMs
-        : link?.lastPacketReceivedAtMs !== null &&
-            link?.lastPacketReceivedAtMs !== undefined &&
-            isFiniteNumber(link.lastPacketReceivedAtMs)
-          ? link.lastPacketReceivedAtMs
-          : null;
-    const ws1ElapsedMs =
-      rawWs1ReceivedAtMs !== null ? nowMs - rawWs1ReceivedAtMs : null;
-    const ws1InCurrentSession =
-      rawWs1ReceivedAtMs !== null &&
-      (context.hasCurrentTelemetrySessionSample
-        ? context.hasCurrentTelemetrySessionSample(lookupKey)
-        : typeof telemetryStore.hasCurrentSessionSample === "function"
-          ? telemetryStore.hasCurrentSessionSample(lookupKey)
-          : lastDisconnectedAt === null ||
-            rawWs1ReceivedAtMs > lastDisconnectedAt);
+        : null;
+    const linkReceivedAtMs =
+      link?.lastPacketReceivedAtMs !== null &&
+      link?.lastPacketReceivedAtMs !== undefined &&
+      isFiniteNumber(link.lastPacketReceivedAtMs)
+        ? link.lastPacketReceivedAtMs
+        : null;
+    const kinInCurrentSession =
+      kinReceivedAtMs !== null &&
+      (context.hasCurrentTelemetryKinematicsSample
+        ? context.hasCurrentTelemetryKinematicsSample(lookupKey)
+        : typeof telemetryStore.hasCurrentSessionKinematics === "function"
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : context.hasCurrentTelemetrySessionSample
+            ? context.hasCurrentTelemetrySessionSample(lookupKey)
+            : typeof telemetryStore.hasCurrentSessionSample === "function"
+              ? telemetryStore.hasCurrentSessionSample(lookupKey)
+              : lastDisconnectedAt === null ||
+                kinReceivedAtMs > lastDisconnectedAt);
+    const linkInCurrentSession =
+      linkReceivedAtMs !== null &&
+      (context.hasCurrentTelemetryLinkSample
+        ? context.hasCurrentTelemetryLinkSample(lookupKey)
+        : typeof telemetryStore.hasCurrentSessionLinkReceipt === "function"
+          ? telemetryStore.hasCurrentSessionLinkReceipt(lookupKey)
+          : context.hasCurrentTelemetrySessionSample
+            ? context.hasCurrentTelemetrySessionSample(lookupKey)
+            : typeof telemetryStore.hasCurrentSessionSample === "function"
+              ? telemetryStore.hasCurrentSessionSample(lookupKey)
+              : lastDisconnectedAt === null ||
+                linkReceivedAtMs > lastDisconnectedAt);
+    const activeWs1ReceivedAtMs =
+      kinInCurrentSession && linkInCurrentSession
+        ? Math.max(kinReceivedAtMs!, linkReceivedAtMs!)
+        : kinInCurrentSession
+          ? kinReceivedAtMs
+          : linkInCurrentSession
+            ? linkReceivedAtMs
+            : null;
+    const retainedWs1ReceivedAtMs =
+      kinReceivedAtMs !== null && linkReceivedAtMs !== null
+        ? Math.max(kinReceivedAtMs, linkReceivedAtMs)
+        : (kinReceivedAtMs ?? linkReceivedAtMs);
+    const activeWs1ElapsedMs =
+      activeWs1ReceivedAtMs !== null ? nowMs - activeWs1ReceivedAtMs : null;
+    const retainedWs1ElapsedMs =
+      retainedWs1ReceivedAtMs !== null ? nowMs - retainedWs1ReceivedAtMs : null;
     const ws1Fresh =
       ws1Connected &&
-      ws1InCurrentSession &&
       !link?.linkLost &&
-      ws1ElapsedMs !== null &&
-      ws1ElapsedMs >= -thresholdMs &&
-      ws1ElapsedMs <= thresholdMs;
+      activeWs1ElapsedMs !== null &&
+      activeWs1ElapsedMs >= -thresholdMs &&
+      activeWs1ElapsedMs <= thresholdMs;
     const skgFresh = Boolean(skgEntry?.freshness.fresh) && !link?.linkLost;
 
     if (ws1Fresh || skgFresh) {
@@ -2320,7 +2400,9 @@ export function measureDistinctTelemetryFreshness(
     } else {
       const candidateAgeMs =
         skgEntry?.freshness.ageMs ??
-        (ws1ElapsedMs !== null ? Math.max(0, ws1ElapsedMs) : null);
+        (retainedWs1ElapsedMs !== null
+          ? Math.max(0, retainedWs1ElapsedMs)
+          : null);
       if (
         candidateAgeMs !== null &&
         (oldestStaleAgeMs === null || candidateAgeMs > oldestStaleAgeMs)

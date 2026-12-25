@@ -333,11 +333,24 @@
   const freshnessContext = $derived<FleetFreshnessContext>({
     telemetryStatus: telemetryStore.status,
     telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-    telemetryEvents: telemetryStore.events,
+    telemetryEvents:
+      telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events,
     hasCurrentTelemetrySessionSample: (keyOrSysId) =>
       telemetryStore.hasCurrentSessionSample
         ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
         : true,
+    hasCurrentTelemetryKinematicsSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionKinematics
+        ? telemetryStore.hasCurrentSessionKinematics(keyOrSysId)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+          : true,
+    hasCurrentTelemetryLinkSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionLinkReceipt
+        ? telemetryStore.hasCurrentSessionLinkReceipt(keyOrSysId)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+          : true,
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),

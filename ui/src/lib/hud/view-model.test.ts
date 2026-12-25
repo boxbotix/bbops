@@ -5983,4 +5983,639 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     });
     liveTelStore.disconnect();
   });
+
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Renderer-agnostic ViewportAdapter, surface-vs-safety-HUD layer split, and multi-domain tactical canvas
+  it("validates watermark-gated per-sample session evidence, single-pass iterable materialization, durable safety event retention across clearEvents/ring wrap/out-of-order/eviction, tier-first banner freshness, and TacticalCanvas overlaid safety tone", () => {
+    const t0Ms = Date.parse("2026-11-26T10:00:00.000Z");
+    const t0Iso = new Date(t0Ms).toISOString();
+    let clockMs = t0Ms;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telStore = createTelemetryStore({
+      now: () => clockMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      now: () => clockMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    skgStore.connect("ws://127.0.0.1:8082/ws/graph");
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const veh1 = makeSampleVehicle({
+      id: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+      sysid: 1,
+      vehicleKey: "v4-127-0-0-1-p14561-s1",
+      endpoint: "127.0.0.1:14561",
+      linkTier: "sitl-local",
+      authority: "companion-teleop",
+      armed: true,
+      observedAt: t0Iso,
+      poseObservedAt: t0Iso,
+      stateObservedAt: t0Iso,
+      ingestedAtMs: t0Ms,
+      poseIngestedAtMs: t0Ms,
+      poseIngestedLive: true,
+      stateIngestedAtMs: t0Ms,
+      stateIngestedLive: true,
+    });
+    const veh2 = makeSampleVehicle({
+      id: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+      sysid: 2,
+      title: "Quad-2",
+      vehicleKey: "v4-127-0-0-1-p14562-s2",
+      endpoint: "127.0.0.1:14562",
+      linkTier: "mesh-supervisory",
+      authority: "companion-teleop",
+      armed: true,
+      observedAt: t0Iso,
+      poseObservedAt: t0Iso,
+      stateObservedAt: t0Iso,
+      ingestedAtMs: t0Ms,
+      poseIngestedAtMs: t0Ms,
+      poseIngestedLive: true,
+      stateIngestedAtMs: t0Ms,
+      stateIngestedLive: true,
+    });
+
+    const emitKinematics = (
+      key: string,
+      endpoint: string,
+      sysid: number,
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [4, 2, -10],
+            has_local_pos: true,
+            ned_vel: [1, 0, 0],
+            lat_lon_alt: [30.2673, -97.7431, 160],
+            has_global_pos: true,
+            hdg_deg: 45,
+            has_heading: true,
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+    const emitStatusText = (
+      key: string,
+      endpoint: string,
+      sysid: number,
+      entityId: string,
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            entity_id: entityId,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 253,
+            kind: "statustext",
+            reasons: ["statustext"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: sysid === 2 ? "mesh-supervisory" : "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            status_text: {
+              severity: 6,
+              text: "heartbeat info",
+              id: 0,
+              chunk_seq: 0,
+            },
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+
+    emitKinematics("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1, t0Ms);
+    emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, t0Ms);
+
+    // 1. Single-pass iterable (Map.prototype.values()) without collisionIndex matches array materialization (2/2, never 0/0).
+    const singlePassMap = new Map([
+      [veh1.id, veh1],
+      [veh2.id, veh2],
+    ]);
+    const countsFromIterator = measureDistinctTelemetryFreshness(
+      singlePassMap.values(),
+      telStore,
+      { nowMs: t0Ms, skgStatus: "connected", skgSynced: true },
+    );
+    const countsFromArray = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      { nowMs: t0Ms, skgStatus: "connected", skgSynced: true },
+    );
+    expect(countsFromIterator).toEqual({
+      freshTelemetryVehicleCount: 2,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: null,
+    });
+    expect(countsFromIterator).toEqual(countsFromArray);
+
+    // 2. Disconnect WS1 at +50 ms and reconnect bare at +650 ms.
+    clockMs = t0Ms + 50;
+    ws1Rig.latest.serverDrop(1006, "ws1-drop");
+    clockMs = t0Ms + 650;
+    telStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+
+    // 2A. Delayed back-dated STATUSTEXT (timestamp: t0 - 5000 < lastPacketTimestamp: t0) arrives at +670 ms on both vehicles:
+    //     watermark does NOT advance, so neither link freshness nor pose freshness revives in either 4s (+3.5s) or 11s (+11s) windows when WS2 is offline!
+    clockMs = t0Ms + 670;
+    emitStatusText(
+      "v4-127-0-0-1-p14561-s1",
+      "127.0.0.1:14561",
+      1,
+      veh1.id,
+      t0Ms - 5_000,
+    );
+    emitStatusText(
+      "v4-127-0-0-1-p14562-s2",
+      "127.0.0.1:14562",
+      2,
+      veh2.id,
+      t0Ms - 5_000,
+    );
+    expect(
+      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14561-s1"),
+    ).toBe(false);
+    expect(
+      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14561-s1"),
+    ).toBe(false);
+    expect(
+      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
+    ).toBe(false);
+    for (const probeMs of [t0Ms + 700, t0Ms + 3_500, t0Ms + 11_000]) {
+      const offlineCounts = measureDistinctTelemetryFreshness(
+        [veh1, veh2],
+        telStore,
+        {
+          telemetryStatus: telStore.status,
+          skgStatus: "reconnecting",
+          skgSynced: false,
+          nowMs: probeMs,
+        },
+      );
+      expect(offlineCounts.freshTelemetryVehicleCount).toBe(0);
+      expect(offlineCounts.knownVehicleCount).toBe(2);
+      const offlinePose1 = resolveLiveVehiclePose(veh1, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14561-s1"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14561-s1"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14561-s1",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: probeMs,
+      });
+      const offlinePose2 = resolveLiveVehiclePose(veh2, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14562-s2",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: probeMs,
+      });
+      expect(offlinePose1.stale).toBe(true);
+      expect(offlinePose2.stale).toBe(true);
+    }
+
+    // With fresh WS2 fallback at +3,500 ms (both fresh) and +11,000 ms (supervisory veh2 fresh, sitl veh1 stale past 5s):
+    const ws2FallbackAt3500 = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      {
+        telemetryStatus: telStore.status,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: t0Ms + 3_500,
+      },
+    );
+    expect(ws2FallbackAt3500.freshTelemetryVehicleCount).toBe(2);
+    const ws2FallbackAt11000 = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      {
+        telemetryStatus: telStore.status,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: t0Ms + 11_000,
+      },
+    );
+    expect(ws2FallbackAt11000.freshTelemetryVehicleCount).toBe(1);
+
+    // 2B. Current STATUSTEXT (timestamp >= watermark) on veh2 at +800 ms marks link receipt live for Telemetry count,
+    //     while pose remains stale (hasCurrentSessionKinematics === false) until post-reconnect kinematics arrives!
+    clockMs = t0Ms + 800;
+    emitStatusText(
+      "v4-127-0-0-1-p14562-s2",
+      "127.0.0.1:14562",
+      2,
+      veh2.id,
+      clockMs,
+    );
+    expect(
+      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
+    ).toBe(true);
+    expect(
+      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+    ).toBe(false);
+    for (const probeMs of [t0Ms + 3_500, t0Ms + 11_000]) {
+      const countsAfterCurrentStatusText = measureDistinctTelemetryFreshness(
+        [veh1, veh2],
+        telStore,
+        {
+          telemetryStatus: telStore.status,
+          skgStatus: "reconnecting",
+          skgSynced: false,
+          nowMs: probeMs,
+        },
+      );
+      expect(countsAfterCurrentStatusText.freshTelemetryVehicleCount).toBe(1);
+    }
+    const poseBeforePostReconnectKin = resolveLiveVehiclePose(veh2, {
+      fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+      telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+      telemetryStatus: telStore.status,
+      telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+        "v4-127-0-0-1-p14562-s2",
+      ),
+      skgStatus: "reconnecting",
+      nowMs: t0Ms + 900,
+    });
+    expect(poseBeforePostReconnectKin.stale).toBe(true);
+
+    // Post-reconnect kinematics on veh2 -> pose becomes fresh ws1!
+    clockMs = t0Ms + 900;
+    emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, clockMs);
+    expect(
+      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+    ).toBe(true);
+    const poseAfterPostReconnectKin = resolveLiveVehiclePose(veh2, {
+      fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+      telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+      telemetryStatus: telStore.status,
+      telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+        "v4-127-0-0-1-p14562-s2",
+      ),
+      skgStatus: "reconnecting",
+      nowMs: t0Ms + 950,
+    });
+    expect(poseAfterPostReconnectKin.source).toBe("ws1");
+    expect(poseAfterPostReconnectKin.stale).toBe(false);
+
+    // 3. selectBannerPresentation computes freshness AFTER overlaying effective linkTier (both directions at +6,000 ms):
+    const ws2SupervisoryAt0 = makeSampleVehicle({
+      ...veh1,
+      linkTier: "mesh-supervisory",
+    });
+    const ws1SitlEdgeAt1000 = {
+      vehicle_key: "v4-127-0-0-1-p14561-s1",
+      endpoint: "127.0.0.1:14561",
+      sysid: 1,
+      entity_id: veh1.id,
+      domain: "quadcopter" as const,
+      seq: 10,
+      msg_id: 0,
+      kind: "heartbeat_edge" as const,
+      reasons: ["tier_changed"],
+      armed: true,
+      authority: "companion-teleop" as const,
+      companion_mode: "teleop-velocity" as const,
+      link_tier: "sitl-local" as const,
+      flags: {
+        clock_sync_locked: true,
+        teleop_deadman_clamped: false,
+        crsf_link_healthy: true,
+        companion_trunk_healthy: true,
+      },
+      failsafes: 0,
+      timestamp: t0Ms + 1_000,
+    };
+    const bannerSitlOverlay = selectBannerPresentation(ws2SupervisoryAt0, {
+      telemetryStatus: "connected",
+      telemetryEvents: [ws1SitlEdgeAt1000],
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs: t0Ms + 6_000,
+    });
+    expect(bannerSitlOverlay?.kind).toBe("uxs-vehicle");
+    if (bannerSitlOverlay?.kind === "uxs-vehicle") {
+      expect(bannerSitlOverlay.linkBadge.tier).toBe("sitl-local");
+      expect(bannerSitlOverlay.freshness?.thresholdMs).toBe(
+        VEHICLE_FRESH_DEFAULT_MS,
+      );
+      expect(bannerSitlOverlay.freshness?.fresh).toBe(false);
+    }
+
+    const ws2SitlAt0 = makeSampleVehicle({
+      ...veh1,
+      linkTier: "sitl-local",
+    });
+    const ws1SupEdgeAt1000 = {
+      ...ws1SitlEdgeAt1000,
+      link_tier: "mesh-supervisory" as const,
+    };
+    const bannerSupOverlay = selectBannerPresentation(ws2SitlAt0, {
+      telemetryStatus: "connected",
+      telemetryEvents: [ws1SupEdgeAt1000],
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs: t0Ms + 6_000,
+    });
+    expect(bannerSupOverlay?.kind).toBe("uxs-vehicle");
+    if (bannerSupOverlay?.kind === "uxs-vehicle") {
+      expect(bannerSupOverlay.linkBadge.tier).toBe("mesh-supervisory");
+      expect(bannerSupOverlay.freshness?.thresholdMs).toBe(
+        VEHICLE_FRESH_SUPERVISORY_MS,
+      );
+      expect(bannerSupOverlay.freshness?.fresh).toBe(true);
+    }
+
+    // 4. Durable safety observation survives clearEvents(), 105-event ring wrap, and delayed older P2 edge,
+    //    colors TacticalCanvas glyphs from overlaid safety state, and retires on key eviction and reset()!
+    const p4Ts = t0Ms + 2_000;
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "mcu-failsafe",
+          failsafes: 1,
+          timestamp: p4Ts,
+        },
+      }),
+    );
+    // Clear diagnostic log, wrap 100-event ring with 105 statustext events on veh2, and inject a delayed P2 edge 10 ms older than P4:
+    telStore.clearEvents();
+    expect(telStore.events).toHaveLength(0);
+    for (let i = 0; i < 105; i += 1) {
+      emitStatusText(
+        "v4-127-0-0-1-p14562-s2",
+        "127.0.0.1:14562",
+        2,
+        veh2.id,
+        p4Ts + i,
+      );
+    }
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "companion-teleop",
+          failsafes: 0,
+          timestamp: p4Ts - 10,
+        },
+      }),
+    );
+    expect(
+      telStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("mcu-failsafe");
+    expect(
+      summarizeFleetHealth([veh1, veh2], {
+        telemetryStatus: telStore.status,
+        telemetryEvents: telStore.safetyEventsSnapshot?.(),
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: t0Ms + 8_000,
+      }).badgeLabel,
+    ).toContain("! 1 FLEET FAULT (UXS #1 · P4)");
+
+    // Mount TacticalCanvas with WS2 still reporting nominal P2 on veh1 -> canvas draws veh1 using error stroke color from overlaid P4 safety state!
+    const mkCanvasTriple = (predicate: string, object: unknown): SkgTriple => ({
+      subject: veh1.id,
+      predicate,
+      object,
+      source: "mavlink-ingest",
+      timestamp: t0Iso,
+      confidence: 1,
+    });
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: veh1.id,
+        revision: 1,
+        payload: {
+          id: veh1.id,
+          updated_at: t0Iso,
+          triples: [
+            mkCanvasTriple("uxs.domain.kind", "quadcopter"),
+            mkCanvasTriple("uxs.authority.state", "companion-teleop"),
+            mkCanvasTriple("uxs.mode.companion", "teleop-velocity"),
+            mkCanvasTriple("uxs.link.tier", "sitl-local"),
+            mkCanvasTriple("uxs.health.armed", true),
+            mkCanvasTriple("uxs.health.flags", {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            }),
+            mkCanvasTriple("uxs.health.failsafes", 0),
+            mkCanvasTriple("uxs.health.crcerrors", 0),
+            mkCanvasTriple("uxs.health.loopdtus", 1000),
+            mkCanvasTriple("uxs.health.maxloopdtus", 1200),
+            mkCanvasTriple("uxs.health.rttus", 400),
+            mkCanvasTriple("uxs.attitude.quaternion", [1, 0, 0, 0]),
+            mkCanvasTriple("uxs.attitude.rates", [0, 0, 0]),
+            mkCanvasTriple("uxs.kinematics.ned", [0, 0, -10]),
+            mkCanvasTriple("uxs.kinematics.vx", 0),
+            mkCanvasTriple("uxs.kinematics.vy", 0),
+            mkCanvasTriple("uxs.kinematics.vz", 0),
+            mkCanvasTriple("uxs.kinematics.headingdeg", 0),
+            mkCanvasTriple("geo.location.latitude", 30.2672),
+            mkCanvasTriple("geo.location.longitude", -97.7431),
+            mkCanvasTriple("geo.location.altitude", 160),
+          ],
+        },
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    const usedStrokes = new Set<string>();
+    const mockCtx = {
+      canvas: null,
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      setTransform: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(function (this: { strokeStyle: string }) {
+        usedStrokes.add(String(this.strokeStyle));
+      }),
+      setLineDash: vi.fn(),
+      fillText: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+    } as unknown as CanvasRenderingContext2D;
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((id: string) =>
+        id === "2d"
+          ? mockCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => undefined);
+    const canvasHost = document.createElement("div");
+    document.body.appendChild(canvasHost);
+    const viewportStore = createViewportStore({ skgStore });
+    const adapter = new NedGridAdapter({ widthPx: 800, heightPx: 600 });
+    const canvasApp = mount(TacticalCanvas, {
+      target: canvasHost,
+      props: {
+        telemetryStore: telStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        now: () => t0Ms + 2_100,
+      },
+    });
+    try {
+      flushSync();
+      for (const cb of rafCallbacks.splice(0, rafCallbacks.length)) {
+        cb(t0Ms + 2_100);
+      }
+      flushSync();
+      const expectedErrorStroke = resolveVehicleSafetyTone({
+        ...veh1,
+        authority: "mcu-failsafe",
+        sysStatus: { ...veh1.sysStatus, failsafes: 1 },
+      }).strokeHex;
+      expect(usedStrokes.has(expectedErrorStroke)).toBe(true);
+    } finally {
+      unmount(canvasApp);
+      canvasHost.remove();
+      getCtxSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+
+    // Newer recovery event (p4Ts + 500) updates retained safety event, and reset()/eviction retires it!
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "companion-teleop",
+          failsafes: 0,
+          timestamp: p4Ts + 500,
+        },
+      }),
+    );
+    expect(
+      telStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("companion-teleop");
+
+    const boundedStore = createTelemetryStore({
+      maxVehicles: 1,
+      now: () => clockMs,
+    });
+    boundedStore.ingestRawFrame(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "mcu-failsafe",
+          failsafes: 1,
+          timestamp: p4Ts,
+        },
+      }),
+    );
+    expect(
+      boundedStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("mcu-failsafe");
+    boundedStore.ingestRawFrame(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14562-s2",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          vehicle_key: "v4-127-0-0-1-p14562-s2",
+          endpoint: "127.0.0.1:14562",
+          sysid: 2,
+          entity_id: veh2.id,
+          timestamp: p4Ts + 100,
+        },
+      }),
+    );
+    expect(
+      boundedStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1"),
+    ).toBeUndefined();
+    boundedStore.reset();
+    expect(boundedStore.safetyEventsSnapshot?.()).toEqual([]);
+
+    // Bare non-endpoint WS1 key "1" alongside single endpoint SKG vehicle veh1 does NOT fabricate a sysid collision!
+    expect(
+      buildVehicleCollisionIndex([veh1], () => [
+        "v4-127-0-0-1-p14561-s1",
+        "1",
+      ]).collidingSysIds.has(1),
+    ).toBe(false);
+
+    telStore.disconnect();
+    skgStore.disconnect();
+  });
 });

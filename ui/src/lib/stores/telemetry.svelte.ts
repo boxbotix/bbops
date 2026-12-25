@@ -149,6 +149,12 @@ export interface TelemetryStore {
   kinematicsByKeyEntries?(): IterableIterator<[string, VehicleKinematics]>;
   getVehicleKeysForSysId?(sysid: number): ReadonlySet<string>;
   hasCurrentSessionSample?(keyOrSysId: number | string): boolean;
+  hasCurrentSessionKinematics?(keyOrSysId: number | string): boolean;
+  hasCurrentSessionLinkReceipt?(keyOrSysId: number | string): boolean;
+  safetyEventsSnapshot?(): readonly TransitionEvent[];
+  getLatestSafetyEvent?(
+    keyOrSysId: number | string,
+  ): TransitionEvent | undefined;
   onKinematicsAccepted(
     listener: (frame: VehicleKinematics) => void,
   ): () => void;
@@ -602,11 +608,17 @@ export function createTelemetryStore(
   let hasEstablishedOnce = false;
   let connectionEpoch = 0;
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
-  const packetConnectionEpochByKey = new Map<string, number>();
+  const kinematicsConnectionEpochByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const linkConnectionEpochByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestSafetyEventByKey = new Map<string, TransitionEvent>();
 
   let status = $state<WsConnectionStatus>("disconnected");
   let vehicleCount = $state(0);
   let linkStateVersion = $state(0);
+  let sessionEpochVersion = $state(0);
+  let safetyEventVersion = $state(0);
   let events = $state.raw<readonly TransitionEvent[]>([]);
   let reconnectCount = $state(0);
   let lastDisconnectedAt = $state<number | null>(null);
@@ -631,8 +643,10 @@ export function createTelemetryStore(
       parseVehicleKey(victimKey)?.sysid;
     const hadKinematics = kinematicsByKey.delete(victimKey);
     const hadLink = linkStateByKey.delete(victimKey);
+    const hadSafetyEvent = latestSafetyEventByKey.delete(victimKey);
     lastLinkTransitionTsByKey.delete(victimKey);
-    packetConnectionEpochByKey.delete(victimKey);
+    kinematicsConnectionEpochByKey.delete(victimKey);
+    linkConnectionEpochByKey.delete(victimKey);
     clearKeySessionLatches(victimKey);
     let removedKey = false;
     if (victimSysId !== undefined) {
@@ -649,6 +663,9 @@ export function createTelemetryStore(
     }
     if (hadLink || removedKey) {
       linkStateVersion += 1;
+    }
+    if (hadSafetyEvent) {
+      safetyEventVersion += 1;
     }
     for (const listener of vehicleEvictedListeners) {
       listener(victimKey);
@@ -716,7 +733,11 @@ export function createTelemetryStore(
     if (trimmed.length === 0) {
       return undefined;
     }
-    if (kinematicsByKey.has(trimmed) || linkStateByKey.has(trimmed)) {
+    if (
+      kinematicsByKey.has(trimmed) ||
+      linkStateByKey.has(trimmed) ||
+      latestSafetyEventByKey.has(trimmed)
+    ) {
       const parsedDirect = parseVehicleKey(trimmed);
       if (parsedDirect && !parsedDirect.hasEndpoint) {
         const set = keysBySysId.get(parsedDirect.sysid);
@@ -779,6 +800,21 @@ export function createTelemetryStore(
     return maxTs;
   }
 
+  function stampKinematicsSessionEpoch(vkey: string): void {
+    if (kinematicsConnectionEpochByKey.get(vkey) !== connectionEpoch) {
+      kinematicsConnectionEpochByKey.set(vkey, connectionEpoch);
+      sessionEpochVersion += 1;
+    }
+  }
+
+  function stampLinkSessionEpoch(vkey: string): boolean {
+    if (linkConnectionEpochByKey.get(vkey) !== connectionEpoch) {
+      linkConnectionEpochByKey.set(vkey, connectionEpoch);
+      return true;
+    }
+    return false;
+  }
+
   function recordPacketLinkReceipt(
     vkey: string,
     endpoint: string | undefined,
@@ -789,7 +825,8 @@ export function createTelemetryStore(
     registerVehicleKey(vkey, sysid);
     const entry = linkStateByKey.get(vkey);
     if (entry === undefined) {
-      packetConnectionEpochByKey.set(vkey, connectionEpoch);
+      linkConnectionEpochByKey.set(vkey, connectionEpoch);
+      sessionEpochVersion += 1;
       linkStateByKey.set(vkey, {
         ...(endpoint !== undefined ? { vehicleKey: vkey, endpoint } : {}),
         sysid,
@@ -806,13 +843,11 @@ export function createTelemetryStore(
       entry.vehicleKey = vkey;
       entry.endpoint = endpoint;
     }
+    let bumpedEpoch = false;
     const predatesActiveLoss =
       entry.linkLost &&
       entry.linkLostTimestamp !== null &&
       packetTimestamp < entry.linkLostTimestamp;
-    if (!predatesActiveLoss) {
-      packetConnectionEpochByKey.set(vkey, connectionEpoch);
-    }
     if (
       !predatesActiveLoss &&
       (entry.lastPacketTimestamp === null ||
@@ -820,6 +855,10 @@ export function createTelemetryStore(
     ) {
       entry.lastPacketTimestamp = packetTimestamp;
       entry.lastPacketReceivedAtMs = receivedAtMs;
+      bumpedEpoch = stampLinkSessionEpoch(vkey);
+    }
+    if (bumpedEpoch) {
+      sessionEpochVersion += 1;
     }
     if (
       entry.linkLost &&
@@ -975,6 +1014,7 @@ export function createTelemetryStore(
       }
       ensureVehicleCapacityFor(vkey);
       registerVehicleKey(vkey, sysid);
+      stampKinematicsSessionEpoch(vkey);
       recordPacketLinkReceipt(
         vkey,
         frame.endpoint,
@@ -1090,6 +1130,21 @@ export function createTelemetryStore(
           receivedAtMs,
         );
       }
+      if (
+        transition.kind === "heartbeat_edge" ||
+        transition.kind === "failsafe_increment" ||
+        transition.kind === "link_lost" ||
+        transition.kind === "link_restored"
+      ) {
+        const existingSafety = latestSafetyEventByKey.get(vkey);
+        if (
+          existingSafety === undefined ||
+          transition.timestamp >= existingSafety.timestamp
+        ) {
+          latestSafetyEventByKey.set(vkey, transition);
+          safetyEventVersion += 1;
+        }
+      }
       pushTransitionEvent(transition);
       for (const listener of transitionEventListeners) {
         listener(transition);
@@ -1102,11 +1157,14 @@ export function createTelemetryStore(
 
   function clearFeedState(): void {
     const hadLinkState = linkStateByKey.size > 0 || keysBySysId.size > 0;
+    const hadSafetyEvents = latestSafetyEventByKey.size > 0;
     kinematicsByKey.clear();
     linkStateByKey.clear();
     keysBySysId.clear();
     lastLinkTransitionTsByKey.clear();
-    packetConnectionEpochByKey.clear();
+    kinematicsConnectionEpochByKey.clear();
+    linkConnectionEpochByKey.clear();
+    latestSafetyEventByKey.clear();
     clearAllSessionLatches();
     eventRing.fill(undefined);
     ringWriteIdx = 0;
@@ -1118,6 +1176,9 @@ export function createTelemetryStore(
     vehicleCount = 0;
     if (hadLinkState) {
       linkStateVersion += 1;
+    }
+    if (hadSafetyEvents) {
+      safetyEventVersion += 1;
     }
     events = [];
     reconnectCount = 0;
@@ -1231,11 +1292,40 @@ export function createTelemetryStore(
       return kinematicsByKey.entries();
     },
     hasCurrentSessionSample(keyOrSysId: number | string) {
+      void sessionEpochVersion;
       const resolved = resolveStoredVehicleKey(keyOrSysId);
       return (
         resolved !== undefined &&
-        packetConnectionEpochByKey.get(resolved) === connectionEpoch
+        (kinematicsConnectionEpochByKey.get(resolved) === connectionEpoch ||
+          linkConnectionEpochByKey.get(resolved) === connectionEpoch)
       );
+    },
+    hasCurrentSessionKinematics(keyOrSysId: number | string) {
+      void sessionEpochVersion;
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return (
+        resolved !== undefined &&
+        kinematicsConnectionEpochByKey.get(resolved) === connectionEpoch
+      );
+    },
+    hasCurrentSessionLinkReceipt(keyOrSysId: number | string) {
+      void sessionEpochVersion;
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return (
+        resolved !== undefined &&
+        linkConnectionEpochByKey.get(resolved) === connectionEpoch
+      );
+    },
+    safetyEventsSnapshot(): readonly TransitionEvent[] {
+      void safetyEventVersion;
+      return Array.from(latestSafetyEventByKey.values());
+    },
+    getLatestSafetyEvent(keyOrSysId: number | string) {
+      void safetyEventVersion;
+      const resolved = resolveStoredVehicleKey(keyOrSysId);
+      return resolved !== undefined
+        ? latestSafetyEventByKey.get(resolved)
+        : undefined;
     },
     getVehicleKeysForSysId(sysid: number): ReadonlySet<string> {
       void linkStateVersion;

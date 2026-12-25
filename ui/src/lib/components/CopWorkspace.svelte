@@ -187,7 +187,9 @@
   );
 
   const resolvedTelemetryEvents = $derived(
-    freshnessContext?.telemetryEvents ?? telemetryStore.events,
+    freshnessContext?.telemetryEvents ??
+      telemetryStore.safetyEventsSnapshot?.() ??
+      telemetryStore.events,
   );
 
   const resolvedFreshnessContext = $derived<FleetFreshnessContext | undefined>(
@@ -205,6 +207,22 @@
               telemetryStore.hasCurrentSessionSample
                 ? telemetryStore.hasCurrentSessionSample(k)
                 : true),
+          hasCurrentTelemetryKinematicsSample:
+            freshnessContext.hasCurrentTelemetryKinematicsSample ??
+            ((k) =>
+              telemetryStore.hasCurrentSessionKinematics
+                ? telemetryStore.hasCurrentSessionKinematics(k)
+                : telemetryStore.hasCurrentSessionSample
+                  ? telemetryStore.hasCurrentSessionSample(k)
+                  : true),
+          hasCurrentTelemetryLinkSample:
+            freshnessContext.hasCurrentTelemetryLinkSample ??
+            ((k) =>
+              telemetryStore.hasCurrentSessionLinkReceipt
+                ? telemetryStore.hasCurrentSessionLinkReceipt(k)
+                : telemetryStore.hasCurrentSessionSample
+                  ? telemetryStore.hasCurrentSessionSample(k)
+                  : true),
           telemetryLink: freshnessContext.telemetryLink,
           getTelemetryLink: (sysid) =>
             freshnessContext.getTelemetryLink?.(sysid) ??
@@ -313,8 +331,10 @@
       telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
       telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetrySessionFresh:
-        telemetryStore.hasCurrentSessionSample?.(lookupKey),
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus: skgStore.status,
       nowMs: freshnessContext?.nowMs,
     });
@@ -334,6 +354,18 @@
       telemetryStore.hasCurrentSessionSample
         ? telemetryStore.hasCurrentSessionSample(k)
         : true,
+    hasCurrentTelemetryKinematicsSample: (k) =>
+      telemetryStore.hasCurrentSessionKinematics
+        ? telemetryStore.hasCurrentSessionKinematics(k)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(k)
+          : true,
+    hasCurrentTelemetryLinkSample: (k) =>
+      telemetryStore.hasCurrentSessionLinkReceipt
+        ? telemetryStore.hasCurrentSessionLinkReceipt(k)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(k)
+          : true,
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),

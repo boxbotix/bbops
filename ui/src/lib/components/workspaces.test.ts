@@ -6305,6 +6305,813 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           .querySelector('[data-testid="cortex-target-context"]')
           ?.textContent?.trim(),
       ).toBe("UXS #1 · 127.0.0.1:14561 (Falcon)");
+
+      // 7. Round-3 review sibling paths (Items 1-3 in mounted WorkspaceShell):
+      // (7A / Item 3B & 3A & 3C) Clean single-peer WS2 endpoint (:14561) + legacy bare WS1 events.1 P4 edge,
+      //     Clear Log + 105-event ring wrap + delayed older P2 edge retention, and bidirectional tier-overlay freshness parity!
+      telemetryStore.reset();
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      clockMs += 100;
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      viewportStore.selectEntity(vehA.id);
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control ready");
+
+      // Legacy bare WS1 subject bbops.telemetry.events.1 P4 edge on single WS2 endpoint vehicle A:
+      // controller and display MUST agree on active P4 failsafe (never "Prior vehicle failsafe cleared" + "Manual control ready")!
+      clockMs += 50;
+      const legacyP4Ts = clockMs;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          timestamp: legacyP4Ts,
+          payload: {
+            sysid: 1,
+            entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
+            domain: "quadcopter",
+            seq: 30,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "mcu-failsafe",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 1,
+            timestamp: legacyP4Ts,
+          },
+        }),
+      );
+      flushSync();
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 1 FLEET FAULT (UXS #1 · P4)");
+      expect(
+        hostEl.querySelector('[data-testid="control-preemption-banner"]')
+          ?.textContent,
+      ).toContain("Vehicle failsafe active · manual control unavailable");
+
+      // Switch to Diagnostics (bench) and click "Clear Log", wrap 100-event ring with 105 statustext frames,
+      // emit a delayed P2 edge 10 ms older than P4, then drop WS2 and advance 6s: P4 fault remains retained!
+      viewportStore.setWorkspace("bench");
+      flushSync();
+      const clearLogBtn = Array.from(
+        hostEl.querySelectorAll(
+          '[data-testid="bench-event-console"] button',
+        ) as NodeListOf<HTMLButtonElement>,
+      ).find((b) => b.textContent?.trim() === "Clear Log");
+      expect(clearLogBtn).toBeDefined();
+      clearLogBtn!.click();
+      flushSync();
+      expect(telemetryStore.events).toHaveLength(0);
+      for (let i = 0; i < 105; i += 1) {
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: "bbops.telemetry.events.1",
+            timestamp: legacyP4Ts + i,
+            payload: {
+              sysid: 1,
+              entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
+              domain: "quadcopter",
+              seq: 40 + i,
+              msg_id: 253,
+              kind: "statustext",
+              reasons: ["statustext"],
+              armed: true,
+              authority: "mcu-failsafe",
+              companion_mode: "teleop-velocity",
+              link_tier: "sitl-local",
+              flags: {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+              failsafes: 1,
+              status_text: {
+                severity: 6,
+                text: `log-${i}`,
+                id: 0,
+                chunk_seq: 0,
+              },
+              timestamp: legacyP4Ts + i,
+            },
+          }),
+        );
+      }
+      // Delayed older P2 edge (timestamp < legacyP4Ts):
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          timestamp: legacyP4Ts - 10,
+          payload: {
+            sysid: 1,
+            entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
+            domain: "quadcopter",
+            seq: 29,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: legacyP4Ts - 10,
+          },
+        }),
+      );
+      ws2Rig.latest.serverDrop(1006, "ws2-drop-retain-p4");
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(6_000);
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 1 FLEET FAULT (UXS #1 · P4) · LAST KNOWN");
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+
+      // Bidirectional WS2 <-> WS1 tier-transition freshness parity between topbar AuthorityBanner and PilotWorkspace at +6s:
+      ws2Rig.latest.serverOpen();
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "mesh-supervisory",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: rev++,
+        }),
+      );
+      clockMs += 500;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 200,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["tier_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(6_000);
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="vehicle-authority-banner"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("true");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-freshness-chip"]'),
+      ).not.toBeNull();
+
+      // Reverse direction: WS2 sitl-local + newer WS1 mesh-supervisory at +6s -> both AuthorityBanner and PilotWorkspace report fresh!
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      clockMs += 500;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 201,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["tier_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "mesh-supervisory",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      clockMs += 6_000;
+      await vi.advanceTimersByTimeAsync(6_000);
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="vehicle-authority-banner"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("false");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-freshness-chip"]'),
+      ).toBeNull();
+
+      // (7B / Item 2B) Reactive WS1-only sibling collision in Vehicle workspace:
+      // With unique A (:14561) selected and showing a newer unscoped historical confirmation,
+      // a WS1-only sibling packet on :14599 immediately hides the unscoped confirmation without any graph write!
+      telemetryStore.reset();
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      clockMs += 1_000;
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      const unscopedUniqueId =
+        "boxbotix.local.robotics.uxs.command.s1t99999nuniquec1";
+      emitCustomCommandRow({
+        id: unscopedUniqueId,
+        action: "hold-position",
+        phase: "confirmed",
+        ackResult: 0,
+        issuedMs: clockMs,
+      });
+      flushSync();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(unscopedUniqueId);
+
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.v4-127-0-0-1-p14599-s1",
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14599-s1",
+            endpoint: "127.0.0.1:14599",
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [3, 4, -12],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.775, -122.419, 22],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(
+        hostEl.querySelector(
+          '[data-testid="control-panel"] .header-title strong',
+        )?.textContent,
+      ).toContain("UXS #1 · 127.0.0.1:14561");
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).not.toBe(unscopedUniqueId);
+
+      // (7C / Item 2A & 2C) Re-introduce colliding peer B (:14562) and legacy vehicle.1 entity:
+      // test same-ID settlement with conflicting peer B and with invalid scope + preemption, plus legacy vehicle.1 withholding!
+      clockMs += 500;
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+
+      // Submit optimistic Disarm on A, then settle THAT SAME command_id in graph with target: A and peer: B (:14562):
+      // A must NOT display B's settlement, and B MUST display it!
+      (
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
+      ).click();
+      await flushMicro();
+      const sameIdConflictToB = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
+      clockMs += 10;
+      emitCustomCommandRow({
+        id: sameIdConflictToB,
+        action: "disarm",
+        phase: "confirmed",
+        ackResult: 0,
+        issuedMs: clockMs,
+        target: vehA.id,
+        peer: "127.0.0.1:14562",
+      });
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).not.toBe(sameIdConflictToB);
+      viewportStore.selectEntity(vehB.id);
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).toBe(sameIdConflictToB);
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-target"]')
+          ?.textContent?.trim(),
+      ).toBe("UXS #1 · 127.0.0.1:14562");
+
+      // Submit optimistic Disarm on A, settle THAT SAME command_id with invalid peer ("bad-endpoint"), then trigger P1 preemption on A:
+      // invalid-scope row is withheld on BOTH A and B and preemption does NOT fabricate PREEMPTED on A!
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+      (
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
+      ).click();
+      await flushMicro();
+      const sameIdInvalidScope = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
+      clockMs += 10;
+      emitCustomCommandRow({
+        id: sameIdInvalidScope,
+        action: "disarm",
+        phase: "pending",
+        ackResult: -1,
+        issuedMs: clockMs,
+        target: vehA.id,
+        peer: "bad-endpoint",
+      });
+      clockMs += 10;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 210,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "direct-crsf-override",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-command-status"]')
+          ?.getAttribute("data-command-id"),
+      ).not.toBe(sameIdInvalidScope);
+
+      // Add legacy endpoint-less entity boxbotix.local.robotics.uxs.vehicle.1 alongside A and B:
+      // selecting legacy vehicle.1 must withhold both B's scoped rows and unscoped rows across pending, commit_unknown, and confirmed!
+      const legacyEntityId = "boxbotix.local.robotics.uxs.vehicle.1";
+      const legacyIso = new Date(clockMs).toISOString();
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: legacyEntityId,
+          revision: rev++,
+          payload: {
+            id: legacyEntityId,
+            triples: [
+              ["uxs.identity.sysid", 1],
+              ["uxs.domain.kind", "quadcopter"],
+              ["dc.terms.title", "Legacy-1"],
+              ["uxs.authority.state", "companion-teleop"],
+              ["uxs.companion.mode", "teleop-velocity"],
+              ["uxs.link.tier", "sitl-local"],
+              ["uxs.health.armed", true],
+              ["uxs.health.clock_sync_locked", true],
+              ["uxs.health.teleop_deadman_clamped", false],
+              ["uxs.health.crsf_link_healthy", true],
+              ["uxs.health.companion_trunk_healthy", true],
+              ["uxs.health.failsafes", 0],
+              ["uxs.health.crc_errors", 0],
+            ].map(([predicate, object]) => ({
+              subject: legacyEntityId,
+              predicate,
+              object,
+              source: "mavlink",
+              timestamp: legacyIso,
+              confidence: 1,
+            })),
+          },
+        }),
+      );
+      viewportStore.selectEntity(legacyEntityId);
+      flushSync();
+      for (const [idx, ph, ack] of [
+        [1, "pending", -1],
+        [2, "commit_unknown", -1],
+        [3, "confirmed", 0],
+      ] as const) {
+        clockMs += 20;
+        emitCustomCommandRow({
+          id: `boxbotix.local.robotics.uxs.command.s1t99999nlegb${idx}`,
+          action: "hold-position",
+          phase: ph,
+          ackResult: ack,
+          issuedMs: clockMs,
+          target: vehB.id,
+          peer: "127.0.0.1:14562",
+        });
+        emitCustomCommandRow({
+          id: `boxbotix.local.robotics.uxs.command.s1t99999nlegu${idx}`,
+          action: "hold-position",
+          phase: ph,
+          ackResult: ack,
+          issuedMs: clockMs + 1,
+        });
+        flushSync();
+        expect(
+          hostEl.querySelector('[data-testid="control-command-status"]'),
+        ).toBeNull();
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "delete",
+          bucket: "ENTITY_STATES",
+          key: legacyEntityId,
+          revision: rev++,
+        }),
+      );
+
+      // (7D / Item 1) Touch -> mouse compatibility events & independent overlapping keyboard + pointer presses on Engage/Disengage!
+      clockMs += 50;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 220,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      putVehicle(
+        "127.0.0.1:14561",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+      await flushMicro();
+
+      // (i) Touch pointerdown on A -> switch selection to B -> pointerup -> compatibility mousedown -> mouseup -> click: ZERO engage!
+      teleopCalls.length = 0;
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      viewportStore.selectEntity(vehB.id);
+      flushSync();
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.click();
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(0);
+
+      // Fresh gesture on B engages B cleanly!
+      engageBtn()!.click();
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(1);
+      expect(teleopCalls.at(-1)?.vehicle_id).toBe("v4-127-0-0-1-p14562-s1");
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+
+      // (ii) While engaged on B: touch pointerdown -> Escape -> pointerup -> compatibility mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
+      const engagesBeforeTouchEsc = teleopCalls.filter(
+        (c) => c.engage === true,
+      ).length;
+      const stopsBeforeTouchEsc = teleopCalls.filter(
+        (c) => c.stop === true,
+      ).length;
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.click();
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
+        stopsBeforeTouchEsc + 1,
+      );
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(
+        engagesBeforeTouchEsc,
+      );
+
+      // (iii) Overlapping Space keydown + pointerdown while disengaged -> Escape -> release pointer + compatibility mouse + click -> Space keyup: ZERO engage!
+      engageBtn()!.focus();
+      engageBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.click();
+      const overlapUp1 = new KeyboardEvent("keyup", {
+        key: " ",
+        bubbles: true,
+        cancelable: true,
+      });
+      engageBtn()!.dispatchEvent(overlapUp1);
+      if (!overlapUp1.defaultPrevented) {
+        engageBtn()!.click();
+      }
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(
+        engagesBeforeTouchEsc,
+      );
+
+      // Reverse overlap order while engaged: pointerdown first + Space keydown -> Escape -> Space keyup first -> pointerup -> mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
+      engageBtn()!.click();
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+      const engagesBeforeOverlap2 = teleopCalls.filter(
+        (c) => c.engage === true,
+      ).length;
+      const stopsBeforeOverlap2 = teleopCalls.filter(
+        (c) => c.stop === true,
+      ).length;
+      engageBtn()!.focus();
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      const overlapUp2 = new KeyboardEvent("keyup", {
+        key: " ",
+        bubbles: true,
+        cancelable: true,
+      });
+      engageBtn()!.dispatchEvent(overlapUp2);
+      if (!overlapUp2.defaultPrevented) {
+        engageBtn()!.click();
+      }
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("mouseup", { button: 0, bubbles: true }),
+      );
+      engageBtn()!.click();
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
+        stopsBeforeOverlap2 + 1,
+      );
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(
+        engagesBeforeOverlap2,
+      );
+      expect(topbarAuth()).toBe("Manual control ready");
     } finally {
       unmount(app);
       hostEl.remove();
