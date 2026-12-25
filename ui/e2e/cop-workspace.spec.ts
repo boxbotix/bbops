@@ -2875,12 +2875,62 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     });
     await page.getByTestId("sitl-lab-toggle").click();
     await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
-    await page.getByTestId("sitl-blackout-btn").click();
-    await expect(panel).toHaveAttribute("data-authority", "mcu-failsafe", {
-      timeout: 3_000,
+    await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="control-panel"]');
+      const seen: string[] = [];
+      const record = () => {
+        const val = el?.getAttribute("data-authority");
+        if (val && seen[seen.length - 1] !== val) {
+          seen.push(val);
+        }
+      };
+      record();
+      const obs = new MutationObserver(record);
+      if (el) {
+        obs.observe(el, {
+          attributes: true,
+          attributeFilter: ["data-authority"],
+        });
+      }
+      (
+        window as unknown as {
+          __sitlBlackoutAuthorities?: string[];
+          __sitlBlackoutObserver?: MutationObserver;
+        }
+      ).__sitlBlackoutAuthorities = seen;
+      (
+        window as unknown as {
+          __sitlBlackoutObserver?: MutationObserver;
+        }
+      ).__sitlBlackoutObserver = obs;
     });
+    await page.getByTestId("sitl-blackout-btn").click();
+    await expect
+      .poll(
+        () =>
+          page.evaluate(
+            () =>
+              (
+                window as unknown as {
+                  __sitlBlackoutAuthorities?: string[];
+                }
+              ).__sitlBlackoutAuthorities ?? [],
+          ),
+        { timeout: 3_000 },
+      )
+      .toContain("mcu-failsafe");
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
       timeout: 5_000,
+    });
+    await expect(page.getByTestId("control-preemption-banner")).toBeVisible();
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __sitlBlackoutAuthorities?: string[];
+        __sitlBlackoutObserver?: MutationObserver;
+      };
+      w.__sitlBlackoutObserver?.disconnect();
+      delete w.__sitlBlackoutObserver;
+      delete w.__sitlBlackoutAuthorities;
     });
 
     await page
