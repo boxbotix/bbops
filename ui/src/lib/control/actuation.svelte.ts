@@ -1003,9 +1003,7 @@ function findLatestControlTransitionEvent(
   events: readonly TransitionEvent[],
   vkey: string,
   sysid: number,
-  sysidCollides = false,
 ): TransitionEvent | null {
-  const endpointKeyed = isEndpointVehicleKey(vkey);
   let best: TransitionEvent | null = null;
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
@@ -1020,16 +1018,8 @@ function findLatestControlTransitionEvent(
     ) {
       continue;
     }
-    if (endpointKeyed) {
-      const evKey = resolveTransitionEventVehicleKey(ev);
-      if (isEndpointVehicleKey(evKey)) {
-        if (evKey !== vkey) {
-          continue;
-        }
-      } else if (sysidCollides) {
-        continue;
-      }
-    } else if (sysidCollides) {
+    const evKey = resolveTransitionEventVehicleKey(ev);
+    if (isEndpointVehicleKey(evKey) && evKey !== vkey) {
       continue;
     }
     if (best === null || ev.timestamp >= best.timestamp) {
@@ -1081,12 +1071,6 @@ export function resolveLiveActuationSafety(
   });
   const hasAttitude = pose.hasAttitude;
 
-  const resolvedCollisions =
-    freshnessContext?.collisionIndex ??
-    buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
-      telemetryStore.getVehicleKeysForSysId?.(s),
-    );
-  const sysidCollides = resolvedCollisions.collidingSysIds.has(vehicle.sysid);
   const safetyEvents =
     freshnessContext?.telemetryEvents ??
     telemetryStore.safetyEventsSnapshot?.() ??
@@ -1095,7 +1079,6 @@ export function resolveLiveActuationSafety(
     safetyEvents,
     vkey,
     vehicle.sysid,
-    sysidCollides,
   );
   const skgStateMs = vehicle.stateObservedAt
     ? Date.parse(vehicle.stateObservedAt)
@@ -2886,120 +2869,130 @@ export function createActuationController(
       retireControllerKey(evictedKey);
     }) ?? null;
 
-  function resolveControllerEventVehicleKey(ev: TransitionEvent): string {
+  function resolveControllerEventVehicleKeys(
+    ev: TransitionEvent,
+  ): readonly string[] {
     const rawKey = resolveTransitionEventVehicleKey(ev);
     if (isEndpointVehicleKey(rawKey)) {
-      return rawKey;
+      return [rawKey];
     }
-    if (effectiveCollisionIndex.collidingSysIds.has(ev.sysid)) {
-      return rawKey;
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const matchedKeys = new Set<string>();
+    for (const v of skgStore.vehicles) {
+      if (v.sysid === ev.sysid) {
+        matchedKeys.add(resolveVehicleKey(v));
+      }
     }
-    const sameSysIdVehicles = skgStore.vehicles.filter(
-      (v) => v.sysid === ev.sysid,
-    );
-    if (sameSysIdVehicles.length === 1 && sameSysIdVehicles[0] !== undefined) {
-      return resolveVehicleKey(sameSysIdVehicles[0]);
+    if (activeVehicleKey !== null && activeSysId === ev.sysid) {
+      matchedKeys.add(activeVehicleKey);
     }
-    return rawKey;
+    if (engagedVehicleKey !== null && engagedSysId === ev.sysid) {
+      matchedKeys.add(engagedVehicleKey);
+    }
+    return matchedKeys.size > 0 ? Array.from(matchedKeys) : [rawKey];
+  }
+
+  function applyControllerTransitionForKey(
+    ev: TransitionEvent,
+    evKey: string,
+  ): void {
+    const evScope = statusScopeKey(evKey);
+    // Update signing state first without returning early so base preemption
+    // handlers run unchanged for every event on signed and unsigned links.
+    if (typeof client.getStatus === "function") {
+      if (ev.kind === "link_lost") {
+        invalidateSigningStatusForKey(evKey, true);
+      } else if (ev.kind === "link_restored") {
+        invalidateSigningStatusForKey(evKey, false);
+        if (signingActive || !signingStatusKnown) {
+          void startSigningStatusRead(evKey);
+        }
+      } else if (!ev.flags.clock_sync_locked) {
+        const existing = vehicleSigningStatusByKey.get(evKey);
+        if (existing !== undefined) {
+          vehicleSigningStatusByKey.set(evKey, {
+            holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
+            clockSyncLocked: false,
+          });
+        }
+        if (
+          existing !== undefined ||
+          statusInFlightGenByScope.has(evScope) ||
+          statusGenByScope.has(evScope) ||
+          activeVehicleKey === evKey
+        ) {
+          bumpStatusGeneration(evScope);
+        }
+        if (
+          activeVehicleKey === evKey &&
+          signingActive &&
+          !statusInFlightGenByScope.has(evScope) &&
+          !statusRetryTimersByScope.has(evScope)
+        ) {
+          scheduleStatusRetry(evKey);
+        }
+      }
+    }
+    if (activeVehicleKey === evKey) {
+      const liveSafety = resolveActiveSafety(evKey);
+      activeClockSyncLocked = liveSafety
+        ? liveSafety.clockSyncLocked
+        : ev.flags.clock_sync_locked;
+    }
+
+    if (ev.kind === "link_lost") {
+      const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "link-lost",
+        `${evTargetTag} link lost — teleop disengaged`,
+      );
+      return;
+    }
+    if (ev.authority === "direct-crsf-override") {
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "direct-crsf-override",
+        "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
+      );
+      return;
+    }
+    if (ev.authority === "mcu-failsafe") {
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "mcu-failsafe",
+        "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
+      );
+      return;
+    }
+    if (
+      engagedVehicleKey === evKey &&
+      (ev.link_tier === "mesh-supervisory" ||
+        !ev.armed ||
+        ev.authority !== "companion-teleop")
+    ) {
+      clearEngagedSessionLocal();
+    }
+
+    if (engagedVehicleKey === evKey && signingActive) {
+      if (ev.kind === "link_restored") {
+        lastError = signingMotionGateMessage(ev.sysid, "status_pending", evKey);
+        void disengageTeleop({ sendZero: true });
+      } else if (!ev.flags.clock_sync_locked) {
+        const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
+        lastError = `${evTargetTag} clock sync unlocked — teleop disengaged`;
+        void disengageTeleop({ sendZero: true });
+      }
+    }
   }
 
   const unsubscribeTransitions =
     telemetryStore.onTransitionEvent?.((ev) => {
-      const evKey = resolveControllerEventVehicleKey(ev);
-      const evScope = statusScopeKey(evKey);
-      // Update signing state first without returning early so base preemption
-      // handlers run unchanged for every event on signed and unsigned links.
-      if (typeof client.getStatus === "function") {
-        if (ev.kind === "link_lost") {
-          invalidateSigningStatusForKey(evKey, true);
-        } else if (ev.kind === "link_restored") {
-          invalidateSigningStatusForKey(evKey, false);
-          if (signingActive || !signingStatusKnown) {
-            void startSigningStatusRead(evKey);
-          }
-        } else if (!ev.flags.clock_sync_locked) {
-          const existing = vehicleSigningStatusByKey.get(evKey);
-          if (existing !== undefined) {
-            vehicleSigningStatusByKey.set(evKey, {
-              holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
-              clockSyncLocked: false,
-            });
-          }
-          if (
-            existing !== undefined ||
-            statusInFlightGenByScope.has(evScope) ||
-            statusGenByScope.has(evScope) ||
-            activeVehicleKey === evKey
-          ) {
-            bumpStatusGeneration(evScope);
-          }
-          if (
-            activeVehicleKey === evKey &&
-            signingActive &&
-            !statusInFlightGenByScope.has(evScope) &&
-            !statusRetryTimersByScope.has(evScope)
-          ) {
-            scheduleStatusRetry(evKey);
-          }
-        }
-      }
-      if (activeVehicleKey === evKey) {
-        const liveSafety = resolveActiveSafety(evKey);
-        activeClockSyncLocked = liveSafety
-          ? liveSafety.clockSyncLocked
-          : ev.flags.clock_sync_locked;
-      }
-
-      if (ev.kind === "link_lost") {
-        const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "link-lost",
-          `${evTargetTag} link lost — teleop disengaged`,
-        );
-        return;
-      }
-      if (ev.authority === "direct-crsf-override") {
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "direct-crsf-override",
-          "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
-        );
-        return;
-      }
-      if (ev.authority === "mcu-failsafe") {
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "mcu-failsafe",
-          "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
-        );
-        return;
-      }
-      if (
-        engagedVehicleKey === evKey &&
-        (ev.link_tier === "mesh-supervisory" ||
-          !ev.armed ||
-          ev.authority !== "companion-teleop")
-      ) {
-        clearEngagedSessionLocal();
-      }
-
-      if (engagedVehicleKey === evKey && signingActive) {
-        if (ev.kind === "link_restored") {
-          lastError = signingMotionGateMessage(
-            ev.sysid,
-            "status_pending",
-            evKey,
-          );
-          void disengageTeleop({ sendZero: true });
-        } else if (!ev.flags.clock_sync_locked) {
-          const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
-          lastError = `${evTargetTag} clock sync unlocked — teleop disengaged`;
-          void disengageTeleop({ sendZero: true });
-        }
+      for (const evKey of resolveControllerEventVehicleKeys(ev)) {
+        applyControllerTransitionForKey(ev, evKey);
       }
     }) ?? null;
 

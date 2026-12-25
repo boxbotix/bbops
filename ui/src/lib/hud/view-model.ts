@@ -500,7 +500,6 @@ export function doesTransitionEventMatchVehicle(
   ev: TransitionEvent,
   vkey: string,
   sysid: number,
-  sysidCollides = false,
 ): boolean {
   if (ev.sysid !== sysid) {
     return false;
@@ -514,34 +513,25 @@ export function doesTransitionEventMatchVehicle(
     return false;
   }
   const evKey = resolveTransitionVehicleKey(ev);
-  if (isEndpointVehicleKey(vkey)) {
-    if (isEndpointVehicleKey(evKey)) {
-      return evKey === vkey;
-    }
-    return !sysidCollides;
+  if (isEndpointVehicleKey(evKey)) {
+    return evKey === vkey;
   }
-  return !sysidCollides;
+  return true;
 }
 
 export function findLatestVehicleTransitionEvent(
   events: readonly TransitionEvent[] | null | undefined,
   vehicle: Pick<VehicleEntityState, "id" | "sysid" | "vehicleKey" | "endpoint">,
-  collisionIndex?: VehicleCollisionIndex | null,
+  _collisionIndex?: VehicleCollisionIndex | null,
 ): TransitionEvent | null {
   if (!events || events.length === 0) {
     return null;
   }
   const vkey = resolveVehicleKey(vehicle);
-  const sysidCollides = Boolean(
-    collisionIndex?.collidingSysIds.has(vehicle.sysid),
-  );
   let best: TransitionEvent | null = null;
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
-    if (
-      !ev ||
-      !doesTransitionEventMatchVehicle(ev, vkey, vehicle.sysid, sysidCollides)
-    ) {
+    if (!ev || !doesTransitionEventMatchVehicle(ev, vkey, vehicle.sysid)) {
       continue;
     }
     if (best === null || ev.timestamp >= best.timestamp) {

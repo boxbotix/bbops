@@ -124,6 +124,23 @@
     }
   }
 
+  function resolveHudVehiclePose(
+    currentVehicle: VehicleEntityState,
+    nowMs: number,
+  ): ResolvedVehiclePose {
+    const lookupKey = telemetryLookupKey(currentVehicle);
+    return resolveLiveVehiclePose(currentVehicle, {
+      fast: telemetryStore.getKinematics(lookupKey),
+      telemetryLink: telemetryStore.getLinkState(lookupKey),
+      telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics?.(lookupKey),
+      skgStatus,
+      nowMs,
+    });
+  }
+
   $effect(() => {
     if (!vehicle) {
       isStale = false;
@@ -138,19 +155,7 @@
       return;
     }
     const nowMs = now();
-    const lookupKey = telemetryLookupKey(vehicle);
-    const pose = resolveLiveVehiclePose(vehicle, {
-      fast: telemetryStore.getKinematics(lookupKey),
-      telemetryLink: telemetryStore.getLinkState(lookupKey),
-      telemetryStatus: telemetryStore.status,
-      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetryKinematicsSessionFresh:
-        telemetryStore.hasCurrentSessionKinematics
-          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
-          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
-      skgStatus,
-      nowMs,
-    });
+    const pose = resolveHudVehiclePose(vehicle, nowMs);
     syncHudState(vehicle, pose, nowMs);
   });
 
@@ -334,17 +339,7 @@
     const renderTick = (): void => {
       if (vehicle) {
         const nowMs = now();
-        const lookupKey = telemetryLookupKey(vehicle);
-        const pose = resolveLiveVehiclePose(vehicle, {
-          fast: telemetryStore.getKinematics(lookupKey),
-          telemetryLink: telemetryStore.getLinkState(lookupKey),
-          telemetryStatus: telemetryStore.status,
-          telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-          telemetrySessionFresh:
-            telemetryStore.hasCurrentSessionSample?.(lookupKey),
-          skgStatus,
-          nowMs,
-        });
+        const pose = resolveHudVehiclePose(vehicle, nowMs);
         syncHudState(vehicle, pose, nowMs);
         if (canvasEl) {
           const widthPx = Math.max(220, canvasEl.clientWidth || 300);

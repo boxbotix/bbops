@@ -6237,53 +6237,155 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     );
     expect(ws2FallbackAt11000.freshTelemetryVehicleCount).toBe(1);
 
-    // 2B. Current STATUSTEXT (timestamp >= watermark) on veh2 at +800 ms marks link receipt live for Telemetry count,
-    //     while pose remains stale (hasCurrentSessionKinematics === false) until post-reconnect kinematics arrives!
-    clockMs = t0Ms + 800;
-    emitStatusText(
-      "v4-127-0-0-1-p14562-s2",
-      "127.0.0.1:14562",
-      2,
-      veh2.id,
-      clockMs,
-    );
-    expect(
-      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
-    ).toBe(true);
-    expect(
-      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
-    ).toBe(false);
-    for (const probeMs of [t0Ms + 3_500, t0Ms + 11_000]) {
-      const countsAfterCurrentStatusText = measureDistinctTelemetryFreshness(
-        [veh1, veh2],
-        telStore,
-        {
-          telemetryStatus: telStore.status,
-          skgStatus: "reconnecting",
-          skgSynced: false,
-          nowMs: probeMs,
-        },
-      );
-      expect(countsAfterCurrentStatusText.freshTelemetryVehicleCount).toBe(1);
-    }
-    const poseBeforePostReconnectKin = resolveLiveVehiclePose(veh2, {
-      fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
-      telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
-      telemetryStatus: telStore.status,
-      telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
-        "v4-127-0-0-1-p14562-s2",
-      ),
-      skgStatus: "reconnecting",
-      nowMs: t0Ms + 900,
+    // 2B. Mounted VehicleHud animation loop (renderTick + $effect) across +670 ms (back-dated STATUSTEXT),
+    //     +800 ms (current watermark-valid STATUSTEXT), and +900 ms (post-reconnect kinematics):
+    //     canvas "STALE TELEMETRY" warning and DOM data-stale hold at +670 ms and +800 ms and clear only at +900 ms!
+    const drawnHudTexts: string[] = [];
+    const hudMockCtx = {
+      canvas: null,
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      setTransform: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      fillText: vi.fn((text: string) => {
+        drawnHudTexts.push(String(text));
+      }),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+    } as unknown as CanvasRenderingContext2D;
+    const hudRafQueue: FrameRequestCallback[] = [];
+    const hudGetCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((id: string) =>
+        id === "2d"
+          ? hudMockCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+    const hudRafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        hudRafQueue.push(cb);
+        return hudRafQueue.length;
+      });
+    const hudCafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => undefined);
+    const hudMountHost = document.createElement("div");
+    document.body.appendChild(hudMountHost);
+    clockMs = t0Ms + 670;
+    const mountedHud = mount(VehicleHud, {
+      target: hudMountHost,
+      props: {
+        telemetryStore: telStore,
+        vehicle: veh2,
+        skgStatus: "reconnecting",
+        now: () => clockMs,
+      },
     });
-    expect(poseBeforePostReconnectKin.stale).toBe(true);
+    const runOneHudRafStep = () => {
+      drawnHudTexts.length = 0;
+      const nextCb = hudRafQueue.shift();
+      expect(nextCb).toBeDefined();
+      nextCb!(clockMs);
+      flushSync();
+    };
+    try {
+      flushSync();
+      // +670 ms (after back-dated STATUSTEXT): both DOM and canvas report stale!
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("true");
+      expect(drawnHudTexts).toContain("STALE TELEMETRY");
 
-    // Post-reconnect kinematics on veh2 -> pose becomes fresh ws1!
-    clockMs = t0Ms + 900;
-    emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, clockMs);
-    expect(
-      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
-    ).toBe(true);
+      // +800 ms: current watermark-valid STATUSTEXT marks link receipt live for Telemetry count,
+      // while pose remains stale on BOTH DOM and VehicleHud renderTick canvas!
+      clockMs = t0Ms + 800;
+      emitStatusText(
+        "v4-127-0-0-1-p14562-s2",
+        "127.0.0.1:14562",
+        2,
+        veh2.id,
+        clockMs,
+      );
+      expect(
+        telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(true);
+      expect(
+        telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(false);
+      for (const probeMs of [t0Ms + 3_500, t0Ms + 11_000]) {
+        const countsAfterCurrentStatusText = measureDistinctTelemetryFreshness(
+          [veh1, veh2],
+          telStore,
+          {
+            telemetryStatus: telStore.status,
+            skgStatus: "reconnecting",
+            skgSynced: false,
+            nowMs: probeMs,
+          },
+        );
+        expect(countsAfterCurrentStatusText.freshTelemetryVehicleCount).toBe(1);
+      }
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("true");
+      expect(drawnHudTexts).toContain("STALE TELEMETRY");
+      const poseBeforePostReconnectKin = resolveLiveVehiclePose(veh2, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14562-s2",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: t0Ms + 900,
+      });
+      expect(poseBeforePostReconnectKin.stale).toBe(true);
+
+      // +900 ms: post-reconnect kinematics on veh2 clears both DOM data-stale and canvas "STALE TELEMETRY"!
+      clockMs = t0Ms + 900;
+      emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, clockMs);
+      expect(
+        telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(true);
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("false");
+      expect(drawnHudTexts).not.toContain("STALE TELEMETRY");
+    } finally {
+      unmount(mountedHud);
+      hudMountHost.remove();
+      hudGetCtxSpy.mockRestore();
+      hudRafSpy.mockRestore();
+      hudCafSpy.mockRestore();
+    }
     const poseAfterPostReconnectKin = resolveLiveVehiclePose(veh2, {
       fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
       telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),

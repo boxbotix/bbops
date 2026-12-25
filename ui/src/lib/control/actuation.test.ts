@@ -3576,15 +3576,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(getEngageBtn().textContent?.trim()).toBe("Disengage Teleop");
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       await stepHealthyMs(2); // 241ms -> confirmed lease expired at 240ms
       expect(controller.engaged).toBe(false);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -3606,16 +3623,33 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(controller.engaged).toBe(true);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       await stepHealthyMs(2); // +241ms -> crossed into leaseRenewalPending
       expect(controller.engaged).toBe(false);
       expect(controller.leaseRenewalPending).toBe(true);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -3839,7 +3873,12 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(getEngageBtn().textContent?.trim()).toBe("Disengage Teleop");
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
 
       // Advance to 484ms: 455ms server renewal extended serverLease to 695ms, while local client deadlines
@@ -3852,9 +3891,21 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(serverLease!.expiresMs).toBeGreaterThan(Date.now());
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -4243,15 +4294,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
 
       // 3) Pointer press on #3 -> selection switches to #1 -> click release ALSO cancels Engage!
       btn.dispatchEvent(
-        new MouseEvent("mousedown", {
+        new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 1,
           bubbles: true,
           cancelable: true,
         }),
       );
       viewportStore.selectEntity(veh1.id);
       flushSync();
-      btn.click();
+      btn.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      btn.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(0);
       flushSync();

@@ -5608,7 +5608,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       await vi.advanceTimersByTimeAsync(250);
       flushSync();
       engageBtn()!.dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       stallRenewal = false;
       resolvers.stalledRenewal?.({
@@ -5636,12 +5641,21 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
       await flushMicro();
       engageBtn()!.dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      window.dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
       );
-      engageBtn()!.click();
       await flushMicro();
       expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
         stopsBeforeEsc2 + 1,
@@ -5718,7 +5732,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         (c) => c.engage === true,
       ).length;
       engageBtn()!.dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       window.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -5729,12 +5748,21 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
       await flushMicro();
       engageBtn()!.dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      window.dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
       );
-      engageBtn()!.click();
       await flushMicro();
       expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
         stopsBeforeDisEscPtr + 1,
@@ -6376,6 +6404,210 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           ?.textContent,
       ).toContain("Vehicle failsafe active · manual control unavailable");
 
+      // Sibling arrival (:14599 on WS1 and :14562 on WS2) and removal MUST NOT clear a bare-sysid P4 or P1 fault without a recovery packet!
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.v4-127-0-0-1-p14599-s1",
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14599-s1",
+            endpoint: "127.0.0.1:14599",
+            sysid: 1,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [3, 4, -12],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.775, -122.419, 22],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: legacyP4Ts,
+          },
+        }),
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      flushSync();
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 2 FLEET FAULTS (UXS #1 · 127.0.0.1:14561 · P4)");
+
+      // Remove sibling B (:14562): A remains locked in P4!
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "delete",
+          bucket: "ENTITY_STATES",
+          key: vehB.id,
+          revision: rev++,
+        }),
+      );
+      flushSync();
+      expect(topbarAuth()).toBe(
+        "Vehicle failsafe active · manual control unavailable",
+      );
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 1 FLEET FAULT (UXS #1 · 127.0.0.1:14561 · P4)");
+
+      // Also verify bare-sysid P1 (direct-crsf-override) persists across sibling arrival and removal, then clears only on newer real recovery, followed by re-establishing P4 for the Clear Log / ring-wrap retention check!
+      clockMs += 20;
+      const legacyP1Ts = clockMs;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          timestamp: legacyP1Ts,
+          payload: {
+            sysid: 1,
+            entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
+            domain: "quadcopter",
+            seq: 31,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "direct-crsf-override",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: legacyP1Ts,
+          },
+        }),
+      );
+      putVehicle(
+        "127.0.0.1:14562",
+        1,
+        {
+          "dc.terms.title": "UXS-1",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.health.failsafes": 0,
+        },
+        rev++,
+      );
+      flushSync();
+      expect(topbarAuth()).toBe("RC pilot override · ground station locked");
+      expect(engageBtn()?.disabled).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="fleet-fault-badge"]')?.textContent,
+      ).toContain("! 2 FLEET FAULTS (UXS #1 · 127.0.0.1:14561 · P1)");
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "delete",
+          bucket: "ENTITY_STATES",
+          key: vehB.id,
+          revision: rev++,
+        }),
+      );
+      flushSync();
+      expect(topbarAuth()).toBe("RC pilot override · ground station locked");
+      expect(engageBtn()?.disabled).toBe(true);
+
+      // Newer real recovery packet for A (:14561) clears the bare P1 fault on A!
+      clockMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 32,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(topbarAuth()).toBe("Manual control ready");
+      expect(engageBtn()?.disabled).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="fleet-nominal-badge"]')
+          ?.textContent,
+      ).toContain("FLEET NOMINAL (1)");
+
+      // Re-emit bare P4 on clean single-peer store to exercise Clear Log + 105-event ring wrap + delayed older P2 retention:
+      telemetryStore.reset();
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      flushSync();
+      await flushMicro();
+      clockMs += 20;
+      const retainedP4Ts = clockMs;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.1",
+          timestamp: retainedP4Ts,
+          payload: {
+            sysid: 1,
+            entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
+            domain: "quadcopter",
+            seq: 33,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "mcu-failsafe",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 1,
+            timestamp: retainedP4Ts,
+          },
+        }),
+      );
+      flushSync();
+
       // Switch to Diagnostics (bench) and click "Clear Log", wrap 100-event ring with 105 statustext frames,
       // emit a delayed P2 edge 10 ms older than P4, then drop WS2 and advance 6s: P4 fault remains retained!
       viewportStore.setWorkspace("bench");
@@ -6394,7 +6626,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           JSON.stringify({
             type: "data",
             subject: "bbops.telemetry.events.1",
-            timestamp: legacyP4Ts + i,
+            timestamp: retainedP4Ts + i,
             payload: {
               sysid: 1,
               entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
@@ -6420,17 +6652,17 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
                 id: 0,
                 chunk_seq: 0,
               },
-              timestamp: legacyP4Ts + i,
+              timestamp: retainedP4Ts + i,
             },
           }),
         );
       }
-      // Delayed older P2 edge (timestamp < legacyP4Ts):
+      // Delayed older P2 edge (timestamp < retainedP4Ts):
       ws1Rig.latest.serverMessage(
         JSON.stringify({
           type: "data",
           subject: "bbops.telemetry.events.1",
-          timestamp: legacyP4Ts - 10,
+          timestamp: retainedP4Ts - 10,
           payload: {
             sysid: 1,
             entity_id: "boxbotix.local.robotics.uxs.vehicle.1",
@@ -6450,7 +6682,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
               companion_trunk_healthy: true,
             },
             failsafes: 0,
-            timestamp: legacyP4Ts - 10,
+            timestamp: retainedP4Ts - 10,
           },
         }),
       );
@@ -6917,42 +7149,95 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
       await flushMicro();
 
-      // (i) Touch pointerdown on A -> switch selection to B -> pointerup -> compatibility mousedown -> mouseup -> click: ZERO engage!
+      // (i) Touch pointerdown on A -> switch selection to B -> unrelated pointerup & secondary mouseup -> touch pointerup -> timer gap -> compatibility mousedown -> mouseup -> click: ZERO engage!
       teleopCalls.length = 0;
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 7,
           pointerType: "touch",
           bubbles: true,
         }),
       );
       viewportStore.selectEntity(vehB.id);
       flushSync();
-      engageBtn()!.dispatchEvent(
+      // Unrelated second-finger release and secondary mouseup while primary touch pointerId=7 is still held:
+      window.dispatchEvent(
         new PointerEvent("pointerup", {
           button: 0,
+          isPrimary: false,
+          pointerId: 99,
           pointerType: "touch",
           bubbles: true,
         }),
       );
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { button: 2, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      // Timer gap between touch pointerup and browser compatibility mouse events:
+      await vi.advanceTimersByTimeAsync(10);
       engageBtn()!.dispatchEvent(
         new MouseEvent("mousedown", { button: 0, bubbles: true }),
       );
       engageBtn()!.dispatchEvent(
         new MouseEvent("mouseup", { button: 0, bubbles: true }),
       );
-      engageBtn()!.click();
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await flushMicro();
       expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(0);
 
-      // Fresh gesture on B engages B cleanly!
-      engageBtn()!.click();
+      // Fresh primary pointer press on B engages B cleanly!
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 8,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 8,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await flushMicro();
       expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(1);
       expect(teleopCalls.at(-1)?.vehicle_id).toBe("v4-127-0-0-1-p14562-s1");
       expect(topbarAuth()).toBe("Manual control active · Esc to release");
 
-      // (ii) While engaged on B: touch pointerdown -> Escape -> pointerup -> compatibility mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
+      // (ii) While engaged on B: touch pointerdown -> Escape -> unrelated pointerup & secondary mouseup -> touch pointerup -> timer gap -> compatibility mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
       const engagesBeforeTouchEsc = teleopCalls.filter(
         (c) => c.engage === true,
       ).length;
@@ -6962,6 +7247,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 9,
           pointerType: "touch",
           bubbles: true,
         }),
@@ -6974,20 +7261,43 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         }),
       );
       await flushMicro();
-      engageBtn()!.dispatchEvent(
+      window.dispatchEvent(
         new PointerEvent("pointerup", {
           button: 0,
+          isPrimary: false,
+          pointerId: 98,
           pointerType: "touch",
           bubbles: true,
         }),
       );
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { button: 2, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(5);
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 9,
+          pointerType: "touch",
+          bubbles: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(10);
       engageBtn()!.dispatchEvent(
         new MouseEvent("mousedown", { button: 0, bubbles: true }),
       );
       engageBtn()!.dispatchEvent(
         new MouseEvent("mouseup", { button: 0, bubbles: true }),
       );
-      engageBtn()!.click();
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await flushMicro();
       expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
         stopsBeforeTouchEsc + 1,
@@ -6996,7 +7306,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         engagesBeforeTouchEsc,
       );
 
-      // (iii) Overlapping Space keydown + pointerdown while disengaged -> Escape -> release pointer + compatibility mouse + click -> Space keyup: ZERO engage!
+      // (iii) Overlapping Space keydown + pointerdown while disengaged -> Escape -> release pointer + timer gap + compatibility mouse + click -> Space keyup: ZERO engage!
       engageBtn()!.focus();
       engageBtn()!.dispatchEvent(
         new KeyboardEvent("keydown", {
@@ -7008,6 +7318,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 10,
           pointerType: "touch",
           bubbles: true,
         }),
@@ -7023,17 +7335,27 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerup", {
           button: 0,
+          isPrimary: true,
+          pointerId: 10,
           pointerType: "touch",
           bubbles: true,
         }),
       );
+      await vi.advanceTimersByTimeAsync(10);
       engageBtn()!.dispatchEvent(
         new MouseEvent("mousedown", { button: 0, bubbles: true }),
       );
       engageBtn()!.dispatchEvent(
         new MouseEvent("mouseup", { button: 0, bubbles: true }),
       );
-      engageBtn()!.click();
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       const overlapUp1 = new KeyboardEvent("keyup", {
         key: " ",
         bubbles: true,
@@ -7048,7 +7370,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         engagesBeforeTouchEsc,
       );
 
-      // Reverse overlap order while engaged: pointerdown first + Space keydown -> Escape -> Space keyup first -> pointerup -> mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
+      // Reverse overlap order while engaged: pointerdown first + Space keydown -> Escape -> Space keyup first -> pointerup -> timer gap -> mousedown -> mouseup -> click: 1 stop, ZERO re-engage!
       engageBtn()!.click();
       await flushMicro();
       expect(topbarAuth()).toBe("Manual control active · Esc to release");
@@ -7062,6 +7384,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 11,
           pointerType: "touch",
           bubbles: true,
         }),
@@ -7093,17 +7417,27 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       engageBtn()!.dispatchEvent(
         new PointerEvent("pointerup", {
           button: 0,
+          isPrimary: true,
+          pointerId: 11,
           pointerType: "touch",
           bubbles: true,
         }),
       );
+      await vi.advanceTimersByTimeAsync(10);
       engageBtn()!.dispatchEvent(
         new MouseEvent("mousedown", { button: 0, bubbles: true }),
       );
       engageBtn()!.dispatchEvent(
         new MouseEvent("mouseup", { button: 0, bubbles: true }),
       );
-      engageBtn()!.click();
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await flushMicro();
       expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
         stopsBeforeOverlap2 + 1,
@@ -7112,6 +7446,139 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         engagesBeforeOverlap2,
       );
       expect(topbarAuth()).toBe("Manual control ready");
+
+      // (iv) Drag-off + pad blur while engaged: suppressPadBlur does NOT outlive its press, so blurring padEl after dragging off Disengage still releases teleop;
+      //      and a leftover cancelled intent from a drag-off neither swallows an assistive-technology click (detail === 0 with no key held) nor blocks a fresh pointerdown!
+      engageBtn()!.click();
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+      const padNode = hostEl.querySelector(
+        '[data-testid="teleop-velocity-pad"]',
+      ) as HTMLElement;
+      padNode.focus();
+      const stopsBeforeDragOff = teleopCalls.filter(
+        (c) => c.stop === true,
+      ).length;
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 12,
+          bubbles: true,
+        }),
+      );
+      // Drag off button and release on document.body (no click on engageBtn):
+      document.body.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 12,
+          bubbles: true,
+        }),
+      );
+      // Blurring padEl afterwards MUST release teleop!
+      padNode.dispatchEvent(
+        new FocusEvent("blur", { bubbles: false, relatedTarget: null }),
+      );
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.stop === true)).toHaveLength(
+        stopsBeforeDragOff + 1,
+      );
+      expect(topbarAuth()).toBe("Manual control ready");
+
+      // Leftover cancelled intent after drag-off does NOT swallow assistive-technology click (detail === 0 with no key held):
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 13,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      document.body.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 13,
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.click(); // detail === 0 with no key held
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
+
+      // Release via Escape, create another leftover cancelled intent via drag-off, then start a fresh primary pointerdown -> engages cleanly!
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(topbarAuth()).toBe("Manual control ready");
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 14,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      document.body.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 14,
+          bubbles: true,
+        }),
+      );
+      const engagesBeforeFreshAfterLeftover = teleopCalls.filter(
+        (c) => c.engage === true,
+      ).length;
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 15,
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 15,
+          bubbles: true,
+        }),
+      );
+      engageBtn()!.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(teleopCalls.filter((c) => c.engage === true)).toHaveLength(
+        engagesBeforeFreshAfterLeftover + 1,
+      );
+      expect(topbarAuth()).toBe("Manual control active · Esc to release");
     } finally {
       unmount(app);
       hostEl.remove();
