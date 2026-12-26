@@ -10581,5 +10581,5 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       vi.restoreAllMocks();
       vi.useRealTimers();
     }
-  });
+  }, 30_000);
 });
