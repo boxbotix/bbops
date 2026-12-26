@@ -109,9 +109,14 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
       })
       .toBeGreaterThan(0);
 
-    // Load pre-M4.4 five-layer legacy URL omitting `annotations`: URL stays unchanged on load, Draw (1) persists, Annotations is unpressed in Layers & View, and the in-view pin is absent after HUD paint.
+    // Load pre-M4.4 five-layer legacy URL omitting `annotations` in a fresh document: navigation returns an HTTP document response, URL stays unchanged on mount, Draw (1) reconnects from ENTITY_STATES, Annotations is unpressed in Layers & View, and the in-view pin is absent after HUD paint.
+    await page.goto("about:blank");
     const legacyFiveLayerHash = "#layers=vehicles,contacts,trails,grid,alerts";
-    await page.goto(`${info.baseURL}/${legacyFiveLayerHash}`);
+    const legacyDocRes = await page.goto(
+      `${info.baseURL}/${legacyFiveLayerHash}`,
+    );
+    expect(legacyDocRes).not.toBeNull();
+    expect(legacyDocRes!.ok()).toBe(true);
     await expect(page.getByTestId("stream-pill-fleet")).toContainText(
       "Fleet data: Live · synced",
       { timeout: 15_000 },

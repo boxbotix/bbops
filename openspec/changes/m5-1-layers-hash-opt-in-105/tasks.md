@@ -9,6 +9,7 @@
 ## 3. Persisted-Pin Browser E2E Flow, 6-Step Browser TacticalCanvas Mutation Check & Full Gate
 
 - [x] 3.1 Extend the existing persisted-pin flow in `ui/e2e/cop-director.spec.ts:25-56` before deletion: load the five-layer legacy URL (`/#layers=vehicles,contacts,trails,grid,alerts`) and verify the URL stays unchanged, `Draw (1)` persists, `Annotations` is unpressed, and the in-view pin is absent; enable `Annotations` in `Layers & View` and verify pressed state, visible pin, and empty hash. Prove `ui/src/lib/components/TacticalCanvas.svelte:1714-1716,3049-3063` mutation `detection` with protocol § 3's six-step browser procedure (`mktemp` backup + `npm --prefix ui run check` + `npm --prefix ui run build` + `task test:e2e` + SHA-256 restore), then run `ateam test-spec` and `task verify` exit `0` on a clean tree.
+- [x] 3.2 Navigate via `await page.goto("about:blank")` before loading the five-layer legacy `#layers=` URL in `ui/e2e/cop-director.spec.ts:112-120` and assert a non-null `ok()` document response (`#issuecomment-8106537641`) so fresh-document startup mount hydration (`ui/src/routes/+page.svelte:67-72`) and persisted `ENTITY_STATES` `Draw (1)` reconnect are genuinely exercised, rerun the 6-step browser `TacticalCanvas.svelte` mutation check, and pass `task verify` exit `0` on a clean tree.
 
 ## 4. Post-Approval OpenSpec Archive
 
