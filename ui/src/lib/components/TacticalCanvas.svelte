@@ -46,13 +46,18 @@
     type ViewportStore,
   } from "$lib/stores/viewport.svelte";
   import { UXS_DOMAIN_KINDS } from "$lib/uxs";
-  import type { ViewportAdapter, WorldPoint } from "$lib/viewport/adapter";
+  import type {
+    ViewportAdapter,
+    ViewportCameraState,
+    WorldPoint,
+  } from "$lib/viewport/adapter";
   import {
     MapLibreAdapter,
     mountMapLibreSurface,
   } from "$lib/viewport/maplibre-adapter";
   import {
     COCKPIT_CAMERA_PITCH_DEG,
+    type ComputeFleetFitOptions,
     DEFAULT_ZOOM_PX_PER_M,
     type FleetFitPoint,
     OBLIQUE_CAMERA_PITCH_DEG,
@@ -62,6 +67,7 @@
     computeCrabAngleVectors,
     computeFleetFitCamera,
     computeTerrainClearance,
+    doesFleetCameraFit,
     llaToLocalNed,
     localNedToLla,
     resolveContactPalette,
@@ -365,9 +371,18 @@
         }
         const snap = poses.get(v.id) ?? resolveVehiclePose(v, nowMs);
         if (snap.hasLocalPos) {
+          const clampToGround = shouldClampDomainToGround(v.domain);
+          const terrainM =
+            !clampToGround && adapter instanceof MapLibreAdapter
+              ? adapter.queryTerrainElevationM({
+                  ned: snap.ned,
+                  clampToGround,
+                })
+              : null;
           pts.push({
             ned: snap.ned,
-            clampToGround: shouldClampDomainToGround(v.domain),
+            clampToGround,
+            ...(terrainM !== null ? { terrainElevationM: terrainM } : {}),
           });
         }
       }
@@ -377,13 +392,23 @@
       for (const contact of skgStore.externalContacts) {
         const dr = deadReckonExternalContact(contact, nowMs);
         if (dr.location) {
+          const lla = [
+            dr.location.latitude,
+            dr.location.longitude,
+            dr.location.altitude,
+          ] as const;
+          const clampToGround = dr.location.altitude === null;
+          const terrainM =
+            !clampToGround && adapter instanceof MapLibreAdapter
+              ? adapter.queryTerrainElevationM({
+                  lla,
+                  clampToGround,
+                })
+              : null;
           pts.push({
-            lla: [
-              dr.location.latitude,
-              dr.location.longitude,
-              dr.location.altitude,
-            ],
-            clampToGround: dr.location.altitude === null,
+            lla,
+            clampToGround,
+            ...(terrainM !== null ? { terrainElevationM: terrainM } : {}),
           });
         }
       }
@@ -436,11 +461,12 @@
     };
   }
 
-  function computeBoundedFleetFit(
+  function withFleetFitOptions<T>(
     points: readonly FleetFitPoint[],
     targetBearingRad: number,
     targetPitchDeg: number,
-  ) {
+    fn: (options: ComputeFleetFitOptions, prevCam: ViewportCameraState) => T,
+  ): T {
     const { widthPx, heightPx } = adapter.getViewportSize();
     const fitWidthPx = Math.max(
       64,
@@ -451,39 +477,73 @@
       Math.min(heightPx, heightPx + freshLoadHeightDeltaPx),
     );
     const prevCam = adapter.getCamera();
-    const fit = computeFleetFitCamera({
-      points,
-      widthPx: fitWidthPx,
-      heightPx: fitHeightPx,
-      bearingRad: targetBearingRad,
-      pitchDeg: targetPitchDeg,
-      originLla: prevCam.originLla,
-      insets: measureFleetFitInsets(),
-      adapterEvaluator: {
-        adapterWidthPx: widthPx,
-        adapterHeightPx: heightPx,
-        authoritative:
-          adapter instanceof MapLibreAdapter &&
-          adapter.isWebGLMounted() &&
-          prevCam.originLla !== null,
-        project: (candidate, worldPoint) => {
-          adapter.setCamera({
-            centerNed: candidate.centerNed,
-            zoomPxPerM: candidate.zoomPxPerM,
-            bearingRad: targetBearingRad,
-            pitchDeg: targetPitchDeg,
-          });
-          return adapter.project(worldPoint);
+    const enrichedPoints =
+      adapter instanceof MapLibreAdapter
+        ? points.map((pt) => {
+            if (pt.clampToGround) {
+              return pt;
+            }
+            const elev = adapter.queryTerrainElevationM(toFitWorldPoint(pt));
+            if (elev !== null) {
+              return { ...pt, terrainElevationM: elev };
+            }
+            if (pt.terrainElevationM !== undefined) {
+              return {
+                ...(pt.ned ? { ned: pt.ned } : {}),
+                ...(pt.lla ? { lla: pt.lla } : {}),
+                clampToGround: pt.clampToGround,
+              };
+            }
+            return pt;
+          })
+        : points;
+    try {
+      return fn(
+        {
+          points: enrichedPoints,
+          widthPx: fitWidthPx,
+          heightPx: fitHeightPx,
+          bearingRad: targetBearingRad,
+          pitchDeg: targetPitchDeg,
+          originLla: prevCam.originLla,
+          insets: measureFleetFitInsets(),
+          adapterEvaluator: {
+            adapterWidthPx: widthPx,
+            adapterHeightPx: heightPx,
+            project: (candidate, worldPoint) => {
+              adapter.setCamera({
+                centerNed: candidate.centerNed,
+                zoomPxPerM: candidate.zoomPxPerM,
+                bearingRad: targetBearingRad,
+                pitchDeg: targetPitchDeg,
+              });
+              return adapter.project(worldPoint);
+            },
+          },
         },
-      },
-    });
-    adapter.setCamera({
-      centerNed: prevCam.centerNed,
-      zoomPxPerM: prevCam.zoomPxPerM,
-      bearingRad: prevCam.bearingRad,
-      pitchDeg: prevCam.pitchDeg,
-    });
-    return fit;
+        prevCam,
+      );
+    } finally {
+      adapter.setCamera({
+        centerNed: prevCam.centerNed,
+        zoomPxPerM: prevCam.zoomPxPerM,
+        bearingRad: prevCam.bearingRad,
+        pitchDeg: prevCam.pitchDeg,
+      });
+    }
+  }
+
+  function computeBoundedFleetFit(
+    points: readonly FleetFitPoint[],
+    targetBearingRad: number,
+    targetPitchDeg: number,
+  ) {
+    return withFleetFitOptions(
+      points,
+      targetBearingRad,
+      targetPitchDeg,
+      (options) => computeFleetFitCamera(options),
+    );
   }
 
   const hasFloatingCorridor = $derived(
@@ -502,13 +562,16 @@
       ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] as const } : {}),
       ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2]] as const } : {}),
       clampToGround: pt.clampToGround,
+      ...(pt.terrainElevationM !== undefined
+        ? { terrainElevationM: pt.terrainElevationM }
+        : {}),
     }));
   }
 
   function toFitWorldPoint(pt: FleetFitPoint): WorldPoint {
     return {
       ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] } : {}),
-      ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2] ?? 0] } : {}),
+      ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2]] } : {}),
       clampToGround: pt.clampToGround,
     };
   }
@@ -576,51 +639,25 @@
     }
     pending.lastSignature = nextSig;
 
-    const { widthPx, heightPx } = adapter.getViewportSize();
-    const fitWidthPx = Math.max(
-      64,
-      Math.min(widthPx, widthPx + freshLoadWidthDeltaPx),
-    );
-    const fitHeightPx = Math.max(
-      64,
-      Math.min(heightPx, heightPx + freshLoadHeightDeltaPx),
-    );
-    const insets = measureFleetFitInsets();
-    const padX = Math.min(
-      Math.max(insets.leftPx, insets.rightPx),
-      fitWidthPx * 0.3,
-    );
-    const padY = Math.min(
-      Math.max(insets.topPx, insets.bottomPx),
-      fitHeightPx * 0.3,
-    );
-    const fitCx = fitWidthPx * 0.5;
-    const fitCy = fitHeightPx * 0.5;
-
-    const needsRefit = pending.points.some((pt) => {
-      const proj = adapter.project(toFitWorldPoint(pt));
-      const normX = fitCx + (proj.x - widthPx * 0.5);
-      const normY = fitCy + (proj.y - heightPx * 0.5);
-      return (
-        !proj.visible ||
-        !Number.isFinite(normX) ||
-        !Number.isFinite(normY) ||
-        normX < padX - 0.5 ||
-        normX > fitWidthPx - padX + 0.5 ||
-        normY < padY - 0.5 ||
-        normY > fitHeightPx - padY + 0.5
-      );
-    });
-
-    if (!needsRefit) {
-      return;
-    }
-
     const targetBearingRad =
       pending.kind === "show-fleet"
         ? ((viewportStore.cameraPose?.bearingDeg ?? 0) * Math.PI) / 180
         : adapter.getCamera().bearingRad;
     const targetPitchDeg = resolveEffectivePitchDeg();
+    const stillFits = withFleetFitOptions(
+      pending.points,
+      targetBearingRad,
+      targetPitchDeg,
+      (options, prevCam) =>
+        doesFleetCameraFit(options, {
+          centerNed: prevCam.centerNed,
+          zoomPxPerM: prevCam.zoomPxPerM,
+        }),
+    );
+    if (stillFits) {
+      return;
+    }
+
     const refit = computeBoundedFleetFit(
       pending.points,
       targetBearingRad,

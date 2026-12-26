@@ -11017,4 +11017,242 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       });
     }
   });
+
+  // spec: cop-ui / Task-modal 4-workspace shell, invariant safety topbar, and Fleet Filmstrip
+  it("renders whole telemetry and fleet-data stream stateLabel strings with zero .stream-sub-detail split across all-stale, partial, and reconnecting telemetry paired with synced, reconnecting, and offline fleet data", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_766_000_000_000;
+      vi.setSystemTime(nowMs);
+      const ws1Rig = new MockWebSocketRig();
+      const ws2Rig = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        now: () => nowMs,
+        createSocket: ws1Rig.createSocket,
+      });
+      const skgStore = createSkgStore({
+        now: () => nowMs,
+        createSocket: ws2Rig.createSocket,
+      });
+      const viewportStore = createViewportStore({ skgStore });
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1Rig.latest.serverOpen();
+      ws2Rig.latest.serverOpen();
+
+      const hostEl = document.createElement("div");
+      document.body.appendChild(hostEl);
+      const app = mount(WorkspaceShell, {
+        target: hostEl,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          now: () => nowMs,
+        },
+      });
+
+      const staleIso = new Date(nowMs - 754_000).toISOString(); // 12m 34s old
+      const freshIso = new Date(nowMs).toISOString();
+      for (let sysid = 6; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 12,
+        }),
+      );
+      for (let sysid = 1; sysid <= 5; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: freshIso, updatedAt: freshIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 12 + sysid,
+            payload: veh,
+          }),
+        );
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.${sysid}`,
+            timestamp: nowMs,
+            payload: {
+              sysid,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 31,
+              quat_wxyz: [1, 0, 0, 0],
+              body_rates: [0, 0, 0],
+              ned_xyz: [0, 0, -10],
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [37.7749, -122.4194, 25],
+              has_global_pos: true,
+              hdg_deg: 0,
+              timestamp: nowMs,
+            },
+          }),
+        );
+      }
+      flushSync();
+
+      const telPill = () =>
+        hostEl.querySelector<HTMLElement>(
+          '[data-testid="stream-pill-telemetry"]',
+        )!;
+      const fleetPill = () =>
+        hostEl.querySelector<HTMLElement>('[data-testid="stream-pill-fleet"]')!;
+
+      const assertWholePills = (expectedTel: string, expectedFleet: string) => {
+        expect(hostEl.querySelector(".stream-sub-detail")).toBeNull();
+        expect(telPill().textContent?.replace(/\s+/g, " ").trim()).toBe(
+          expectedTel,
+        );
+        expect(fleetPill().textContent?.replace(/\s+/g, " ").trim()).toBe(
+          expectedFleet,
+        );
+        expect(telPill().getAttribute("title")).toContain(expectedTel);
+        expect(fleetPill().getAttribute("title")).toContain(expectedFleet);
+      };
+
+      // 1. Partial telemetry (5/12 live) against synced, reconnecting, and offline Fleet data.
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Offline · last known",
+      );
+
+      // 2. All-stale telemetry (0/12 live, 12m 34s old) against synced, reconnecting, and offline Fleet data.
+      ws1Rig.latest.serverDrop(1006);
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      skgStore.connect();
+      ws2Rig.latest.serverOpen();
+      for (let sysid = 1; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 20 + sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 32,
+        }),
+      );
+      flushSync();
+
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Offline · last known",
+      );
+
+      // 3. Reconnecting telemetry against synced, reconnecting, and offline Fleet data.
+      ws1Rig.latest.serverDrop(1006);
+      skgStore.connect();
+      ws2Rig.latest.serverOpen();
+      for (let sysid = 1; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 40 + sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 52,
+        }),
+      );
+      flushSync();
+
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Offline · last known",
+      );
+
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

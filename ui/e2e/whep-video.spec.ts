@@ -839,10 +839,19 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     const longName160 = "CALLSIGN-LONG-MARITIME-PATROL-"
       .repeat(6)
       .slice(0, 160);
-    let activeGraphRoute: { send(data: string): void } | null = null;
+    let activeGraphRoute: {
+      send(data: string): void;
+      close(options?: { code?: number; reason?: string }): void;
+    } | null = null;
     let holdQuadGraphUpdates = false;
+    let blockGraphReconnect = false;
+    let suppressAllServerGraphFrames = false;
     let lastQuadPutJson: string | null = null;
     await page.routeWebSocket("**/ws/graph", (ws) => {
+      if (blockGraphReconnect) {
+        ws.close({ code: 1006, reason: "simulated ws2 drop" });
+        return;
+      }
       const server = ws.connectToServer();
       activeGraphRoute = ws;
       ws.onMessage((msg) => {
@@ -852,6 +861,9 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       });
       server.onMessage((msg) => {
         if (typeof msg === "string") {
+          if (suppressAllServerGraphFrames) {
+            return;
+          }
           if (
             msg.includes('"type":"put"') &&
             msg.includes(`"key":"${info.vehicles.quadcopter}"`)
@@ -1408,6 +1420,306 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         await assertUnclippedInAncestors(sel);
       }
     }
+
+    // Stream-pill wrapping & whole-label ancestor-clipping matrix across 1024x768, 1280x720, and 1440x900:
+    // tests telemetry all-stale (longer age + multi-digit 0/12 live), partial (5/12 live), and reconnecting
+    // paired against fleet data synced (multi-digit 15), reconnecting (last known), and offline (last known + bare offline)!
+    let blockTelemetryReconnect = false;
+    let suppressTelemetryFrames = true;
+    suppressAllServerGraphFrames = true;
+    let activeTelemetryRoute: {
+      send(data: string): void;
+      close(options?: { code?: number; reason?: string }): void;
+    } | null = null;
+    await page.routeWebSocket("**/ws/telemetry", (ws) => {
+      if (blockTelemetryReconnect) {
+        ws.close({ code: 1006, reason: "simulated ws1 drop" });
+        return;
+      }
+      const server = ws.connectToServer();
+      activeTelemetryRoute = ws;
+      ws.onMessage((msg) => {
+        if (typeof msg === "string") {
+          server.send(msg);
+        }
+      });
+      server.onMessage((msg) => {
+        if (typeof msg === "string" && !suppressTelemetryFrames) {
+          ws.send(msg);
+        }
+      });
+    });
+
+    activeGraphRoute = null;
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+
+    const sendFreshWs1Kinematics = (count: number) => {
+      const tsMs = Date.now();
+      for (let i = 1; i <= count; i += 1) {
+        const vkey = `v4-127-0-0-1-p${16000 + i}-s${i}`;
+        activeTelemetryRoute!.send(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.${vkey}`,
+            timestamp: tsMs,
+            payload: {
+              sysid: i,
+              vehicle_key: vkey,
+              endpoint: `127.0.0.1:${16000 + i}`,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 31,
+              quat_wxyz: [1, 0, 0, 0],
+              body_rates: [0, 0, 0],
+              ned_xyz: [0, 0, -10],
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [37.7749, -122.4194, 25],
+              has_global_pos: true,
+              hdg_deg: 0,
+              timestamp: tsMs,
+            },
+          }),
+        );
+      }
+    };
+
+    const sendMatrixFleetSnapshot = (freshCount: number) => {
+      const longStaleIso = new Date(
+        Date.now() - (12 * 60_000 + 34_000),
+      ).toISOString();
+      const liveNowIso = new Date().toISOString();
+      for (let i = freshCount + 1; i <= 12; i += 1) {
+        const vid = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p${16000 + i}-s${i}`;
+        const baseFrame = JSON.parse(lastQuadPutJson!) as {
+          type: string;
+          bucket: string;
+          key: string;
+          revision: number;
+          payload: {
+            id: string;
+            updated_at: string;
+            triples: Array<{
+              subject: string;
+              predicate: string;
+              object: unknown;
+              source: string;
+              timestamp: string;
+              confidence: number;
+            }>;
+          };
+        };
+        baseFrame.key = vid;
+        baseFrame.revision = 210_000 + freshCount * 100 + i;
+        baseFrame.payload.id = vid;
+        baseFrame.payload.updated_at = longStaleIso;
+        baseFrame.payload.triples = baseFrame.payload.triples.map((tr) => ({
+          ...tr,
+          subject: vid,
+          timestamp: longStaleIso,
+          object:
+            tr.predicate === "uxs.observation.timestamp"
+              ? longStaleIso
+              : tr.object,
+        }));
+        activeGraphRoute!.send(JSON.stringify(baseFrame));
+      }
+      for (let c = 1; c <= 3; c += 1) {
+        const cid = `${info.org}.${info.platform}.tak.cop.vessel.matrix-${c}`;
+        activeGraphRoute!.send(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: cid,
+            revision: 220_000 + c,
+            payload: {
+              id: cid,
+              updated_at: liveNowIso,
+              triples: [
+                mkTriple(cid, "dc.terms.title", `Matrix Contact ${c}`),
+                mkTriple(cid, "cop.contact.type", "vessel"),
+                mkTriple(cid, "cop.contact.source", "ais"),
+                mkTriple(cid, "cop.contact.feed_status", "live"),
+                mkTriple(cid, "geo.location.latitude", 37.775 + c * 0.001),
+                mkTriple(cid, "geo.location.longitude", -122.42),
+              ],
+            },
+          }),
+        );
+      }
+      activeGraphRoute!.send(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 230_000 + freshCount,
+        }),
+      );
+      for (let i = 1; i <= freshCount; i += 1) {
+        const vid = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p${16000 + i}-s${i}`;
+        const baseFrame = JSON.parse(lastQuadPutJson!) as {
+          type: string;
+          bucket: string;
+          key: string;
+          revision: number;
+          payload: {
+            id: string;
+            updated_at: string;
+            triples: Array<{
+              subject: string;
+              predicate: string;
+              object: unknown;
+              source: string;
+              timestamp: string;
+              confidence: number;
+            }>;
+          };
+        };
+        baseFrame.key = vid;
+        baseFrame.revision = 240_000 + freshCount * 100 + i;
+        baseFrame.payload.id = vid;
+        baseFrame.payload.updated_at = liveNowIso;
+        baseFrame.payload.triples = baseFrame.payload.triples.map((tr) => ({
+          ...tr,
+          subject: vid,
+          timestamp: liveNowIso,
+          object:
+            tr.predicate === "uxs.observation.timestamp"
+              ? liveNowIso
+              : tr.object,
+        }));
+        activeGraphRoute!.send(JSON.stringify(baseFrame));
+      }
+      if (freshCount > 0) {
+        sendFreshWs1Kinematics(freshCount);
+      }
+    };
+
+    const assertStreamPillsAcrossDesktopWidths = async (
+      expectedTelSub: string | RegExp,
+      expectedFleetSub: string | RegExp,
+    ) => {
+      await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+        expectedTelSub,
+        { timeout: 10_000 },
+      );
+      await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+        expectedFleetSub,
+        { timeout: 10_000 },
+      );
+      for (const vp of [
+        { width: 1024, height: 768 },
+        { width: 1280, height: 720 },
+        { width: 1440, height: 900 },
+      ] as const) {
+        await page.setViewportSize(vp);
+        const tb = (await page
+          .getByTestId("invariant-safety-topbar")
+          .boundingBox())!;
+        expect(tb.height).toBe(60);
+        await assertUnclippedInAncestors(
+          '[data-testid="stream-pill-telemetry"]',
+        );
+        await assertUnclippedInAncestors('[data-testid="stream-pill-fleet"]');
+      }
+    };
+
+    const assertOfflineVariantsAcrossDesktopWidths = async () => {
+      for (const offlineState of ["Offline · last known", "Offline"] as const) {
+        await page.evaluate((lbl) => {
+          const pill = document.querySelector<HTMLElement>(
+            '[data-testid="stream-pill-fleet"]',
+          )!;
+          pill.setAttribute("data-status", "disconnected");
+          pill.setAttribute("data-tone", "offline");
+          const strong = pill.querySelector("strong")!;
+          strong.textContent = lbl;
+        }, offlineState);
+        for (const vp of [
+          { width: 1024, height: 768 },
+          { width: 1280, height: 720 },
+          { width: 1440, height: 900 },
+        ] as const) {
+          await page.setViewportSize(vp);
+          const tb = (await page
+            .getByTestId("invariant-safety-topbar")
+            .boundingBox())!;
+          expect(tb.height).toBe(60);
+          await assertUnclippedInAncestors(
+            '[data-testid="stream-pill-telemetry"]',
+          );
+          await assertUnclippedInAncestors('[data-testid="stream-pill-fleet"]');
+        }
+      }
+    };
+
+    // 1. Telemetry all-stale ("Vehicle data 12m 34s old (0/12 live)") x Fleet data synced (15), reconnecting, offline.
+    sendMatrixFleetSnapshot(0);
+    await assertStreamPillsAcrossDesktopWidths(
+      /Vehicle data 12m \d+s old \(0\/12 live\)/,
+      "Live · synced (15)",
+    );
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      /Vehicle data 12m \d+s old \(0\/12 live\)/,
+      "Reconnecting · last known",
+    );
+    await assertOfflineVariantsAcrossDesktopWidths();
+
+    // 2. Partial telemetry (5/12 live) x Fleet data synced (15), reconnecting, offline.
+    blockGraphReconnect = false;
+    activeTelemetryRoute = null;
+    activeGraphRoute = null;
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    sendMatrixFleetSnapshot(5);
+    await assertStreamPillsAcrossDesktopWidths(
+      "Partial (5/12 live)",
+      "Live · synced (15)",
+    );
+    sendFreshWs1Kinematics(5);
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Partial (5/12 live)",
+      "Reconnecting · last known",
+    );
+    sendFreshWs1Kinematics(5);
+    await assertOfflineVariantsAcrossDesktopWidths();
+
+    // 3. Telemetry Reconnecting… x Fleet data synced (15), reconnecting, offline.
+    blockGraphReconnect = false;
+    activeTelemetryRoute = null;
+    activeGraphRoute = null;
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    sendMatrixFleetSnapshot(0);
+    blockTelemetryReconnect = true;
+    activeTelemetryRoute!.close({ code: 1006, reason: "drop ws1" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Reconnecting…",
+      "Live · synced (15)",
+    );
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Reconnecting…",
+      "Reconnecting · last known",
+    );
+    await assertOfflineVariantsAcrossDesktopWidths();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

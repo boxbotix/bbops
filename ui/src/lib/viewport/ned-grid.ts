@@ -1104,6 +1104,7 @@ export interface FleetFitPoint {
   readonly ned?: readonly [number, number, number] | null;
   readonly lla?: readonly [number, number, number | null] | null;
   readonly clampToGround?: boolean;
+  readonly terrainElevationM?: number | null;
 }
 
 export interface FleetFitInsets {
@@ -1116,7 +1117,6 @@ export interface FleetFitInsets {
 export interface FleetFitAdapterEvaluator {
   readonly adapterWidthPx: number;
   readonly adapterHeightPx: number;
-  readonly authoritative?: boolean;
   readonly project: (
     camera: {
       readonly centerNed: [number, number];
@@ -1158,16 +1158,56 @@ function latDegToMercatorNormY(latDeg: number): number {
   return (1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) * 0.5;
 }
 
-/**
- * Computes a bearing- and pitch-aware camera center and zoom (`<= DEFAULT_ZOOM_PX_PER_M`,
- * floored to 6 decimals) fitting the projected extent of every eligible positioned
- * point inside the measured padded viewport across both orthographic (`NedGridAdapter`)
- * and tilted pinhole-perspective (`MapLibreAdapter`) projections, or returns `null`
- * when no eligible positioned point is available.
- */
-export function computeFleetFitCamera(
+interface PreparedFleetFitModel {
+  readonly usableBounds: {
+    readonly leftPx: number;
+    readonly rightPx: number;
+    readonly topPx: number;
+    readonly bottomPx: number;
+  };
+  readonly targetLeft: number;
+  readonly targetRight: number;
+  readonly targetTop: number;
+  readonly targetBottom: number;
+  readonly halfFitW: number;
+  readonly halfFitH: number;
+  readonly cx: number;
+  readonly cy: number;
+  readonly camDistPx: number;
+  readonly cosB: number;
+  readonly sinB: number;
+  readonly cosP: number;
+  readonly sinP: number;
+  readonly minU: number;
+  readonly maxU: number;
+  readonly minW: number;
+  readonly maxW: number;
+  readonly rotatedItems: ReadonlyArray<{
+    readonly point: WorldPoint;
+    readonly ned: [number, number, number];
+    readonly lla: [number, number, number] | null;
+    readonly clampToGround: boolean;
+    readonly u: number;
+    readonly w: number;
+    readonly elev: number;
+  }>;
+  readonly toCenterNed: (uC: number, wC: number) => [number, number];
+  readonly evaluateAt: (
+    uC: number,
+    wC: number,
+    z: number,
+  ) => {
+    readonly valid: boolean;
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minY: number;
+    readonly maxY: number;
+  };
+}
+
+function prepareFleetFitModel(
   options: ComputeFleetFitOptions,
-): FleetFitResult | null {
+): PreparedFleetFitModel | null {
   if (
     !isFiniteNumber(options.widthPx) ||
     options.widthPx <= 0 ||
@@ -1189,9 +1229,16 @@ export function computeFleetFitCamera(
     readonly ned: [number, number, number];
     readonly lla: [number, number, number] | null;
     readonly clampToGround: boolean;
+    readonly terrainM: number | null;
   }> = [];
 
   for (const pt of options.points) {
+    const terrainM =
+      pt.terrainElevationM !== undefined &&
+      pt.terrainElevationM !== null &&
+      isFiniteNumber(pt.terrainElevationM)
+        ? pt.terrainElevationM
+        : null;
     if (
       pt.ned &&
       isFiniteNumber(pt.ned[0]) &&
@@ -1200,12 +1247,20 @@ export function computeFleetFitCamera(
     ) {
       const ned: [number, number, number] = [pt.ned[0], pt.ned[1], pt.ned[2]];
       const clampToGround = Boolean(pt.clampToGround);
-      const lla = validOrigin ? localNedToLla(ned, validOrigin) : null;
+      const lla = validOrigin
+        ? localNedToLla(ned, validOrigin)
+        : pt.lla &&
+            isValidLatLon(pt.lla[0], pt.lla[1]) &&
+            pt.lla[2] !== null &&
+            isFiniteNumber(pt.lla[2])
+          ? ([pt.lla[0], pt.lla[1], pt.lla[2]] as [number, number, number])
+          : null;
       resolved.push({
         point: { ned, ...(lla ? { lla } : {}), clampToGround },
         ned,
         lla,
         clampToGround,
+        terrainM,
       });
     } else if (
       pt.lla &&
@@ -1225,6 +1280,7 @@ export function computeFleetFitCamera(
           ned,
           lla,
           clampToGround,
+          terrainM,
         });
       }
     }
@@ -1305,33 +1361,17 @@ export function computeFleetFitCamera(
     const [n, e, d] = item.ned;
     const u = -n * sinB + e * cosB;
     const w = n * cosB + e * sinB;
-    const elev = item.clampToGround ? 0 : -d;
+    const elev = item.clampToGround
+      ? 0
+      : item.terrainM !== null && item.lla !== null
+        ? item.lla[2] - item.terrainM
+        : -d;
     if (u < minU) minU = u;
     if (u > maxU) maxU = u;
     if (w < minW) minW = w;
     if (w > maxW) maxW = w;
     return { ...item, u, w, elev };
   });
-
-  let uCenter = (minU + maxU) * 0.5;
-  let wCenter = (minW + maxW) * 0.5;
-  let zoom = DEFAULT_ZOOM_PX_PER_M;
-
-  for (const item of rotatedItems) {
-    const du = Math.abs(item.u - uCenter);
-    const dw = item.w - wCenter;
-    const dyOrtho = Math.abs(dw * cosP + item.elev * sinP);
-    if (du > 1e-6) {
-      zoom = Math.min(zoom, halfFitW / du);
-    }
-    if (dyOrtho > 1e-6) {
-      zoom = Math.min(zoom, halfFitH / dyOrtho);
-    }
-    if (sinP > 1e-4 && Math.abs(dw) > 1e-6) {
-      zoom = Math.min(zoom, (0.35 * camDistPx) / (Math.abs(dw) * sinP));
-    }
-  }
-  zoom = Math.max(MIN_ZOOM_PX_PER_M, Math.min(DEFAULT_ZOOM_PX_PER_M, zoom));
 
   const toCenterNed = (uC: number, wC: number): [number, number] => [
     wC * cosB - uC * sinB,
@@ -1349,6 +1389,14 @@ export function computeFleetFitCamera(
     readonly minY: number;
     readonly maxY: number;
   } => {
+    if (
+      !isFiniteNumber(uC) ||
+      !isFiniteNumber(wC) ||
+      !isFiniteNumber(z) ||
+      z <= 0
+    ) {
+      return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+    }
     const centerNed = toCenterNed(uC, wC);
     const centerLla =
       validOrigin !== null
@@ -1383,19 +1431,14 @@ export function computeFleetFitCamera(
       return true;
     };
 
-    const useLiveEvaluatorOnly = Boolean(
-      options.adapterEvaluator?.authoritative,
-    );
     for (const item of rotatedItems) {
       const rightM = item.u - uC;
       const upM = item.w - wC;
       // 1. Orthographic projection (NedGridAdapter).
-      if (!useLiveEvaluatorOnly) {
-        const orthoX = cx + rightM * z;
-        const orthoY = cy - (upM * cosP + item.elev * sinP) * z;
-        if (!recordXY(orthoX, orthoY)) {
-          return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
-        }
+      const orthoX = cx + rightM * z;
+      const orthoY = cy - (upM * cosP + item.elev * sinP) * z;
+      if (!recordXY(orthoX, orthoY)) {
+        return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
       }
 
       // 2. Tilted pinhole-perspective ground + vertical altitude projection (MapLibreAdapter).
@@ -1414,13 +1457,11 @@ export function computeFleetFitCamera(
       if (depth <= 0.25 * camDistPx) {
         return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
       }
-      if (!useLiveEvaluatorOnly) {
-        const perspScale = camDistPx / depth;
-        const perspX = cx + rightPx * perspScale;
-        const perspY = cy - upPx * cosP * perspScale - item.elev * z * sinP;
-        if (!recordXY(perspX, perspY)) {
-          return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
-        }
+      const perspScale = camDistPx / depth;
+      const perspX = cx + rightPx * perspScale;
+      const perspY = cy - upPx * cosP * perspScale - item.elev * z * sinP;
+      if (!recordXY(perspX, perspY)) {
+        return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
       }
 
       // 3. Live active-adapter projection (includes loaded DEM terrain clearance & live viewport state).
@@ -1453,6 +1494,119 @@ export function computeFleetFitCamera(
       maxY: bMaxY,
     };
   };
+
+  return {
+    usableBounds,
+    targetLeft,
+    targetRight,
+    targetTop,
+    targetBottom,
+    halfFitW,
+    halfFitH,
+    cx,
+    cy,
+    camDistPx,
+    cosB,
+    sinB,
+    cosP,
+    sinP,
+    minU,
+    maxU,
+    minW,
+    maxW,
+    rotatedItems,
+    toCenterNed,
+    evaluateAt,
+  };
+}
+
+/**
+ * Evaluates whether `camera` still frames every point in `options` inside usable
+ * padded bounds across the analytic orthographic/perspective models (at `options.widthPx`
+ * × `options.heightPx`) and any live `adapterEvaluator`.
+ */
+export function doesFleetCameraFit(
+  options: ComputeFleetFitOptions,
+  camera: {
+    readonly centerNed: readonly [number, number];
+    readonly zoomPxPerM: number;
+  },
+): boolean {
+  const model = prepareFleetFitModel(options);
+  if (!model) {
+    return false;
+  }
+  const [cN, cE] = camera.centerNed;
+  if (!isFiniteNumber(cN) || !isFiniteNumber(cE)) {
+    return false;
+  }
+  const uC = -cN * model.sinB + cE * model.cosB;
+  const wC = cN * model.cosB + cE * model.sinB;
+  const ev = model.evaluateAt(uC, wC, camera.zoomPxPerM);
+  return (
+    ev.valid &&
+    ev.minX >= model.usableBounds.leftPx - 0.5 &&
+    ev.maxX <= model.usableBounds.rightPx + 0.5 &&
+    ev.minY >= model.usableBounds.topPx - 0.5 &&
+    ev.maxY <= model.usableBounds.bottomPx + 0.5
+  );
+}
+
+/**
+ * Computes a bearing- and pitch-aware camera center and zoom (`<= DEFAULT_ZOOM_PX_PER_M`,
+ * floored to 6 decimals) fitting the projected extent of every eligible positioned
+ * point inside the measured padded viewport across both orthographic (`NedGridAdapter`)
+ * and tilted pinhole-perspective (`MapLibreAdapter`) projections, or returns `null`
+ * when no eligible positioned point is available.
+ */
+export function computeFleetFitCamera(
+  options: ComputeFleetFitOptions,
+): FleetFitResult | null {
+  const model = prepareFleetFitModel(options);
+  if (!model) {
+    return null;
+  }
+  const {
+    usableBounds,
+    targetLeft,
+    targetRight,
+    targetTop,
+    targetBottom,
+    halfFitW,
+    halfFitH,
+    cx,
+    cy,
+    camDistPx,
+    cosP,
+    sinP,
+    minU,
+    maxU,
+    minW,
+    maxW,
+    rotatedItems,
+    toCenterNed,
+    evaluateAt,
+  } = model;
+
+  let uCenter = (minU + maxU) * 0.5;
+  let wCenter = (minW + maxW) * 0.5;
+  let zoom = DEFAULT_ZOOM_PX_PER_M;
+
+  for (const item of rotatedItems) {
+    const du = Math.abs(item.u - uCenter);
+    const dw = item.w - wCenter;
+    const dyOrtho = Math.abs(dw * cosP + item.elev * sinP);
+    if (du > 1e-6) {
+      zoom = Math.min(zoom, halfFitW / du);
+    }
+    if (dyOrtho > 1e-6) {
+      zoom = Math.min(zoom, halfFitH / dyOrtho);
+    }
+    if (sinP > 1e-4 && Math.abs(dw) > 1e-6) {
+      zoom = Math.min(zoom, (0.35 * camDistPx) / (Math.abs(dw) * sinP));
+    }
+  }
+  zoom = Math.max(MIN_ZOOM_PX_PER_M, Math.min(DEFAULT_ZOOM_PX_PER_M, zoom));
 
   const clampWCenterForPerspective = (
     candidateW: number,

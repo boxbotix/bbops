@@ -23,6 +23,7 @@ import {
   computeCrabAngleVectors,
   computeFleetFitCamera,
   deriveNedOriginLla,
+  doesFleetCameraFit,
   llaToLocalNed,
   localNedToLla,
   resetSharedFrameOrigin,
@@ -3952,6 +3953,141 @@ describe("NedGridAdapter, tactical kinematics, and viewport hotkeys", () => {
         },
       }),
     ).toBeNull();
+
+    // Mixed-height tilted DEM fit (502x678 current canvas with +196/-114 fresh-load deltas -> 502x564 fit viewport,
+    // origin [37.7749, -122.4194, 515], DEM 400 m, Quadcopter [5000, 0, -150] and ground-clamped Rover [5225, 0, 115]):
+    // analytic checks run at fitHeightPx (564) using lla[2] - terrainElevationM alongside the live 678px evaluator so
+    // reload at 698x575 (and 564/585/595/605) keeps BOTH points inside usable bounds, while doesFleetCameraFit rejects
+    // the pre-cut 2.579635 zoom that lost the aircraft off-canvas on reload.
+    const mixedDemOrigin: [number, number, number] = [37.7749, -122.4194, 515];
+    const mixedQuadNed: [number, number, number] = [5000, 0, -150];
+    const mixedRoverNed: [number, number, number] = [5225, 0, 115];
+    const createDemMercatorDouble = (
+      widthPx: number,
+      heightPx: number,
+      demElevM: number,
+    ): MapLibreMapLike => {
+      const base = createMercatorMapDouble(widthPx, heightPx);
+      return {
+        ...base,
+        queryTerrainSample: () => ({
+          elevation: demElevM,
+          demState: "loaded" as const,
+        }),
+      };
+    };
+    const live678Adapter = new MapLibreAdapter({
+      widthPx: 502,
+      heightPx: 678,
+      originLla: mixedDemOrigin,
+      pitchDeg: 60,
+      map: createDemMercatorDouble(502, 678, 400),
+    });
+    (live678Adapter as unknown as { hasDemTerrain: boolean }).hasDemTerrain =
+      true;
+    const mixedFitOptions = {
+      points: [
+        {
+          ned: mixedQuadNed,
+          clampToGround: false,
+          terrainElevationM: 400,
+        },
+        {
+          ned: mixedRoverNed,
+          clampToGround: true,
+        },
+      ],
+      originLla: mixedDemOrigin,
+      widthPx: 502,
+      heightPx: 564,
+      pitchDeg: 60,
+      bearingRad: 0,
+      insets: { topPx: 76, rightPx: 48, bottomPx: 48, leftPx: 48 },
+      adapterEvaluator: {
+        adapterWidthPx: 502,
+        adapterHeightPx: 678,
+        project: (
+          cand: { centerNed: [number, number]; zoomPxPerM: number },
+          wp: {
+            ned?: readonly [number, number, number];
+            lla?: readonly [number, number, number | null];
+            clampToGround?: boolean;
+          },
+        ) => {
+          live678Adapter.setCamera({
+            centerNed: cand.centerNed,
+            zoomPxPerM: cand.zoomPxPerM,
+            pitchDeg: 60,
+          });
+          return live678Adapter.project(wp);
+        },
+      },
+    };
+    const mixedFit = computeFleetFitCamera(mixedFitOptions);
+    expect(mixedFit).not.toBeNull();
+    expect(mixedFit!.zoomPxPerM).toBeGreaterThan(1.0);
+    expect(mixedFit!.zoomPxPerM).toBeLessThan(1.5);
+
+    const pureMixedFit = computeFleetFitCamera({
+      ...mixedFitOptions,
+      adapterEvaluator: undefined,
+    });
+    expect(pureMixedFit).not.toBeNull();
+    expect(pureMixedFit!.zoomPxPerM).toBeCloseTo(mixedFit!.zoomPxPerM, 1);
+
+    expect(
+      doesFleetCameraFit(mixedFitOptions, {
+        centerNed: mixedFit!.centerNed,
+        zoomPxPerM: mixedFit!.zoomPxPerM,
+      }),
+    ).toBe(true);
+    const brokenReloadNed = llaToLocalNed(
+      [37.822264, -122.4194, 515],
+      mixedDemOrigin,
+    )!;
+    expect(
+      doesFleetCameraFit(mixedFitOptions, {
+        centerNed: [brokenReloadNed[0], brokenReloadNed[1]],
+        zoomPxPerM: 2.579635,
+      }),
+    ).toBe(false);
+
+    for (const [rw, rh] of [
+      [502, 678],
+      [502, 564],
+      [698, 575],
+      [698, 585],
+      [698, 595],
+      [698, 605],
+    ] as const) {
+      const checkDemAdapter = new MapLibreAdapter({
+        widthPx: rw,
+        heightPx: rh,
+        originLla: mixedDemOrigin,
+        pitchDeg: 60,
+        map: createDemMercatorDouble(rw, rh, 400),
+      });
+      (checkDemAdapter as unknown as { hasDemTerrain: boolean }).hasDemTerrain =
+        true;
+      for (const candidateFit of [mixedFit!, pureMixedFit!]) {
+        checkDemAdapter.setCamera({
+          centerNed: candidateFit.centerNed,
+          zoomPxPerM: candidateFit.zoomPxPerM,
+          pitchDeg: 60,
+        });
+        for (const wp of [
+          { ned: mixedQuadNed, clampToGround: false },
+          { ned: mixedRoverNed, clampToGround: true },
+        ]) {
+          const px = checkDemAdapter.project(wp);
+          expect(px.visible).toBe(true);
+          expect(px.x).toBeGreaterThanOrEqual(48 - 0.5);
+          expect(px.x).toBeLessThanOrEqual(rw - 48 + 0.5);
+          expect(px.y).toBeGreaterThanOrEqual(76 - 0.5);
+          expect(px.y).toBeLessThanOrEqual(rh - 48 + 0.5);
+        }
+      }
+    }
 
     expect(WGS84_SEMI_MAJOR_M).toBe(6_378_137);
   });
