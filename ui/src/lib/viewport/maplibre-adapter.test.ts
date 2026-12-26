@@ -201,7 +201,9 @@ function createAnalyticalMapLibreMock(options?: {
     },
     project([lon, lat]: [number, number]) {
       const worldPx = 512 * Math.pow(2, mock.zoom);
-      const dxWorld = (lonToMercX(lon) - lonToMercX(mock.center[0])) * worldPx;
+      let dMercX = lonToMercX(lon) - lonToMercX(mock.center[0]);
+      dMercX -= Math.round(dMercX);
+      const dxWorld = dMercX * worldPx;
       const dyWorld = (latToMercY(lat) - latToMercY(mock.center[1])) * worldPx;
       const bRad = mock.bearingDeg * degToRad;
       const cosB = Math.cos(bRad);
@@ -240,8 +242,9 @@ function createAnalyticalMapLibreMock(options?: {
       const northPx = upPx * cosB - rightPx * sinB;
       const eastPx = upPx * sinB + rightPx * cosB;
       const mx = lonToMercX(mock.center[0]) + eastPx / worldPx;
+      const wrappedMx = ((mx % 1) + 1) % 1;
       const my = latToMercY(mock.center[1]) - northPx / worldPx;
-      return { lng: mercXToLon(mx), lat: mercYToLat(my) };
+      return { lng: mercXToLon(wrappedMx), lat: mercYToLat(my) };
     },
     resize() {},
     setStyle(style: { terrain?: unknown }) {
@@ -3529,6 +3532,401 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       unmount(app);
       host.remove();
       skg.disconnect();
+    }
+
+    // 4. Delayed map attachment AFTER vehicle motion/membership change keeps initial [-70, 20] anchor stationary
+    // (never jumping to moved [180, -250] or newly arrived vehicle 2, while keeping URL hash empty "").
+    {
+      const skg = makeSkg();
+      const viewport = createViewportStore({ skgStore: skg, initialHash: "" });
+      const mockMap = createAnalyticalMapLibreMock({
+        widthPx: 700,
+        heightPx: 540,
+      });
+      const adapter = new MapLibreAdapter({ widthPx: 700, heightPx: 540 });
+      const settledHashes: string[] = [];
+      const host = document.createElement("div");
+      Object.defineProperty(host, "clientWidth", { value: 700 });
+      Object.defineProperty(host, "clientHeight", { value: 540 });
+      document.body.appendChild(host);
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        });
+      const stepRaf = () => {
+        const batch = rafCallbacks.splice(0, rafCallbacks.length);
+        for (const cb of batch) {
+          cb(nowMs);
+        }
+        flushSync();
+      };
+
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: skg,
+          viewportStore: viewport,
+          adapter,
+          now: () => nowMs,
+          onSyncHash: (h) => settledHashes.push(h),
+        },
+      });
+      flushSync();
+      adapter.setViewportSize(700, 540);
+
+      const initLla = localNedToLla([-70, 20, 0], [37.7749, -122.4194, 15])!;
+      const veh1Init = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "rover",
+          "geo.location.latitude": initLla[0],
+          "geo.location.longitude": initLla[1],
+          "geo.location.altitude": initLla[2],
+          "uxs.kinematics.ned": [-70, 20, 0],
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: veh1Init.id,
+          revision: 1,
+          payload: veh1Init,
+        }),
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+      expect(adapter.getCamera().centerNed[0]).toBeCloseTo(-70, 4);
+      expect(adapter.getCamera().centerNed[1]).toBeCloseTo(20, 4);
+      expect(adapter.getCamera().zoomPxPerM).toBe(4);
+
+      // Vehicle 1 moves to [180, -250] and Vehicle 2 joins BEFORE MapLibre WebGL attaches!
+      const movedLla = localNedToLla([180, -250, 0], [37.7749, -122.4194, 15])!;
+      const veh1Moved = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "rover",
+          "geo.location.latitude": movedLla[0],
+          "geo.location.longitude": movedLla[1],
+          "geo.location.altitude": movedLla[2],
+          "uxs.kinematics.ned": [180, -250, 0],
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      const veh2Lla = localNedToLla([420, 310, 0], [37.7749, -122.4194, 15])!;
+      const veh2 = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "geo.location.latitude": veh2Lla[0],
+          "geo.location.longitude": veh2Lla[1],
+          "geo.location.altitude": veh2Lla[2],
+          "uxs.kinematics.ned": [420, 310, 0],
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: veh1Moved.id,
+          revision: 2,
+          payload: veh1Moved,
+        }),
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: veh2.id,
+          revision: 3,
+          payload: veh2,
+        }),
+      );
+      flushSync();
+
+      // Now attach MapLibre WebGL and step RAF: camera MUST stay anchored at [-70, 20], 4 px/m with empty hash!
+      adapter.attachMap(mockMap);
+      stepRaf();
+      expect(adapter.getCamera().centerNed[0]).toBeCloseTo(-70, 4);
+      expect(adapter.getCamera().centerNed[1]).toBeCloseTo(20, 4);
+      expect(adapter.getCamera().zoomPxPerM).toBe(4);
+      expect(settledHashes).toEqual([]);
+      expect(viewport.toUrlHash()).toBe("");
+
+      rafSpy.mockRestore();
+      unmount(app);
+      host.remove();
+      skg.disconnect();
+    }
+
+    // 5. Delayed DEM terrain tile load (origin [37.7749, -122.4194, 515], NED [5000, 0, -100], terrain 100 m, loading -> loaded)
+    // revalidates original fit anchors on BOTH automatic fit and Show fleet at 35° and 60° tilt, settles Show fleet #cam= reload,
+    // and cancels if user/director camera intent or explicit incoming #cam= hash is active!
+    const demManifest: HostTilesManifest = {
+      pmtiles: [
+        {
+          id: "dem",
+          name: "dem",
+          url: "/tiles/dem.pmtiles",
+          kind: "raster-dem",
+          tile_type: "png",
+          bundled: false,
+          size_bytes: 512,
+          min_zoom: 0,
+          max_zoom: 4,
+        },
+      ],
+      ogc_sources: [],
+    };
+    const demOrigin: [number, number, number] = [37.7749, -122.4194, 515];
+    const originAnchorLla = demOrigin;
+    const farAirNed: [number, number, number] = [5000, 0, -100];
+    const farAirLla = localNedToLla(farAirNed, demOrigin)!;
+
+    for (const pitchDeg of [35, 60] as const) {
+      for (const singleVehicleOnly of [true, false] as const) {
+        for (const mode of [
+          "autofit",
+          "show-fleet",
+          "director-cancel",
+        ] as const) {
+          if (!singleVehicleOnly && mode === "director-cancel") {
+            continue;
+          }
+          const skg = makeSkg();
+          const viewport = createViewportStore({
+            skgStore: skg,
+            initialHash: `#pitch=${pitchDeg}`,
+          });
+          const mockMap = createAnalyticalMapLibreMock({
+            widthPx: 700,
+            heightPx: 540,
+            terrainElevationM: 100,
+            demState: "loading",
+          });
+          const adapter = new MapLibreAdapter({
+            widthPx: 700,
+            heightPx: 540,
+            map: mockMap,
+          });
+          adapter.applyManifest(demManifest, null, "http://127.0.0.1:8080");
+          const settledHashes: string[] = [];
+          const host = document.createElement("div");
+          Object.defineProperty(host, "clientWidth", { value: 700 });
+          Object.defineProperty(host, "clientHeight", { value: 540 });
+          document.body.appendChild(host);
+          const rafCallbacks: FrameRequestCallback[] = [];
+          const rafSpy = vi
+            .spyOn(window, "requestAnimationFrame")
+            .mockImplementation((cb) => {
+              rafCallbacks.push(cb);
+              return rafCallbacks.length;
+            });
+          const stepRaf = () => {
+            const batch = rafCallbacks.splice(0, rafCallbacks.length);
+            for (const cb of batch) {
+              cb(nowMs);
+            }
+            flushSync();
+          };
+
+          const app = mount(TacticalCanvas, {
+            target: host,
+            props: {
+              telemetryStore: createTelemetryStore(),
+              skgStore: skg,
+              viewportStore: viewport,
+              adapter,
+              now: () => nowMs,
+              onSyncHash: (h) => settledHashes.push(h),
+            },
+          });
+          flushSync();
+          adapter.setViewportSize(700, 540);
+
+          if (!singleVehicleOnly) {
+            const anchorRover = buildVehicleStoredPayload(
+              1,
+              {
+                "uxs.domain.kind": "rover",
+                "geo.location.latitude": originAnchorLla[0],
+                "geo.location.longitude": originAnchorLla[1],
+                "geo.location.altitude": originAnchorLla[2],
+                "uxs.kinematics.ned": [0, 0, 0],
+              },
+              { observedAt: isoNow, updatedAt: isoNow },
+            );
+            skg.ingestRawFrame(
+              JSON.stringify({
+                type: "put",
+                bucket: "ENTITY_STATES",
+                key: anchorRover.id,
+                revision: 1,
+                payload: anchorRover,
+              }),
+            );
+          }
+          const farQuad = buildVehicleStoredPayload(
+            2,
+            {
+              "uxs.domain.kind": "quadcopter",
+              "geo.location.latitude": farAirLla[0],
+              "geo.location.longitude": farAirLla[1],
+              "geo.location.altitude": farAirLla[2],
+              "uxs.kinematics.ned": farAirNed,
+            },
+            { observedAt: isoNow, updatedAt: isoNow },
+          );
+          skg.ingestRawFrame(
+            JSON.stringify({
+              type: "put",
+              bucket: "ENTITY_STATES",
+              key: farQuad.id,
+              revision: 2,
+              payload: farQuad,
+            }),
+          );
+          skg.ingestRawFrame(
+            JSON.stringify({
+              type: "synced",
+              bucket: "ENTITY_STATES",
+              revision: 2,
+            }),
+          );
+          flushSync();
+
+          // Confirm DEM query is null while tile is loading.
+          expect(
+            adapter.queryTerrainElevationM({
+              ned: farAirNed,
+              lla: farAirLla,
+              clampToGround: false,
+            }),
+          ).toBeNull();
+
+          if (mode === "show-fleet") {
+            host
+              .querySelector<HTMLButtonElement>(
+                '[data-testid="show-fleet-btn"]',
+              )!
+              .click();
+            flushSync();
+          } else if (mode === "director-cancel") {
+            viewport.setCameraPose({
+              latDeg: demOrigin[0],
+              lonDeg: demOrigin[1],
+              zoomPxPerM: 2,
+              bearingDeg: 0,
+            });
+            flushSync();
+          }
+
+          const camBeforeDem = adapter.getCamera();
+
+          // DEM tile finishes loading (null -> 100 m)!
+          mockMap.demState = "loaded";
+          expect(
+            adapter.queryTerrainElevationM({
+              ned: farAirNed,
+              lla: farAirLla,
+              clampToGround: false,
+            }),
+          ).toBe(100);
+          stepRaf();
+
+          if (mode === "director-cancel") {
+            // Explicit director/user camera intent cancelled pending fit verification!
+            expect(adapter.getCamera().zoomPxPerM).toBeCloseTo(
+              camBeforeDem.zoomPxPerM,
+              6,
+            );
+          } else {
+            const projAfterDem = adapter.project({
+              ned: farAirNed,
+              lla: farAirLla,
+              clampToGround: false,
+            });
+            expect(projAfterDem.visible).toBe(true);
+            expect(projAfterDem.x).toBeGreaterThanOrEqual(48);
+            expect(projAfterDem.x).toBeLessThanOrEqual(700 - 48);
+            expect(projAfterDem.y).toBeGreaterThanOrEqual(76);
+            expect(projAfterDem.y).toBeLessThanOrEqual(540 - 48);
+
+            if (mode === "autofit") {
+              expect(settledHashes).toEqual([]);
+              expect(viewport.toUrlHash()).toBe(`#pitch=${pitchDeg}`);
+            } else {
+              const finalHash = settledHashes.at(-1)!;
+              expect(finalHash).toContain("cam=");
+              // Reload settled #cam= URL in a fresh ViewportStore + loaded-DEM MapLibreAdapter:
+              // must preserve explicit camera (no rewrite) AND project farQuad inside bounds!
+              const reloadVp = createViewportStore({
+                skgStore: skg,
+                initialHash: finalHash,
+              });
+              expect(reloadVp.hasExplicitCamera).toBe(true);
+              const reloadMap = createAnalyticalMapLibreMock({
+                widthPx: 700,
+                heightPx: 540,
+                terrainElevationM: 100,
+                demState: "loaded",
+              });
+              const reloadAdapter = new MapLibreAdapter({
+                widthPx: 700,
+                heightPx: 540,
+                map: reloadMap,
+                originLla: demOrigin,
+                pitchDeg,
+              });
+              reloadAdapter.applyManifest(
+                demManifest,
+                null,
+                "http://127.0.0.1:8080",
+              );
+              const reloadNed = llaToLocalNed(
+                [
+                  reloadVp.cameraPose!.latDeg!,
+                  reloadVp.cameraPose!.lonDeg!,
+                  demOrigin[2],
+                ],
+                demOrigin,
+              )!;
+              reloadAdapter.setCamera({
+                centerNed: [reloadNed[0], reloadNed[1]],
+                zoomPxPerM: reloadVp.cameraPose!.zoomPxPerM,
+                pitchDeg,
+              });
+              const reloadProj = reloadAdapter.project({
+                ned: farAirNed,
+                lla: farAirLla,
+                clampToGround: false,
+              });
+              expect(reloadProj.visible).toBe(true);
+              expect(reloadProj.x).toBeGreaterThanOrEqual(48);
+              expect(reloadProj.x).toBeLessThanOrEqual(700 - 48);
+              expect(reloadProj.y).toBeGreaterThanOrEqual(76);
+              expect(reloadProj.y).toBeLessThanOrEqual(540 - 48);
+            }
+          }
+
+          rafSpy.mockRestore();
+          unmount(app);
+          host.remove();
+          skg.disconnect();
+        }
+      }
     }
   });
 });

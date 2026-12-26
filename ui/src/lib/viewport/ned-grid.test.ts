@@ -3417,7 +3417,9 @@ describe("NedGridAdapter, tactical kinematics, and viewport hotkeys", () => {
         },
         project([lng, lat]) {
           const worldSize = 512 * Math.pow(2, zoomLevel);
-          const dx = (mercatorX(lng) - mercatorX(centerLng)) * worldSize;
+          let dMercX = mercatorX(lng) - mercatorX(centerLng);
+          dMercX -= Math.round(dMercX);
+          const dx = dMercX * worldSize;
           const dy = (mercatorY(lat) - mercatorY(centerLat)) * worldSize;
           const bRad = (bearingDeg * Math.PI) / 180;
           const cosB = Math.cos(bRad);
@@ -3798,6 +3800,158 @@ describe("NedGridAdapter, tactical kinematics, and viewport hotkeys", () => {
         expect(px.x).toBeLessThanOrEqual(checkW - 48);
       }
     }
+
+    // 7. Anti-meridian (±180 deg) date-line crossings on both [0, +179.999, 5] (+500 m east) and [0, -179.999, 5] (-500 m west)
+    // across 0°, 35°, and 60° pitch with both NedGridAdapter fallback and MapLibreAdapter perspective evaluators,
+    // plus final projection pass guard when an evaluator rejects all candidates.
+    for (const dlCase of [
+      {
+        dlOrigin: [0, 179.999, 5] as [number, number, number],
+        pts: [
+          { ned: [0, 0, 0] as const, clampToGround: true },
+          { ned: [0, 500, 0] as const, clampToGround: true },
+        ],
+        expectedCenterEastM: 250,
+      },
+      {
+        dlOrigin: [0, -179.999, 5] as [number, number, number],
+        pts: [
+          { ned: [0, 0, 0] as const, clampToGround: true },
+          { ned: [0, -500, 0] as const, clampToGround: true },
+        ],
+        expectedCenterEastM: -250,
+      },
+    ]) {
+      for (const pitchDeg of [0, 35, 60] as const) {
+        const dlW = 480;
+        const dlH = 520;
+        const nedEval = new NedGridAdapter({
+          widthPx: dlW,
+          heightPx: dlH,
+          originLla: dlCase.dlOrigin,
+          pitchDeg,
+        });
+        const mlEval = new MapLibreAdapter({
+          widthPx: dlW,
+          heightPx: dlH,
+          originLla: dlCase.dlOrigin,
+          pitchDeg,
+          map: createMercatorMapDouble(dlW, dlH),
+        });
+
+        for (const evalAdapter of [nedEval, mlEval]) {
+          const dlFit = computeFleetFitCamera({
+            points: dlCase.pts,
+            originLla: dlCase.dlOrigin,
+            widthPx: dlW,
+            heightPx: dlH,
+            pitchDeg,
+            insets,
+            adapterEvaluator: {
+              adapterWidthPx: dlW,
+              adapterHeightPx: dlH,
+              project: (cand, wp) => {
+                evalAdapter.setCamera({
+                  centerNed: cand.centerNed,
+                  zoomPxPerM: cand.zoomPxPerM,
+                  pitchDeg,
+                });
+                return evalAdapter.project(wp);
+              },
+            },
+          });
+          expect(dlFit).not.toBeNull();
+          expect(
+            Math.abs(dlFit!.centerNed[1] - dlCase.expectedCenterEastM),
+          ).toBeLessThan(15);
+          expect(dlFit!.zoomPxPerM).toBeGreaterThan(0.5);
+
+          // Verify immediate projection AND settled #cam= and #ned= URL round-trip across both adapters!
+          const dlCenterLla = localNedToLla(
+            [dlFit!.centerNed[0], dlFit!.centerNed[1], 0],
+            dlCase.dlOrigin,
+          )!;
+          const camStore = createViewportStore();
+          camStore.setPitchDeg(pitchDeg);
+          camStore.setCameraPose({
+            latDeg: dlCenterLla[0],
+            lonDeg: dlCenterLla[1],
+            zoomPxPerM: dlFit!.zoomPxPerM,
+            bearingDeg: 0,
+          });
+          const restoredCam = createViewportStore({
+            initialHash: camStore.toUrlHash(),
+          });
+          const restoredCamNed = llaToLocalNed(
+            [
+              restoredCam.cameraPose!.latDeg!,
+              restoredCam.cameraPose!.lonDeg!,
+              dlCase.dlOrigin[2],
+            ],
+            dlCase.dlOrigin,
+          )!;
+
+          const nedStore = createViewportStore();
+          nedStore.setPitchDeg(pitchDeg);
+          nedStore.setCameraPose({
+            northM: dlFit!.centerNed[0],
+            eastM: dlFit!.centerNed[1],
+            zoomPxPerM: dlFit!.zoomPxPerM,
+            bearingDeg: 0,
+          });
+          const restoredNed = createViewportStore({
+            initialHash: nedStore.toUrlHash(),
+          });
+
+          for (const [cNed, cZoom] of [
+            [dlFit!.centerNed, dlFit!.zoomPxPerM],
+            [
+              [restoredCamNed[0], restoredCamNed[1]] as [number, number],
+              restoredCam.cameraPose!.zoomPxPerM,
+            ],
+            [
+              [
+                restoredNed.cameraPose!.northM,
+                restoredNed.cameraPose!.eastM,
+              ] as [number, number],
+              restoredNed.cameraPose!.zoomPxPerM,
+            ],
+          ] as const) {
+            for (const checkAd of [nedEval, mlEval]) {
+              checkAd.setCamera({
+                centerNed: cNed,
+                zoomPxPerM: cZoom,
+                pitchDeg,
+              });
+              for (const pt of dlCase.pts) {
+                const px = checkAd.project(pt);
+                expect(px.visible).toBe(true);
+                expect(px.x).toBeGreaterThanOrEqual(48 - 0.5);
+                expect(px.x).toBeLessThanOrEqual(dlW - 48 + 0.5);
+                expect(px.y).toBeGreaterThanOrEqual(84 - 0.5);
+                expect(px.y).toBeLessThanOrEqual(dlH - 48 + 0.5);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Final projection guard: returns null rather than an out-of-bounds candidate if adapterEvaluator fails bounds at every zoom.
+    expect(
+      computeFleetFitCamera({
+        points: [{ ned: [0, 0, 0], clampToGround: true }],
+        originLla,
+        widthPx: 480,
+        heightPx: 520,
+        insets,
+        adapterEvaluator: {
+          adapterWidthPx: 480,
+          adapterHeightPx: 520,
+          project: () => ({ x: 10, y: 10, visible: true, rangeM: 0 }),
+        },
+      }),
+    ).toBeNull();
 
     expect(WGS84_SEMI_MAJOR_M).toBe(6_378_137);
   });

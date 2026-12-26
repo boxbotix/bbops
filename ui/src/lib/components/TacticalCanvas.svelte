@@ -99,6 +99,10 @@
     videoPrimary?: boolean;
     freshLoadWidthDeltaPx?: number;
     freshLoadHeightDeltaPx?: number;
+    floatingOverlayInsets?: {
+      readonly leftPx: number;
+      readonly rightPx: number;
+    };
     surfaceSlot?: Snippet;
     annotationClient?: AnnotationClient;
     copilotClient?: CopilotClient;
@@ -115,6 +119,7 @@
     videoPrimary = false,
     freshLoadWidthDeltaPx = 0,
     freshLoadHeightDeltaPx = 0,
+    floatingOverlayInsets,
     surfaceSlot,
     annotationClient,
     copilotClient,
@@ -218,6 +223,7 @@
   let staleVehicleIdsCsv = $state("");
   let webglMapActive = $state(false);
   let canvasMeasured = $state(false);
+  let measuredCanvasWidthPx = $state(640);
   let measuredCanvasHeightPx = $state(240);
   let layersDrawerOpen = $state(false);
   let opticsDrawerOpen = $state(false);
@@ -236,7 +242,17 @@
     initialAdapterCam.centerNed[0] !== 0 ||
     initialAdapterCam.centerNed[1] !== 0 ||
     initialAdapterCam.zoomPxPerM !== DEFAULT_ZOOM_PX_PER_M;
-  let autoFitNeedsMapVerify = false;
+  interface PendingFitVerification {
+    readonly kind: "initial-autofit" | "show-fleet";
+    readonly points: readonly FleetFitPoint[];
+    expectedCameraPose: ViewportStore["cameraPose"];
+    readonly expectedHashRevision: number;
+    readonly expectedPitchDeg: number;
+    readonly expectedCockpitLock: boolean;
+    readonly expectedChaseLock: boolean;
+    lastSignature: string;
+  }
+  let pendingFitVerification: PendingFitVerification | null = null;
   let appliedHashRevision = 0;
   let lastHydratedAdapter: ViewportAdapter | null = null;
   let pendingGeoCenter: {
@@ -446,6 +462,10 @@
       adapterEvaluator: {
         adapterWidthPx: widthPx,
         adapterHeightPx: heightPx,
+        authoritative:
+          adapter instanceof MapLibreAdapter &&
+          adapter.isWebGLMounted() &&
+          prevCam.originLla !== null,
         project: (candidate, worldPoint) => {
           adapter.setCamera({
             centerNed: candidate.centerNed,
@@ -466,6 +486,162 @@
     return fit;
   }
 
+  const hasFloatingCorridor = $derived(
+    floatingOverlayInsets !== undefined &&
+      measuredCanvasWidthPx -
+        12 -
+        floatingOverlayInsets.leftPx -
+        floatingOverlayInsets.rightPx >=
+        240,
+  );
+
+  function cloneFitPoints(
+    points: readonly FleetFitPoint[],
+  ): readonly FleetFitPoint[] {
+    return points.map((pt) => ({
+      ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] as const } : {}),
+      ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2]] as const } : {}),
+      clampToGround: pt.clampToGround,
+    }));
+  }
+
+  function toFitWorldPoint(pt: FleetFitPoint): WorldPoint {
+    return {
+      ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] } : {}),
+      ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2] ?? 0] } : {}),
+      clampToGround: pt.clampToGround,
+    };
+  }
+
+  function computeFitEnvironmentSignature(
+    points: readonly FleetFitPoint[],
+  ): string {
+    const cam = adapter.getCamera();
+    const isMapLibre = adapter instanceof MapLibreAdapter;
+    const webgl = isMapLibre && adapter.isWebGLMounted() ? "1" : "0";
+    const origin =
+      cam.originLla !== null
+        ? `${cam.originLla[0].toFixed(6)},${cam.originLla[1].toFixed(6)},${cam.originLla[2].toFixed(2)}`
+        : "none";
+    const dem = isMapLibre && adapter.hasTerrainDemLoaded() ? "1" : "0";
+    const terrainSamples = isMapLibre
+      ? points
+          .map((pt) => {
+            const elev = adapter.queryTerrainElevationM(toFitWorldPoint(pt));
+            return elev !== null ? elev.toFixed(2) : "null";
+          })
+          .join(",")
+      : "";
+    return `w=${webgl}|o=${origin}|d=${dem}|t=${terrainSamples}`;
+  }
+
+  function armPendingFitVerification(
+    kind: "initial-autofit" | "show-fleet",
+    points: readonly FleetFitPoint[],
+  ): void {
+    const snap = cloneFitPoints(points);
+    pendingFitVerification = {
+      kind,
+      points: snap,
+      expectedCameraPose: viewportStore.cameraPose,
+      expectedHashRevision: viewportStore.hashRevision,
+      expectedPitchDeg: viewportStore.pitchDeg,
+      expectedCockpitLock: viewportStore.cockpitLock,
+      expectedChaseLock: viewportStore.chaseLock,
+      lastSignature: computeFitEnvironmentSignature(snap),
+    };
+  }
+
+  function revalidatePendingFit(): void {
+    const pending = pendingFitVerification;
+    if (!pending || !canvasMeasured || videoPrimary) {
+      return;
+    }
+    if (
+      viewportStore.tetheredEntityId !== null ||
+      viewportStore.hashRevision !== pending.expectedHashRevision ||
+      viewportStore.cameraPose !== pending.expectedCameraPose ||
+      viewportStore.pitchDeg !== pending.expectedPitchDeg ||
+      viewportStore.cockpitLock !== pending.expectedCockpitLock ||
+      viewportStore.chaseLock !== pending.expectedChaseLock ||
+      (pending.kind === "initial-autofit" && viewportStore.hasExplicitCamera)
+    ) {
+      pendingFitVerification = null;
+      return;
+    }
+
+    const nextSig = computeFitEnvironmentSignature(pending.points);
+    if (nextSig === pending.lastSignature) {
+      return;
+    }
+    pending.lastSignature = nextSig;
+
+    const { widthPx, heightPx } = adapter.getViewportSize();
+    const fitWidthPx = Math.max(
+      64,
+      Math.min(widthPx, widthPx + freshLoadWidthDeltaPx),
+    );
+    const fitHeightPx = Math.max(
+      64,
+      Math.min(heightPx, heightPx + freshLoadHeightDeltaPx),
+    );
+    const insets = measureFleetFitInsets();
+    const padX = Math.min(
+      Math.max(insets.leftPx, insets.rightPx),
+      fitWidthPx * 0.3,
+    );
+    const padY = Math.min(
+      Math.max(insets.topPx, insets.bottomPx),
+      fitHeightPx * 0.3,
+    );
+    const fitCx = fitWidthPx * 0.5;
+    const fitCy = fitHeightPx * 0.5;
+
+    const needsRefit = pending.points.some((pt) => {
+      const proj = adapter.project(toFitWorldPoint(pt));
+      const normX = fitCx + (proj.x - widthPx * 0.5);
+      const normY = fitCy + (proj.y - heightPx * 0.5);
+      return (
+        !proj.visible ||
+        !Number.isFinite(normX) ||
+        !Number.isFinite(normY) ||
+        normX < padX - 0.5 ||
+        normX > fitWidthPx - padX + 0.5 ||
+        normY < padY - 0.5 ||
+        normY > fitHeightPx - padY + 0.5
+      );
+    });
+
+    if (!needsRefit) {
+      return;
+    }
+
+    const targetBearingRad =
+      pending.kind === "show-fleet"
+        ? ((viewportStore.cameraPose?.bearingDeg ?? 0) * Math.PI) / 180
+        : adapter.getCamera().bearingRad;
+    const targetPitchDeg = resolveEffectivePitchDeg();
+    const refit = computeBoundedFleetFit(
+      pending.points,
+      targetBearingRad,
+      targetPitchDeg,
+    );
+    if (!refit) {
+      return;
+    }
+    adapter.setCamera({
+      centerNed: refit.centerNed,
+      zoomPxPerM: refit.zoomPxPerM,
+      bearingRad: targetBearingRad,
+      pitchDeg: targetPitchDeg,
+    });
+    if (pending.kind === "show-fleet") {
+      syncSettledCameraPose();
+      pending.expectedCameraPose = viewportStore.cameraPose;
+    }
+    pending.lastSignature = computeFitEnvironmentSignature(pending.points);
+  }
+
   function maybeRunInitialAutoFit(
     vehicles: readonly VehicleEntityState[],
     poses: ReadonlyMap<string, ResolvedVehiclePose>,
@@ -480,55 +656,13 @@
       viewportStore.cameraPose !== null
     ) {
       autoFitConsumed = true;
-      autoFitNeedsMapVerify = false;
+      if (pendingFitVerification?.kind === "initial-autofit") {
+        pendingFitVerification = null;
+      }
       return;
     }
     if (autoFitConsumed) {
-      if (autoFitNeedsMapVerify && webglMapActive) {
-        autoFitNeedsMapVerify = false;
-        const points = collectEligibleFleetFitPoints(vehicles, poses, nowMs);
-        if (points.length === 0) {
-          return;
-        }
-        const { widthPx, heightPx } = adapter.getViewportSize();
-        const insets = measureFleetFitInsets();
-        const padX = Math.min(
-          Math.max(insets.leftPx, insets.rightPx),
-          widthPx * 0.3,
-        );
-        const padY = Math.min(
-          Math.max(insets.topPx, insets.bottomPx),
-          heightPx * 0.3,
-        );
-        const needsRefit = points.some((pt) => {
-          const proj = adapter.project({
-            ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] } : {}),
-            ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2] ?? 0] } : {}),
-            clampToGround: pt.clampToGround,
-          });
-          return (
-            !proj.visible ||
-            proj.x < padX ||
-            proj.x > widthPx - padX ||
-            proj.y < padY ||
-            proj.y > heightPx - padY
-          );
-        });
-        if (needsRefit) {
-          const cam = adapter.getCamera();
-          const refit = computeBoundedFleetFit(
-            points,
-            cam.bearingRad,
-            resolveEffectivePitchDeg(),
-          );
-          if (refit) {
-            adapter.setCamera({
-              centerNed: refit.centerNed,
-              zoomPxPerM: refit.zoomPxPerM,
-            });
-          }
-        }
-      }
+      revalidatePendingFit();
       return;
     }
     const points = collectEligibleFleetFitPoints(vehicles, poses, nowMs);
@@ -545,12 +679,11 @@
       return;
     }
     autoFitConsumed = true;
-    autoFitNeedsMapVerify =
-      adapter instanceof MapLibreAdapter && !webglMapActive;
     adapter.setCamera({
       centerNed: fit.centerNed,
       zoomPxPerM: fit.zoomPxPerM,
     });
+    armPendingFitVerification("initial-autofit", points);
   }
 
   function handleShowFleet(): void {
@@ -565,7 +698,7 @@
       return;
     }
     autoFitConsumed = true;
-    autoFitNeedsMapVerify = false;
+    pendingFitVerification = null;
     pendingGeoCenter = null;
     if (wheelSettleTimer !== null) {
       clearTimeout(wheelSettleTimer);
@@ -592,6 +725,7 @@
       pitchDeg: targetPitchDeg,
     });
     syncSettledCameraPose();
+    armPendingFitVerification("show-fleet", points);
   }
 
   function roundWrappedBearingDeg(deg: number): number {
@@ -882,6 +1016,7 @@
     const poses = reconcileSharedOriginAndStatuses(vehicles);
     applyTetherAndChase(vehicles, poses);
     maybeRunInitialAutoFit(vehicles, poses);
+    revalidatePendingFit();
   });
 
   let hadMapOnlyToolbarFocus = false;
@@ -2023,6 +2158,9 @@
     const widthPx = Math.max(1, Math.floor(innerWidth));
     const heightPx = Math.max(1, Math.floor(innerHeight));
     const dpr = Math.max(1, window.devicePixelRatio || 1);
+    if (measuredCanvasWidthPx !== widthPx) {
+      measuredCanvasWidthPx = widthPx;
+    }
     if (measuredCanvasHeightPx !== heightPx) {
       measuredCanvasHeightPx = heightPx;
     }
@@ -2203,6 +2341,7 @@
       const poses = reconcileSharedOriginAndStatuses(vehicles, tickNowMs);
       applyTetherAndChase(vehicles, poses);
       maybeRunInitialAutoFit(vehicles, poses, tickNowMs);
+      revalidatePendingFit();
       if (surfaceCanvasEl && overlayCanvasEl) {
         const { widthPx, heightPx } = adapter.getViewportSize();
         const dpr = Math.max(1, window.devicePixelRatio || 1);
@@ -2372,7 +2511,7 @@
       }
       dragMoved = true;
       autoFitConsumed = true;
-      autoFitNeedsMapVerify = false;
+      pendingFitVerification = null;
       pendingGeoCenter = null;
       if (viewportStore.tetheredEntityId !== null) {
         viewportStore.tetherEntity(null);
@@ -2435,7 +2574,7 @@
     const hitId = findHitEntity(ev.clientX - rect.left, ev.clientY - rect.top);
     if (hitId) {
       autoFitConsumed = true;
-      autoFitNeedsMapVerify = false;
+      pendingFitVerification = null;
       viewportStore.selectEntity(hitId);
       viewportStore.tetherEntity(hitId);
       onPickEntity?.(hitId);
@@ -2449,7 +2588,7 @@
     }
     ev.preventDefault();
     autoFitConsumed = true;
-    autoFitNeedsMapVerify = false;
+    pendingFitVerification = null;
     const cam = adapter.getCamera();
     const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
     adapter.setCamera({ zoomPxPerM: cam.zoomPxPerM * factor });
@@ -2513,7 +2652,7 @@
       return;
     }
     autoFitConsumed = true;
-    autoFitNeedsMapVerify = false;
+    pendingFitVerification = null;
     viewportStore.tetherEntity(null);
     viewportStore.setCameraPose({
       latDeg: ann.location.latitude,
@@ -2595,8 +2734,11 @@
 
 <div
   class="tactical-viewport"
+  class:has-floating-corridor={hasFloatingCorridor}
   bind:this={containerEl}
   style:--tactical-canvas-h="{measuredCanvasHeightPx}px"
+  style:--drawer-safe-left="{floatingOverlayInsets?.leftPx ?? 0}px"
+  style:--drawer-safe-right="{floatingOverlayInsets?.rightPx ?? 0}px"
   data-testid="tactical-viewport"
   data-origin-anchored={originAnchored ? "true" : "false"}
   data-stale-vehicles={staleVehicleIdsCsv}
@@ -2692,6 +2834,17 @@
     data-testid="viewport-toolbar"
     role="toolbar"
     aria-label="COP tactical controls"
+    onfocusin={(ev) => {
+      const target = ev.target;
+      if (
+        target instanceof HTMLElement &&
+        target.closest(
+          ".layers-view-drawer, .optics-drawer, .whiteboard-drawer, .copilot-drawer",
+        )
+      ) {
+        target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    }}
   >
     <div class="viewport-toolbar-row" onfocusin={handleToolbarRowFocusIn}>
       {#if !videoPrimary}
@@ -3325,7 +3478,7 @@
     top: 6px;
     left: 6px;
     right: 6px;
-    z-index: 3;
+    z-index: 6;
     pointer-events: none;
   }
 
@@ -3453,6 +3606,22 @@
     max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
     overscroll-behavior: contain;
     box-sizing: border-box;
+  }
+
+  .tactical-viewport.has-floating-corridor .layers-view-drawer,
+  .tactical-viewport.has-floating-corridor .optics-drawer,
+  .tactical-viewport.has-floating-corridor
+    .viewport-toolbar
+    :global(.whiteboard-drawer),
+  .tactical-viewport.has-floating-corridor
+    .viewport-toolbar
+    :global(.copilot-drawer) {
+    left: var(--drawer-safe-left, 0px);
+    right: auto;
+    width: min(
+      350px,
+      calc(100% - var(--drawer-safe-left, 0px) - var(--drawer-safe-right, 0px))
+    );
   }
 
   .optics-drawer-head {

@@ -1116,6 +1116,7 @@ export interface FleetFitInsets {
 export interface FleetFitAdapterEvaluator {
   readonly adapterWidthPx: number;
   readonly adapterHeightPx: number;
+  readonly authoritative?: boolean;
   readonly project: (
     camera: {
       readonly centerNed: [number, number];
@@ -1382,14 +1383,19 @@ export function computeFleetFitCamera(
       return true;
     };
 
+    const useLiveEvaluatorOnly = Boolean(
+      options.adapterEvaluator?.authoritative,
+    );
     for (const item of rotatedItems) {
       const rightM = item.u - uC;
       const upM = item.w - wC;
       // 1. Orthographic projection (NedGridAdapter).
-      const orthoX = cx + rightM * z;
-      const orthoY = cy - (upM * cosP + item.elev * sinP) * z;
-      if (!recordXY(orthoX, orthoY)) {
-        return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+      if (!useLiveEvaluatorOnly) {
+        const orthoX = cx + rightM * z;
+        const orthoY = cy - (upM * cosP + item.elev * sinP) * z;
+        if (!recordXY(orthoX, orthoY)) {
+          return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+        }
       }
 
       // 2. Tilted pinhole-perspective ground + vertical altitude projection (MapLibreAdapter).
@@ -1398,8 +1404,9 @@ export function computeFleetFitCamera(
       if (mercWorldPx !== null && item.lla !== null) {
         const northPx =
           -(latDegToMercatorNormY(item.lla[0]) - centerMercY) * mercWorldPx;
-        const eastPx =
-          (lonDegToMercatorNormX(item.lla[1]) - centerMercX) * mercWorldPx;
+        let dMercX = lonDegToMercatorNormX(item.lla[1]) - centerMercX;
+        dMercX -= Math.round(dMercX);
+        const eastPx = dMercX * mercWorldPx;
         upPx = northPx * cosB + eastPx * sinB;
         rightPx = -northPx * sinB + eastPx * cosB;
       }
@@ -1407,11 +1414,13 @@ export function computeFleetFitCamera(
       if (depth <= 0.25 * camDistPx) {
         return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
       }
-      const perspScale = camDistPx / depth;
-      const perspX = cx + rightPx * perspScale;
-      const perspY = cy - upPx * cosP * perspScale - item.elev * z * sinP;
-      if (!recordXY(perspX, perspY)) {
-        return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+      if (!useLiveEvaluatorOnly) {
+        const perspScale = camDistPx / depth;
+        const perspX = cx + rightPx * perspScale;
+        const perspY = cy - upPx * cosP * perspScale - item.elev * z * sinP;
+        if (!recordXY(perspX, perspY)) {
+          return { valid: false, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+        }
       }
 
       // 3. Live active-adapter projection (includes loaded DEM terrain clearance & live viewport state).
@@ -1452,14 +1461,9 @@ export function computeFleetFitCamera(
     if (sinP <= 1e-4 || z <= 0) {
       return candidateW;
     }
-    const maxOffsetM = (0.22 * camDistPx) / (z * sinP);
-    // Keep every point's |w_i - wCenter| <= maxOffsetM when feasible; otherwise fall back to ground midpoint.
-    const lowW = maxW - maxOffsetM;
-    const highW = minW + maxOffsetM;
-    if (lowW <= highW) {
-      return Math.max(lowW, Math.min(highW, candidateW));
-    }
-    return (minW + maxW) * 0.5;
+    // Only upM < 0 (wCenter > minW) approaches the tilted camera eye plane; bound wCenter so depth >= 0.32 * camDistPx.
+    const maxForwardPanM = (0.68 * camDistPx) / (z * sinP);
+    return Math.min(minW + maxForwardPanM, candidateW);
   };
 
   const isInsideTarget = (ev: ReturnType<typeof evaluateAt>): boolean =>
@@ -1530,25 +1534,60 @@ export function computeFleetFitCamera(
     MIN_ZOOM_PX_PER_M,
     Math.min(DEFAULT_ZOOM_PX_PER_M, Math.floor(zoom * 1_000_000) / 1_000_000),
   );
-  // Confirm floored 6-decimal zoom satisfies all evaluators (stepping down once if rounding shifted perspective).
-  for (let guard = 0; guard < 4; guard += 1) {
+  // Confirm floored 6-decimal zoom satisfies all evaluators (recentering and stepping down if needed).
+  for (let guard = 0; guard < 24; guard += 1) {
     const checkEv = evaluateAt(uCenter, wCenter, zoomPxPerM);
     if (
       checkEv.valid &&
-      checkEv.minX >= usableBounds.leftPx + 1 &&
-      checkEv.maxX <= usableBounds.rightPx - 1 &&
-      checkEv.minY >= usableBounds.topPx + 1 &&
-      checkEv.maxY <= usableBounds.bottomPx - 1
+      checkEv.minX >= usableBounds.leftPx + 0.5 &&
+      checkEv.maxX <= usableBounds.rightPx - 0.5 &&
+      checkEv.minY >= usableBounds.topPx + 0.5 &&
+      checkEv.maxY <= usableBounds.bottomPx - 0.5
     ) {
       break;
+    }
+    if (checkEv.valid) {
+      const errX = (checkEv.minX + checkEv.maxX) * 0.5 - cx;
+      const errY = (checkEv.minY + checkEv.maxY) * 0.5 - cy;
+      if (Math.abs(errX) > 0.25 || Math.abs(errY) > 0.25) {
+        const candU = uCenter + errX / zoomPxPerM;
+        const candW = clampWCenterForPerspective(
+          wCenter - errY / (zoomPxPerM * cosP),
+          zoomPxPerM,
+        );
+        const recenteredEv = evaluateAt(candU, candW, zoomPxPerM);
+        if (recenteredEv.valid) {
+          uCenter = candU;
+          wCenter = candW;
+          if (
+            recenteredEv.minX >= usableBounds.leftPx + 0.5 &&
+            recenteredEv.maxX <= usableBounds.rightPx - 0.5 &&
+            recenteredEv.minY >= usableBounds.topPx + 0.5 &&
+            recenteredEv.maxY <= usableBounds.bottomPx - 0.5
+          ) {
+            break;
+          }
+        }
+      }
     }
     if (zoomPxPerM <= MIN_ZOOM_PX_PER_M) {
       break;
     }
     zoomPxPerM = Math.max(
       MIN_ZOOM_PX_PER_M,
-      Math.floor(zoomPxPerM * 0.92 * 1_000_000) / 1_000_000,
+      Math.floor(zoomPxPerM * 0.88 * 1_000_000) / 1_000_000,
     );
+  }
+
+  const finalEv = evaluateAt(uCenter, wCenter, zoomPxPerM);
+  if (
+    !finalEv.valid ||
+    finalEv.minX < usableBounds.leftPx - 0.5 ||
+    finalEv.maxX > usableBounds.rightPx + 0.5 ||
+    finalEv.minY < usableBounds.topPx - 0.5 ||
+    finalEv.maxY > usableBounds.bottomPx + 0.5
+  ) {
+    return null;
   }
 
   const [centerNorthM, centerEastM] = toCenterNed(uCenter, wCenter);

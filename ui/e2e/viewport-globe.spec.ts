@@ -736,6 +736,140 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
     }
 
+    // Verify Vehicle Map-Primary at 1024x768 and 1280x720 with BOTH left VehicleHud (pilot-hud-pip) AND right ControlPanel (pilot-guarded-actions)
+    // mounted + basemap layers active: open Layers & View, Optics, Draw, and Copilot drawers stay completely clear of both floating panels
+    // and pass Tab focus + elementFromPoint + real pointer hits through their bottom controls!
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      await page.evaluate((id) => {
+        window.location.hash = `#mode=pilot&sel=${encodeURIComponent(id)}`;
+      }, info.vehicles.quadcopter);
+      await expect(page.getByTestId("pilot-map-primary")).toBeVisible();
+      await expect(page.getByTestId("pilot-hud-pip")).toBeVisible();
+      await expect(page.getByTestId("pilot-guarded-actions")).toBeVisible();
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+
+      const assertDrawerClearAndHit = async (
+        drawerTestId: string,
+        bottomTargetTestId: string,
+      ) => {
+        const targetLoc = page.getByTestId(bottomTargetTestId);
+        for (let step = 0; step < 34; step += 1) {
+          if (await targetLoc.evaluate((el) => document.activeElement === el)) {
+            break;
+          }
+          await page.keyboard.press("Tab");
+        }
+        await expect(targetLoc).toBeFocused();
+        const check = await page.evaluate(
+          ({ dId, tId }) => {
+            const vpEl = document.querySelector<HTMLElement>(
+              '[data-testid="tactical-viewport"]',
+            )!;
+            const hudEl = document.querySelector<HTMLElement>(
+              '[data-testid="pilot-hud-pip"]',
+            )!;
+            const actEl = document.querySelector<HTMLElement>(
+              '[data-testid="pilot-guarded-actions"]',
+            )!;
+            const drEl = document.querySelector<HTMLElement>(
+              `[data-testid="${dId}"]`,
+            )!;
+            const tgtEl = document.querySelector<HTMLElement>(
+              `[data-testid="${tId}"]`,
+            )!;
+            const vpR = vpEl.getBoundingClientRect();
+            const hudR = hudEl.getBoundingClientRect();
+            const actR = actEl.getBoundingClientRect();
+            const drR = drEl.getBoundingClientRect();
+            const tgtR = tgtEl.getBoundingClientRect();
+            const overlaps = (a: DOMRect, b: DOMRect) =>
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1;
+            const hit = document.elementFromPoint(
+              tgtR.left + tgtR.width * 0.5,
+              tgtR.top + tgtR.height * 0.5,
+            );
+            return {
+              drawerBounded:
+                drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+              clearOfHud: !overlaps(drR, hudR),
+              clearOfActions: !overlaps(drR, actR),
+              targetInDrawer:
+                tgtR.top >= drR.top - 1 && tgtR.bottom <= drR.bottom + 1,
+              unobstructedHit: Boolean(
+                hit && (hit === tgtEl || tgtEl.contains(hit)),
+              ),
+            };
+          },
+          { dId: drawerTestId, tId: bottomTargetTestId },
+        );
+        expect(check).toEqual({
+          drawerBounded: true,
+          clearOfHud: true,
+          clearOfActions: true,
+          targetInDrawer: true,
+          unobstructedHit: true,
+        });
+      };
+
+      // 1) Layers & View (with basemap layers active -> 5 sections -> 35° Tilt at bottom)
+      await layersViewToggle.click();
+      await expect(page.getByTestId("map-layers-group")).toBeVisible();
+      await assertDrawerClearAndHit("layers-view-drawer", "oblique-pitch-btn");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+
+      // 2) Optics drawer (bottom control: declutter-density-slider + real pointer click)
+      await page.getByTestId("optics-drawer-toggle").click();
+      await assertDrawerClearAndHit(
+        "optics-drawer",
+        "declutter-density-slider",
+      );
+      await page.getByTestId("declutter-density-slider").click();
+      await page.getByTestId("optics-preset-nvg").click();
+      await page.getByTestId("optics-preset-normal").click();
+      await page.keyboard.press("Escape");
+
+      // 3) Draw / WhiteboardTools drawer (stage 1 Pin vertex so wb-clear-btn enables at bottom, Tab + real pointer click)
+      await page.getByTestId("whiteboard-drawer-toggle").click();
+      await page.getByTestId("wb-mode-pin").click();
+      const mapBox = (await page.locator(".safety-hud-canvas").boundingBox())!;
+      await page.mouse.click(
+        mapBox.x + mapBox.width * 0.5,
+        mapBox.y + mapBox.height * 0.88,
+      );
+      await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+        "1 vertex staged",
+      );
+      await page.getByTestId("whiteboard-drawer-toggle").focus();
+      await assertDrawerClearAndHit("whiteboard-drawer", "wb-clear-btn");
+      await page.getByTestId("wb-clear-btn").click();
+      await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+        "Click map to place pin vertices",
+      );
+      await page.getByTestId("wb-mode-select").click();
+      await page.keyboard.press("Escape");
+
+      // 4) Copilot drawer
+      await page.getByTestId("copilot-drawer-toggle").click();
+      await assertDrawerClearAndHit("copilot-drawer", "copilot-drawer-close");
+      await page.getByTestId("copilot-drawer-close").click();
+      await expect(page.getByTestId("copilot-drawer")).toHaveCount(0);
+    }
+
     expect(copStackCustomTiles.pageErrors).toEqual([]);
     expect(copStackCustomTiles.consoleErrors).toEqual([]);
   });

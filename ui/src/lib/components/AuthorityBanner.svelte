@@ -20,6 +20,20 @@
   const presentation = $derived(
     selectBannerPresentation(entity, freshnessContext),
   );
+
+  function splitFreshnessLabel(text: string): {
+    readonly primary: string;
+    readonly detail: string;
+  } {
+    const parenIdx = text.indexOf(" (");
+    if (parenIdx <= 0) {
+      return { primary: text, detail: "" };
+    }
+    return {
+      primary: text.slice(0, parenIdx),
+      detail: text.slice(parenIdx),
+    };
+  }
 </script>
 
 {#if presentation?.kind === "uxs-vehicle"}
@@ -76,17 +90,23 @@
       </span>
 
       {#if presentation.freshness && !presentation.freshness.fresh}
+        {@const rawFreshnessText =
+          presentation.freshnessDisplayLabel ??
+          presentation.freshness.statusLabel}
+        {@const freshnessParts = splitFreshnessLabel(rawFreshnessText)}
         <span
           class="safety-badge severity-warning"
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
           title={presentation.freshness.lastObservedAt
-            ? `${presentation.freshnessDisplayLabel ?? presentation.freshness.statusLabel} · Last observed ${presentation.freshness.lastObservedAt}`
-            : (presentation.freshnessDisplayLabel ??
-              presentation.freshness.statusLabel)}
+            ? `${rawFreshnessText} · Last observed ${presentation.freshness.lastObservedAt}`
+            : rawFreshnessText}
         >
-          {presentation.freshnessDisplayLabel ??
-            presentation.freshness.statusLabel}
+          <span class="badge-primary">{freshnessParts.primary}</span
+          >{#if freshnessParts.detail}<span
+              class={compact ? "sr-only" : "badge-detail"}
+              >{freshnessParts.detail}</span
+            >{/if}
         </span>
       {/if}
 
@@ -98,9 +118,11 @@
             ? `POISONED: ${presentation.poisonError}`
             : "POISONED"}
         >
-          POISONED{presentation.poisonError
-            ? `: ${presentation.poisonError}`
-            : ""}
+          <span class="badge-primary">POISONED</span
+          >{#if presentation.poisonError}<span
+              class={compact ? "sr-only" : "badge-detail"}
+              >{`: ${presentation.poisonError}`}</span
+            >{/if}
         </span>
       {/if}
     </div>
@@ -146,20 +168,28 @@
           ? `POISONED: ${presentation.poisonError}`
           : "POISONED"}
       >
-        POISONED{presentation.poisonError
-          ? `: ${presentation.poisonError}`
-          : ""}
+        <span class="badge-primary">POISONED</span
+        >{#if presentation.poisonError}<span
+            class={compact ? "sr-only" : "badge-detail"}
+            >{`: ${presentation.poisonError}`}</span
+          >{/if}
       </span>
       {#if presentation.freshness && !presentation.freshness.fresh}
+        {@const rawFreshnessText =
+          presentation.freshnessDisplayLabel ??
+          presentation.freshness.statusLabel}
+        {@const freshnessParts = splitFreshnessLabel(rawFreshnessText)}
         <span
           class="safety-badge severity-warning"
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
-          title={presentation.freshnessDisplayLabel ??
-            presentation.freshness.statusLabel}
+          title={rawFreshnessText}
         >
-          {presentation.freshnessDisplayLabel ??
-            presentation.freshness.statusLabel}
+          <span class="badge-primary">{freshnessParts.primary}</span
+          >{#if freshnessParts.detail}<span
+              class={compact ? "sr-only" : "badge-detail"}
+              >{freshnessParts.detail}</span
+            >{/if}
         </span>
       {/if}
     </div>
@@ -310,18 +340,24 @@
     }
 
     .banner.compact .entity-tag {
-      order: -3;
+      order: -4;
       flex: 0 0 auto;
       max-width: 100%;
     }
 
     .banner.compact .entity-domain {
-      order: -2;
+      order: -3;
       flex: 0 10 auto;
       min-width: 0;
     }
 
     .vehicle-banner.compact [data-testid="armed-badge"] {
+      order: -2;
+      flex: 0 0 auto;
+      padding: 1px 5px;
+    }
+
+    .vehicle-banner.compact [data-testid="poisoned-badge"] {
       order: -1;
       flex: 0 0 auto;
       padding: 1px 5px;
@@ -337,14 +373,6 @@
 
     .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
       order: 1;
-      flex: 0 1 auto;
-      min-width: 0;
-      max-width: 100%;
-      padding: 1px 5px;
-    }
-
-    .vehicle-banner.compact [data-testid="poisoned-badge"] {
-      order: 2;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;
@@ -411,6 +439,18 @@
     }
   }
 
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .banner-primary,
   .health-strip,
   .contact-meta {
@@ -440,6 +480,7 @@
   }
 
   .safety-badge {
+    position: relative;
     padding: 2px 8px;
     border-radius: 4px;
     font-weight: 700;

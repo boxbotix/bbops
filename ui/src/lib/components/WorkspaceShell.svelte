@@ -515,6 +515,27 @@
     revealInspectorForEntity(fleetHealth.firstFaultEntityId);
     onSyncHash?.(viewportStore.toUrlHash());
   }
+
+  function splitStreamStateLabel(stateLabel: string): {
+    readonly primary: string;
+    readonly detail: string;
+  } {
+    const sepIdx = stateLabel.indexOf(" · ");
+    if (sepIdx <= 0) {
+      return { primary: stateLabel, detail: "" };
+    }
+    return {
+      primary: stateLabel.slice(0, sepIdx),
+      detail: stateLabel.slice(sepIdx),
+    };
+  }
+
+  const telemetryStateParts = $derived(
+    splitStreamStateLabel(streamPills.telemetry.stateLabel),
+  );
+  const fleetStateParts = $derived(
+    splitStreamStateLabel(streamPills.fleetData.stateLabel),
+  );
 </script>
 
 <main
@@ -545,7 +566,12 @@
           title={`${streamPills.telemetry.label}: ${streamPills.telemetry.stateLabel} · ${streamPills.telemetry.detailLabel}`}
         >
           {streamPills.telemetry.label}:
-          <strong>{streamPills.telemetry.stateLabel}</strong>
+          <strong
+            ><span>{telemetryStateParts.primary}</span
+            >{#if telemetryStateParts.detail}<span class="stream-sub-detail"
+                >{telemetryStateParts.detail}</span
+              >{/if}</strong
+          >
         </span>
         <span
           class="stream-pill"
@@ -556,7 +582,12 @@
           title={`${streamPills.fleetData.label}: ${streamPills.fleetData.stateLabel} · ${streamPills.fleetData.detailLabel}`}
         >
           {streamPills.fleetData.label}:
-          <strong>{streamPills.fleetData.stateLabel}</strong>
+          <strong
+            ><span>{fleetStateParts.primary}</span
+            >{#if fleetStateParts.detail}<span class="stream-sub-detail"
+                >{fleetStateParts.detail}</span
+              >{/if}</strong
+          >
         </span>
       </div>
 
@@ -810,6 +841,7 @@
   .stream-pill,
   .fleet-nominal-pill,
   .fleet-status-pill {
+    position: relative;
     padding: 2px 8px;
     border-radius: 999px;
     max-width: 100%;
@@ -922,52 +954,70 @@
       max-height: 60px;
       box-sizing: border-box;
       flex-wrap: nowrap;
+      justify-content: flex-start;
       gap: 5px;
       padding: 3px 6px;
       overflow: hidden;
     }
 
     .topbar-brand-cluster {
-      flex: 0 4 auto;
-      min-width: 120px;
-      flex-wrap: nowrap;
-      gap: 4px;
+      flex: 0 0 auto;
+      max-width: 380px;
+      flex-wrap: wrap;
+      align-content: center;
+      row-gap: 2px;
+      column-gap: 5px;
+      max-height: 52px;
       overflow: hidden;
     }
 
     .workspace-title {
+      order: 0;
       flex-shrink: 0;
       font-size: 12px;
-    }
-
-    .stream-pills {
-      flex: 0 8 auto;
-      min-width: 0;
-      flex-wrap: nowrap;
-      gap: 3px;
-      overflow: hidden;
-    }
-
-    .stream-pill {
-      flex: 0 8 auto;
-      min-width: 0;
-      padding: 2px 6px;
-      font-size: 10px;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      flex: 0 5 auto;
-      min-width: 44px;
-      max-width: 220px;
-      padding: 2px 6px;
+      order: 1;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 240px;
+      padding: 1px 6px;
       font-size: 10px;
     }
 
+    .stream-pills {
+      order: 2;
+      flex: 0 0 100%;
+      min-width: 0;
+      flex-wrap: nowrap;
+      gap: 4px;
+      overflow: hidden;
+    }
+
+    .stream-pill {
+      flex: 0 0 auto;
+      padding: 1px 6px;
+      font-size: 10px;
+    }
+
+    .stream-sub-detail {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
+
     .topbar-authority-slot {
-      flex: 1 1 360px;
-      min-width: 340px;
+      flex: 1 1 0;
+      min-width: 0;
     }
 
     .workspace-switcher {
@@ -1022,7 +1072,8 @@
     }
 
     .topbar-brand-cluster {
-      gap: 6px;
+      row-gap: 2px;
+      column-gap: 5px;
     }
 
     .workspace-stage-host {
@@ -1035,48 +1086,86 @@
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
     .invariant-topbar {
       gap: 4px;
-      padding: 3px 5px;
+      padding: 3px 6px;
     }
 
     .topbar-brand-cluster {
-      min-width: 104px;
-      gap: 3px;
+      max-width: 276px;
+      row-gap: 2px;
+      column-gap: 4px;
     }
 
     .workspace-title {
       font-size: 11px;
     }
 
+    .stream-pills {
+      gap: 3px;
+    }
+
     .stream-pill {
       padding: 1px 4px;
-      font-size: 9.5px;
+      font-size: 9px;
+      letter-spacing: -0.01em;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      min-width: 40px;
-      max-width: 140px;
+      max-width: 215px;
       padding: 1px 5px;
       font-size: 9.5px;
     }
 
     .workspace-switcher {
-      gap: 2px;
+      max-width: 272px;
+      max-height: 52px;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: flex-end;
+      row-gap: 2px;
+      column-gap: 3px;
+      overflow: hidden;
       font-size: 9.5px;
-      letter-spacing: -0.02em;
+      letter-spacing: -0.01em;
     }
 
     .mode-btn,
     .chrome-btn {
       padding: 2px 4px;
       gap: 2px;
+      line-height: 1.15;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
       padding: 0 2px;
       font-size: 8.5px;
+      line-height: 1.1;
+    }
+  }
+
+  @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) {
+    .workspace-switcher {
+      max-width: 315px;
+      max-height: 52px;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: flex-end;
+      row-gap: 2px;
+      column-gap: 4px;
+      overflow: hidden;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 2px 5px;
+      line-height: 1.15;
+    }
+
+    .mode-btn kbd,
+    .chrome-btn kbd {
+      line-height: 1.1;
     }
   }
 </style>

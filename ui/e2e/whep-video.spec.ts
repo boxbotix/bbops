@@ -486,6 +486,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       restoreTrunkHealth,
       setPeriodicPaused,
       spawnCollidingPeer,
+      getWhepStats,
     } = whepVideoStack;
 
     const teleopPosts: Array<{
@@ -839,6 +840,8 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       .repeat(6)
       .slice(0, 160);
     let activeGraphRoute: { send(data: string): void } | null = null;
+    let holdQuadGraphUpdates = false;
+    let lastQuadPutJson: string | null = null;
     await page.routeWebSocket("**/ws/graph", (ws) => {
       const server = ws.connectToServer();
       activeGraphRoute = ws;
@@ -849,6 +852,15 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       });
       server.onMessage((msg) => {
         if (typeof msg === "string") {
+          if (
+            msg.includes('"type":"put"') &&
+            msg.includes(`"key":"${info.vehicles.quadcopter}"`)
+          ) {
+            lastQuadPutJson = msg;
+            if (holdQuadGraphUpdates) {
+              return;
+            }
+          }
           ws.send(msg);
         }
       });
@@ -1193,12 +1205,27 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
               staleCollideEndpoint,
             );
             await assertUnclippedInAncestors(
+              '[data-testid="stream-pill-telemetry"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="stream-pill-fleet"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="workspace-tab-cop"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="character-shortcuts-toggle"]',
+            );
+            await assertUnclippedInAncestors(
               '[data-testid="banner-target-id"]',
             );
             await assertUnclippedInAncestors('[data-testid="authority-badge"]');
             await assertUnclippedInAncestors('[data-testid="armed-badge"]');
             await assertUnclippedInAncestors(
               '[data-testid="vehicle-freshness-badge"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="pilot-freshness-chip"]',
             );
             const hasTooltips = await page.evaluate(() =>
               [
@@ -1237,6 +1264,148 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
           expect(curTb.height).toBe(standbyTb.height);
           expect(curCv.y).toBe(standbyCv.y);
         }
+      }
+    }
+
+    // Retained-poison sequence: send a poisoned frame TO the previously decoded stale colliding P4 SurfaceBoat (staleCollideId)
+    // so skgStore retains decoded endpoint + domain + DISARMED + 52-char P4 authority + LAST KNOWN (with decode age) + POISONED simultaneously!
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: staleCollideId,
+        revision: 100_004,
+        error: "corrupt telemetry assertion",
+      }),
+    );
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      await page.evaluate((id) => {
+        window.location.hash = `#mode=pilot&sel=${encodeURIComponent(id)}`;
+      }, staleCollideId);
+      await expect(page.getByTestId("poisoned-badge")).toBeVisible();
+      await expect(page.getByTestId("poisoned-badge")).toHaveAttribute(
+        "title",
+        "POISONED: corrupt telemetry assertion",
+      );
+      await expect(page.getByTestId("vehicle-freshness-badge")).toHaveAttribute(
+        "title",
+        /decode error/,
+      );
+      for (const sel of [
+        '[data-testid="stream-pill-telemetry"]',
+        '[data-testid="stream-pill-fleet"]',
+        '[data-testid="banner-target-id"]',
+        '[data-testid="armed-badge"]',
+        '[data-testid="poisoned-badge"]',
+        '[data-testid="authority-badge"]',
+        '[data-testid="vehicle-freshness-badge"]',
+      ]) {
+        await assertUnclippedInAncestors(sel);
+      }
+    }
+
+    // 6-second live-video partial-lock sequence at 1024x768, 1280x720, and 1440x900:
+    // endpoint-qualified WHEP stream on armed P2 ownship + stale SKG feed (WS1 link alive -> 4 buttons enabled)
+    // keeps primary lock status ("Video live · vehicle data ... · manual control locked") unclipped in both topbar and Pilot toolbar while exposing full action list in title and teleop-pad-hint!
+    await page.route("**/video/streams", async (route) => {
+      const whepUrl = getWhepStats().whepUrl;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          streams: [
+            {
+              id: "quad-eo",
+              name: "Quad Front EO",
+              vehicle_key: info.vehicles.quadcopter.split(".").at(-1)!,
+              sysid: 1,
+              has_endpoint: true,
+              protocol: "whep",
+              media_type: "video",
+              whep_url: whepUrl,
+              origin: new URL(whepUrl).origin,
+            },
+          ],
+        }),
+      });
+    });
+    activeGraphRoute = null;
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto(
+      `${info.baseURL}/#mode=pilot&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+    );
+    await page.reload();
+    await expect
+      .poll(() => activeGraphRoute !== null && lastQuadPutJson !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+    holdQuadGraphUpdates = true;
+    const sixSecAgoIso = new Date(Date.now() - 6_000).toISOString();
+    const realQuadFrame = JSON.parse(lastQuadPutJson!) as {
+      type: string;
+      bucket: string;
+      key: string;
+      revision: number;
+      payload: {
+        id: string;
+        updated_at: string;
+        triples: Array<{
+          subject: string;
+          predicate: string;
+          object: unknown;
+          source: string;
+          timestamp: string;
+          confidence: number;
+        }>;
+      };
+    };
+    realQuadFrame.revision += 100_000;
+    realQuadFrame.payload.updated_at = sixSecAgoIso;
+    realQuadFrame.payload.triples = realQuadFrame.payload.triples.map((tr) => ({
+      ...tr,
+      timestamp: sixSecAgoIso,
+      object:
+        tr.predicate === "uxs.observation.timestamp" ? sixSecAgoIso : tr.object,
+    }));
+    activeGraphRoute!.send(JSON.stringify(realQuadFrame));
+    await expect(page.getByTestId("teleop-pad-hint")).toContainText(
+      "manual control locked (",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("vehicle-freshness-badge")).toHaveAttribute(
+      "title",
+      /manual control locked \(.+available\)/,
+    );
+    await expect(page.getByTestId("pilot-freshness-chip")).toHaveAttribute(
+      "title",
+      /manual control locked \(.+available\)/,
+    );
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      for (const sel of [
+        '[data-testid="stream-pill-telemetry"]',
+        '[data-testid="stream-pill-fleet"]',
+        '[data-testid="banner-target-id"]',
+        '[data-testid="armed-badge"]',
+        '[data-testid="authority-badge"]',
+        '[data-testid="vehicle-freshness-badge"]',
+        '[data-testid="pilot-freshness-chip"]',
+      ]) {
+        await assertUnclippedInAncestors(sel);
       }
     }
 

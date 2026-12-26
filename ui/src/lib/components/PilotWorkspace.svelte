@@ -293,6 +293,19 @@
     }
     return selectedFreshness.statusLabel;
   });
+  function splitPilotFreshnessLabel(text: string): {
+    readonly primary: string;
+    readonly detail: string;
+  } {
+    const parenIdx = text.indexOf(" (");
+    if (parenIdx <= 0) {
+      return { primary: text, detail: "" };
+    }
+    return {
+      primary: text.slice(0, parenIdx),
+      detail: text.slice(parenIdx),
+    };
+  }
 </script>
 
 {#snippet pilotVideoSurfaceSlot()}
@@ -347,12 +360,21 @@
         </span>
 
         {#if selectedFreshness && !selectedFreshness.fresh}
+          {@const rawPilotFreshness =
+            pilotFreshnessLabel ?? selectedFreshness.statusLabel}
+          {@const pilotFreshnessParts =
+            splitPilotFreshnessLabel(rawPilotFreshness)}
           <span
             class="exception-chip severity-warning pilot-freshness-chip"
             data-testid="pilot-freshness-chip"
-            title={pilotFreshnessLabel ?? selectedFreshness.statusLabel}
+            title={rawPilotFreshness}
           >
-            {pilotFreshnessLabel ?? selectedFreshness.statusLabel}
+            <span class="pilot-freshness-primary"
+              >{pilotFreshnessParts.primary}</span
+            >{#if pilotFreshnessParts.detail}<span
+                class="pilot-freshness-detail"
+                >{pilotFreshnessParts.detail}</span
+              >{/if}
           </span>
         {/if}
 
@@ -492,6 +514,9 @@
         {skgStore}
         {viewportStore}
         videoPrimary={showPilotLiveVideoSurface}
+        floatingOverlayInsets={!viewportStore.lightsOut
+          ? { leftPx: 334, rightPx: commandableVehicle ? 346 : 4 }
+          : undefined}
         surfaceSlot={pilotVideoSurfaceSlot}
         {now}
         {onSyncHash}
@@ -670,16 +695,32 @@
     }
 
     .pilot-mode-label {
-      flex-shrink: 0;
+      flex: 0 5 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
     }
 
     .pilot-freshness-chip {
-      flex: 0 2 auto;
-      min-width: 96px;
+      position: relative;
+      flex: 0 0 auto;
+      max-width: 100%;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    .pilot-freshness-detail {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
     }
 
     .abnormal-strip {
@@ -807,7 +848,7 @@
     right: 12px;
     bottom: 12px;
     width: min(332px, calc(100% - 24px));
-    max-height: calc(100% - 24px);
+    max-height: calc(100% - 52px);
     overflow-y: auto;
     z-index: 5;
   }
