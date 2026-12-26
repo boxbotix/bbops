@@ -2522,6 +2522,14 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     const { page, info } = copStack;
     const commandPosts: Array<Record<string, unknown>> = [];
     const teleopPosts: Array<Record<string, unknown>> = [];
+    interface TelemetryTransitionWireEvent {
+      readonly sysid: number;
+      readonly kind: string;
+      readonly authority: string;
+      readonly prev_authority?: string;
+      readonly companion_trunk_healthy?: boolean;
+    }
+    const telemetryTransitionEvents: TelemetryTransitionWireEvent[] = [];
 
     page.on("request", (req) => {
       if (req.method() !== "POST") {
@@ -2534,6 +2542,61 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       } else if (pathname === "/control/teleop") {
         teleopPosts.push(body);
       }
+    });
+
+    page.on("websocket", (ws) => {
+      if (!new URL(ws.url()).pathname.endsWith("/ws/telemetry")) {
+        return;
+      }
+      ws.on("framereceived", (frame) => {
+        const raw =
+          typeof frame.payload === "string"
+            ? frame.payload
+            : frame.payload.toString("utf8");
+        if (!raw.includes('"bbops.telemetry.events.')) {
+          return;
+        }
+        try {
+          const env = JSON.parse(raw) as {
+            type?: unknown;
+            subject?: unknown;
+            payload?: {
+              sysid?: unknown;
+              kind?: unknown;
+              authority?: unknown;
+              prev_authority?: unknown;
+              flags?: { companion_trunk_healthy?: unknown };
+            };
+          };
+          if (
+            env.type === "data" &&
+            typeof env.subject === "string" &&
+            env.subject.startsWith("bbops.telemetry.events.") &&
+            env.payload &&
+            typeof env.payload.sysid === "number" &&
+            typeof env.payload.kind === "string" &&
+            typeof env.payload.authority === "string"
+          ) {
+            telemetryTransitionEvents.push({
+              sysid: env.payload.sysid,
+              kind: env.payload.kind,
+              authority: env.payload.authority,
+              ...(typeof env.payload.prev_authority === "string"
+                ? { prev_authority: env.payload.prev_authority }
+                : {}),
+              ...(typeof env.payload.flags?.companion_trunk_healthy ===
+              "boolean"
+                ? {
+                    companion_trunk_healthy:
+                      env.payload.flags.companion_trunk_healthy,
+                  }
+                : {}),
+            });
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      });
     });
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -2875,63 +2938,65 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     });
     await page.getByTestId("sitl-lab-toggle").click();
     await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
-    await page.evaluate(() => {
-      const el = document.querySelector('[data-testid="control-panel"]');
-      const seen: string[] = [];
-      const record = () => {
-        const val = el?.getAttribute("data-authority");
-        if (val && seen[seen.length - 1] !== val) {
-          seen.push(val);
-        }
-      };
-      record();
-      const obs = new MutationObserver(record);
-      if (el) {
-        obs.observe(el, {
-          attributes: true,
-          attributeFilter: ["data-authority"],
-        });
-      }
-      (
-        window as unknown as {
-          __sitlBlackoutAuthorities?: string[];
-          __sitlBlackoutObserver?: MutationObserver;
-        }
-      ).__sitlBlackoutAuthorities = seen;
-      (
-        window as unknown as {
-          __sitlBlackoutObserver?: MutationObserver;
-        }
-      ).__sitlBlackoutObserver = obs;
-    });
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+    await expect(preemptBanner).toHaveCount(0);
+
+    // A busy CI renderer can batch both WS1 heartbeat_edge messages across the 350 ms blackout
+    // window before Svelte flushes panel data-authority to the DOM (latestSafetyEventByKey keeps
+    // only the latest event per vehicle while onTransitionEvent latches preemptionLatch on the
+    // mcu-failsafe edge). Assert the ordered WS1 mcu-failsafe -> companion-teleop transition pair,
+    // the latched P4 McuFailsafe preemption banner in ControlPanel, and companion-teleop recovery.
+    const cmdsBeforeBlackout = commandPosts.length;
+    const eventsBeforeBlackout = telemetryTransitionEvents.length;
     await page.getByTestId("sitl-blackout-btn").click();
     await expect
       .poll(
-        () =>
-          page.evaluate(
-            () =>
-              (
-                window as unknown as {
-                  __sitlBlackoutAuthorities?: string[];
-                }
-              ).__sitlBlackoutAuthorities ?? [],
-          ),
-        { timeout: 3_000 },
+        () => {
+          const blackoutEvents = telemetryTransitionEvents
+            .slice(eventsBeforeBlackout)
+            .filter((ev) => ev.sysid === 1 && ev.kind === "heartbeat_edge");
+          const failsafeIdx = blackoutEvents.findIndex(
+            (ev) =>
+              ev.authority === "mcu-failsafe" &&
+              ev.companion_trunk_healthy === false,
+          );
+          if (failsafeIdx < 0) {
+            return "awaiting-failsafe";
+          }
+          const recovered = blackoutEvents
+            .slice(failsafeIdx + 1)
+            .some(
+              (ev) =>
+                ev.authority === "companion-teleop" &&
+                ev.prev_authority === "mcu-failsafe" &&
+                ev.companion_trunk_healthy === true,
+            );
+          return recovered ? "recovered" : "awaiting-recovery";
+        },
+        { timeout: 10_000 },
       )
-      .toContain("mcu-failsafe");
+      .toBe("recovered");
+    expect(commandPosts.length).toBe(cmdsBeforeBlackout + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      action: "sitl-companion-blackout",
+      param1: 350,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 10_000,
+    });
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
-    await expect(page.getByTestId("control-preemption-banner")).toBeVisible();
-    await page.evaluate(() => {
-      const w = window as unknown as {
-        __sitlBlackoutAuthorities?: string[];
-        __sitlBlackoutObserver?: MutationObserver;
-      };
-      w.__sitlBlackoutObserver?.disconnect();
-      delete w.__sitlBlackoutObserver;
-      delete w.__sitlBlackoutAuthorities;
-    });
+    await expect(preemptBanner).toBeVisible({ timeout: 10_000 });
+    await expect(preemptBanner).toHaveAttribute(
+      "title",
+      "P4 McuFailsafe · mcu-failsafe",
+    );
+    await expect(preemptBanner).toContainText(
+      "Prior vehicle failsafe cleared · manual control remained disengaged — click Engage Teleop to resume (P4 McuFailsafe)",
+      { timeout: 10_000 },
+    );
 
     await page
       .locator(
