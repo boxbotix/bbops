@@ -159,6 +159,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     const chaseBtn = page
       .getByTestId("viewport-toolbar")
       .getByRole("button", { name: /^Chase\b/ });
+    const layersToggle = page.getByTestId("layers-view-toggle");
     const obliqueBtn = page.getByTestId("oblique-pitch-btn");
     const northUpBtn = page.getByTestId("north-up-btn");
 
@@ -185,16 +186,20 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     expect(new URL(page.url()).hash).not.toContain("tether=");
     expect(new URL(page.url()).hash).not.toContain("cockpit=1");
 
-    // Engage 35° Oblique tilt, toggle trails layer off, and wheel-zoom to trigger settle-synced camera pose in URL hash.
+    // Engage 35° Tilt and toggle Trails layer off inside non-modal Layers & View, then wheel-zoom to trigger settle-synced camera pose in URL hash.
+    await layersToggle.click();
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "true");
     await obliqueBtn.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
     await expect.poll(() => new URL(page.url()).hash).toContain("pitch=35");
 
     const trailsChip = page
-      .getByTestId("viewport-toolbar")
-      .getByRole("button", { name: /^trails$/i });
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: /^Trails$/i });
     await trailsChip.click();
     await expect(trailsChip).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Escape");
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
 
     const hudBox = await page.locator(".safety-hud-canvas").boundingBox();
     expect(hudBox).not.toBeNull();
@@ -225,6 +230,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await expect(page.getByTestId("vehicle-authority-banner")).toContainText(
       "UXS #1 · quadcopter",
     );
+    await layersToggle.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
     await expect(trailsChip).toHaveAttribute("aria-pressed", "false");
     expect(new URL(page.url()).hash).toBe(sharedHash);
@@ -233,6 +239,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await northUpBtn.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "false");
     expect(new URL(page.url()).hash).not.toContain("pitch=35");
+    await page.keyboard.press("Escape");
 
     expect(outboundNonLoopbackUrls).toEqual([]);
     expect(copStack.pageErrors).toEqual([]);
@@ -347,7 +354,9 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     );
     await expect(clearancePill).toHaveText(/AGL 120\.\dm/);
 
-    // Toggling local-dem off immediately invalidates DEM clearance back to relative-only (AGL N/A).
+    // Toggling local-dem off inside Layers & View immediately invalidates DEM clearance back to relative-only (AGL N/A).
+    const layersViewToggle = page.getByTestId("layers-view-toggle");
+    await layersViewToggle.click();
     const layersGroup = page.getByTestId("map-layers-group");
     const demChip = layersGroup.getByRole("button", { name: /^local-dem$/i });
     const surveyChip = layersGroup.getByRole("button", {
@@ -368,19 +377,21 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     // 2. Verify custom _NorthSurvey.pmtiles ("roads" vector_layers) actually paints blue (#3b82f6) road pixels on the WebGL2 globe.
     await coastlineChip.click();
     await expect(coastlineChip).toHaveAttribute("aria-pressed", "false");
-    // Hide 2D HUD overlays temporarily so screenshot samples purely the MapLibre surface.
+    // Hide 2D HUD overlays temporarily so screenshot samples purely the MapLibre surface, then close Layers & View so the popover never covers the center sample band.
     for (const copLayer of [
-      "vehicles",
-      "contacts",
-      "trails",
-      "grid",
-      "alerts",
+      "Vehicles",
+      "Contacts",
+      "Trails",
+      "Grid",
+      "Alerts",
     ]) {
       await page
-        .getByTestId("viewport-toolbar")
+        .getByRole("group", { name: "Tactical layers" })
         .getByRole("button", { name: new RegExp(`^${copLayer}$`, "i") })
         .click();
     }
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
 
     const countBlueRoadPixels = async (): Promise<number> => {
       const pngBuf = await page.getByTestId("tactical-viewport").screenshot();
@@ -417,16 +428,20 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       .poll(countBlueRoadPixels, { timeout: 10_000 })
       .toBeGreaterThan(30);
 
+    await layersViewToggle.click();
     await surveyChip.click();
     await expect(surveyChip).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Escape");
     await expect.poll(countBlueRoadPixels, { timeout: 10_000 }).toBe(0);
 
     // Re-enable grid + coastline for tethered wheel-zoom scale check.
+    await layersViewToggle.click();
     await page
-      .getByTestId("viewport-toolbar")
-      .getByRole("button", { name: /^grid$/i })
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: /^Grid$/i })
       .click();
     await coastlineChip.click();
+    await page.keyboard.press("Escape");
 
     // 3. Wheel-zoom WHILE tethered in Cockpit lock, reload the shared link, and verify displayed scale persists.
     const cockpitBtn = page.getByTestId("cockpit-lock-btn");
@@ -439,13 +454,13 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       hudBox!.x + hudBox!.width * 0.5,
       hudBox!.y + hudBox!.height * 0.5,
     );
-    // Four zoom-in wheel ticks while tethered (4 * 1.15^4 ≈ 6.996 px/m -> ring step shifts from 20m to 10m).
+    // Four zoom-in wheel ticks while tethered (4 * 1.15^4 = 6.996025 px/m -> ring step shifts from 20m to 10m).
     for (let i = 0; i < 4; i += 1) {
       await page.mouse.wheel(0, -120);
     }
     await expect
       .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
-      .toContain("ned=0%2C0%2C6.996%2C0");
+      .toContain("ned=0%2C0%2C6.996025%2C0");
 
     const tetheredShareUrl = page.url();
     expect(tetheredShareUrl).toContain("cockpit=1");
@@ -458,7 +473,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       { timeout: 15_000 },
     );
     await expect(cockpitBtn).toHaveAttribute("aria-pressed", "true");
-    expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996%2C0");
+    expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996025%2C0");
 
     // Prove the restored adapter scale (6.996 px/m, ringStepM = 10m -> first ring at ~70 CSS px,
     // NOT default 4 px/m where ringStepM = 20m -> first ring at 80 CSS px) both on the rendered
@@ -514,7 +529,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await page.mouse.wheel(0, -120);
     await expect
       .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
-      .toContain("ned=0%2C0%2C8.045%2C0");
+      .toContain("ned=0%2C0%2C8.045429%2C0");
 
     // 4. Hash change during delayed /tiles/manifest.json loading applies the updated layer selection when manifest arrives.
     let releaseDelayedManifest: (() => void) | null = null;
@@ -554,6 +569,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     releaseDelayedManifest!();
     await manifestContinued;
 
+    await layersViewToggle.click();
     await expect(coastlineChip).toHaveAttribute("aria-pressed", "true", {
       timeout: 10_000,
     });

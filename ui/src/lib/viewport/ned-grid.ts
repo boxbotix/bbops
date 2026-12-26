@@ -21,7 +21,7 @@ export const WGS84_SEMI_MAJOR_M = 6_378_137.0;
 export const WGS84_FLATTENING = 1 / 298.257223563;
 const WGS84_ECCENTRICITY_SQ = WGS84_FLATTENING * (2 - WGS84_FLATTENING);
 
-export const MIN_ZOOM_PX_PER_M = 0.05;
+export const MIN_ZOOM_PX_PER_M = 0.00001;
 export const MAX_ZOOM_PX_PER_M = 80;
 export const DEFAULT_ZOOM_PX_PER_M = 4;
 
@@ -1097,6 +1097,204 @@ export function computeTerrainClearance(
     aglM: null,
     terrainElevationM: null,
     label: "AGL N/A",
+  };
+}
+
+export interface FleetFitPoint {
+  readonly ned?: readonly [number, number, number] | null;
+  readonly lla?: readonly [number, number, number | null] | null;
+  readonly clampToGround?: boolean;
+}
+
+export interface FleetFitInsets {
+  readonly topPx?: number;
+  readonly rightPx?: number;
+  readonly bottomPx?: number;
+  readonly leftPx?: number;
+}
+
+export interface ComputeFleetFitOptions {
+  readonly points: readonly FleetFitPoint[];
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly bearingRad?: number;
+  readonly pitchDeg?: number;
+  readonly originLla?: readonly [number, number, number] | null;
+  readonly insets?: FleetFitInsets;
+}
+
+export interface FleetFitResult {
+  readonly centerNed: [number, number];
+  readonly zoomPxPerM: number;
+  readonly usableBounds: {
+    readonly leftPx: number;
+    readonly rightPx: number;
+    readonly topPx: number;
+    readonly bottomPx: number;
+  };
+}
+
+/**
+ * Computes a bearing- and pitch-aware camera center and zoom (`<= DEFAULT_ZOOM_PX_PER_M`,
+ * floored to 6 decimals) fitting the projected extent of every eligible positioned
+ * point inside the measured padded viewport, or returns `null` when no eligible
+ * positioned point is available.
+ */
+export function computeFleetFitCamera(
+  options: ComputeFleetFitOptions,
+): FleetFitResult | null {
+  if (
+    !isFiniteNumber(options.widthPx) ||
+    options.widthPx <= 0 ||
+    !isFiniteNumber(options.heightPx) ||
+    options.heightPx <= 0
+  ) {
+    return null;
+  }
+
+  const validOrigin: [number, number, number] | null =
+    options.originLla &&
+    isValidLatLon(options.originLla[0], options.originLla[1]) &&
+    isFiniteNumber(options.originLla[2])
+      ? [options.originLla[0], options.originLla[1], options.originLla[2]]
+      : null;
+
+  const resolved: Array<{
+    readonly ned: [number, number, number];
+    readonly clampToGround: boolean;
+  }> = [];
+
+  for (const pt of options.points) {
+    if (
+      pt.ned &&
+      isFiniteNumber(pt.ned[0]) &&
+      isFiniteNumber(pt.ned[1]) &&
+      isFiniteNumber(pt.ned[2])
+    ) {
+      resolved.push({
+        ned: [pt.ned[0], pt.ned[1], pt.ned[2]],
+        clampToGround: Boolean(pt.clampToGround),
+      });
+    } else if (
+      pt.lla &&
+      validOrigin !== null &&
+      isValidLatLon(pt.lla[0], pt.lla[1])
+    ) {
+      const alt =
+        pt.lla[2] !== null && isFiniteNumber(pt.lla[2])
+          ? pt.lla[2]
+          : validOrigin[2];
+      const ned = llaToLocalNed([pt.lla[0], pt.lla[1], alt], validOrigin);
+      if (ned) {
+        resolved.push({
+          ned,
+          clampToGround: pt.clampToGround ?? pt.lla[2] === null,
+        });
+      }
+    }
+  }
+
+  if (resolved.length === 0) {
+    return null;
+  }
+
+  const rawTop =
+    options.insets?.topPx !== undefined &&
+    isFiniteNumber(options.insets.topPx) &&
+    options.insets.topPx >= 0
+      ? options.insets.topPx
+      : 84;
+  const rawRight =
+    options.insets?.rightPx !== undefined &&
+    isFiniteNumber(options.insets.rightPx) &&
+    options.insets.rightPx >= 0
+      ? options.insets.rightPx
+      : 48;
+  const rawBottom =
+    options.insets?.bottomPx !== undefined &&
+    isFiniteNumber(options.insets.bottomPx) &&
+    options.insets.bottomPx >= 0
+      ? options.insets.bottomPx
+      : 48;
+  const rawLeft =
+    options.insets?.leftPx !== undefined &&
+    isFiniteNumber(options.insets.leftPx) &&
+    options.insets.leftPx >= 0
+      ? options.insets.leftPx
+      : 48;
+
+  const rawHoriz = Math.max(rawLeft, rawRight);
+  const padX = Math.min(rawHoriz, options.widthPx * 0.3);
+  const rawVert = Math.max(rawTop, rawBottom);
+  const padY = Math.min(rawVert, options.heightPx * 0.3);
+
+  const usableBounds = {
+    leftPx: padX,
+    rightPx: options.widthPx - padX,
+    topPx: padY,
+    bottomPx: options.heightPx - padY,
+  };
+  const usableW = Math.max(16, usableBounds.rightPx - usableBounds.leftPx);
+  const usableH = Math.max(16, usableBounds.bottomPx - usableBounds.topPx);
+
+  const bearingRad = wrapAngleSignedRad(options.bearingRad ?? 0);
+  const pitchDeg = clampCameraPitchDeg(options.pitchDeg ?? 0);
+  const pitchRad = pitchDeg * DEG_TO_RAD;
+  const cosB = Math.cos(bearingRad);
+  const sinB = Math.sin(bearingRad);
+  const cosP = Math.max(Math.cos(pitchRad), 0.25);
+  const sinP = Math.sin(pitchRad);
+
+  let minU = Number.POSITIVE_INFINITY;
+  let maxU = Number.NEGATIVE_INFINITY;
+  let minV = Number.POSITIVE_INFINITY;
+  let maxV = Number.NEGATIVE_INFINITY;
+
+  for (const item of resolved) {
+    const [n, e, d] = item.ned;
+    const u = -n * sinB + e * cosB;
+    const w = n * cosB + e * sinB;
+    const elev = item.clampToGround ? 0 : -d;
+    const v = w * cosP + elev * sinP;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+
+  const spanU = Math.max(0, maxU - minU);
+  const spanV = Math.max(0, maxV - minV);
+  const innerMarginX = Math.min(16, usableW * 0.04);
+  const innerMarginY = Math.min(16, usableH * 0.04);
+  const pitchPerspectiveFactor = 1 - 0.35 * sinP;
+  const fitW = Math.max(
+    8,
+    (usableW - 2 * innerMarginX) * pitchPerspectiveFactor,
+  );
+  const fitH = Math.max(
+    8,
+    (usableH - 2 * innerMarginY) * pitchPerspectiveFactor,
+  );
+
+  const zoomU = spanU > 1e-6 ? fitW / spanU : DEFAULT_ZOOM_PX_PER_M;
+  const zoomV = spanV > 1e-6 ? fitH / spanV : DEFAULT_ZOOM_PX_PER_M;
+  const cappedZoom = Math.min(DEFAULT_ZOOM_PX_PER_M, zoomU, zoomV);
+  const flooredZoom = Math.floor(cappedZoom * 1_000_000) / 1_000_000;
+  const zoomPxPerM = Math.max(
+    MIN_ZOOM_PX_PER_M,
+    Math.min(DEFAULT_ZOOM_PX_PER_M, flooredZoom),
+  );
+
+  const uMid = (minU + maxU) * 0.5;
+  const vMid = (minV + maxV) * 0.5;
+  const wCenter = vMid / cosP;
+  const centerNorthM = wCenter * cosB - uMid * sinB;
+  const centerEastM = wCenter * sinB + uMid * cosB;
+
+  return {
+    centerNed: [centerNorthM, centerEastM],
+    zoomPxPerM,
+    usableBounds,
   };
 }
 

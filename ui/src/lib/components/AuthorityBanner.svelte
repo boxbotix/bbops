@@ -225,28 +225,41 @@
     background: var(--ui-surface-elevated, #172033);
   }
 
-  @media (min-width: 721px) {
-    .vehicle-banner.compact {
+  @media (min-width: 900px) and (min-height: 540px) {
+    .banner.compact {
+      height: 30px;
+      min-height: 30px;
+      max-height: 30px;
+      box-sizing: border-box;
+      justify-content: center;
       overflow: hidden;
+      padding: 2px 8px;
     }
 
-    .vehicle-banner.compact .banner-primary {
+    .banner.compact .banner-primary {
       flex-wrap: nowrap;
       overflow: hidden;
+      gap: 5px;
     }
 
-    .vehicle-banner.compact .entity-tag {
-      flex: 0 1 auto;
-      min-width: 0;
+    .standby-banner.compact span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
-    .vehicle-banner.compact .safety-badge {
+    .banner.compact .entity-tag,
+    .banner.compact .safety-badge,
+    .banner.compact .contact-title,
+    .banner.compact .contact-pill {
       flex: 0 1 auto;
-      min-width: 0;
+      min-width: 36px;
     }
 
     .vehicle-banner.compact [data-testid="armed-badge"],
-    .vehicle-banner.compact [data-testid="banner-link-tier"] {
+    .vehicle-banner.compact [data-testid="banner-link-tier"],
+    .contact-banner.compact .contact-tag,
+    .contact-banner.compact [data-testid="contact-stale-badge"] {
       flex-shrink: 0;
     }
   }

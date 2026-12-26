@@ -235,7 +235,7 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
           payload: {
             lat: 37.7749,
             lon: -122.4194,
-            zoom_px_per_m: 0.4,
+            zoom_px_per_m: 0.002,
             pitch_deg: 35,
           },
         }),
@@ -243,6 +243,18 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
         sync,
       ).applied,
     ).toBe(true);
+    expect(viewport.hasExplicitCamera).toBe(true);
+    expect(viewport.cameraPose?.zoomPxPerM).toBeCloseTo(0.002, 6);
+    expect(
+      applyViewportDirective(
+        {
+          kind: "flyTo",
+          payload: { lat: 37.7749, lon: -122.4194, zoom_px_per_m: 0.000001 },
+        },
+        viewport,
+        sync,
+      ),
+    ).toEqual({ applied: false, reason: "invalid_zoom" });
     expect(viewport.cameraPose?.latDeg).toBeCloseTo(37.7749, 4);
     expect(viewport.pitchDeg).toBe(35);
     expect(viewport.selectedEntityId).toBe(veh1Id);

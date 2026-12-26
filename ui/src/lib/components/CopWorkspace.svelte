@@ -31,6 +31,7 @@
     revealCopInspectorOnSelect,
     selectBannerPresentation,
     selectCopSoloSection,
+    selectFilmstripItems,
     stepTablistIndex,
     summarizeFleetHealth,
     toggleCopPanel,
@@ -118,6 +119,34 @@
   const panelLayout = $derived(
     resolveCopPanelLayout(resolvedWidth, resolvedHeight, resolvedOverrides),
   );
+  const rosterShortcutByEntityId = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const map = new Map<string, string>();
+    for (const item of selectFilmstripItems(skgStore, freshnessContext)) {
+      if (item.shortcutKey !== null) {
+        map.set(item.entityId, item.shortcutKey);
+      }
+    }
+    return map;
+  });
+
+  function formatRosterVehicleSubtitle(
+    vehicle: VehicleEntityState,
+    vFresh: VehicleFreshnessView | null,
+    isStale: boolean,
+  ): string {
+    const trimmedTitle = vehicle.title?.trim() ?? "";
+    const hasDistinctTitle =
+      trimmedTitle.length > 0 &&
+      trimmedTitle.toLowerCase() !== vehicle.domain.toLowerCase();
+    const armLabel = vehicle.armed ? "ARMED" : "DISARMED";
+    const prefix = hasDistinctTitle
+      ? `${vehicle.domain} · ${armLabel}`
+      : armLabel;
+    return isStale && vFresh
+      ? `${prefix} · LAST KNOWN (${vFresh.ageLabel})`
+      : prefix;
+  }
 
   let stageEl: HTMLDivElement | undefined = $state();
   let rosterToggleEl: HTMLButtonElement | undefined = $state();
@@ -708,6 +737,14 @@
                 {@const showRosterEndpointLine = Boolean(
                   rosterEndpoint && doesVehicleCollide(vehicle, collisionIndex),
                 )}
+                {@const rosterShortcut = rosterShortcutByEntityId.get(
+                  vehicle.id,
+                )}
+                {@const rosterSubtitle = formatRosterVehicleSubtitle(
+                  vehicle,
+                  vFresh,
+                  isStale,
+                )}
                 <li>
                   <button
                     type="button"
@@ -718,6 +755,10 @@
                     data-testid="cop-roster-vehicle"
                     data-entity-id={vehicle.id}
                     data-stale={isStale ? "true" : "false"}
+                    aria-keyshortcuts={viewportStore.characterShortcutsEnabled &&
+                    rosterShortcut
+                      ? rosterShortcut
+                      : undefined}
                     title={rosterEndpoint &&
                     !rosterLabel.includes(rosterEndpoint)
                       ? `${rosterLabel} · ${rosterEndpoint}`
@@ -727,15 +768,14 @@
                     {#if showRosterEndpointLine}
                       <span class="roster-primary-row">
                         <span class="dot vehicle-dot severity-{sev}"></span>
+                        {#if viewportStore.characterShortcutsEnabled && rosterShortcut}
+                          <kbd class="roster-kbd">{rosterShortcut}</kbd>
+                        {/if}
                         <span class="roster-title">
                           {rosterBaseLabel}
                         </span>
                         <span class="roster-sub">
-                          {vehicle.domain} · {vehicle.armed
-                            ? "ARMED"
-                            : "DISARMED"}{isStale && vFresh
-                            ? ` · LAST KNOWN (${vFresh.ageLabel})`
-                            : ""}
+                          {rosterSubtitle}
                         </span>
                       </span>
                       <span
@@ -746,15 +786,14 @@
                       </span>
                     {:else}
                       <span class="dot vehicle-dot severity-{sev}"></span>
+                      {#if viewportStore.characterShortcutsEnabled && rosterShortcut}
+                        <kbd class="roster-kbd">{rosterShortcut}</kbd>
+                      {/if}
                       <span class="roster-title">
                         {rosterLabel}
                       </span>
                       <span class="roster-sub">
-                        {vehicle.domain} · {vehicle.armed
-                          ? "ARMED"
-                          : "DISARMED"}{isStale && vFresh
-                          ? ` · LAST KNOWN (${vFresh.ageLabel})`
-                          : ""}
+                        {rosterSubtitle}
                       </span>
                     {/if}
                   </button>
@@ -773,6 +812,9 @@
           {:else}
             <ul class="roster-list">
               {#each skgStore.externalContacts as contact (contact.id)}
+                {@const contactShortcut = rosterShortcutByEntityId.get(
+                  contact.id,
+                )}
                 <li>
                   <button
                     type="button"
@@ -781,10 +823,17 @@
                       contact.id}
                     data-testid="cop-roster-contact"
                     data-entity-id={contact.id}
+                    aria-keyshortcuts={viewportStore.characterShortcutsEnabled &&
+                    contactShortcut
+                      ? contactShortcut
+                      : undefined}
                     title={contact.title ?? contact.id}
                     onclick={() => handleSelectEntity(contact.id)}
                   >
                     <span class="dot contact-dot"></span>
+                    {#if viewportStore.characterShortcutsEnabled && contactShortcut}
+                      <kbd class="roster-kbd">{contactShortcut}</kbd>
+                    {/if}
                     <span class="roster-title"
                       >{contact.title ?? contact.id}</span
                     >
@@ -969,12 +1018,6 @@
                       title={vehicleSummary.authorityBadge.protocolLabel}
                     >
                       {vehicleSummary.authorityBadge.label}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Propulsion</dt>
-                    <dd data-testid="cop-summary-propulsion">
-                      {vehicleSummary.armedBadge.label}
                     </dd>
                   </div>
                   <div>
@@ -1561,10 +1604,22 @@
     font-weight: 600;
   }
 
+  .roster-kbd {
+    padding: 0 4px;
+    border-radius: 3px;
+    border: 1px solid var(--ui-border-strong, #334155);
+    background: rgba(15, 23, 42, 0.7);
+    color: var(--ui-text-secondary, #94a3b8);
+    font-size: 9px;
+    font-family: inherit;
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
   .roster-sub {
     font-size: 10px;
     color: var(--ui-text-muted, #64748b);
-    max-width: 52%;
+    max-width: calc(100% - 48px);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

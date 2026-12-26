@@ -366,11 +366,17 @@
   {:else}
     <div class="pilot-toolbar">
       <div class="pilot-toolbar-left">
-        <span class="pilot-mode-label">
+        <span class="pilot-mode-label" data-testid="pilot-mode-label">
           VEHICLE WORKSPACE ·
-          {viewportStore.pilotLayout === "map"
-            ? "MAP-PRIMARY + ATTITUDE PIP"
-            : "50/50 PFD + MAP SPLIT"}
+          {#if viewportStore.pilotLayout === "map"}
+            {showPilotLiveVideoSurface
+              ? "VIDEO-PRIMARY + ATTITUDE PIP"
+              : "MAP-PRIMARY + ATTITUDE PIP"}
+          {:else}
+            {showPilotLiveVideoSurface
+              ? "50/50 PFD + VIDEO SPLIT"
+              : "50/50 PFD + MAP SPLIT"}
+          {/if}
         </span>
 
         {#if selectedFreshness && !selectedFreshness.fresh}
@@ -477,6 +483,7 @@
           {telemetryStore}
           {skgStore}
           {viewportStore}
+          videoPrimary={showPilotLiveVideoSurface}
           surfaceSlot={pilotVideoSurfaceSlot}
           {now}
           {onSyncHash}
@@ -568,6 +575,7 @@
             {telemetryStore}
             {skgStore}
             {viewportStore}
+            videoPrimary={showPilotLiveVideoSurface}
             surfaceSlot={pilotVideoSurfaceSlot}
             {now}
             {onSyncHash}

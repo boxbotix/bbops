@@ -42,6 +42,7 @@
     type VehicleCollisionIndex,
     buildVehicleCollisionIndex,
     measureDistinctTelemetryFreshness,
+    resolveCopPanelLayout,
     revealCopInspectorOnSelect,
     selectFilmstripItems,
     summarizeFleetHealth,
@@ -303,6 +304,9 @@
   }
 
   const banner = $derived(formatShellBanner("v0.1.0-dev"));
+  const copPanelLayout = $derived(
+    resolveCopPanelLayout(viewportWidth, viewportHeight, copPanelOverrides),
+  );
   let activeControlState = $state<ActiveVehicleControlPanelState | null>(null);
   const getTelemetryKeysForSysId = (sysid: number): ReadonlySet<string> =>
     telemetryStore.getVehicleKeysForSysId?.(sysid) ??
@@ -527,7 +531,9 @@
     aria-label="Invariant safety and workspace header"
   >
     <div class="topbar-brand-cluster">
-      <h1 class="workspace-title">{banner}</h1>
+      <h1 class="workspace-title" data-testid="workspace-title" title={banner}>
+        bbops
+      </h1>
 
       <div class="stream-pills" aria-label="Stream connection status">
         <span
@@ -713,7 +719,7 @@
     {/if}
   </div>
 
-  {#if !viewportStore.lightsOut}
+  {#if !viewportStore.lightsOut && !(viewportStore.workspace === "cop" && copPanelLayout.rosterOpen)}
     <FleetFilmstrip
       items={resolvedFilmstripItems}
       {viewportStore}
@@ -904,6 +910,65 @@
     border-color: var(--ui-border-interactive, #3b82f6);
     background: rgba(59, 130, 246, 0.2);
     color: var(--ui-text-primary, #e2e8f0);
+  }
+
+  @media (min-width: 900px) and (min-height: 540px) {
+    .invariant-topbar {
+      height: 42px;
+      min-height: 42px;
+      max-height: 42px;
+      box-sizing: border-box;
+      flex-wrap: nowrap;
+      gap: 6px;
+      padding: 5px 8px;
+      overflow: hidden;
+    }
+
+    .topbar-brand-cluster {
+      flex: 0 1 auto;
+      flex-wrap: nowrap;
+      gap: 5px;
+      overflow: hidden;
+    }
+
+    .workspace-title {
+      flex-shrink: 0;
+    }
+
+    .stream-pills {
+      flex: 0 1 auto;
+      flex-wrap: nowrap;
+      gap: 4px;
+      overflow: hidden;
+    }
+
+    .stream-pill {
+      flex: 0 1 auto;
+      min-width: 44px;
+    }
+
+    .fleet-nominal-pill,
+    .fleet-status-pill,
+    .fleet-fault-btn {
+      flex-shrink: 0;
+    }
+
+    .topbar-authority-slot {
+      flex: 1 1 0;
+      min-width: 140px;
+    }
+
+    .workspace-switcher {
+      flex: 0 0 auto;
+      flex-wrap: nowrap;
+      gap: 3px;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 3px 6px;
+      gap: 4px;
+    }
   }
 
   .mode-btn kbd,

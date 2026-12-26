@@ -128,15 +128,59 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       .toBeGreaterThan(0);
 
     // 3. Switch to Vehicle (PilotWorkspace) via [D]: reuses the active WebRTC session (still 1 created, 0 deleted),
-    // mounts full-surface 16:9 letterboxed <video> inside non-16:9 1024x768 viewport, and preserves Pilot map access.
+    // mounts full-surface 16:9 letterboxed <video> inside non-16:9 1024x768 viewport, clears 2D map canvases,
+    // suppresses map drag & map-only controls while keeping WebGL2 Optics active, and updates heading to VIDEO-PRIMARY.
     await page.keyboard.press("d");
     await expect(page.getByTestId("pilot-workspace")).toBeVisible();
     await expect(page.getByTestId("pilot-video-controls")).toHaveCount(1);
     await expect(page.getByTestId("pilot-video-status")).toHaveText(
       "Video: Live",
     );
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "VIDEO-PRIMARY + ATTITUDE PIP",
+    );
+    await expect(page.getByTestId("layers-view-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("show-fleet-btn")).toHaveCount(0);
+    await expect(page.getByTestId("optics-drawer-toggle")).toBeVisible();
     expect(getWhepStats().createdSessions).toHaveLength(1);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
+
+    const countAnyMapCanvasPixels = async () =>
+      page.evaluate(() => {
+        let nonZero = 0;
+        for (const sel of [".safety-hud-canvas", ".surface-grid-canvas"]) {
+          const c = document.querySelector(sel) as HTMLCanvasElement | null;
+          const ctx = c?.getContext("2d");
+          if (!c || !ctx || c.width === 0 || c.height === 0) continue;
+          const data = ctx.getImageData(0, 0, c.width, c.height).data;
+          for (let i = 3; i < data.length; i += 16) {
+            if (data[i]! > 0) nonZero += 1;
+          }
+        }
+        return nonZero;
+      });
+    await expect
+      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
+      .toBe(0);
+
+    // Pointer drag across full-surface video is ignored (zero cam=/ned= pan mutation).
+    const videoBox = await page
+      .getByTestId("pilot-video-element")
+      .boundingBox();
+    expect(videoBox).not.toBeNull();
+    await page.mouse.move(
+      videoBox!.x + videoBox!.width * 0.4,
+      videoBox!.y + videoBox!.height * 0.4,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      videoBox!.x + videoBox!.width * 0.65,
+      videoBox!.y + videoBox!.height * 0.6,
+      { steps: 4 },
+    );
+    await page.mouse.up();
+    expect(new URL(page.url()).hash).not.toContain("cam=");
+    expect(new URL(page.url()).hash).not.toContain("ned=");
 
     const pilotVideo = page.getByTestId("pilot-video-element");
     await expect(pilotVideo).toBeVisible();
@@ -211,7 +255,8 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
 
     const pollOpts = { timeout: 15_000, intervals: [250, 400, 500] };
 
-    // Map-Primary (~1.93:1 wider than 16:9): NVG center video is bright phosphor green while left/right pillarbox bars stay dark (#05080f < 25).
+    // Wide Video-Primary (1280x720 -> ~2.3:1 wider than 16:9): NVG center video is bright phosphor green while left/right pillarbox bars stay dark (#05080f < 25).
+    await page.setViewportSize({ width: 1280, height: 720 });
     await expect
       .poll(async () => {
         const bands = await samplePilotOpticsBands();
@@ -225,10 +270,14 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         );
       }, pollOpts)
       .toBe(true);
+    await page.setViewportSize({ width: 1024, height: 768 });
 
-    // Swap to 50/50 Split [M] (~0.96:1 taller than 16:9) -> switches from left/right pillarbox to top/bottom letterbox!
+    // Swap to 50/50 Split [M] (~0.96:1 taller than 16:9) -> switches from left/right pillarbox to top/bottom letterbox and VIDEO SPLIT heading!
     await page.keyboard.press("m");
     await expect(page.getByTestId("pilot-split-view")).toBeVisible();
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "50/50 PFD + VIDEO SPLIT",
+    );
 
     // Switch to FLIR Black-Hot in 50/50 Split: center video is grayscale while scissored top/bottom letterbox bars
     // STILL stay dark (#05080f < 25) rather than inverting to white 255!
@@ -265,9 +314,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         );
       }, pollOpts)
       .toBe(true);
-    await expect
-      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
-      .toBeGreaterThan(0);
+    expect(await countGreenSafetyHudPixels()).toBe(0);
 
     await page.keyboard.press("Shift+Digit1");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "normal");
@@ -275,15 +322,29 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       timeout: 5_000,
     });
 
-    // Show Map / Show Video preserves Pilot map access without closing or deleting the active WebRTC session.
+    // Show Map restores 2D map markers (#22c55e), map controls, and MAP SPLIT heading without closing or deleting the WebRTC session;
+    // returning to Show Video recovers unmounted map-toolbar focus to optics-drawer-toggle and clears map canvases again.
     const surfaceToggle = page.getByTestId("pilot-surface-toggle");
     await expect(surfaceToggle).toHaveText("Show Map");
     await surfaceToggle.click();
     await expect(surfaceToggle).toHaveText("Show Video");
     await expect(pilotVideo).toHaveCount(0);
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "50/50 PFD + MAP SPLIT",
+    );
+    await expect
+      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
+      .toBeGreaterThan(0);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
-    await surfaceToggle.click();
+    await page.getByTestId("layers-view-toggle").click();
+    await page.getByTestId("oblique-pitch-btn").focus();
+    await surfaceToggle.evaluate((el) => (el as HTMLButtonElement).click());
     await expect(pilotVideo).toBeVisible();
+    await expect(page.getByTestId("layers-view-drawer")).toHaveCount(0);
+    await expect(page.getByTestId("optics-drawer-toggle")).toBeFocused();
+    await expect
+      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
+      .toBe(0);
 
     // 4. Pause Video immediately closes local WebRTC, sends HTTP DELETE for session s-1, and leaves 0xB1 C2 undisturbed.
     const pauseBtn = page.getByTestId("pilot-video-pause-btn");

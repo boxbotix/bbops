@@ -2588,7 +2588,10 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     const canvasHost = document.createElement("div");
     document.body.append(hudHost, canvasHost);
     const adapter = new NedGridAdapter({ widthPx: 800, heightPx: 600 });
-    const viewportStore = createViewportStore({ skgStore });
+    const viewportStore = createViewportStore({
+      skgStore,
+      initialHash: "#ned=0,0,4,0",
+    });
     let hudApp: Record<string, unknown> | null = null;
     let canvasApp: Record<string, unknown> | null = null;
 
@@ -5297,11 +5300,11 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       "wide",
     );
 
-    // Default panel states: 1440x900 opens both; 1024x768 and 200% zoom collapse Roster so Roster+FleetFilmstrip do not double-consume space
+    // Default panel states: Roster starts collapsed across all tiers so FleetFilmstrip leads without duplicate Fleet lists
     expect(resolveCopPanelLayout(1440, 900)).toEqual({
       tier: "wide",
       boundedShell: true,
-      rosterOpen: true,
+      rosterOpen: false,
       inspectorOpen: true,
     });
     expect(resolveCopPanelLayout(1024, 768)).toEqual({
@@ -5317,16 +5320,16 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       inspectorOpen: true,
     });
 
-    // Resize round-trip without manual overrides restores each tier's default roster visibility
+    // Resize round-trip without manual overrides preserves collapsed default roster visibility
     expect(
       resolveCopPanelLayout(1440, 900, INITIAL_COP_PANEL_OVERRIDES).rosterOpen,
-    ).toBe(true);
+    ).toBe(false);
     expect(
       resolveCopPanelLayout(1024, 768, INITIAL_COP_PANEL_OVERRIDES).rosterOpen,
     ).toBe(false);
     expect(
       resolveCopPanelLayout(1440, 900, INITIAL_COP_PANEL_OVERRIDES).rosterOpen,
-    ).toBe(true);
+    ).toBe(false);
 
     // Seeded PRNG (mulberry32) order-dependent history test against an independent reference model
     let seed = 0x42c0de;
@@ -5369,14 +5372,13 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       return width < 1200 ? "compact" : "wide";
     };
     const refOpen = (
-      width: number,
-      height: number,
+      _width: number,
+      _height: number,
       rOv: boolean | null,
       iOv: boolean | null,
     ): { roster: boolean; inspector: boolean } => {
-      const t = refTier(width, height);
       return {
-        roster: rOv !== null ? rOv : t === "wide",
+        roster: rOv !== null ? rOv : false,
         inspector: iOv !== null ? iOv : true,
       };
     };

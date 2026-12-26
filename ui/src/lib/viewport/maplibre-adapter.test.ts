@@ -789,9 +789,6 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
     const cockpitBtn = host.querySelector<HTMLButtonElement>(
       '[data-testid="cockpit-lock-btn"]',
     )!;
-    const obliqueBtn = host.querySelector<HTMLButtonElement>(
-      '[data-testid="oblique-pitch-btn"]',
-    )!;
     const northUpBtn = host.querySelector<HTMLButtonElement>(
       '[data-testid="north-up-btn"]',
     )!;
@@ -804,7 +801,14 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
     expect(mapMock.pitchDeg).toBe(COCKPIT_CAMERA_PITCH_DEG);
     expect(syncedHashes.at(-1)).toContain("cockpit=1");
 
-    // 35° Oblique button exits cockpit lock into 35° oblique tilt.
+    // 35° Tilt inside Layers & View exits cockpit lock into 35° oblique tilt.
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="layers-view-toggle"]')!
+      .click();
+    flushSync();
+    const obliqueBtn = host.querySelector<HTMLButtonElement>(
+      '[data-testid="oblique-pitch-btn"]',
+    )!;
     obliqueBtn.click();
     flushSync();
     expect(viewportStore.cockpitLock).toBe(false);
@@ -1318,6 +1322,10 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
     });
     flushSync();
 
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="layers-view-toggle"]')!
+      .click();
+    flushSync();
     const chipButtons = Array.from(
       host.querySelectorAll<HTMLButtonElement>(
         '[data-testid="map-layers-group"] button',
@@ -2112,16 +2120,16 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       flushSync();
       expect(freeAdapter.getCamera().pitchDeg).toBe(OBLIQUE_CAMERA_PITCH_DEG);
 
-      // Advance past 180ms settle while originLla is STILL null: hash writes pending cam=37.78,-122.41,8.045,45, never ned=0,0,...!
+      // Advance past 180ms settle while originLla is STILL null: hash writes pending cam=37.78,-122.41,8.0454,45, never ned=0,0,...!
       vi.advanceTimersByTime(200);
       flushSync();
       expect(freeAdapter.getCamera().originLla).toBeNull();
       expect(freeAdapter.getCamera().zoomPxPerM).toBeCloseTo(6.996 * 1.15, 4);
       expect(freeViewport.toUrlHash()).toBe(
-        "#pitch=35&cam=37.78%2C-122.41%2C8.045%2C45",
+        "#pitch=35&cam=37.78%2C-122.41%2C8.0454%2C45",
       );
       expect(freeHashes.at(-1)).toBe(
-        "#pitch=35&cam=37.78%2C-122.41%2C8.045%2C45",
+        "#pitch=35&cam=37.78%2C-122.41%2C8.0454%2C45",
       );
 
       // North-Up bearing edit also preserves pending geographic center before originLla arrives!
@@ -2129,7 +2137,9 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       flushSync();
       expect(freeAdapter.getCamera().bearingRad).toBe(0);
       expect(freeAdapter.getCamera().pitchDeg).toBe(0);
-      expect(freeViewport.toUrlHash()).toBe("#cam=37.78%2C-122.41%2C8.045%2C0");
+      expect(freeViewport.toUrlHash()).toBe(
+        "#cam=37.78%2C-122.41%2C8.0454%2C0",
+      );
 
       // Now verified originLla arrives: pending cam= center resolves once while zoom (8.0454), bearing (0°), and hash persist!
       freeSkg.ingestRawFrame(
@@ -2167,7 +2177,9 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
         expectedFreeNed[1],
         4,
       );
-      expect(freeViewport.toUrlHash()).toBe("#cam=37.78%2C-122.41%2C8.045%2C0");
+      expect(freeViewport.toUrlHash()).toBe(
+        "#cam=37.78%2C-122.41%2C8.0454%2C0",
+      );
       unmount(freeApp);
       freeHost.remove();
 
@@ -2287,7 +2299,7 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       vi.advanceTimersByTime(200);
       flushSync();
       expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
-      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.0454%2C0");
 
       vehSkg.ingestRawFrame(
         JSON.stringify({
@@ -2312,7 +2324,7 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       expect(vehRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
       expect(vehAdapter.getCamera().centerNed).toEqual([25, -15]);
       expect(vehAdapter.getCamera().bearingRad).toBeCloseTo(Math.PI / 2, 6);
-      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      expect(vehViewport.toUrlHash()).toContain("ned=0%2C0%2C8.0454%2C0");
       unmount(vehApp);
       vehHost.remove();
 
@@ -2393,7 +2405,7 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       vi.advanceTimersByTime(200);
       flushSync();
       expect(ctRings.firstRingRadiusPx()!).toBeCloseTo(69.96 * 1.15, 2);
-      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.0454%2C0");
 
       ctSkg.ingestRawFrame(
         JSON.stringify({
@@ -2416,7 +2428,7 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
           ctAdapter.getCamera().centerNed[1],
         ),
       ).toBeGreaterThan(100);
-      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.045%2C0");
+      expect(ctViewport.toUrlHash()).toContain("ned=0%2C0%2C8.0454%2C0");
       unmount(ctApp);
       ctHost.remove();
     } finally {
@@ -3016,7 +3028,17 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
               sawNorthUpBeforeFreeHash = true;
               pendingFreeHashBeforeRemount = false;
             } else if (action === 7) {
-              // Click Oblique 35° button
+              // Click Oblique 35° Tilt button inside Layers & View
+              if (
+                !activeHost.querySelector('[data-testid="oblique-pitch-btn"]')
+              ) {
+                activeHost
+                  .querySelector<HTMLButtonElement>(
+                    '[data-testid="layers-view-toggle"]',
+                  )!
+                  .click();
+                flushSync();
+              }
               activeHost
                 .querySelector<HTMLButtonElement>(
                   '[data-testid="oblique-pitch-btn"]',
@@ -3173,6 +3195,231 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("auto-fits initial positioned fleet once without dirtying empty URL hash, respects #ned=0,0,4,0 and manual gestures, and Show fleet untethers and round-trips wide 25 km views", () => {
+    const nowMs = Date.parse("2026-12-26T12:00:00.000Z");
+    const isoNow = new Date(nowMs).toISOString();
+    const originLla: [number, number, number] = [37.7749, -122.4194, 15];
+
+    const makeSkg = () => {
+      const rig = new MockWebSocketRig();
+      const store = createSkgStore({
+        url: "ws://127.0.0.1:8080/ws/graph",
+        createSocket: rig.createSocket,
+        now: () => nowMs,
+      });
+      store.connect();
+      rig.latest.serverOpen();
+      return store;
+    };
+
+    const southQuad = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "geo.location.latitude": originLla[0],
+        "geo.location.longitude": originLla[1],
+        "geo.location.altitude": 40.0,
+        "uxs.kinematics.ned": [-70, 20, -25],
+        "uxs.kinematics.headingdeg": 0,
+      },
+      { observedAt: isoNow, updatedAt: isoNow },
+    );
+
+    // 1. Cold boot on empty hash "": Show fleet starts disabled, initial arrival fits [-70, 20] once without dirtying URL hash, and later motion leaves camera stationary.
+    {
+      const skg = makeSkg();
+      const viewport = createViewportStore({ skgStore: skg });
+      const adapter = new NedGridAdapter();
+      const synced: string[] = [];
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: skg,
+          viewportStore: viewport,
+          adapter,
+          now: () => nowMs,
+          onSyncHash: (h: string) => synced.push(h),
+        },
+      });
+      flushSync();
+
+      const showFleetBtn = host.querySelector<HTMLButtonElement>(
+        '[data-testid="show-fleet-btn"]',
+      )!;
+      expect(showFleetBtn.disabled).toBe(true);
+
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: southQuad.id,
+          revision: 1,
+          payload: southQuad,
+        }),
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+
+      expect(showFleetBtn.disabled).toBe(false);
+      expect(adapter.getCamera().centerNed[0]).toBeCloseTo(-70, 4);
+      expect(adapter.getCamera().centerNed[1]).toBeCloseTo(20, 4);
+      expect(adapter.getCamera().zoomPxPerM).toBe(4);
+      expect(viewport.toUrlHash()).toBe("");
+      expect(synced).toHaveLength(0);
+
+      // Subsequent vehicle motion must NOT re-trigger auto-fit.
+      const anchoredOrigin = adapter.getCamera().originLla!;
+      expect(anchoredOrigin).not.toBeNull();
+      const movedLla = localNedToLla([180, -250, -25], anchoredOrigin)!;
+      const movedQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": movedLla[0],
+          "geo.location.longitude": movedLla[1],
+          "geo.location.altitude": movedLla[2],
+          "uxs.kinematics.ned": [180, -250, -25],
+          "uxs.kinematics.headingdeg": 0,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: movedQuad.id,
+          revision: 2,
+          payload: movedQuad,
+        }),
+      );
+      flushSync();
+      expect(adapter.getCamera().centerNed[0]).toBeCloseTo(-70, 4);
+      expect(adapter.getCamera().centerNed[1]).toBeCloseTo(20, 4);
+
+      // Tether to movedQuad + add a 25 km external contact, then click Show fleet:
+      // untethers (preserving selectedEntityId), zooms below 0.05 px/m to fit both endpoints, and writes settled #cam= hash.
+      const contactId = "boxbotix.local.maritime.cop.contact.25km";
+      const contact25KmLla = localNedToLla(
+        [15_000, 20_000, 0],
+        adapter.getCamera().originLla!,
+      )!;
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: contactId,
+          revision: 3,
+          payload: {
+            id: contactId,
+            triples: [
+              makeTriple(contactId, "cop.contact.type", "ais", {
+                source: "ais",
+                timestamp: isoNow,
+              }),
+              makeTriple(
+                contactId,
+                "geo.location.latitude",
+                contact25KmLla[0],
+                { source: "ais", timestamp: isoNow },
+              ),
+              makeTriple(
+                contactId,
+                "geo.location.longitude",
+                contact25KmLla[1],
+                { source: "ais", timestamp: isoNow },
+              ),
+            ],
+            updated_at: isoNow,
+          },
+        }),
+      );
+      viewport.selectEntity(movedQuad.id);
+      viewport.tetherEntity(movedQuad.id);
+      flushSync();
+      expect(viewport.tetheredEntityId).toBe(movedQuad.id);
+
+      showFleetBtn.click();
+      flushSync();
+
+      expect(viewport.tetheredEntityId).toBeNull();
+      expect(viewport.selectedEntityId).toBe(movedQuad.id);
+      expect(adapter.getCamera().zoomPxPerM).toBeLessThan(0.05);
+      expect(synced.at(-1)).toContain("cam=");
+      const vehProj = adapter.project({ ned: [180, -250, -25] });
+      const ctProj = adapter.project({
+        lla: contact25KmLla,
+        clampToGround: true,
+      });
+      const { widthPx, heightPx } = adapter.getViewportSize();
+      for (const p of [vehProj, ctProj]) {
+        expect(p.visible).toBe(true);
+        expect(p.x).toBeGreaterThanOrEqual(40);
+        expect(p.x).toBeLessThanOrEqual(widthPx - 40);
+        expect(p.y).toBeGreaterThanOrEqual(70);
+        expect(p.y).toBeLessThanOrEqual(heightPx - 40);
+      }
+
+      unmount(app);
+      host.remove();
+      skg.disconnect();
+    }
+
+    // 2. Explicit #ned=0,0,4,0 suppresses initial auto-fit even though cameraPose normalizes to null.
+    {
+      const skg = makeSkg();
+      const viewport = createViewportStore({
+        skgStore: skg,
+        initialHash: "#ned=0,0,4,0",
+      });
+      const adapter = new NedGridAdapter();
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: skg,
+          viewportStore: viewport,
+          adapter,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: southQuad.id,
+          revision: 1,
+          payload: southQuad,
+        }),
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+      expect(adapter.getCamera().centerNed).toEqual([0, 0]);
+      expect(adapter.getCamera().zoomPxPerM).toBe(4);
+      unmount(app);
+      host.remove();
+      skg.disconnect();
     }
   });
 });

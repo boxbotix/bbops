@@ -3396,7 +3396,7 @@ export function resolveCopPanelLayout(
   overrides: CopPanelOverrides = INITIAL_COP_PANEL_OVERRIDES,
 ): CopPanelLayout {
   const tier = classifyCopViewportTier(widthPx, heightPx);
-  const defaultRosterOpen = tier === "wide";
+  const defaultRosterOpen = false;
   const defaultInspectorOpen = true;
   return {
     tier,
