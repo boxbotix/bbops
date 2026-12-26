@@ -24,7 +24,9 @@
   import type { CopilotClient } from "$lib/director/copilot-client";
   import {
     type ResolvedVehiclePose,
+    buildVehicleCollisionIndex,
     evaluateVehicleFreshness,
+    overlayLatestTelemetryTransition,
     resolveLiveVehiclePose,
   } from "$lib/hud/view-model";
   import {
@@ -171,6 +173,11 @@
       fast: telemetryStore.getKinematics(lookupKey),
       telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus: skgStore.status,
       nowMs,
     });
@@ -1010,6 +1017,12 @@
       const hasLiveSkgSession =
         skgStore.status !== "disconnected" ||
         skgStore.lastSyncedRevision !== null;
+      const safetyEvents =
+        telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events;
+      const canvasCollisionIndex = buildVehicleCollisionIndex(
+        skgStore.entities.values(),
+        (sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid),
+      );
       for (const vehicle of vehicles) {
         if (!viewportStore.isDomainVisible(vehicle.domain)) {
           continue;
@@ -1030,16 +1043,21 @@
         if (!proj.visible) {
           continue;
         }
-        const vehicleFreshness = evaluateVehicleFreshness(vehicle, {
+        const effectiveVehicle = overlayLatestTelemetryTransition(
+          vehicle,
+          safetyEvents,
+          canvasCollisionIndex,
+        );
+        const vehicleFreshness = evaluateVehicleFreshness(effectiveVehicle, {
           telemetryLink: telemetryStore.getLinkState(
-            telemetryLookupKey(vehicle),
+            telemetryLookupKey(effectiveVehicle),
           ),
           telemetryStatus: telemetryStore.status,
           skgStatus: hasLiveSkgSession ? skgStore.status : undefined,
           skgSynced: hasLiveSkgSession ? skgStore.synced : undefined,
           nowMs,
         });
-        const tone = resolveVehicleSafetyTone(vehicle, {
+        const tone = resolveVehicleSafetyTone(effectiveVehicle, {
           isStale: snap.stale || !vehicleFreshness.fresh,
         });
         const callsign = snap.stale

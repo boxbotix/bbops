@@ -6,11 +6,15 @@
   import { onMount } from "svelte";
   import {
     type ResolvedVehiclePose,
+    type VehicleCollisionIndex,
     type VehicleHudReadoutView,
+    formatHudVehicleLabel,
     formatLinkTierBadge,
     formatVehicleHudReadouts,
+    overlayLatestTelemetryTransition,
     quaternionToEulerDeg,
     resolveLiveVehiclePose,
+    resolveVehicleEndpoint,
     shouldRefreshHudReadout,
   } from "$lib/hud/view-model";
   import type { VehicleEntityState } from "$lib/stores/skg.svelte";
@@ -21,6 +25,7 @@
   interface Props {
     telemetryStore: TelemetryStore;
     vehicle: VehicleEntityState | null;
+    collisionIndex?: VehicleCollisionIndex | null;
     skgStatus?: WsConnectionStatus;
     now?: () => number;
   }
@@ -28,6 +33,7 @@
   let {
     telemetryStore,
     vehicle,
+    collisionIndex = null,
     skgStatus,
     now = () => Date.now(),
   }: Props = $props();
@@ -44,8 +50,25 @@
   let lastReadoutDiscreteKey = "";
   let lastReadoutRefreshMs: number | null = null;
 
+  const effectiveVehicle = $derived(
+    vehicle
+      ? overlayLatestTelemetryTransition(
+          vehicle,
+          telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events,
+          collisionIndex,
+        )
+      : null,
+  );
   const linkBadge = $derived(
-    vehicle ? formatLinkTierBadge(vehicle.linkTier) : null,
+    effectiveVehicle ? formatLinkTierBadge(effectiveVehicle.linkTier) : null,
+  );
+  const hudTitle = $derived(
+    effectiveVehicle
+      ? formatHudVehicleLabel(effectiveVehicle, collisionIndex)
+      : null,
+  );
+  const hudEndpoint = $derived(
+    effectiveVehicle ? resolveVehicleEndpoint(effectiveVehicle) : null,
   );
 
   function isSameReadout(
@@ -101,6 +124,23 @@
     }
   }
 
+  function resolveHudVehiclePose(
+    currentVehicle: VehicleEntityState,
+    nowMs: number,
+  ): ResolvedVehiclePose {
+    const lookupKey = telemetryLookupKey(currentVehicle);
+    return resolveLiveVehiclePose(currentVehicle, {
+      fast: telemetryStore.getKinematics(lookupKey),
+      telemetryLink: telemetryStore.getLinkState(lookupKey),
+      telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics?.(lookupKey),
+      skgStatus,
+      nowMs,
+    });
+  }
+
   $effect(() => {
     if (!vehicle) {
       isStale = false;
@@ -115,13 +155,7 @@
       return;
     }
     const nowMs = now();
-    const lookupKey = telemetryLookupKey(vehicle);
-    const pose = resolveLiveVehiclePose(vehicle, {
-      fast: telemetryStore.getKinematics(lookupKey),
-      telemetryStatus: telemetryStore.status,
-      skgStatus,
-      nowMs,
-    });
+    const pose = resolveHudVehiclePose(vehicle, nowMs);
     syncHudState(vehicle, pose, nowMs);
   });
 
@@ -305,14 +339,7 @@
     const renderTick = (): void => {
       if (vehicle) {
         const nowMs = now();
-        const lookupKey = telemetryLookupKey(vehicle);
-        const pose = resolveLiveVehiclePose(vehicle, {
-          fast: telemetryStore.getKinematics(lookupKey),
-          telemetryLink: telemetryStore.getLinkState(lookupKey),
-          telemetryStatus: telemetryStore.status,
-          skgStatus,
-          nowMs,
-        });
+        const pose = resolveHudVehiclePose(vehicle, nowMs);
         syncHudState(vehicle, pose, nowMs);
         if (canvasEl) {
           const widthPx = Math.max(220, canvasEl.clientWidth || 300);
@@ -357,8 +384,13 @@
 >
   {#if vehicle && linkBadge}
     <header class="hud-header">
-      <span class="hud-title">
-        SYS#{vehicle.sysid} · {vehicle.domain}
+      <span
+        class="hud-title"
+        title={hudEndpoint && hudTitle && !hudTitle.includes(hudEndpoint)
+          ? `${hudTitle} (${hudEndpoint})`
+          : undefined}
+      >
+        {hudTitle}
       </span>
       <span class="hud-badges">
         {#if isStale}

@@ -16,12 +16,18 @@
     buildExternalContactSummary,
     buildFaultedOwnshipEntries,
     buildVehicleBannerView,
+    buildVehicleCollisionIndex,
     closeCopPanelOnEscape,
     computeFlightMetrics,
+    doesVehicleCollide,
     evaluateVehicleFreshness,
     evaluateVehicleSafetySeverity,
+    formatRosterVehicleBaseLabel,
+    formatRosterVehicleLabel,
+    overlayLatestTelemetryTransition,
     resolveCopPanelLayout,
     resolveLiveVehiclePose,
+    resolveVehicleEndpoint,
     revealCopInspectorOnSelect,
     selectBannerPresentation,
     selectCopSoloSection,
@@ -173,11 +179,50 @@
     }
   });
 
+  const collisionIndex = $derived(
+    freshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
+        telemetryStore.getVehicleKeysForSysId?.(sysid),
+      ),
+  );
+
+  const resolvedTelemetryEvents = $derived(
+    freshnessContext?.telemetryEvents ??
+      telemetryStore.safetyEventsSnapshot?.() ??
+      telemetryStore.events,
+  );
+
   const resolvedFreshnessContext = $derived<FleetFreshnessContext | undefined>(
     freshnessContext
       ? {
           telemetryStatus:
             freshnessContext.telemetryStatus ?? telemetryStore.status,
+          telemetryLastDisconnectedAt:
+            freshnessContext.telemetryLastDisconnectedAt ??
+            telemetryStore.lastDisconnectedAt,
+          telemetryEvents: resolvedTelemetryEvents,
+          hasCurrentTelemetrySessionSample:
+            freshnessContext.hasCurrentTelemetrySessionSample ??
+            ((k) =>
+              telemetryStore.hasCurrentSessionSample
+                ? telemetryStore.hasCurrentSessionSample(k)
+                : true),
+          hasCurrentTelemetryKinematicsSample:
+            freshnessContext.hasCurrentTelemetryKinematicsSample ??
+            ((k) =>
+              telemetryStore.hasCurrentSessionKinematics
+                ? telemetryStore.hasCurrentSessionKinematics(k)
+                : telemetryStore.hasCurrentSessionSample
+                  ? telemetryStore.hasCurrentSessionSample(k)
+                  : true),
+          hasCurrentTelemetryLinkSample:
+            freshnessContext.hasCurrentTelemetryLinkSample ??
+            ((k) =>
+              telemetryStore.hasCurrentSessionLinkReceipt
+                ? telemetryStore.hasCurrentSessionLinkReceipt(k)
+                : telemetryStore.hasCurrentSessionSample
+                  ? telemetryStore.hasCurrentSessionSample(k)
+                  : true),
           telemetryLink: freshnessContext.telemetryLink,
           getTelemetryLink: (sysid) =>
             freshnessContext.getTelemetryLink?.(sysid) ??
@@ -189,6 +234,18 @@
                 telemetryStore.getLinkState(
                   telemetryLookupKeyFromParts(vkey, sysid),
                 )),
+          getTelemetryKeysForSysId:
+            freshnessContext.getTelemetryKeysForSysId ??
+            ((sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid)),
+          collisionIndex,
+          selectedVideoLive:
+            freshnessContext.selectedVideoLive ??
+            Boolean(
+              isVehicleEntity(viewportStore.selectedEntity) &&
+              !viewportStore.selectedEntity.poisoned &&
+              videoStore?.status === "live",
+            ),
+          activeControlState: freshnessContext.activeControlState,
           skgStatus: freshnessContext.skgStatus ?? skgStore.status,
           skgSynced: freshnessContext.skgSynced ?? skgStore.synced,
           skgLastSyncedRevision:
@@ -221,8 +278,17 @@
   }
 
   const selectedEntity = $derived(viewportStore.selectedEntity);
-  const selectedVehicle = $derived(
+  const rawSelectedVehicle = $derived(
     isVehicleEntity(selectedEntity) ? selectedEntity : null,
+  );
+  const selectedVehicle = $derived(
+    rawSelectedVehicle
+      ? overlayLatestTelemetryTransition(
+          rawSelectedVehicle,
+          resolvedTelemetryEvents,
+          collisionIndex,
+        )
+      : null,
   );
   const selectedContact = $derived(
     isExternalContactEntity(selectedEntity) ? selectedEntity : null,
@@ -233,7 +299,11 @@
 
   const vehicleSummary = $derived(
     selectedVehicle
-      ? buildVehicleBannerView(selectedVehicle, selectedFreshness)
+      ? buildVehicleBannerView(
+          selectedVehicle,
+          selectedFreshness,
+          resolvedFreshnessContext ?? { collisionIndex },
+        )
       : null,
   );
   const poisonedSummary = $derived.by(() => {
@@ -260,6 +330,11 @@
       fast,
       telemetryLink: telemetryStore.getLinkState(lookupKey),
       telemetryStatus: telemetryStore.status,
+      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+      telemetryKinematicsSessionFresh:
+        telemetryStore.hasCurrentSessionKinematics
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
       skgStatus: skgStore.status,
       nowMs: freshnessContext?.nowMs,
     });
@@ -271,24 +346,47 @@
       : null,
   );
 
+  const fallbackFreshnessContext = $derived<FleetFreshnessContext>({
+    telemetryStatus: telemetryStore.status,
+    telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+    telemetryEvents: resolvedTelemetryEvents,
+    hasCurrentTelemetrySessionSample: (k) =>
+      telemetryStore.hasCurrentSessionSample
+        ? telemetryStore.hasCurrentSessionSample(k)
+        : true,
+    hasCurrentTelemetryKinematicsSample: (k) =>
+      telemetryStore.hasCurrentSessionKinematics
+        ? telemetryStore.hasCurrentSessionKinematics(k)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(k)
+          : true,
+    hasCurrentTelemetryLinkSample: (k) =>
+      telemetryStore.hasCurrentSessionLinkReceipt
+        ? telemetryStore.hasCurrentSessionLinkReceipt(k)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(k)
+          : true,
+    getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
+    getTelemetryLinkByKey: (vkey, sysid) =>
+      telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
+    getTelemetryKeysForSysId: (sysid) =>
+      telemetryStore.getVehicleKeysForSysId?.(sysid),
+    collisionIndex,
+    skgStatus: skgStore.status,
+    skgSynced: skgStore.synced,
+    skgLastSyncedRevision: skgStore.lastSyncedRevision,
+  });
+
   const fleetHealth = $derived(
     summarizeFleetHealth(
       skgStore.entities.values(),
-      resolvedFreshnessContext ?? {
-        telemetryStatus: telemetryStore.status,
-        getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
-        getTelemetryLinkByKey: (vkey, sysid) =>
-          telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
-        skgStatus: skgStore.status,
-        skgSynced: skgStore.synced,
-        skgLastSyncedRevision: skgStore.lastSyncedRevision,
-      },
+      resolvedFreshnessContext ?? fallbackFreshnessContext,
     ),
   );
   const faultedOwnshipEntries = $derived(
     buildFaultedOwnshipEntries(
       skgStore.entities.values(),
-      resolvedFreshnessContext,
+      resolvedFreshnessContext ?? fallbackFreshnessContext,
     ),
   );
 
@@ -585,41 +683,80 @@
               {:else if fleetHealth.state === "unavailable"}
                 Fleet data stream offline.
               {:else}
-                No vehicles detected.
+                Connected · waiting for vehicles.
               {/if}
             </p>
           {:else}
             <ul class="roster-list">
-              {#each skgStore.vehicles as vehicle (vehicle.id)}
+              {#each skgStore.vehicles as rawVehicle (rawVehicle.id)}
+                {@const vehicle = overlayLatestTelemetryTransition(
+                  rawVehicle,
+                  resolvedTelemetryEvents,
+                  collisionIndex,
+                )}
                 {@const vFresh = getVehicleFreshness(vehicle)}
                 {@const isStale = Boolean(vFresh && !vFresh.fresh)}
                 {@const sev = evaluateVehicleSafetySeverity(vehicle, {
                   isStale,
                 })}
+                {@const rosterLabel = formatRosterVehicleLabel(
+                  vehicle,
+                  collisionIndex,
+                )}
+                {@const rosterBaseLabel = formatRosterVehicleBaseLabel(vehicle)}
+                {@const rosterEndpoint = resolveVehicleEndpoint(vehicle)}
+                {@const showRosterEndpointLine = Boolean(
+                  rosterEndpoint && doesVehicleCollide(vehicle, collisionIndex),
+                )}
                 <li>
                   <button
                     type="button"
                     class="roster-btn"
+                    class:colliding={showRosterEndpointLine}
                     class:selected={viewportStore.selectedEntityId ===
                       vehicle.id}
                     data-testid="cop-roster-vehicle"
                     data-entity-id={vehicle.id}
                     data-stale={isStale ? "true" : "false"}
-                    title={`#${vehicle.sysid} ${vehicle.title ?? vehicle.domain}`}
+                    title={rosterEndpoint &&
+                    !rosterLabel.includes(rosterEndpoint)
+                      ? `${rosterLabel} · ${rosterEndpoint}`
+                      : rosterLabel}
                     onclick={() => handleSelectEntity(vehicle.id)}
                   >
-                    <span class="dot vehicle-dot severity-{sev}"></span>
-                    <span class="roster-title">
-                      #{vehicle.sysid}
-                      {vehicle.title ?? vehicle.domain}
-                    </span>
-                    <span class="roster-sub">
-                      {vehicle.domain} · {vehicle.armed
-                        ? "ARMED"
-                        : "DISARMED"}{isStale && vFresh
-                        ? ` · LAST KNOWN (${vFresh.ageLabel})`
-                        : ""}
-                    </span>
+                    {#if showRosterEndpointLine}
+                      <span class="roster-primary-row">
+                        <span class="dot vehicle-dot severity-{sev}"></span>
+                        <span class="roster-title">
+                          {rosterBaseLabel}
+                        </span>
+                        <span class="roster-sub">
+                          {vehicle.domain} · {vehicle.armed
+                            ? "ARMED"
+                            : "DISARMED"}{isStale && vFresh
+                            ? ` · LAST KNOWN (${vFresh.ageLabel})`
+                            : ""}
+                        </span>
+                      </span>
+                      <span
+                        class="roster-endpoint"
+                        data-testid="cop-roster-endpoint"
+                      >
+                        {rosterEndpoint}
+                      </span>
+                    {:else}
+                      <span class="dot vehicle-dot severity-{sev}"></span>
+                      <span class="roster-title">
+                        {rosterLabel}
+                      </span>
+                      <span class="roster-sub">
+                        {vehicle.domain} · {vehicle.armed
+                          ? "ARMED"
+                          : "DISARMED"}{isStale && vFresh
+                          ? ` · LAST KNOWN (${vFresh.ageLabel})`
+                          : ""}
+                      </span>
+                    {/if}
                   </button>
                 </li>
               {/each}
@@ -804,7 +941,14 @@
             {#if activeSection === "summary"}
               {#if vehicleSummary && selectedVehicle}
                 <div class="summary-header" data-testid="cop-summary-identity">
-                  <strong>UXS #{vehicleSummary.sysid}</strong>
+                  <strong
+                    title={vehicleSummary.endpoint &&
+                    !vehicleSummary.targetTag.includes(vehicleSummary.endpoint)
+                      ? `${vehicleSummary.targetTag} (${vehicleSummary.endpoint})`
+                      : vehicleSummary.targetTag}
+                  >
+                    {vehicleSummary.targetTag}
+                  </strong>
                   <span class="muted">{vehicleSummary.domain}</span>
                 </div>
                 {#if selectedVehicle.title}
@@ -820,7 +964,10 @@
                 <dl class="kv-grid">
                   <div>
                     <dt>Authority</dt>
-                    <dd data-testid="cop-summary-authority">
+                    <dd
+                      data-testid="cop-summary-authority"
+                      title={vehicleSummary.authorityBadge.protocolLabel}
+                    >
                       {vehicleSummary.authorityBadge.label}
                     </dd>
                   </div>
@@ -836,9 +983,15 @@
                   </div>
                   <div>
                     <dt>Freshness</dt>
-                    <dd data-testid="cop-summary-freshness">
-                      {selectedFreshness && !selectedFreshness.fresh
+                    <dd
+                      data-testid="cop-summary-freshness"
+                      title={selectedFreshness && !selectedFreshness.fresh
                         ? selectedFreshness.statusLabel
+                        : undefined}
+                    >
+                      {selectedFreshness && !selectedFreshness.fresh
+                        ? (vehicleSummary.freshnessDisplayLabel ??
+                          selectedFreshness.statusLabel)
                         : "LIVE"}
                     </dd>
                   </div>
@@ -935,7 +1088,16 @@
                 </div>
               {:else if poisonedSummary}
                 <div class="summary-header" data-testid="cop-summary-identity">
-                  <strong>UXS #{poisonedSummary.sysid}</strong>
+                  <strong
+                    title={poisonedSummary.endpoint &&
+                    !poisonedSummary.targetTag.includes(
+                      poisonedSummary.endpoint,
+                    )
+                      ? `${poisonedSummary.targetTag} (${poisonedSummary.endpoint})`
+                      : poisonedSummary.targetTag}
+                  >
+                    {poisonedSummary.targetTag}
+                  </strong>
                   <span class="chip-error">POISONED</span>
                 </div>
                 <dl class="kv-grid">
@@ -1042,9 +1204,17 @@
                       <button
                         type="button"
                         class="exception-select"
+                        title={entry.endpoint &&
+                        !entry.targetTag.includes(entry.endpoint)
+                          ? entry.protocolLabel
+                            ? `${entry.targetTag} (${entry.endpoint}) · ${entry.protocolLabel}`
+                            : `${entry.targetTag} (${entry.endpoint})`
+                          : entry.protocolLabel
+                            ? `${entry.targetTag} · ${entry.protocolLabel}`
+                            : entry.targetTag}
                         onclick={() => handleSelectEntity(entry.id)}
                       >
-                        <strong>UXS #{entry.sysid}</strong>
+                        <strong>{entry.targetTag}</strong>
                         <span>{entry.statusLabel}</span>
                       </button>
                       {#if entry.staleLabel}
@@ -1353,6 +1523,33 @@
 
   .roster-btn.selected {
     border-color: var(--ui-border-interactive, #3b82f6);
+  }
+
+  .roster-btn.colliding {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .roster-primary-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .roster-endpoint {
+    display: block;
+    padding-left: 13px;
+    font-size: 10px;
+    line-height: 1.25;
+    font-weight: 600;
+    color: var(--skg-node-contact, #38bdf8);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    overflow: visible;
   }
 
   .roster-title {

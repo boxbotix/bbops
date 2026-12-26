@@ -54,8 +54,12 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
 
   const banner = page.getByTestId("vehicle-authority-banner").first();
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+    "Manual mode selected",
     { timeout: 10_000 },
+  );
+  await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+    "data-authority",
+    "companion-teleop",
   );
   await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
     timeout: 10_000,
@@ -68,8 +72,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // Inject wrong-key P1 override and replayed P4 failsafe frames: neither may mutate live vehicle authority!
   await signingStack.injectForgedAndReplay(1);
   await page.waitForTimeout(300);
-  await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+  await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+    "data-authority",
+    "companion-teleop",
     { timeout: 10_000 },
   );
 
@@ -97,6 +102,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
     "warmup_holdoff",
+  );
+  await expect(banner.getByTestId("authority-badge")).toHaveText(
+    "Manual mode selected · signing warmup",
   );
   await expect(modeTeleopBtn).toBeDisabled();
   await expect(engageBtn).toBeDisabled();
@@ -150,6 +158,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   });
   await expect(modeTeleopBtn).toBeEnabled({ timeout: 10_000 });
   await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
+  await expect(banner.getByTestId("authority-badge")).toHaveText(
+    "Manual control ready",
+  );
 
   // Unlock vehicle clock_sync_locked -> signed motion controls MUST gate while Hold Position & Disarm stay enabled.
   await signingStack.setClockSyncLocked(1, false);
@@ -157,6 +168,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(gateBanner).toHaveAttribute(
     "data-gate-reason",
     "clock_sync_unlocked",
+  );
+  await expect(banner.getByTestId("authority-badge")).toHaveText(
+    "Manual mode selected · clock unlocked",
   );
   await expect(modeTeleopBtn).toBeDisabled();
   await expect(engageBtn).toBeDisabled();

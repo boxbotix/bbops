@@ -39,17 +39,27 @@ import {
   buildFilmstripItems,
   buildHealthStrip,
   buildVehicleBannerView,
+  buildVehicleCollisionIndex,
   classifyCopViewportTier,
   closeCopPanelOnEscape,
   computeFlightMetrics,
+  deriveControlButtonEnablement,
+  deriveFallbackP2Readiness,
+  doesVehicleCollide,
   evaluatePoisonedVehicleFreshness,
   evaluateVehicleFreshness,
   evaluateVehicleSafetySeverity,
   formatArmedBadge,
   formatAuthorityBadge,
+  formatCompactObservationAge,
+  formatHudVehicleLabel,
   formatLinkTierBadge,
+  formatLiveVideoStaleCopy,
   formatObservationAge,
+  formatRosterVehicleLabel,
   formatVehicleHudReadouts,
+  formatVehicleTargetTag,
+  measureDistinctTelemetryFreshness,
   quaternionToEulerDeg,
   resolveCopPanelLayout,
   resolveLiveVehiclePose,
@@ -205,29 +215,55 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       altitudeRelM: 18,
     });
 
-    // All 4 ControlAuthority states and 4 LinkTiers.
+    // All 4 ControlAuthority states (plain-English primary labels + protocol tooltips, P2 authority separated from Engage readiness) and 4 LinkTiers.
     expect(formatAuthorityBadge("direct-crsf-override")).toEqual({
       code: "P1",
       authority: "direct-crsf-override",
-      label: "P1 DirectCrsfOverride",
+      label: "RC pilot override · ground station locked",
+      protocolLabel: "P1 DirectCrsfOverride · direct-crsf-override",
       severity: "warning",
     });
     expect(formatAuthorityBadge("companion-teleop")).toEqual({
       code: "P2",
       authority: "companion-teleop",
-      label: "P2 CompanionTeleop",
+      label: "Manual mode selected",
+      protocolLabel: "P2 CompanionTeleop · companion-teleop",
       severity: "nominal",
+    });
+    expect(
+      formatAuthorityBadge("companion-teleop", {
+        p2Readiness: { state: "ready" },
+      }),
+    ).toEqual({
+      code: "P2",
+      authority: "companion-teleop",
+      label: "Manual control ready",
+      protocolLabel: "P2 CompanionTeleop · companion-teleop",
+      severity: "nominal",
+    });
+    expect(
+      formatAuthorityBadge("companion-teleop", {
+        p2Readiness: { state: "engaged" },
+      }),
+    ).toEqual({
+      code: "P2",
+      authority: "companion-teleop",
+      label: "Manual control active · Esc to release",
+      protocolLabel: "P2 CompanionTeleop · companion-teleop",
+      severity: "success",
     });
     expect(formatAuthorityBadge("companion-autonomous")).toEqual({
       code: "P3",
       authority: "companion-autonomous",
-      label: "P3 CompanionAutonomous",
+      label: "Autonomous mode active",
+      protocolLabel: "P3 CompanionAutonomous · companion-autonomous",
       severity: "nominal",
     });
     expect(formatAuthorityBadge("mcu-failsafe")).toEqual({
       code: "P4",
       authority: "mcu-failsafe",
-      label: "P4 McuFailsafe",
+      label: "Vehicle failsafe active · manual control unavailable",
+      protocolLabel: "P4 McuFailsafe · mcu-failsafe",
       severity: "error",
     });
 
@@ -329,9 +365,14 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     expect(
       vehicleHost.querySelector('[data-testid="vehicle-authority-banner"]'),
     ).not.toBeNull();
-    expect(
-      vehicleHost.querySelector('[data-testid="authority-badge"]')?.textContent,
-    ).toContain("P2 CompanionTeleop");
+    const mountedAuthBadge = vehicleHost.querySelector(
+      '[data-testid="authority-badge"]',
+    );
+    expect(mountedAuthBadge?.textContent).toContain("Manual mode selected");
+    expect(mountedAuthBadge?.getAttribute("title")).toBe(
+      "P2 CompanionTeleop · companion-teleop",
+    );
+    expect(mountedAuthBadge?.getAttribute("data-authority-code")).toBe("P2");
     unmount(vehicleApp);
     vehicleHost.remove();
 
@@ -3508,7 +3549,7 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     expect(preSyncOffline.state).toBe("unavailable");
     expect(preSyncOffline.badgeLabel).toBe("FLEET DATA UNAVAILABLE");
 
-    // Synced with 0 UXS vehicles (even with an external COP contact) -> "empty", never nominal.
+    // Synced with 0 UXS vehicles (even with an external COP contact) -> "empty" ("Connected · waiting for vehicles"), never nominal.
     const syncedEmptyWithContact = summarizeFleetHealth(
       [makeSampleExternalContact()],
       {
@@ -3518,12 +3559,15 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       },
     );
     expect(syncedEmptyWithContact.state).toBe("empty");
-    expect(syncedEmptyWithContact.badgeLabel).toBe("No vehicles detected");
+    expect(syncedEmptyWithContact.badgeLabel).toBe(
+      "Connected · waiting for vehicles",
+    );
 
     // 2. Operator-facing stream pills name Telemetry and Fleet data; WS1/WS2 live in detailLabel.
     const pillsDegraded = summarizeStreamReadiness({
       telemetryStatus: "disconnected",
-      telemetryVehicleCount: 0,
+      freshTelemetryVehicleCount: 0,
+      knownVehicleCount: 0,
       skgStatus: "connected",
       skgSynced: true,
       skgLastSyncedRevision: 4,
@@ -5403,5 +5447,1277 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
     expect(autoReveals).toBeGreaterThan(5);
     expect(escapeCloses).toBeGreaterThan(10);
     expect(escapeNoops).toBeGreaterThan(10);
+  });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("disambiguates <host:port> on sysid and title collisions, separates P2 readiness from authority, measures distinct-key fault-independent stream readiness, and matches button-derived live-video lock reference model (#137)", () => {
+    const nowMs = Date.parse("2026-12-25T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+
+    // 1. Unique fleet (distinct sysids + distinct titles) keeps compact labels without <host:port> clutter.
+    const unique1 = makeSampleVehicle({
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+      vehicleKey: "v4-127-0-0-1-p14561-s1",
+      endpoint: "127.0.0.1:14561",
+      sysid: 1,
+      title: "Falcon",
+      domain: "quadcopter",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const unique2 = makeSampleVehicle({
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+      vehicleKey: "v4-127-0-0-1-p14562-s2",
+      endpoint: "127.0.0.1:14562",
+      sysid: 2,
+      title: "Vanguard",
+      domain: "rover",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const uniqueIdx = buildVehicleCollisionIndex([unique1, unique2]);
+    expect(doesVehicleCollide(unique1, uniqueIdx)).toBe(false);
+    expect(formatVehicleTargetTag(unique1, uniqueIdx)).toBe("UXS #1");
+    expect(formatRosterVehicleLabel(unique1, uniqueIdx)).toBe("#1 Falcon");
+    expect(formatHudVehicleLabel(unique1, uniqueIdx)).toBe(
+      "SYS#1 · quadcopter",
+    );
+
+    // 2. Duplicate sysid across distinct IPv4/IPv6 endpoints AND duplicate trimmed case-insensitive titles across distinct sysids both trigger <host:port>.
+    const dupSysB = makeSampleVehicle({
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v6-fd000000000000000000000000000001-p14563-s1",
+      vehicleKey: "v6-fd000000000000000000000000000001-p14563-s1",
+      endpoint: "[fd00::1]:14563",
+      sysid: 1,
+      title: "Osprey",
+      domain: "quadcopter",
+      authority: "mcu-failsafe",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const dupTitle3 = makeSampleVehicle({
+      id: "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14564-s3",
+      vehicleKey: "v4-127-0-0-1-p14564-s3",
+      endpoint: "127.0.0.1:14564",
+      sysid: 3,
+      title: "  vanguard  ",
+      domain: "surface-boat",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const collIdx = buildVehicleCollisionIndex([
+      unique1,
+      dupSysB,
+      unique2,
+      dupTitle3,
+    ]);
+    expect(formatVehicleTargetTag(unique1, collIdx)).toBe(
+      "UXS #1 · 127.0.0.1:14561",
+    );
+    expect(formatVehicleTargetTag(dupSysB, collIdx)).toBe(
+      "UXS #1 · [fd00::1]:14563",
+    );
+    expect(formatVehicleTargetTag(unique2, collIdx)).toBe(
+      "UXS #2 · 127.0.0.1:14562",
+    );
+    expect(formatVehicleTargetTag(dupTitle3, collIdx)).toBe(
+      "UXS #3 · 127.0.0.1:14564",
+    );
+    expect(formatRosterVehicleLabel(unique1, collIdx)).toBe(
+      "#1 Falcon · 127.0.0.1:14561",
+    );
+    expect(formatRosterVehicleLabel(unique2, collIdx)).toBe(
+      "#2 Vanguard · 127.0.0.1:14562",
+    );
+    expect(formatHudVehicleLabel(dupSysB, collIdx)).toBe(
+      "SYS#1 · [fd00::1]:14563 · quadcopter",
+    );
+
+    const strip = buildFilmstripItems(
+      [unique1, dupSysB, unique2, dupTitle3],
+      [],
+      undefined,
+      { collisionIndex: collIdx, nowMs },
+    );
+    expect(strip.map((i) => i.secondaryLabel)).toEqual([
+      "#1 · 127.0.0.1:14561 · P2 · ARMED",
+      "#1 · [fd00::1]:14563 · P4 · ARMED",
+      "#2 · 127.0.0.1:14562 · P2 · ARMED",
+      "#3 · 127.0.0.1:14564 · P2 · ARMED",
+    ]);
+
+    const faultSummary = summarizeFleetHealth(
+      [unique1, dupSysB, unique2, dupTitle3],
+      {
+        skgStatus: "connected",
+        skgSynced: true,
+        collisionIndex: collIdx,
+        nowMs,
+      },
+    );
+    expect(faultSummary.firstFaultLabel).toBe("UXS #1 · [fd00::1]:14563 · P4");
+    const faultEntries = buildFaultedOwnshipEntries([unique1, dupSysB], {
+      collisionIndex: collIdx,
+      nowMs,
+    });
+    expect(faultEntries[0]?.targetTag).toBe("UXS #1 · [fd00::1]:14563");
+    expect(faultEntries[0]?.statusLabel).toBe(
+      "Vehicle failsafe active · manual control unavailable",
+    );
+    expect(faultEntries[0]?.protocolLabel).toBe(
+      "P4 McuFailsafe · mcu-failsafe",
+    );
+
+    // 3. P2 fallback readiness distinguishes disarmed, supervisory, stale, link-lost, and neutral unknown states.
+    const freshView = evaluateVehicleFreshness(unique1, { nowMs });
+    expect(
+      deriveFallbackP2Readiness({ ...unique1, armed: false }, freshView),
+    ).toEqual({ state: "locked", reason: "disarmed" });
+    expect(
+      deriveFallbackP2Readiness(
+        { ...unique1, linkTier: "mesh-supervisory" },
+        freshView,
+      ),
+    ).toEqual({ state: "locked", reason: "supervisory link" });
+    expect(deriveFallbackP2Readiness(unique1, freshView)).toEqual({
+      state: "unknown",
+    });
+    const staleTimeoutView = evaluateVehicleFreshness(unique1, {
+      nowMs: nowMs + 6_000,
+    });
+    expect(deriveFallbackP2Readiness(unique1, staleTimeoutView)).toEqual({
+      state: "locked",
+      reason: "vehicle data stale",
+    });
+
+    // 4. Exhaustive 64-case literal truth-table check for button-derived live-video stale lock copy (zero shared predicates with production code).
+    expect(formatCompactObservationAge(6_200)).toBe("6s");
+    const H = ["Hold Position"] as const;
+    const HD = ["Hold Position", "Disarm"] as const;
+    const D = ["Disarm"] as const;
+    const HTM = ["Hold Position", "Teleop Mode", "Auto Mode"] as const;
+    const HTMD = [
+      "Hold Position",
+      "Teleop Mode",
+      "Auto Mode",
+      "Disarm",
+    ] as const;
+    const AHTM = ["Arm", "Hold Position", "Teleop Mode", "Auto Mode"] as const;
+    const AHTMD = [
+      "Arm",
+      "Hold Position",
+      "Teleop Mode",
+      "Auto Mode",
+      "Disarm",
+    ] as const;
+    const NONE = [] as const;
+    // Columns: [mask, arm, holdPosition, teleopMode, autoMode, disarm, enabledLabels]
+    // Bits: 1=canIssueStandardCommand, 2=canEmergencyDisarm, 4=armed, 8=isCommandPending, 16=submittingDisarm, 32=signingMotionBlocked
+    const EXPECTED_64_BUTTON_MATRIX: ReadonlyArray<
+      readonly [
+        number,
+        boolean,
+        boolean,
+        boolean,
+        boolean,
+        boolean,
+        readonly string[],
+      ]
+    > = [
+      [0, false, false, false, false, false, NONE],
+      [1, true, true, true, true, false, AHTM],
+      [2, false, false, false, false, true, D],
+      [3, true, true, true, true, true, AHTMD],
+      [4, false, false, false, false, false, NONE],
+      [5, false, true, true, true, false, HTM],
+      [6, false, false, false, false, true, D],
+      [7, false, true, true, true, true, HTMD],
+      [8, false, false, false, false, false, NONE],
+      [9, false, false, false, false, false, NONE],
+      [10, false, false, false, false, true, D],
+      [11, false, false, false, false, true, D],
+      [12, false, false, false, false, false, NONE],
+      [13, false, false, false, false, false, NONE],
+      [14, false, false, false, false, true, D],
+      [15, false, false, false, false, true, D],
+      [16, false, false, false, false, false, NONE],
+      [17, true, true, true, true, false, AHTM],
+      [18, false, false, false, false, false, NONE],
+      [19, true, true, true, true, false, AHTM],
+      [20, false, false, false, false, false, NONE],
+      [21, false, true, true, true, false, HTM],
+      [22, false, false, false, false, false, NONE],
+      [23, false, true, true, true, false, HTMD.slice(0, 3)],
+      [24, false, false, false, false, false, NONE],
+      [25, false, false, false, false, false, NONE],
+      [26, false, false, false, false, false, NONE],
+      [27, false, false, false, false, false, NONE],
+      [28, false, false, false, false, false, NONE],
+      [29, false, false, false, false, false, NONE],
+      [30, false, false, false, false, false, NONE],
+      [31, false, false, false, false, false, NONE],
+      [32, false, false, false, false, false, NONE],
+      [33, false, true, false, false, false, H],
+      [34, false, false, false, false, true, D],
+      [35, false, true, false, false, true, HD],
+      [36, false, false, false, false, false, NONE],
+      [37, false, true, false, false, false, H],
+      [38, false, false, false, false, true, D],
+      [39, false, true, false, false, true, HD],
+      [40, false, false, false, false, false, NONE],
+      [41, false, false, false, false, false, NONE],
+      [42, false, false, false, false, true, D],
+      [43, false, false, false, false, true, D],
+      [44, false, false, false, false, false, NONE],
+      [45, false, false, false, false, false, NONE],
+      [46, false, false, false, false, true, D],
+      [47, false, false, false, false, true, D],
+      [48, false, false, false, false, false, NONE],
+      [49, false, true, false, false, false, H],
+      [50, false, false, false, false, false, NONE],
+      [51, false, true, false, false, false, H],
+      [52, false, false, false, false, false, NONE],
+      [53, false, true, false, false, false, H],
+      [54, false, false, false, false, false, NONE],
+      [55, false, true, false, false, false, H],
+      [56, false, false, false, false, false, NONE],
+      [57, false, false, false, false, false, NONE],
+      [58, false, false, false, false, false, NONE],
+      [59, false, false, false, false, false, NONE],
+      [60, false, false, false, false, false, NONE],
+      [61, false, false, false, false, false, NONE],
+      [62, false, false, false, false, false, NONE],
+      [63, false, false, false, false, false, NONE],
+    ];
+    expect(EXPECTED_64_BUTTON_MATRIX).toHaveLength(64);
+    for (const [
+      mask,
+      expArm,
+      expHold,
+      expTeleop,
+      expAuto,
+      expDisarm,
+      expectedLabels,
+    ] of EXPECTED_64_BUTTON_MATRIX) {
+      const actual = deriveControlButtonEnablement({
+        canIssueStandardCommand: Boolean(mask & 1),
+        canEmergencyDisarm: Boolean(mask & 2),
+        armed: Boolean(mask & 4),
+        isCommandPending: Boolean(mask & 8),
+        submittingAction: mask & 16 ? "disarm" : null,
+        signingMotionBlocked: Boolean(mask & 32),
+      });
+      expect(actual).toEqual({
+        arm: expArm,
+        holdPosition: expHold,
+        teleopMode: expTeleop,
+        autoMode: expAuto,
+        disarm: expDisarm,
+        enabledLabels: [...expectedLabels],
+      });
+
+      const copy = formatLiveVideoStaleCopy(6_000, actual.enabledLabels);
+      if (expectedLabels.length === 0) {
+        expect(copy).toBe("Video live · vehicle data 6s old · controls locked");
+      } else {
+        expect(copy).toBe(
+          `Video live · vehicle data 6s old · manual control locked (${expectedLabels.join(", ")} available)`,
+        );
+      }
+    }
+
+    // Unique-peer filmstrip and faulted entries preserve <host:port> endpoint metadata for hover tooltips.
+    const uniqueFaulted = makeSampleVehicle({
+      ...unique1,
+      authority: "mcu-failsafe",
+    });
+    const uniqueStrip = buildFilmstripItems([uniqueFaulted], [], undefined, {
+      nowMs,
+    });
+    expect(uniqueStrip[0]?.secondaryLabel).toBe("#1 · P4 · ARMED");
+    expect(uniqueStrip[0]?.endpoint).toBe("127.0.0.1:14561");
+    expect(uniqueStrip[0]?.tooltipLabel).toBe(
+      "Falcon · #1 · P4 · ARMED (127.0.0.1:14561)",
+    );
+    const uniqueFaultEntries = buildFaultedOwnshipEntries([uniqueFaulted], {
+      nowMs,
+    });
+    expect(uniqueFaultEntries[0]?.targetTag).toBe("UXS #1");
+    expect(uniqueFaultEntries[0]?.endpoint).toBe("127.0.0.1:14561");
+
+    // 5. Distinct-key stream readiness stays Live across fresh P4 faults, degrades on silence, and never infers from retained counts.
+    const telemetryStore = createTelemetryStore({
+      now: () => nowMs,
+    });
+    telemetryStore.connect("ws://127.0.0.1:8081/ws");
+    // Empty startup: 0 known vehicles -> Connected · waiting for vehicles.
+    expect(
+      summarizeStreamReadiness({
+        telemetryStatus: "connected",
+        freshTelemetryVehicleCount: 0,
+        knownVehicleCount: 0,
+        skgStatus: "connected",
+        skgSynced: true,
+        skgEntityCount: 0,
+      }).telemetry.stateLabel,
+    ).toBe("Connected · waiting for vehicles");
+
+    // Fresh healthy vehicle + fresh P4 faulted vehicle -> both fresh by distinct key -> Telemetry stays Live (2) while fleetHealth is fault!
+    const countsWithFreshFault = measureDistinctTelemetryFreshness(
+      [unique1, dupSysB],
+      {
+        status: "connected",
+        getLinkState: () => undefined,
+        kinematicsByKeyEntries: () =>
+          new Map([
+            [
+              "v4-127-0-0-1-p14561-s1",
+              { sysid: 1, receivedAtMs: nowMs } as never,
+            ],
+          ]).entries(),
+      },
+      { skgStatus: "connected", skgSynced: true, nowMs },
+    );
+    expect(countsWithFreshFault).toEqual({
+      freshTelemetryVehicleCount: 2,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: null,
+    });
+    const pillsFreshFault = summarizeStreamReadiness({
+      telemetryStatus: "connected",
+      ...countsWithFreshFault,
+      skgStatus: "connected",
+      skgSynced: true,
+      skgEntityCount: 2,
+    });
+    expect(pillsFreshFault.telemetry.tone).toBe("connected");
+    expect(pillsFreshFault.telemetry.stateLabel).toBe("Live (2)");
+    const healthFreshFault = summarizeFleetHealth([unique1, dupSysB], {
+      collisionIndex: collIdx,
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs,
+    });
+    expect(healthFreshFault.state).toBe("fault");
+
+    // Advance +6s with no new observations -> both silent -> Telemetry degrades to 6s old (0/2 live) while retaining P4 fault!
+    const countsSilent = measureDistinctTelemetryFreshness(
+      [unique1, dupSysB],
+      {
+        status: "connected",
+        getLinkState: () => undefined,
+        kinematicsByKeyEntries: () =>
+          new Map([
+            [
+              "v4-127-0-0-1-p14561-s1",
+              { sysid: 1, receivedAtMs: nowMs } as never,
+            ],
+          ]).entries(),
+      },
+      { skgStatus: "connected", skgSynced: true, nowMs: nowMs + 6_000 },
+    );
+    expect(countsSilent).toEqual({
+      freshTelemetryVehicleCount: 0,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: "6s",
+    });
+    const pillsSilent = summarizeStreamReadiness({
+      telemetryStatus: "connected",
+      ...countsSilent,
+      skgStatus: "connected",
+      skgSynced: true,
+      skgEntityCount: 2,
+    });
+    expect(pillsSilent.telemetry.tone).toBe("degraded");
+    expect(pillsSilent.telemetry.stateLabel).toBe(
+      "Vehicle data 6s old (0/2 live)",
+    );
+    telemetryStore.disconnect();
+
+    // 6. Bare WS1 reconnect excludes pre-disconnect retained samples inside both 4s (sitl-local) and 11s (mesh-supervisory)
+    //    windows until a post-reconnect packet arrives, while preserving independently fresh WS2 fallback!
+    let reconnectClockMs = nowMs;
+    const ws1Rig = new MockWebSocketRig();
+    const liveTelStore = createTelemetryStore({
+      now: () => reconnectClockMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    liveTelStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+
+    const sitlP4 = makeSampleVehicle({
+      ...unique1,
+      authority: "mcu-failsafe",
+      linkTier: "sitl-local",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const supP2 = makeSampleVehicle({
+      ...unique2,
+      linkTier: "mesh-supervisory",
+      observedAt: nowIso,
+      stateObservedAt: nowIso,
+      stateIngestedAtMs: nowMs,
+      stateIngestedLive: true,
+    });
+    const emitKin = (key: string, endpoint: string, sysid: number) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [1, 2, -10],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [37.7749, -122.4194, 20],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: reconnectClockMs,
+          },
+        }),
+      );
+    };
+    emitKin("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1);
+    emitKin("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2);
+
+    // Drop WS1 and WS2 at +50 ms, reopen ONLY WS1 at +650 ms (inside 4s window) and check at +10,500 ms (inside 15s supervisory window).
+    reconnectClockMs = nowMs + 50;
+    ws1Rig.latest.serverDrop(1006, "dropped");
+    reconnectClockMs = nowMs + 650;
+    liveTelStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+    expect(liveTelStore.status).toBe("connected");
+    // Retained samples remain known in store, but neither has a post-reconnect packet while WS2 is reconnecting!
+    for (const probeMs of [nowMs + 650, nowMs + 3_500, nowMs + 10_500]) {
+      reconnectClockMs = probeMs;
+      const bareReconnectCounts = measureDistinctTelemetryFreshness(
+        [sitlP4, supP2],
+        liveTelStore,
+        {
+          telemetryStatus: liveTelStore.status,
+          telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+          skgStatus: "reconnecting",
+          skgSynced: false,
+          nowMs: probeMs,
+        },
+      );
+      expect(bareReconnectCounts.freshTelemetryVehicleCount).toBe(0);
+      expect(bareReconnectCounts.knownVehicleCount).toBe(2);
+    }
+
+    // Independently fresh WS2 fallback remains Live (2) even before any post-reconnect WS1 packet arrives!
+    reconnectClockMs = nowMs + 1_500;
+    const ws2FallbackCounts = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(ws2FallbackCounts.freshTelemetryVehicleCount).toBe(2);
+    expect(ws2FallbackCounts.knownVehicleCount).toBe(2);
+
+    // Now return WS2 to reconnecting at +10,500 ms and deliver a fresh post-reconnect WS1 packet for vehicle #2, then #1!
+    reconnectClockMs = nowMs + 10_500;
+    emitKin("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2);
+    const afterFirstPostReconnectPkt = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(afterFirstPostReconnectPkt).toEqual({
+      freshTelemetryVehicleCount: 1,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: "10s",
+    });
+
+    emitKin("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1);
+    const afterBothPostReconnectPkts = measureDistinctTelemetryFreshness(
+      [sitlP4, supP2],
+      liveTelStore,
+      {
+        telemetryStatus: liveTelStore.status,
+        telemetryLastDisconnectedAt: liveTelStore.lastDisconnectedAt,
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: reconnectClockMs,
+      },
+    );
+    expect(afterBothPostReconnectPkts).toEqual({
+      freshTelemetryVehicleCount: 2,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: null,
+    });
+    liveTelStore.disconnect();
+  });
+
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Renderer-agnostic ViewportAdapter, surface-vs-safety-HUD layer split, and multi-domain tactical canvas
+  it("validates watermark-gated per-sample session evidence, single-pass iterable materialization, durable safety event retention across clearEvents/ring wrap/out-of-order/eviction, tier-first banner freshness, and TacticalCanvas overlaid safety tone", () => {
+    const t0Ms = Date.parse("2026-11-26T10:00:00.000Z");
+    const t0Iso = new Date(t0Ms).toISOString();
+    let clockMs = t0Ms;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telStore = createTelemetryStore({
+      now: () => clockMs,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      now: () => clockMs,
+      createSocket: ws2Rig.createSocket,
+    });
+    telStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    skgStore.connect("ws://127.0.0.1:8082/ws/graph");
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const veh1 = makeSampleVehicle({
+      id: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+      sysid: 1,
+      vehicleKey: "v4-127-0-0-1-p14561-s1",
+      endpoint: "127.0.0.1:14561",
+      linkTier: "sitl-local",
+      authority: "companion-teleop",
+      armed: true,
+      observedAt: t0Iso,
+      poseObservedAt: t0Iso,
+      stateObservedAt: t0Iso,
+      ingestedAtMs: t0Ms,
+      poseIngestedAtMs: t0Ms,
+      poseIngestedLive: true,
+      stateIngestedAtMs: t0Ms,
+      stateIngestedLive: true,
+    });
+    const veh2 = makeSampleVehicle({
+      id: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+      sysid: 2,
+      title: "Quad-2",
+      vehicleKey: "v4-127-0-0-1-p14562-s2",
+      endpoint: "127.0.0.1:14562",
+      linkTier: "mesh-supervisory",
+      authority: "companion-teleop",
+      armed: true,
+      observedAt: t0Iso,
+      poseObservedAt: t0Iso,
+      stateObservedAt: t0Iso,
+      ingestedAtMs: t0Ms,
+      poseIngestedAtMs: t0Ms,
+      poseIngestedLive: true,
+      stateIngestedAtMs: t0Ms,
+      stateIngestedLive: true,
+    });
+
+    const emitKinematics = (
+      key: string,
+      endpoint: string,
+      sysid: number,
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 32,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [4, 2, -10],
+            has_local_pos: true,
+            ned_vel: [1, 0, 0],
+            lat_lon_alt: [30.2673, -97.7431, 160],
+            has_global_pos: true,
+            hdg_deg: 45,
+            has_heading: true,
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+    const emitStatusText = (
+      key: string,
+      endpoint: string,
+      sysid: number,
+      entityId: string,
+      ts: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key}`,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid,
+            entity_id: entityId,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 253,
+            kind: "statustext",
+            reasons: ["statustext"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: sysid === 2 ? "mesh-supervisory" : "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            status_text: {
+              severity: 6,
+              text: "heartbeat info",
+              id: 0,
+              chunk_seq: 0,
+            },
+            timestamp: ts,
+          },
+        }),
+      );
+    };
+
+    emitKinematics("v4-127-0-0-1-p14561-s1", "127.0.0.1:14561", 1, t0Ms);
+    emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, t0Ms);
+
+    // 1. Single-pass iterable (Map.prototype.values()) without collisionIndex matches array materialization (2/2, never 0/0).
+    const singlePassMap = new Map([
+      [veh1.id, veh1],
+      [veh2.id, veh2],
+    ]);
+    const countsFromIterator = measureDistinctTelemetryFreshness(
+      singlePassMap.values(),
+      telStore,
+      { nowMs: t0Ms, skgStatus: "connected", skgSynced: true },
+    );
+    const countsFromArray = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      { nowMs: t0Ms, skgStatus: "connected", skgSynced: true },
+    );
+    expect(countsFromIterator).toEqual({
+      freshTelemetryVehicleCount: 2,
+      knownVehicleCount: 2,
+      oldestStaleAgeLabel: null,
+    });
+    expect(countsFromIterator).toEqual(countsFromArray);
+
+    // 2. Disconnect WS1 at +50 ms and reconnect bare at +650 ms.
+    clockMs = t0Ms + 50;
+    ws1Rig.latest.serverDrop(1006, "ws1-drop");
+    clockMs = t0Ms + 650;
+    telStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    ws1Rig.latest.serverOpen();
+
+    // 2A. Delayed back-dated STATUSTEXT (timestamp: t0 - 5000 < lastPacketTimestamp: t0) arrives at +670 ms on both vehicles:
+    //     watermark does NOT advance, so neither link freshness nor pose freshness revives in either 4s (+3.5s) or 11s (+11s) windows when WS2 is offline!
+    clockMs = t0Ms + 670;
+    emitStatusText(
+      "v4-127-0-0-1-p14561-s1",
+      "127.0.0.1:14561",
+      1,
+      veh1.id,
+      t0Ms - 5_000,
+    );
+    emitStatusText(
+      "v4-127-0-0-1-p14562-s2",
+      "127.0.0.1:14562",
+      2,
+      veh2.id,
+      t0Ms - 5_000,
+    );
+    expect(
+      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14561-s1"),
+    ).toBe(false);
+    expect(
+      telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14561-s1"),
+    ).toBe(false);
+    expect(
+      telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
+    ).toBe(false);
+    for (const probeMs of [t0Ms + 700, t0Ms + 3_500, t0Ms + 11_000]) {
+      const offlineCounts = measureDistinctTelemetryFreshness(
+        [veh1, veh2],
+        telStore,
+        {
+          telemetryStatus: telStore.status,
+          skgStatus: "reconnecting",
+          skgSynced: false,
+          nowMs: probeMs,
+        },
+      );
+      expect(offlineCounts.freshTelemetryVehicleCount).toBe(0);
+      expect(offlineCounts.knownVehicleCount).toBe(2);
+      const offlinePose1 = resolveLiveVehiclePose(veh1, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14561-s1"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14561-s1"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14561-s1",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: probeMs,
+      });
+      const offlinePose2 = resolveLiveVehiclePose(veh2, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14562-s2",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: probeMs,
+      });
+      expect(offlinePose1.stale).toBe(true);
+      expect(offlinePose2.stale).toBe(true);
+    }
+
+    // With fresh WS2 fallback at +3,500 ms (both fresh) and +11,000 ms (supervisory veh2 fresh, sitl veh1 stale past 5s):
+    const ws2FallbackAt3500 = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      {
+        telemetryStatus: telStore.status,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: t0Ms + 3_500,
+      },
+    );
+    expect(ws2FallbackAt3500.freshTelemetryVehicleCount).toBe(2);
+    const ws2FallbackAt11000 = measureDistinctTelemetryFreshness(
+      [veh1, veh2],
+      telStore,
+      {
+        telemetryStatus: telStore.status,
+        skgStatus: "connected",
+        skgSynced: true,
+        nowMs: t0Ms + 11_000,
+      },
+    );
+    expect(ws2FallbackAt11000.freshTelemetryVehicleCount).toBe(1);
+
+    // 2B. Mounted VehicleHud animation loop (renderTick + $effect) across +670 ms (back-dated STATUSTEXT),
+    //     +800 ms (current watermark-valid STATUSTEXT), and +900 ms (post-reconnect kinematics):
+    //     canvas "STALE TELEMETRY" warning and DOM data-stale hold at +670 ms and +800 ms and clear only at +900 ms!
+    const drawnHudTexts: string[] = [];
+    const hudMockCtx = {
+      canvas: null,
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      setTransform: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      fillText: vi.fn((text: string) => {
+        drawnHudTexts.push(String(text));
+      }),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+    } as unknown as CanvasRenderingContext2D;
+    const hudRafQueue: FrameRequestCallback[] = [];
+    const hudGetCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((id: string) =>
+        id === "2d"
+          ? hudMockCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+    const hudRafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        hudRafQueue.push(cb);
+        return hudRafQueue.length;
+      });
+    const hudCafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => undefined);
+    const hudMountHost = document.createElement("div");
+    document.body.appendChild(hudMountHost);
+    clockMs = t0Ms + 670;
+    const mountedHud = mount(VehicleHud, {
+      target: hudMountHost,
+      props: {
+        telemetryStore: telStore,
+        vehicle: veh2,
+        skgStatus: "reconnecting",
+        now: () => clockMs,
+      },
+    });
+    const runOneHudRafStep = () => {
+      drawnHudTexts.length = 0;
+      const nextCb = hudRafQueue.shift();
+      expect(nextCb).toBeDefined();
+      nextCb!(clockMs);
+      flushSync();
+    };
+    try {
+      flushSync();
+      // +670 ms (after back-dated STATUSTEXT): both DOM and canvas report stale!
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("true");
+      expect(drawnHudTexts).toContain("STALE TELEMETRY");
+
+      // +800 ms: current watermark-valid STATUSTEXT marks link receipt live for Telemetry count,
+      // while pose remains stale on BOTH DOM and VehicleHud renderTick canvas!
+      clockMs = t0Ms + 800;
+      emitStatusText(
+        "v4-127-0-0-1-p14562-s2",
+        "127.0.0.1:14562",
+        2,
+        veh2.id,
+        clockMs,
+      );
+      expect(
+        telStore.hasCurrentSessionLinkReceipt?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(true);
+      expect(
+        telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(false);
+      for (const probeMs of [t0Ms + 3_500, t0Ms + 11_000]) {
+        const countsAfterCurrentStatusText = measureDistinctTelemetryFreshness(
+          [veh1, veh2],
+          telStore,
+          {
+            telemetryStatus: telStore.status,
+            skgStatus: "reconnecting",
+            skgSynced: false,
+            nowMs: probeMs,
+          },
+        );
+        expect(countsAfterCurrentStatusText.freshTelemetryVehicleCount).toBe(1);
+      }
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("true");
+      expect(drawnHudTexts).toContain("STALE TELEMETRY");
+      const poseBeforePostReconnectKin = resolveLiveVehiclePose(veh2, {
+        fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+        telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+        telemetryStatus: telStore.status,
+        telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+          "v4-127-0-0-1-p14562-s2",
+        ),
+        skgStatus: "reconnecting",
+        nowMs: t0Ms + 900,
+      });
+      expect(poseBeforePostReconnectKin.stale).toBe(true);
+
+      // +900 ms: post-reconnect kinematics on veh2 clears both DOM data-stale and canvas "STALE TELEMETRY"!
+      clockMs = t0Ms + 900;
+      emitKinematics("v4-127-0-0-1-p14562-s2", "127.0.0.1:14562", 2, clockMs);
+      expect(
+        telStore.hasCurrentSessionKinematics?.("v4-127-0-0-1-p14562-s2"),
+      ).toBe(true);
+      runOneHudRafStep();
+      expect(
+        hudMountHost
+          .querySelector('[data-testid="vehicle-hud"]')
+          ?.getAttribute("data-stale"),
+      ).toBe("false");
+      expect(drawnHudTexts).not.toContain("STALE TELEMETRY");
+    } finally {
+      unmount(mountedHud);
+      hudMountHost.remove();
+      hudGetCtxSpy.mockRestore();
+      hudRafSpy.mockRestore();
+      hudCafSpy.mockRestore();
+    }
+    const poseAfterPostReconnectKin = resolveLiveVehiclePose(veh2, {
+      fast: telStore.getKinematics("v4-127-0-0-1-p14562-s2"),
+      telemetryLink: telStore.getLinkState("v4-127-0-0-1-p14562-s2"),
+      telemetryStatus: telStore.status,
+      telemetryKinematicsSessionFresh: telStore.hasCurrentSessionKinematics?.(
+        "v4-127-0-0-1-p14562-s2",
+      ),
+      skgStatus: "reconnecting",
+      nowMs: t0Ms + 950,
+    });
+    expect(poseAfterPostReconnectKin.source).toBe("ws1");
+    expect(poseAfterPostReconnectKin.stale).toBe(false);
+
+    // 3. selectBannerPresentation computes freshness AFTER overlaying effective linkTier (both directions at +6,000 ms):
+    const ws2SupervisoryAt0 = makeSampleVehicle({
+      ...veh1,
+      linkTier: "mesh-supervisory",
+    });
+    const ws1SitlEdgeAt1000 = {
+      vehicle_key: "v4-127-0-0-1-p14561-s1",
+      endpoint: "127.0.0.1:14561",
+      sysid: 1,
+      entity_id: veh1.id,
+      domain: "quadcopter" as const,
+      seq: 10,
+      msg_id: 0,
+      kind: "heartbeat_edge" as const,
+      reasons: ["tier_changed"],
+      armed: true,
+      authority: "companion-teleop" as const,
+      companion_mode: "teleop-velocity" as const,
+      link_tier: "sitl-local" as const,
+      flags: {
+        clock_sync_locked: true,
+        teleop_deadman_clamped: false,
+        crsf_link_healthy: true,
+        companion_trunk_healthy: true,
+      },
+      failsafes: 0,
+      timestamp: t0Ms + 1_000,
+    };
+    const bannerSitlOverlay = selectBannerPresentation(ws2SupervisoryAt0, {
+      telemetryStatus: "connected",
+      telemetryEvents: [ws1SitlEdgeAt1000],
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs: t0Ms + 6_000,
+    });
+    expect(bannerSitlOverlay?.kind).toBe("uxs-vehicle");
+    if (bannerSitlOverlay?.kind === "uxs-vehicle") {
+      expect(bannerSitlOverlay.linkBadge.tier).toBe("sitl-local");
+      expect(bannerSitlOverlay.freshness?.thresholdMs).toBe(
+        VEHICLE_FRESH_DEFAULT_MS,
+      );
+      expect(bannerSitlOverlay.freshness?.fresh).toBe(false);
+    }
+
+    const ws2SitlAt0 = makeSampleVehicle({
+      ...veh1,
+      linkTier: "sitl-local",
+    });
+    const ws1SupEdgeAt1000 = {
+      ...ws1SitlEdgeAt1000,
+      link_tier: "mesh-supervisory" as const,
+    };
+    const bannerSupOverlay = selectBannerPresentation(ws2SitlAt0, {
+      telemetryStatus: "connected",
+      telemetryEvents: [ws1SupEdgeAt1000],
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs: t0Ms + 6_000,
+    });
+    expect(bannerSupOverlay?.kind).toBe("uxs-vehicle");
+    if (bannerSupOverlay?.kind === "uxs-vehicle") {
+      expect(bannerSupOverlay.linkBadge.tier).toBe("mesh-supervisory");
+      expect(bannerSupOverlay.freshness?.thresholdMs).toBe(
+        VEHICLE_FRESH_SUPERVISORY_MS,
+      );
+      expect(bannerSupOverlay.freshness?.fresh).toBe(true);
+    }
+
+    // 4. Durable safety observation survives clearEvents(), 105-event ring wrap, and delayed older P2 edge,
+    //    colors TacticalCanvas glyphs from overlaid safety state, and retires on key eviction and reset()!
+    const p4Ts = t0Ms + 2_000;
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "mcu-failsafe",
+          failsafes: 1,
+          timestamp: p4Ts,
+        },
+      }),
+    );
+    // Clear diagnostic log, wrap 100-event ring with 105 statustext events on veh2, and inject a delayed P2 edge 10 ms older than P4:
+    telStore.clearEvents();
+    expect(telStore.events).toHaveLength(0);
+    for (let i = 0; i < 105; i += 1) {
+      emitStatusText(
+        "v4-127-0-0-1-p14562-s2",
+        "127.0.0.1:14562",
+        2,
+        veh2.id,
+        p4Ts + i,
+      );
+    }
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "companion-teleop",
+          failsafes: 0,
+          timestamp: p4Ts - 10,
+        },
+      }),
+    );
+    expect(
+      telStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("mcu-failsafe");
+    expect(
+      summarizeFleetHealth([veh1, veh2], {
+        telemetryStatus: telStore.status,
+        telemetryEvents: telStore.safetyEventsSnapshot?.(),
+        skgStatus: "reconnecting",
+        skgSynced: false,
+        nowMs: t0Ms + 8_000,
+      }).badgeLabel,
+    ).toContain("! 1 FLEET FAULT (UXS #1 · P4)");
+
+    // Mount TacticalCanvas with WS2 still reporting nominal P2 on veh1 -> canvas draws veh1 using error stroke color from overlaid P4 safety state!
+    const mkCanvasTriple = (predicate: string, object: unknown): SkgTriple => ({
+      subject: veh1.id,
+      predicate,
+      object,
+      source: "mavlink-ingest",
+      timestamp: t0Iso,
+      confidence: 1,
+    });
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: veh1.id,
+        revision: 1,
+        payload: {
+          id: veh1.id,
+          updated_at: t0Iso,
+          triples: [
+            mkCanvasTriple("uxs.domain.kind", "quadcopter"),
+            mkCanvasTriple("uxs.authority.state", "companion-teleop"),
+            mkCanvasTriple("uxs.mode.companion", "teleop-velocity"),
+            mkCanvasTriple("uxs.link.tier", "sitl-local"),
+            mkCanvasTriple("uxs.health.armed", true),
+            mkCanvasTriple("uxs.health.flags", {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            }),
+            mkCanvasTriple("uxs.health.failsafes", 0),
+            mkCanvasTriple("uxs.health.crcerrors", 0),
+            mkCanvasTriple("uxs.health.loopdtus", 1000),
+            mkCanvasTriple("uxs.health.maxloopdtus", 1200),
+            mkCanvasTriple("uxs.health.rttus", 400),
+            mkCanvasTriple("uxs.attitude.quaternion", [1, 0, 0, 0]),
+            mkCanvasTriple("uxs.attitude.rates", [0, 0, 0]),
+            mkCanvasTriple("uxs.kinematics.ned", [0, 0, -10]),
+            mkCanvasTriple("uxs.kinematics.vx", 0),
+            mkCanvasTriple("uxs.kinematics.vy", 0),
+            mkCanvasTriple("uxs.kinematics.vz", 0),
+            mkCanvasTriple("uxs.kinematics.headingdeg", 0),
+            mkCanvasTriple("geo.location.latitude", 30.2672),
+            mkCanvasTriple("geo.location.longitude", -97.7431),
+            mkCanvasTriple("geo.location.altitude", 160),
+          ],
+        },
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+    const usedStrokes = new Set<string>();
+    const mockCtx = {
+      canvas: null,
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      setTransform: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(function (this: { strokeStyle: string }) {
+        usedStrokes.add(String(this.strokeStyle));
+      }),
+      setLineDash: vi.fn(),
+      fillText: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+    } as unknown as CanvasRenderingContext2D;
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((id: string) =>
+        id === "2d"
+          ? mockCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => undefined);
+    const canvasHost = document.createElement("div");
+    document.body.appendChild(canvasHost);
+    const viewportStore = createViewportStore({ skgStore });
+    const adapter = new NedGridAdapter({ widthPx: 800, heightPx: 600 });
+    const canvasApp = mount(TacticalCanvas, {
+      target: canvasHost,
+      props: {
+        telemetryStore: telStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        now: () => t0Ms + 2_100,
+      },
+    });
+    try {
+      flushSync();
+      for (const cb of rafCallbacks.splice(0, rafCallbacks.length)) {
+        cb(t0Ms + 2_100);
+      }
+      flushSync();
+      const expectedErrorStroke = resolveVehicleSafetyTone({
+        ...veh1,
+        authority: "mcu-failsafe",
+        sysStatus: { ...veh1.sysStatus, failsafes: 1 },
+      }).strokeHex;
+      expect(usedStrokes.has(expectedErrorStroke)).toBe(true);
+    } finally {
+      unmount(canvasApp);
+      canvasHost.remove();
+      getCtxSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+
+    // Newer recovery event (p4Ts + 500) updates retained safety event, and reset()/eviction retires it!
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "companion-teleop",
+          failsafes: 0,
+          timestamp: p4Ts + 500,
+        },
+      }),
+    );
+    expect(
+      telStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("companion-teleop");
+
+    const boundedStore = createTelemetryStore({
+      maxVehicles: 1,
+      now: () => clockMs,
+    });
+    boundedStore.ingestRawFrame(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          authority: "mcu-failsafe",
+          failsafes: 1,
+          timestamp: p4Ts,
+        },
+      }),
+    );
+    expect(
+      boundedStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1")?.authority,
+    ).toBe("mcu-failsafe");
+    boundedStore.ingestRawFrame(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.events.v4-127-0-0-1-p14562-s2",
+        payload: {
+          ...ws1SitlEdgeAt1000,
+          vehicle_key: "v4-127-0-0-1-p14562-s2",
+          endpoint: "127.0.0.1:14562",
+          sysid: 2,
+          entity_id: veh2.id,
+          timestamp: p4Ts + 100,
+        },
+      }),
+    );
+    expect(
+      boundedStore.getLatestSafetyEvent?.("v4-127-0-0-1-p14561-s1"),
+    ).toBeUndefined();
+    boundedStore.reset();
+    expect(boundedStore.safetyEventsSnapshot?.()).toEqual([]);
+
+    // Bare non-endpoint WS1 key "1" alongside single endpoint SKG vehicle veh1 does NOT fabricate a sysid collision!
+    expect(
+      buildVehicleCollisionIndex([veh1], () => [
+        "v4-127-0-0-1-p14561-s1",
+        "1",
+      ]).collidingSysIds.has(1),
+    ).toBe(false);
+
+    telStore.disconnect();
+    skgStore.disconnect();
   });
 });

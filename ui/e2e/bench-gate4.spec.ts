@@ -38,7 +38,11 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(banner).toContainText("quadcopter");
   await expect(banner.getByTestId("banner-link-tier")).toHaveText("Bench");
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+    "Manual mode selected · disarmed",
+  );
+  await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+    "title",
+    "P2 CompanionTeleop · companion-teleop",
   );
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED");
   await expect(banner).toHaveAttribute("data-stale", "false");
@@ -78,11 +82,15 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   // immediate burst fails deterministically instead of being masked by a periodic heartbeat.
   await benchGate4Stack.setPeriodicPaused(1, true);
 
-  // Trigger instant RC-override transition burst and verify P1 authority surfaces immediately.
+  // Trigger instant RC-override transition burst and verify P1 authority surfaces immediately in plain English.
   await benchGate4Stack.pulseCrsfOverride(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P1 DirectCrsfOverride",
+    "RC pilot override · ground station locked",
     { timeout: 2_000 },
+  );
+  await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+    "title",
+    "P1 DirectCrsfOverride · direct-crsf-override",
   );
   await expect(
     controlPanel.getByTestId("control-preemption-banner"),
@@ -91,16 +99,21 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
 
   await benchGate4Stack.restoreCompanionTeleop(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+    "Manual mode selected · disarmed",
     { timeout: 2_000 },
   );
 
-  // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe.
+  // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe while Telemetry stays Live.
   await benchGate4Stack.triggerTrunkPull(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P4 McuFailsafe",
+    "Vehicle failsafe active · manual control unavailable",
     { timeout: 2_000 },
   );
+  await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+    "title",
+    "P4 McuFailsafe · mcu-failsafe",
+  );
+  await expect(page.getByTestId("stream-pill-telemetry")).toContainText("Live");
   await expect(
     page
       .getByTestId("pilot-abnormal-strip")
@@ -109,7 +122,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
 
   await benchGate4Stack.restoreTrunkHealth(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+    "Manual mode selected · disarmed",
     { timeout: 2_000 },
   );
   await expect(
@@ -154,7 +167,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
 
   // Confirm UI vehicle state and SKG companion mode remain unmutated after wire DENIED.
   await expect(banner.getByTestId("authority-badge")).toHaveText(
-    "P2 CompanionTeleop",
+    "Manual mode selected · disarmed",
   );
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED");
   await expect(banner.getByTestId("banner-link-tier")).toHaveText("Bench");

@@ -250,6 +250,7 @@ export function describeTuningProvenance(
   sysid: number,
   domain: UxsDomainKind,
   baselineSource: TuningBaselineSource,
+  targetTag = `UXS #${sysid}`,
 ): TuningProvenanceCopy {
   const localStagingNotice =
     "Edits create a local draft in this browser only and cannot change the vehicle in this version.";
@@ -259,7 +260,7 @@ export function describeTuningProvenance(
   if (baselineSource === "vehicle-reported") {
     return {
       badge: "VEHICLE-REPORTED BASELINE",
-      headline: `Baseline values shown for UXS #${sysid} (${domain}) come from vehicle-reported parameter data.`,
+      headline: `Baseline values shown for ${targetTag} (${domain}) come from vehicle-reported parameter data.`,
       localStagingNotice,
       unavailableApplyNotice,
     };
@@ -267,7 +268,7 @@ export function describeTuningProvenance(
 
   return {
     badge: "SAMPLE DOMAIN DEFAULTS",
-    headline: `Values shown for UXS #${sysid} are sample ${domain} domain defaults, not parameters read from the vehicle.`,
+    headline: `Values shown for ${targetTag} are sample ${domain} domain defaults, not parameters read from the vehicle.`,
     localStagingNotice,
     unavailableApplyNotice,
   };
@@ -878,6 +879,7 @@ export interface WithheldTuningExplanationInput {
   readonly selectedEntityLabel: string | null;
   readonly selectedEntityPoisoned: boolean;
   readonly selectedVehicleSysId: number | null;
+  readonly selectedVehicleTargetTag?: string | null;
   readonly skgSynced: boolean;
   readonly skgLastSyncedRevision: number | null;
 }
@@ -897,7 +899,8 @@ export function describeWithheldTuningState(
       ? (parseVehicleEntityId(input.selectedEntityId)?.sysid ?? null)
       : null);
   if (input.selectedEntityPoisoned && poisonedSysId !== null) {
-    return `UXS #${poisonedSysId} is POISONED — parameter staging is withheld.`;
+    const tag = input.selectedVehicleTargetTag ?? `UXS #${poisonedSysId}`;
+    return `${tag} is POISONED — parameter staging is withheld.`;
   }
   if (input.selectedEntityKind === "generic" && input.selectedEntityId) {
     const label = input.selectedEntityLabel ?? input.selectedEntityId;
@@ -909,7 +912,9 @@ export function describeWithheldTuningState(
     }
     const parsedVehicle = parseVehicleEntityId(input.selectedEntityId);
     if (parsedVehicle) {
-      return `UXS #${parsedVehicle.sysid} (${input.selectedEntityId}) is unavailable in live Fleet data — parameter staging is withheld.`;
+      const tag =
+        input.selectedVehicleTargetTag ?? `UXS #${parsedVehicle.sysid}`;
+      return `${tag} (${input.selectedEntityId}) is unavailable in live Fleet data — parameter staging is withheld.`;
     }
     return `Selected entity (${input.selectedEntityId}) is unavailable in live Fleet data — parameter staging applies only to active commandable UXS vehicles.`;
   }

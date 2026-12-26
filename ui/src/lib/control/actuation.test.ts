@@ -502,7 +502,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           ?.textContent ?? "";
       expect(preemptBannerText).toContain("PREEMPTED");
       expect(preemptBannerText).toContain(
-        "P1 RC PILOT OVERRIDE preempted teleop",
+        "RC pilot override · ground station locked",
       );
       expect(
         hostEl.querySelector('[data-testid="teleop-axes-readout"]')
@@ -655,7 +655,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
   });
 
   // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
-  it("matches reference model across 40 seeded interaction histories (engage, hold keys, supervisory collapse, P1/P0 preemption, P2 recovery latch, commit_unknown)", async () => {
+  it("matches reference model across 40 seeded interaction histories (engage, hold keys, supervisory collapse, P1/P4 preemption, P2 recovery latch, commit_unknown)", async () => {
     let engagedBoundaries = 0;
     let supervisoryCollapses = 0;
     let crsfPreemptions = 0;
@@ -821,7 +821,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             expect(sentTeleops.length).toBe(before);
           }
         } else if (op === 3) {
-          // P1 CRSF Override or P0 MCU Failsafe transition
+          // P1 CRSF Override or P4 MCU Failsafe transition
           const nextAuth: ControlAuthority =
             rng() < 0.5 ? "direct-crsf-override" : "mcu-failsafe";
           refAuthority = nextAuth;
@@ -3576,15 +3576,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(getEngageBtn().textContent?.trim()).toBe("Disengage Teleop");
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       await stepHealthyMs(2); // 241ms -> confirmed lease expired at 240ms
       expect(controller.engaged).toBe(false);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -3606,16 +3623,33 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(controller.engaged).toBe(true);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
       await stepHealthyMs(2); // +241ms -> crossed into leaseRenewalPending
       expect(controller.engaged).toBe(false);
       expect(controller.leaseRenewalPending).toBe(true);
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -3839,7 +3873,12 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(getEngageBtn().textContent?.trim()).toBe("Disengage Teleop");
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
 
       // Advance to 484ms: 455ms server renewal extended serverLease to 695ms, while local client deadlines
@@ -3852,9 +3891,21 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(serverLease!.expiresMs).toBeGreaterThan(Date.now());
 
       getEngageBtn().dispatchEvent(
-        new PointerEvent("pointerup", { button: 0, bubbles: true }),
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
       );
-      getEngageBtn().click();
+      getEngageBtn().dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
 
@@ -4243,15 +4294,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
 
       // 3) Pointer press on #3 -> selection switches to #1 -> click release ALSO cancels Engage!
       btn.dispatchEvent(
-        new MouseEvent("mousedown", {
+        new PointerEvent("pointerdown", {
           button: 0,
+          isPrimary: true,
+          pointerId: 1,
           bubbles: true,
           cancelable: true,
         }),
       );
       viewportStore.selectEntity(veh1.id);
       flushSync();
-      btn.click();
+      btn.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      btn.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          detail: 1,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
       await Promise.resolve();
       await vi.advanceTimersByTimeAsync(0);
       flushSync();
@@ -9514,7 +9582,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         controller.reconcileVehicle(getV1(), makeCtx());
         expect(controller.engaged).toBe(true);
 
-        // Now deliver the older P1/P0 preemption event (timestamp = recoveryMs - 150 < recoveryMs):
+        // Now deliver the older P1/P4 preemption event (timestamp = recoveryMs - 150 < recoveryMs):
         // Rule 7 MUST run the base preemption handler unchanged, latching preemption and disengaging!
         telemetryStore.ingestRawFrame(
           JSON.stringify({

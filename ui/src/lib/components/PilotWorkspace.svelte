@@ -14,12 +14,16 @@
     createActuationController,
   } from "$lib/control/actuation.svelte";
   import {
+    type ActiveVehicleControlPanelState,
     type FleetFreshnessContext,
     buildExternalContactSummary,
     buildHealthStrip,
+    buildVehicleCollisionIndex,
     evaluatePoisonedVehicleFreshness,
     evaluateVehicleFreshness,
     extractAbnormalHealthChips,
+    formatLiveVideoStaleCopy,
+    overlayLatestTelemetryTransition,
   } from "$lib/hud/view-model";
   import {
     type SkgStore,
@@ -29,7 +33,11 @@
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
-  import { parseVehicleEntityId, telemetryLookupKeyFromParts } from "$lib/uxs";
+  import {
+    parseVehicleEntityId,
+    resolveVehicleKey,
+    telemetryLookupKeyFromParts,
+  } from "$lib/uxs";
   import {
     type VideoStreamStatus,
     type VideoStreamStore,
@@ -50,6 +58,9 @@
     videoStore?: VideoStreamStore;
     controlClient?: ControlClient;
     freshnessContext?: FleetFreshnessContext;
+    onActiveControlStateChange?: (
+      next: ActiveVehicleControlPanelState | null,
+    ) => void;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
     guardedActions?: Snippet<[VehicleEntityState]>;
@@ -62,6 +73,7 @@
     videoStore,
     controlClient,
     freshnessContext,
+    onActiveControlStateChange,
     now,
     onSyncHash,
     guardedActions,
@@ -94,8 +106,17 @@
   }
   const actuationController = $derived(getActuationController());
 
+  let localControlState = $state<ActiveVehicleControlPanelState | null>(null);
+  function handlePanelControlStateChange(
+    next: ActiveVehicleControlPanelState | null,
+  ): void {
+    localControlState = next;
+    onActiveControlStateChange?.(next);
+  }
+
   onMount(() => {
     return () => {
+      onActiveControlStateChange?.(null);
       if (ownedController) {
         ownedController.dispose();
         ownedController = null;
@@ -121,9 +142,20 @@
     isExternalContactEntity(selectedEntity) ? selectedEntity : null,
   );
   const commandableVehicle = $derived(viewportStore.selectedCommandableVehicle);
+  const collisionIndex = $derived(
+    freshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
+        telemetryStore.getVehicleKeysForSysId?.(sysid),
+      ),
+  );
 
   $effect(() => {
     actuationController.reconcileVehicle(commandableVehicle, freshnessContext);
+    if (!commandableVehicle || Boolean(guardedActions)) {
+      if (localControlState !== null) {
+        handlePanelControlStateChange(null);
+      }
+    }
   });
   const poisonedOwnshipId = $derived(
     selectedEntity?.poisoned && !selectedVehicle
@@ -138,26 +170,40 @@
     selectedContact ? buildExternalContactSummary(selectedContact) : null,
   );
 
+  const effectiveSelectedVehicle = $derived(
+    selectedVehicle
+      ? overlayLatestTelemetryTransition(
+          selectedVehicle,
+          freshnessContext?.telemetryEvents ??
+            telemetryStore.safetyEventsSnapshot?.() ??
+            telemetryStore.events,
+          collisionIndex,
+        )
+      : null,
+  );
+
   const selectedFreshness = $derived.by(() => {
     if (!freshnessContext) {
       return null;
     }
-    if (selectedVehicle) {
+    if (effectiveSelectedVehicle) {
       const vkey =
-        selectedVehicle.vehicleKey ??
-        parseVehicleEntityId(selectedVehicle.id)?.vehicleKey ??
-        String(selectedVehicle.sysid);
-      return evaluateVehicleFreshness(selectedVehicle, {
+        effectiveSelectedVehicle.vehicleKey ??
+        parseVehicleEntityId(effectiveSelectedVehicle.id)?.vehicleKey ??
+        String(effectiveSelectedVehicle.sysid);
+      return evaluateVehicleFreshness(effectiveSelectedVehicle, {
         telemetryLink:
           freshnessContext.telemetryLink ??
           (freshnessContext.getTelemetryLinkByKey
             ? freshnessContext.getTelemetryLinkByKey(
                 vkey,
-                selectedVehicle.sysid,
+                effectiveSelectedVehicle.sysid,
               )
-            : freshnessContext.getTelemetryLink?.(selectedVehicle.sysid)) ??
+            : freshnessContext.getTelemetryLink?.(
+                effectiveSelectedVehicle.sysid,
+              )) ??
           telemetryStore.getLinkState(
-            telemetryLookupKeyFromParts(vkey, selectedVehicle.sysid),
+            telemetryLookupKeyFromParts(vkey, effectiveSelectedVehicle.sysid),
           ),
         telemetryStatus:
           freshnessContext.telemetryStatus ?? telemetryStore.status,
@@ -193,11 +239,11 @@
   });
 
   const abnormalChips = $derived(
-    selectedVehicle
+    effectiveSelectedVehicle
       ? extractAbnormalHealthChips(
           buildHealthStrip(
-            selectedVehicle.healthFlags,
-            selectedVehicle.sysStatus,
+            effectiveSelectedVehicle.healthFlags,
+            effectiveSelectedVehicle.sysStatus,
           ),
         )
       : [],
@@ -211,14 +257,42 @@
   const showOwnshipVideoControls = $derived(
     Boolean(videoStore && selectedVehicle && !isPoisonedOwnshipSelected),
   );
+  const videoLiveForSelected = $derived(
+    Boolean(showOwnshipVideoControls && videoStore?.status === "live"),
+  );
   const showPilotLiveVideoSurface = $derived(
     Boolean(
-      showOwnshipVideoControls &&
-      videoStore?.status === "live" &&
-      videoStore.mediaStream !== null &&
+      videoLiveForSelected &&
+      videoStore?.mediaStream !== null &&
       pilotSurfaceMode === "video",
     ),
   );
+  const pilotFreshnessLabel = $derived.by(() => {
+    if (!selectedFreshness || selectedFreshness.fresh) {
+      return null;
+    }
+    if (!videoLiveForSelected) {
+      return selectedFreshness.statusLabel;
+    }
+    if (
+      selectedVehicle &&
+      localControlState?.vehicleKey === resolveVehicleKey(selectedVehicle)
+    ) {
+      return formatLiveVideoStaleCopy(
+        selectedFreshness.ageMs,
+        localControlState.enabledActionLabels,
+      );
+    }
+    const guaranteedAllLocked =
+      isPoisonedOwnshipSelected ||
+      selectedFreshness.staleReason === "link_lost" ||
+      selectedFreshness.staleReason === "fleet_disconnected" ||
+      effectiveSelectedVehicle?.authority === "direct-crsf-override";
+    if (guaranteedAllLocked) {
+      return formatLiveVideoStaleCopy(selectedFreshness.ageMs, []);
+    }
+    return selectedFreshness.statusLabel;
+  });
 </script>
 
 {#snippet pilotVideoSurfaceSlot()}
@@ -303,8 +377,9 @@
           <span
             class="exception-chip severity-warning"
             data-testid="pilot-freshness-chip"
+            title={selectedFreshness.statusLabel}
           >
-            {selectedFreshness.statusLabel}
+            {pilotFreshnessLabel ?? selectedFreshness.statusLabel}
           </span>
         {/if}
 
@@ -412,6 +487,7 @@
             <VehicleHud
               {telemetryStore}
               vehicle={selectedVehicle}
+              {collisionIndex}
               skgStatus={skgStore.status}
               {now}
             />
@@ -430,6 +506,9 @@
                   {telemetryStore}
                   {skgStore}
                   {freshnessContext}
+                  {collisionIndex}
+                  videoLive={videoLiveForSelected}
+                  onControlStateChange={handlePanelControlStateChange}
                   controller={actuationController}
                   {now}
                 />
@@ -451,6 +530,7 @@
           <VehicleHud
             {telemetryStore}
             vehicle={selectedVehicle}
+            {collisionIndex}
             skgStatus={skgStore.status}
             {now}
           />
@@ -465,6 +545,9 @@
                   {telemetryStore}
                   {skgStore}
                   {freshnessContext}
+                  {collisionIndex}
+                  videoLive={videoLiveForSelected}
+                  onControlStateChange={handlePanelControlStateChange}
                   controller={actuationController}
                   {now}
                 />

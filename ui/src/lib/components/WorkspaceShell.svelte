@@ -30,16 +30,23 @@
   } from "$lib/cortex/session.svelte";
   import { type GraphQLClient, createGraphQLClient } from "$lib/graphql";
   import {
+    type ActiveVehicleControlPanelState,
     type CopPanelOverrides,
     type CopSoloSection,
+    type DistinctTelemetryFreshnessCounts,
+    EMPTY_VEHICLE_COLLISION_INDEX,
     FLEET_FRESHNESS_TICK_MS,
     type FilmstripItemView,
     type FleetFreshnessContext,
     INITIAL_COP_PANEL_OVERRIDES,
+    type VehicleCollisionIndex,
+    buildVehicleCollisionIndex,
+    measureDistinctTelemetryFreshness,
     revealCopInspectorOnSelect,
     selectFilmstripItems,
     summarizeFleetHealth,
     summarizeStreamReadiness,
+    vehicleCollisionIndexSignature,
   } from "$lib/hud/view-model";
   import { isVehicleEntity, type SkgStore } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
@@ -296,20 +303,99 @@
   }
 
   const banner = $derived(formatShellBanner("v0.1.0-dev"));
+  let activeControlState = $state<ActiveVehicleControlPanelState | null>(null);
+  const getTelemetryKeysForSysId = (sysid: number): ReadonlySet<string> =>
+    telemetryStore.getVehicleKeysForSysId?.(sysid) ??
+    collectFallbackTelemetryKeysForSysId(telemetryStore, sysid);
+  let cachedCollisionSig = "";
+  let cachedCollisionIndex: VehicleCollisionIndex =
+    EMPTY_VEHICLE_COLLISION_INDEX;
+  const collisionIndex = $derived.by<VehicleCollisionIndex>(() => {
+    const next = buildVehicleCollisionIndex(
+      skgStore.entities.values(),
+      getTelemetryKeysForSysId,
+    );
+    const sig = vehicleCollisionIndexSignature(next);
+    if (sig === cachedCollisionSig) {
+      return cachedCollisionIndex;
+    }
+    cachedCollisionSig = sig;
+    cachedCollisionIndex = next;
+    return next;
+  });
+  const selectedVideoLive = $derived(
+    Boolean(
+      isVehicleEntity(viewportStore.selectedEntity) &&
+      !viewportStore.selectedEntity.poisoned &&
+      resolvedVideoStore.status === "live",
+    ),
+  );
   const freshnessContext = $derived<FleetFreshnessContext>({
     telemetryStatus: telemetryStore.status,
+    telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
+    telemetryEvents:
+      telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events,
+    hasCurrentTelemetrySessionSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionSample
+        ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+        : true,
+    hasCurrentTelemetryKinematicsSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionKinematics
+        ? telemetryStore.hasCurrentSessionKinematics(keyOrSysId)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+          : true,
+    hasCurrentTelemetryLinkSample: (keyOrSysId) =>
+      telemetryStore.hasCurrentSessionLinkReceipt
+        ? telemetryStore.hasCurrentSessionLinkReceipt(keyOrSysId)
+        : telemetryStore.hasCurrentSessionSample
+          ? telemetryStore.hasCurrentSessionSample(keyOrSysId)
+          : true,
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
+    getTelemetryKeysForSysId,
+    collisionIndex,
     skgStatus: skgStore.status,
     skgSynced: skgStore.synced,
     skgLastSyncedRevision: skgStore.lastSyncedRevision,
     nowMs: clockNowMs,
   });
+  const bannerFreshnessContext = $derived<FleetFreshnessContext>({
+    ...freshnessContext,
+    selectedVideoLive,
+    activeControlState,
+  });
+  let cachedFreshnessCounts: DistinctTelemetryFreshnessCounts = {
+    freshTelemetryVehicleCount: 0,
+    knownVehicleCount: 0,
+    oldestStaleAgeLabel: null,
+  };
+  const telemetryFreshnessCounts =
+    $derived.by<DistinctTelemetryFreshnessCounts>(() => {
+      const next = measureDistinctTelemetryFreshness(
+        skgStore.entities.values(),
+        telemetryStore,
+        freshnessContext,
+      );
+      if (
+        next.freshTelemetryVehicleCount ===
+          cachedFreshnessCounts.freshTelemetryVehicleCount &&
+        next.knownVehicleCount === cachedFreshnessCounts.knownVehicleCount &&
+        next.oldestStaleAgeLabel === cachedFreshnessCounts.oldestStaleAgeLabel
+      ) {
+        return cachedFreshnessCounts;
+      }
+      cachedFreshnessCounts = next;
+      return next;
+    });
   const streamPills = $derived(
     summarizeStreamReadiness({
       telemetryStatus: telemetryStore.status,
-      telemetryVehicleCount: telemetryStore.vehicleCount,
+      freshTelemetryVehicleCount:
+        telemetryFreshnessCounts.freshTelemetryVehicleCount,
+      knownVehicleCount: telemetryFreshnessCounts.knownVehicleCount,
+      oldestStaleAgeLabel: telemetryFreshnessCounts.oldestStaleAgeLabel,
       skgStatus: skgStore.status,
       skgSynced: skgStore.synced,
       skgLastSyncedRevision: skgStore.lastSyncedRevision,
@@ -503,7 +589,7 @@
     <div class="topbar-authority-slot">
       <AuthorityBanner
         entity={viewportStore.selectedEntity}
-        {freshnessContext}
+        freshnessContext={bannerFreshnessContext}
         compact={true}
       />
     </div>
@@ -599,6 +685,9 @@
         videoStore={resolvedVideoStore}
         {controlClient}
         {freshnessContext}
+        onActiveControlStateChange={(next) => {
+          activeControlState = next;
+        }}
         {now}
         {onSyncHash}
       />
@@ -615,6 +704,7 @@
       <CortexWorkspace
         {skgStore}
         {viewportStore}
+        {collisionIndex}
         {graphqlClient}
         {searchClient}
         analysisSession={resolvedAnalysisSession}
@@ -773,11 +863,12 @@
   }
 
   .topbar-authority-slot {
-    flex: 1 1 240px;
+    flex: 1 1 min(520px, 100%);
     display: flex;
     justify-content: center;
     min-width: 0;
     max-width: 100%;
+    overflow: hidden;
   }
 
   .workspace-switcher {

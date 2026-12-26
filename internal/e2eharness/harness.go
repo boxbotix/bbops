@@ -351,12 +351,13 @@ type Stack struct {
 	signingKey  mavcodec.SigningKey
 	wrongKey    mavcodec.SigningKey
 
-	mu       sync.Mutex
-	vehicles map[uint8]*vehicleSimState
-	rxWg     sync.WaitGroup
-	stopCh   chan struct{}
-	doneCh   chan struct{}
-	stopOnce sync.Once
+	mu         sync.Mutex
+	vehicles   map[uint8]*vehicleSimState
+	extraPeers []*vehicleSimState
+	rxWg       sync.WaitGroup
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // StartStack boots an ephemeral loopback bbops runtime serving opts.UIDir, streams
@@ -917,6 +918,11 @@ func (s *Stack) Stop(ctx context.Context) error {
 				_ = vs.conn.Close()
 			}
 		}
+		for _, vs := range s.extraPeers {
+			if vs.conn != nil {
+				_ = vs.conn.Close()
+			}
+		}
 		s.mu.Unlock()
 		s.rxWg.Wait()
 		if s.rt != nil {
@@ -949,12 +955,85 @@ func (s *Stack) runLoop(interval time.Duration) {
 	}
 }
 
-func (s *Stack) stepSimulationLocked(now time.Time, dt float64) {
-	for _, sysid := range []uint8{1, 2, 3} {
-		vs := s.vehicles[sysid]
-		if vs == nil {
-			continue
+// SpawnCollidingPeer binds an additional loopback UDP socket streaming 0xB1 telemetry
+// for an existing sysid (for example sysid=1 on a distinct ephemeral <host:port>),
+// awaits its ENTITY_STATES convergence, and returns its canonical 6-part entity ID.
+func (s *Stack) SpawnCollidingPeer(ctx context.Context, sysid uint8) (string, error) {
+	if sysid < 1 || sysid > 254 {
+		return "", fmt.Errorf("e2eharness: invalid colliding sysid %d", sysid)
+	}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return "", fmt.Errorf("e2eharness: open colliding peer UDP socket: %w", err)
+	}
+	ap := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+	vehID, err := uxsvocab.VehicleEntityIDForEndpoint(s.info.Org, s.info.Platform, ap, sysid)
+	if err != nil {
+		_ = conn.Close()
+		return "", err
+	}
+	vs := &vehicleSimState{
+		sysid:     sysid,
+		domain:    mavcodec.DomainQuadcopter,
+		armed:     false,
+		authority: mavcodec.AuthorityCompanionTeleop,
+		mode:      mavcodec.ModeDisarmed,
+		linkTier:  mavcodec.LinkTierDirectBench,
+		flags: uxsvocab.HealthFlags{
+			ClockSyncLocked:       true,
+			TeleopDeadmanClamped:  false,
+			CRSFLinkHealthy:       true,
+			CompanionTrunkHealthy: true,
+		},
+		ned:      [3]float64{10.0, 14.0, -45.0},
+		vel:      [3]float64{0.0, 0.0, 0.0},
+		rollDeg:  0.0,
+		pitchDeg: 0.0,
+		yawDeg:   90.0,
+		conn:     conn,
+	}
+
+	s.mu.Lock()
+	s.extraPeers = append(s.extraPeers, vs)
+	s.rxWg.Add(1)
+	go s.readPeerStateLoop(vs, conn)
+	sendErr := s.sendSinglePeerTelemetryLocked(vs, 0)
+	s.mu.Unlock()
+	if sendErr != nil {
+		return "", sendErr
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	kv, err := s.rt.NATSClient().GetKeyValueBucket(waitCtx, graph.BucketEntityStates)
+	if err != nil {
+		return "", fmt.Errorf("e2eharness: lookup ENTITY_STATES: %w", err)
+	}
+	for {
+		if entry, getErr := kv.Get(waitCtx, vehID); getErr == nil && entry != nil {
+			return vehID, nil
 		}
+		select {
+		case <-waitCtx.Done():
+			return "", fmt.Errorf("e2eharness: timed out awaiting colliding peer %q: %w", vehID, waitCtx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Stack) allSimPeersLocked() []*vehicleSimState {
+	out := make([]*vehicleSimState, 0, len(s.vehicles)+len(s.extraPeers))
+	for _, sysid := range []uint8{1, 2, 3} {
+		if vs := s.vehicles[sysid]; vs != nil {
+			out = append(out, vs)
+		}
+	}
+	out = append(out, s.extraPeers...)
+	return out
+}
+
+func (s *Stack) stepSimulationLocked(now time.Time, dt float64) {
+	for _, vs := range s.allSimPeersLocked() {
 		if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
 			vs.blackoutUntil = time.Time{}
 			vs.flags.CompanionTrunkHealthy = true
@@ -995,6 +1074,13 @@ func recomputeEffectiveVelLocked(vs *vehicleSimState) {
 }
 
 func (s *Stack) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
+	s.mu.Lock()
+	vs := s.vehicles[sysid]
+	s.mu.Unlock()
+	s.readPeerStateLoop(vs, conn)
+}
+
+func (s *Stack) readPeerStateLoop(vs *vehicleSimState, conn *net.UDPConn) {
 	defer s.rxWg.Done()
 	buf := make([]byte, 512)
 	for {
@@ -1016,7 +1102,6 @@ func (s *Stack) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 				continue
 			}
 			s.mu.Lock()
-			vs := s.vehicles[sysid]
 			if vs != nil && sig.Timestamp > vs.lastInSigningTs {
 				vs.lastInSigningTs = sig.Timestamp
 				s.handleOutboundFrameLocked(vs, frame, time.Now())
@@ -1029,7 +1114,6 @@ func (s *Stack) readVehicleLoop(sysid uint8, conn *net.UDPConn) {
 			continue
 		}
 		s.mu.Lock()
-		vs := s.vehicles[sysid]
 		if vs != nil {
 			s.handleOutboundFrameLocked(vs, frame, time.Now())
 		}
@@ -1254,88 +1338,91 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 }
 
 func (s *Stack) sendAllTelemetryLocked(tick int) error {
-	now := time.Now()
-	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
-	for _, sysid := range []uint8{1, 2, 3} {
-		vs := s.vehicles[sysid]
-		if vs == nil {
-			continue
-		}
-		if tick > 0 && vs.periodicPaused {
-			continue
-		}
-		var emitHB, emitSysStatus bool
-		if vs.poseLess {
-			// Bench Gate 4 physical cadence at 50 ms base tick: 1 Hz #0 HEARTBEAT, 2 Hz #1 SYS_STATUS.
-			emitHB = tick%20 == 0
-			emitSysStatus = tick%10 == 0
-		} else {
-			emitHB = tick%10 == 0
-			emitSysStatus = true
-		}
-		if !vs.suppressHeartbeatUntil.IsZero() {
-			if now.Before(vs.suppressHeartbeatUntil) {
-				emitHB = false
-			} else {
-				vs.suppressHeartbeatUntil = time.Time{}
-				emitHB = true
-			}
-		}
-		if emitHB {
-			if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
-				return err
-			}
-		}
-		if emitSysStatus {
-			if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
-				Load:         820,
-				ErrorsComm:   0,
-				ErrorsCount1: vs.failsafeCount,
-				ErrorsCount2: 1100,
-				ErrorsCount3: 420,
-			}); err != nil {
-				return err
-			}
-		}
-		if vs.poseLess {
-			continue
-		}
-		quat := EulerZYXDegToQuaternion(vs.rollDeg, vs.pitchDeg, vs.yawDeg)
-		if err := s.sendFrameLocked(vs, mavcodec.AttitudeQuaternion{
-			Q1:       quat[0],
-			Q2:       quat[1],
-			Q3:       quat[2],
-			Q4:       quat[3],
-			Yawspeed: float32(vs.yawRateDegS * math.Pi / 180.0),
-		}); err != nil {
-			return err
-		}
-		if err := s.sendFrameLocked(vs, mavcodec.LocalPositionNED{
-			X:  float32(vs.ned[0]),
-			Y:  float32(vs.ned[1]),
-			Z:  float32(vs.ned[2]),
-			Vx: float32(vs.vel[0]),
-			Vy: float32(vs.vel[1]),
-			Vz: float32(vs.vel[2]),
-		}); err != nil {
-			return err
-		}
-		lla, err := LocalNEDToLLA(vs.ned, origin)
-		if err != nil {
-			return err
-		}
-		hdgCdeg := uint16(math.Mod(math.Mod(vs.yawDeg, 360.0)+360.0, 360.0) * 100.0)
-		if err := s.sendFrameLocked(vs, mavcodec.GlobalPositionInt{
-			Lat:         int32(math.Round(lla[0] * 1e7)),
-			Lon:         int32(math.Round(lla[1] * 1e7)),
-			Alt:         int32(math.Round(lla[2] * 1000.0)),
-			RelativeAlt: int32(math.Round(-vs.ned[2] * 1000.0)),
-			Hdg:         hdgCdeg,
-		}); err != nil {
+	for _, vs := range s.allSimPeersLocked() {
+		if err := s.sendSinglePeerTelemetryLocked(vs, tick); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Stack) sendSinglePeerTelemetryLocked(vs *vehicleSimState, tick int) error {
+	if vs == nil {
+		return nil
+	}
+	if tick > 0 && vs.periodicPaused {
+		return nil
+	}
+	now := time.Now()
+	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
+	var emitHB, emitSysStatus bool
+	if vs.poseLess {
+		// Bench Gate 4 physical cadence at 50 ms base tick: 1 Hz #0 HEARTBEAT, 2 Hz #1 SYS_STATUS.
+		emitHB = tick%20 == 0
+		emitSysStatus = tick%10 == 0
+	} else {
+		emitHB = tick%10 == 0
+		emitSysStatus = true
+	}
+	if !vs.suppressHeartbeatUntil.IsZero() {
+		if now.Before(vs.suppressHeartbeatUntil) {
+			emitHB = false
+		} else {
+			vs.suppressHeartbeatUntil = time.Time{}
+			emitHB = true
+		}
+	}
+	if emitHB {
+		if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
+			return err
+		}
+	}
+	if emitSysStatus {
+		if err := s.sendFrameLocked(vs, mavcodec.SysStatus{
+			Load:         820,
+			ErrorsComm:   0,
+			ErrorsCount1: vs.failsafeCount,
+			ErrorsCount2: 1100,
+			ErrorsCount3: 420,
+		}); err != nil {
+			return err
+		}
+	}
+	if vs.poseLess {
+		return nil
+	}
+	quat := EulerZYXDegToQuaternion(vs.rollDeg, vs.pitchDeg, vs.yawDeg)
+	if err := s.sendFrameLocked(vs, mavcodec.AttitudeQuaternion{
+		Q1:       quat[0],
+		Q2:       quat[1],
+		Q3:       quat[2],
+		Q4:       quat[3],
+		Yawspeed: float32(vs.yawRateDegS * math.Pi / 180.0),
+	}); err != nil {
+		return err
+	}
+	if err := s.sendFrameLocked(vs, mavcodec.LocalPositionNED{
+		X:  float32(vs.ned[0]),
+		Y:  float32(vs.ned[1]),
+		Z:  float32(vs.ned[2]),
+		Vx: float32(vs.vel[0]),
+		Vy: float32(vs.vel[1]),
+		Vz: float32(vs.vel[2]),
+	}); err != nil {
+		return err
+	}
+	lla, err := LocalNEDToLLA(vs.ned, origin)
+	if err != nil {
+		return err
+	}
+	hdgCdeg := uint16(math.Mod(math.Mod(vs.yawDeg, 360.0)+360.0, 360.0) * 100.0)
+	return s.sendFrameLocked(vs, mavcodec.GlobalPositionInt{
+		Lat:         int32(math.Round(lla[0] * 1e7)),
+		Lon:         int32(math.Round(lla[1] * 1e7)),
+		Alt:         int32(math.Round(lla[2] * 1000.0)),
+		RelativeAlt: int32(math.Round(-vs.ned[2] * 1000.0)),
+		Hdg:         hdgCdeg,
+	})
 }
 
 func (s *Stack) sendVehicleHeartbeatLocked(vs *vehicleSimState) error {

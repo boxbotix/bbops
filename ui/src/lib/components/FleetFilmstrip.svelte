@@ -51,7 +51,8 @@
           viewportStore.characterShortcutsEnabled
             ? item.shortcutKey
             : undefined}
-          title={`${item.primaryLabel} · ${item.secondaryLabel}`}
+          title={item.tooltipLabel ??
+            `${item.primaryLabel} · ${item.secondaryLabel}`}
           onclick={() => handleSelect(item.entityId)}
         >
           {#if item.shortcutKey && viewportStore.characterShortcutsEnabled}

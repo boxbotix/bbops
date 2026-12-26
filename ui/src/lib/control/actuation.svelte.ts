@@ -3,10 +3,18 @@
 
 import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
-import type { FleetFreshnessContext } from "../hud/view-model";
+import type {
+  FleetFreshnessContext,
+  VehicleCollisionIndex,
+} from "../hud/view-model";
 import {
+  buildVehicleCollisionIndex,
+  deriveControlButtonEnablement,
   evaluateVehicleFreshness,
+  formatAuthorityBadge,
+  formatVehicleTargetTag,
   resolveLiveVehiclePose,
+  resolveVehicleEndpoint,
 } from "../hud/view-model";
 import type {
   CopEntityState,
@@ -27,6 +35,7 @@ import {
   isEndpointVehicleKey,
   isFiniteNumber,
   isRecord,
+  parseEndpointVehicleKey,
   parseSixPartEntityId,
   parseVehicleEntityId,
   parseVehicleKey,
@@ -211,6 +220,7 @@ export interface LiveActuationSafety {
   readonly linkTier: LinkTier;
   readonly linkLost: boolean;
   readonly fresh: boolean;
+  readonly ageMs: number | null;
   readonly statusLabel: string;
   readonly stateObservedMs: number | null;
   readonly observationRev?: number;
@@ -557,25 +567,20 @@ export function parseVehicleCommandEntity(
       : undefined;
   const peer =
     typeof rawPeer === "string" && rawPeer.length > 0 ? rawPeer : undefined;
-  let derivedVehicleKey: string | undefined;
-  if (target !== undefined) {
+  const resolvedScope = resolveCommandRecordEndpoint({
+    sysid: truncSysId,
+    target,
+    peer,
+  });
+  let derivedVehicleKey: string | undefined =
+    resolvedScope.vehicleKey ?? undefined;
+  if (
+    derivedVehicleKey === undefined &&
+    !resolvedScope.hasUnparseableScope &&
+    target !== undefined
+  ) {
     const parsedTarget = parseVehicleEntityId(target);
-    if (
-      parsedTarget !== null &&
-      isEndpointVehicleKey(parsedTarget.vehicleKey)
-    ) {
-      derivedVehicleKey = parsedTarget.vehicleKey;
-    }
-  }
-  if (derivedVehicleKey === undefined && peer !== undefined) {
-    const fromPeer = formatVehicleKey(peer, truncSysId);
-    if (fromPeer !== null) {
-      derivedVehicleKey = fromPeer;
-    }
-  }
-  if (derivedVehicleKey === undefined && target !== undefined) {
-    const parsedTarget = parseVehicleEntityId(target);
-    if (parsedTarget !== null) {
+    if (parsedTarget !== null && parsedTarget.sysid === truncSysId) {
       derivedVehicleKey = parsedTarget.vehicleKey;
     }
   }
@@ -601,6 +606,120 @@ export function parseVehicleCommandEntity(
     issuedMs: isFiniteNumber(issuedMs) ? Math.trunc(issuedMs) : 0,
     updatedMs: isFiniteNumber(updatedMs) ? Math.trunc(updatedMs) : 0,
     kvRevision: entity.kvRevision,
+  };
+}
+
+export interface ResolvedCommandRecordEndpoint {
+  readonly vehicleKey: string | null;
+  readonly endpoint: string | null;
+  readonly targetEntityId: string | null;
+  readonly hasUnparseableScope: boolean;
+}
+
+/**
+ * Resolves a single canonical endpoint/vehicleKey for a discrete command record
+ * across filtering, target-tag formatting, and tooltips, matching the Go host
+ * `commandVehicleKey` contract (`uxs.command.peer` first when valid for `sysid`,
+ * then endpoint-qualified `uxs.command.target` matching `sysid`, then resolved
+ * `vehicleKey`) so conflicting `target` and `peer` metadata never split across
+ * different endpoints.
+ */
+export function resolveCommandRecordEndpoint(
+  record: Pick<
+    VehicleCommandRecord,
+    "sysid" | "target" | "peer" | "vehicleKey"
+  >,
+): ResolvedCommandRecordEndpoint {
+  const rawPeer =
+    typeof record.peer === "string" && record.peer.trim().length > 0
+      ? record.peer.trim()
+      : undefined;
+  const rawTarget =
+    typeof record.target === "string" && record.target.trim().length > 0
+      ? record.target.trim()
+      : undefined;
+
+  const peerKey =
+    rawPeer !== undefined ? formatVehicleKey(rawPeer, record.sysid) : null;
+  if (rawPeer !== undefined && peerKey === null) {
+    return {
+      vehicleKey: null,
+      endpoint: null,
+      targetEntityId: null,
+      hasUnparseableScope: true,
+    };
+  }
+
+  const parsedTarget =
+    rawTarget !== undefined ? parseVehicleEntityId(rawTarget) : null;
+  if (
+    rawTarget !== undefined &&
+    (parsedTarget === null || parsedTarget.sysid !== record.sysid)
+  ) {
+    return {
+      vehicleKey: null,
+      endpoint: null,
+      targetEntityId: null,
+      hasUnparseableScope: true,
+    };
+  }
+
+  if (rawPeer !== undefined && peerKey !== null) {
+    const parsedPeerKey = parseEndpointVehicleKey(peerKey);
+    const targetMatchesPeer =
+      parsedTarget !== null && parsedTarget.vehicleKey === peerKey;
+    return {
+      vehicleKey: peerKey,
+      endpoint: parsedPeerKey?.endpoint ?? rawPeer,
+      targetEntityId: targetMatchesPeer ? rawTarget! : null,
+      hasUnparseableScope: false,
+    };
+  }
+
+  if (
+    rawTarget !== undefined &&
+    parsedTarget !== null &&
+    isEndpointVehicleKey(parsedTarget.vehicleKey)
+  ) {
+    return {
+      vehicleKey: parsedTarget.vehicleKey,
+      endpoint:
+        parsedTarget.endpoint ??
+        parseEndpointVehicleKey(parsedTarget.vehicleKey)?.endpoint ??
+        null,
+      targetEntityId: rawTarget,
+      hasUnparseableScope: false,
+    };
+  }
+
+  if (
+    typeof record.vehicleKey === "string" &&
+    isEndpointVehicleKey(record.vehicleKey)
+  ) {
+    const parsedKey = parseEndpointVehicleKey(record.vehicleKey);
+    if (parsedKey === null || parsedKey.sysid !== record.sysid) {
+      return {
+        vehicleKey: null,
+        endpoint: null,
+        targetEntityId: null,
+        hasUnparseableScope: true,
+      };
+    }
+    const targetMatchesKey =
+      parsedTarget !== null && parsedTarget.vehicleKey === record.vehicleKey;
+    return {
+      vehicleKey: record.vehicleKey,
+      endpoint: parsedKey.endpoint,
+      targetEntityId: targetMatchesKey ? rawTarget! : null,
+      hasUnparseableScope: false,
+    };
+  }
+
+  return {
+    vehicleKey: null,
+    endpoint: null,
+    targetEntityId: rawTarget ?? null,
+    hasUnparseableScope: false,
   };
 }
 
@@ -755,43 +874,64 @@ function resolveCommandFilterTarget(
   };
 }
 
+export interface ExtractLatestVehicleCommandOptions {
+  readonly collisionIndex?: VehicleCollisionIndex | null;
+  readonly getTelemetryKeysForSysId?: (
+    sysid: number,
+  ) => Iterable<string> | undefined;
+  readonly enrichRecord?: (
+    record: VehicleCommandRecord,
+  ) => VehicleCommandRecord;
+}
+
 function commandRecordMatchesFilter(
   record: VehicleCommandRecord,
   filter: { sysid: number; vkey: string | null; entityId: string | null },
+  sysidCollides = false,
 ): boolean {
   if (record.sysid !== filter.sysid) {
     return false;
   }
+  const resolved = resolveCommandRecordEndpoint(record);
+  if (resolved.hasUnparseableScope) {
+    return false;
+  }
   if (filter.vkey === null || !isEndpointVehicleKey(filter.vkey)) {
-    return true;
+    return !sysidCollides;
   }
-  if (
-    record.vehicleKey !== undefined &&
-    isEndpointVehicleKey(record.vehicleKey)
-  ) {
-    return record.vehicleKey === filter.vkey;
+  if (resolved.vehicleKey !== null) {
+    return resolved.vehicleKey === filter.vkey;
   }
-  if (filter.entityId !== null && record.target !== undefined) {
-    const parsedTarget = parseVehicleEntityId(record.target);
+  if (sysidCollides) {
+    return false;
+  }
+  if (resolved.targetEntityId !== null && filter.entityId !== null) {
+    const parsedTarget = parseVehicleEntityId(resolved.targetEntityId);
     if (
       parsedTarget !== null &&
       isEndpointVehicleKey(parsedTarget.vehicleKey)
     ) {
-      return record.target === filter.entityId;
+      return resolved.targetEntityId === filter.entityId;
     }
   }
-  return record.target === undefined && record.peer === undefined;
+  return true;
 }
 
 export function extractLatestVehicleCommand(
   entities: Iterable<CopEntityState>,
   target: number | string | null | undefined,
   exclude?: ReadonlySet<string> | ((record: VehicleCommandRecord) => boolean),
+  options?: ExtractLatestVehicleCommandOptions,
 ): VehicleCommandRecord | null {
   const filter = resolveCommandFilterTarget(target);
   if (filter === null) {
     return null;
   }
+  const entityList = Array.from(entities);
+  const resolvedCollisions =
+    options?.collisionIndex ??
+    buildVehicleCollisionIndex(entityList, options?.getTelemetryKeysForSysId);
+  const sysidCollides = resolvedCollisions.collidingSysIds.has(filter.sysid);
   const isExcluded =
     typeof exclude === "function"
       ? exclude
@@ -804,9 +944,15 @@ export function extractLatestVehicleCommand(
   }> = [];
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const maxSeqByNonce = new Map<string, bigint>();
-  for (const entity of entities) {
-    const parsed = parseVehicleCommandEntity(entity);
-    if (!parsed || !commandRecordMatchesFilter(parsed, filter)) {
+  for (const entity of entityList) {
+    const rawParsed = parseVehicleCommandEntity(entity);
+    if (!rawParsed) {
+      continue;
+    }
+    const parsed = options?.enrichRecord
+      ? options.enrichRecord(rawParsed)
+      : rawParsed;
+    if (!commandRecordMatchesFilter(parsed, filter, sysidCollides)) {
       continue;
     }
     const inst = parseCommandEntityInstance(parsed.id);
@@ -858,28 +1004,29 @@ function findLatestControlTransitionEvent(
   vkey: string,
   sysid: number,
 ): TransitionEvent | null {
-  const endpointKeyed = isEndpointVehicleKey(vkey);
-  for (let i = events.length - 1; i >= 0; i -= 1) {
+  let best: TransitionEvent | null = null;
+  for (let i = 0; i < events.length; i += 1) {
     const ev = events[i];
     if (!ev || ev.sysid !== sysid) {
       continue;
     }
-    if (endpointKeyed) {
-      const evKey = resolveTransitionEventVehicleKey(ev);
-      if (isEndpointVehicleKey(evKey) && evKey !== vkey) {
-        continue;
-      }
-    }
     if (
-      ev.kind === "heartbeat_edge" ||
-      ev.kind === "failsafe_increment" ||
-      ev.kind === "link_lost" ||
-      ev.kind === "link_restored"
+      ev.kind !== "heartbeat_edge" &&
+      ev.kind !== "failsafe_increment" &&
+      ev.kind !== "link_lost" &&
+      ev.kind !== "link_restored"
     ) {
-      return ev;
+      continue;
+    }
+    const evKey = resolveTransitionEventVehicleKey(ev);
+    if (isEndpointVehicleKey(evKey) && evKey !== vkey) {
+      continue;
+    }
+    if (best === null || ev.timestamp >= best.timestamp) {
+      best = ev;
     }
   }
-  return null;
+  return best;
 }
 
 export function resolveLiveActuationSafety(
@@ -897,7 +1044,7 @@ export function resolveLiveActuationSafety(
       ? freshnessContext.getTelemetryLinkByKey(vkey, vehicle.sysid)
       : freshnessContext?.getTelemetryLink?.(vehicle.sysid)) ??
     telemetryStore.getLinkState(lookupKey);
-  const freshness = evaluateVehicleFreshness(vehicle, {
+  const baseFreshness = evaluateVehicleFreshness(vehicle, {
     telemetryLink: linkState,
     telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
     skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
@@ -908,13 +1055,28 @@ export function resolveLiveActuationSafety(
     fast: telemetryStore.getKinematics(lookupKey),
     telemetryLink: linkState,
     telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
+    telemetryLastDisconnectedAt:
+      freshnessContext?.telemetryLastDisconnectedAt ??
+      telemetryStore.lastDisconnectedAt,
+    telemetryKinematicsSessionFresh:
+      freshnessContext?.hasCurrentTelemetryKinematicsSample
+        ? freshnessContext.hasCurrentTelemetryKinematicsSample(lookupKey)
+        : telemetryStore.hasCurrentSessionKinematics
+          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
+          : freshnessContext?.hasCurrentTelemetrySessionSample
+            ? freshnessContext.hasCurrentTelemetrySessionSample(lookupKey)
+            : telemetryStore.hasCurrentSessionSample?.(lookupKey),
     skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
     nowMs: fallbackNowMs ?? freshnessContext?.nowMs,
   });
   const hasAttitude = pose.hasAttitude;
 
+  const safetyEvents =
+    freshnessContext?.telemetryEvents ??
+    telemetryStore.safetyEventsSnapshot?.() ??
+    telemetryStore.events;
   const latestEv = findLatestControlTransitionEvent(
-    telemetryStore.events,
+    safetyEvents,
     vkey,
     vehicle.sysid,
   );
@@ -961,6 +1123,20 @@ export function resolveLiveActuationSafety(
     ? latestEv.companion_mode
     : vehicle.companionMode;
   const linkTier = useEventOverlay ? latestEv.link_tier : vehicle.linkTier;
+  const freshness =
+    linkTier === vehicle.linkTier
+      ? baseFreshness
+      : evaluateVehicleFreshness(
+          { ...vehicle, linkTier },
+          {
+            telemetryLink: linkState,
+            telemetryStatus:
+              freshnessContext?.telemetryStatus ?? telemetryStore.status,
+            skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
+            skgSynced: freshnessContext?.skgSynced ?? skgStore.synced,
+            nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
+          },
+        );
   const linkLost =
     Boolean(linkState?.linkLost) ||
     (useEventOverlay && latestEv.kind === "link_lost") ||
@@ -1003,6 +1179,7 @@ export function resolveLiveActuationSafety(
     linkTier,
     linkLost,
     fresh: freshness.fresh,
+    ageMs: freshness.ageMs,
     statusLabel: freshness.statusLabel,
     stateObservedMs,
     ...(observationRev !== undefined ? { observationRev } : {}),
@@ -1152,8 +1329,16 @@ export function createActuationController(
     }>
   >([]);
 
+  interface KnownCommandIdentity {
+    readonly sysid: number;
+    readonly vehicleKey: string;
+    readonly target?: string;
+    readonly peer?: string;
+  }
+
   const optimisticByKey = new SvelteMap<string, OptimisticCommandEntry>();
   const submitSeqByCmdId = new SvelteMap<string, number>();
+  const knownCommandTargetById = new SvelteMap<string, KnownCommandIdentity>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const seenCommandIdsByKey = new Map<string, Set<string>>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -1173,6 +1358,30 @@ export function createActuationController(
   let engagedSession = $state<string | null>(null);
   let teleopSeq = 0;
   let lastFreshnessContext: FleetFreshnessContext | undefined;
+  let contextCollidingSysIdsCsv = $state("");
+
+  const effectiveCollisionIndex = $derived.by<VehicleCollisionIndex>(() => {
+    void telemetryStore.trackedLinkCount;
+    const liveIndex = buildVehicleCollisionIndex(
+      skgStore.entities.values(),
+      (s) => telemetryStore.getVehicleKeysForSysId?.(s),
+    );
+    if (contextCollidingSysIdsCsv.length === 0) {
+      return liveIndex;
+    }
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const mergedSysIds = new Set<number>(liveIndex.collidingSysIds);
+    for (const part of contextCollidingSysIdsCsv.split(",")) {
+      const n = Number(part);
+      if (Number.isInteger(n) && n > 0) {
+        mergedSysIds.add(n);
+      }
+    }
+    return {
+      collidingSysIds: mergedSysIds,
+      collidingTitles: liveIndex.collidingTitles,
+    };
+  });
 
   function sysidFromVehicleKey(
     vkey: string,
@@ -1232,6 +1441,93 @@ export function createActuationController(
     submitSeqByCmdId.set(id, seq);
   }
 
+  function recordKnownCommandIdentity(
+    id: string,
+    identity: KnownCommandIdentity,
+  ): void {
+    if (!knownCommandTargetById.has(id) && knownCommandTargetById.size >= 256) {
+      for (const candidateId of knownCommandTargetById.keys()) {
+        let pinnedByOptimistic = false;
+        for (const opt of optimisticByKey.values()) {
+          if (opt.record.id === candidateId) {
+            pinnedByOptimistic = true;
+            break;
+          }
+        }
+        if (!pinnedByOptimistic) {
+          knownCommandTargetById.delete(candidateId);
+          break;
+        }
+      }
+    }
+    knownCommandTargetById.set(id, identity);
+  }
+
+  function enrichGraphCommandRecord(
+    record: VehicleCommandRecord,
+    fallback?: KnownCommandIdentity | null,
+  ): VehicleCommandRecord {
+    const existingResolved = resolveCommandRecordEndpoint(record);
+    if (
+      existingResolved.vehicleKey !== null ||
+      existingResolved.hasUnparseableScope
+    ) {
+      return record;
+    }
+    const known = knownCommandTargetById.get(record.id) ?? fallback ?? null;
+    if (!known || known.sysid !== record.sysid) {
+      return record;
+    }
+    return {
+      ...record,
+      vehicleKey: known.vehicleKey,
+      ...(known.target !== undefined && record.target === undefined
+        ? { target: known.target }
+        : {}),
+      ...(known.peer !== undefined && record.peer === undefined
+        ? { peer: known.peer }
+        : {}),
+    };
+  }
+
+  function currentCommandExtractOptions(): ExtractLatestVehicleCommandOptions {
+    return {
+      collisionIndex: effectiveCollisionIndex,
+      getTelemetryKeysForSysId: (s) =>
+        telemetryStore.getVehicleKeysForSysId?.(s),
+      enrichRecord: (rec) => enrichGraphCommandRecord(rec),
+    };
+  }
+
+  function resolveScopedGraphCommandForTarget(
+    commandId: string,
+    targetRef: string,
+    fallbackIdentity?: KnownCommandIdentity | null,
+  ): {
+    readonly existsInGraph: boolean;
+    readonly scopedRecord: VehicleCommandRecord | null;
+  } {
+    const matchingEntity = skgStore.entities.get(commandId);
+    const rawGraphCmd = matchingEntity
+      ? parseVehicleCommandEntity(matchingEntity)
+      : null;
+    if (!rawGraphCmd) {
+      return { existsInGraph: false, scopedRecord: null };
+    }
+    const filter = resolveCommandFilterTarget(targetRef);
+    if (!filter) {
+      return { existsInGraph: true, scopedRecord: null };
+    }
+    const enriched = enrichGraphCommandRecord(rawGraphCmd, fallbackIdentity);
+    const sysidCollides = effectiveCollisionIndex.collidingSysIds.has(
+      filter.sysid,
+    );
+    if (!commandRecordMatchesFilter(enriched, filter, sysidCollides)) {
+      return { existsInGraph: true, scopedRecord: null };
+    }
+    return { existsInGraph: true, scopedRecord: enriched };
+  }
+
   function compareCandidateToOptimistic(
     candidate: VehicleCommandRecord,
     vkey: string,
@@ -1283,6 +1579,7 @@ export function createActuationController(
       skgStore.entities.values(),
       targetRef,
       (rec) => compareCandidateToOptimistic(rec, vkey, opt) <= 0,
+      currentCommandExtractOptions(),
     );
   }
 
@@ -1295,6 +1592,8 @@ export function createActuationController(
     return extractLatestVehicleCommand(
       skgStore.entities.values(),
       entityId ?? key,
+      undefined,
+      currentCommandExtractOptions(),
     );
   });
 
@@ -1313,20 +1612,40 @@ export function createActuationController(
       return newerGraphCmd;
     }
 
-    const matchingEntity = skgStore.entities.get(opt.record.id);
-    const matchingGraphCmd = matchingEntity
-      ? parseVehicleCommandEntity(matchingEntity)
-      : null;
+    const optFallbackIdentity: KnownCommandIdentity | null =
+      isEndpointVehicleKey(key)
+        ? {
+            sysid: opt.record.sysid,
+            vehicleKey: key,
+            ...(opt.record.target !== undefined
+              ? { target: opt.record.target }
+              : {}),
+            ...(opt.record.peer !== undefined ? { peer: opt.record.peer } : {}),
+          }
+        : null;
+    const sameId = resolveScopedGraphCommandForTarget(
+      opt.record.id,
+      entityId ?? key,
+      optFallbackIdentity,
+    );
+    if (sameId.existsInGraph && sameId.scopedRecord === null) {
+      return extractLatestVehicleCommand(
+        skgStore.entities.values(),
+        entityId ?? key,
+        (rec) => rec.id === opt.record.id,
+        currentCommandExtractOptions(),
+      );
+    }
     const minGraphRank =
       opt.inferredRecord !== null
         ? Math.max(1, commandPhaseRank(opt.record.phase))
         : commandPhaseRank(opt.record.phase);
 
     if (
-      matchingGraphCmd &&
-      commandPhaseRank(matchingGraphCmd.phase) >= minGraphRank
+      sameId.scopedRecord !== null &&
+      commandPhaseRank(sameId.scopedRecord.phase) >= minGraphRank
     ) {
-      return matchingGraphCmd;
+      return sameId.scopedRecord;
     }
 
     return opt.inferredRecord ?? opt.record;
@@ -1414,9 +1733,35 @@ export function createActuationController(
     );
   }
 
-  function expireConfirmedLeaseLocal(sysid: number): void {
+  function formatControllerTargetTag(
+    sysid: number,
+    vkey?: string | null,
+    vehicle?: VehicleEntityState | null,
+  ): string {
+    const resolvedKey =
+      vkey ?? engagedVehicleKey ?? activeVehicleKey ?? String(sysid);
+    const resolvedVeh = resolveLiveVehicleForKey(resolvedKey, vehicle);
+    const collisionIndex =
+      lastFreshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
+        telemetryStore.getVehicleKeysForSysId?.(s),
+      );
+    return formatVehicleTargetTag(
+      {
+        id: resolvedVeh?.id,
+        sysid,
+        vehicleKey: resolvedKey,
+        endpoint: resolvedVeh?.endpoint,
+        title: resolvedVeh?.title,
+      },
+      collisionIndex,
+    );
+  }
+
+  function expireConfirmedLeaseLocal(sysid: number, vkey?: string): void {
+    const targetTag = formatControllerTargetTag(sysid, vkey);
     clearEngagedSessionLocal();
-    lastError = `UXS #${sysid} teleop lease expired — click Engage Teleop to resume`;
+    lastError = `${targetTag} teleop lease expired — click Engage Teleop to resume`;
   }
 
   function scheduleLeaseExpiryTimer(
@@ -1576,7 +1921,7 @@ export function createActuationController(
       if (activeVehicleKey === vkey) {
         activeClockSyncLocked = liveSafety.clockSyncLocked;
       }
-      lastError = signingMotionGateMessage(sysid, gateReason);
+      lastError = signingMotionGateMessage(sysid, gateReason, vkey);
       void disengageTeleop({ sendZero: true });
       return false;
     }
@@ -1588,21 +1933,22 @@ export function createActuationController(
         vkey,
         sysid,
         "direct-crsf-override",
-        "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
+        "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
       );
     } else if (liveSafety.authority === "mcu-failsafe") {
       applyPreemptionEdge(
         vkey,
         sysid,
         "mcu-failsafe",
-        "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
+        "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
       );
     } else if (liveSafety.linkLost) {
+      const liveTargetTag = formatControllerTargetTag(sysid, vkey);
       applyPreemptionEdge(
         vkey,
         sysid,
         "link-lost",
-        `UXS #${sysid} link lost — teleop disengaged`,
+        `${liveTargetTag} link lost — teleop disengaged`,
       );
     } else if (
       liveSafety.isSupervisoryOnly ||
@@ -1611,7 +1957,8 @@ export function createActuationController(
     ) {
       clearEngagedSessionLocal();
     } else {
-      lastError = `UXS #${sysid} telemetry is stale (${liveSafety.statusLabel}) — teleop disengaged`;
+      const liveTargetTag = formatControllerTargetTag(sysid, vkey);
+      lastError = `${liveTargetTag} telemetry is stale (${liveSafety.statusLabel}) — teleop disengaged`;
       void disengageTeleop({ sendZero: true });
     }
     return false;
@@ -1899,17 +2246,33 @@ export function createActuationController(
       existingOpt.record.phase === "pending" &&
       existingOpt.inferredRecord === null
     ) {
-      const matchingEntity = skgStore.entities.get(existingOpt.record.id);
-      const matchingGraphCmd = matchingEntity
-        ? parseVehicleCommandEntity(matchingEntity)
-        : null;
       const targetRef =
         activeVehicleKey === vkey && activeEntityId ? activeEntityId : vkey;
+      const optFallbackIdentity: KnownCommandIdentity | null =
+        isEndpointVehicleKey(vkey)
+          ? {
+              sysid: existingOpt.record.sysid,
+              vehicleKey: vkey,
+              ...(existingOpt.record.target !== undefined
+                ? { target: existingOpt.record.target }
+                : {}),
+              ...(existingOpt.record.peer !== undefined
+                ? { peer: existingOpt.record.peer }
+                : {}),
+            }
+          : null;
+      const sameId = resolveScopedGraphCommandForTarget(
+        existingOpt.record.id,
+        targetRef,
+        optFallbackIdentity,
+      );
       const supersededByNewer =
         findNewerGraphCommand(vkey, targetRef, existingOpt) !== null;
       if (
         !supersededByNewer &&
-        (!matchingGraphCmd || matchingGraphCmd.phase === "pending")
+        (!sameId.existsInGraph ||
+          (sameId.scopedRecord !== null &&
+            sameId.scopedRecord.phase === "pending"))
       ) {
         optimisticByKey.set(vkey, {
           ...existingOpt,
@@ -2140,21 +2503,52 @@ export function createActuationController(
     return null;
   }
 
+  function formatSigningAvailabilityClause(
+    enabledLabels: readonly string[],
+  ): string {
+    if (enabledLabels.length === 0) {
+      return "discrete commands locked";
+    }
+    if (enabledLabels.length === 1) {
+      return `${enabledLabels[0]} remains available`;
+    }
+    if (enabledLabels.length === 2) {
+      return `${enabledLabels[0]} and ${enabledLabels[1]} remain available`;
+    }
+    return `${enabledLabels.join(", ")} remain available`;
+  }
+
   function signingMotionGateMessage(
     sysid: number,
     reason: SigningMotionGateReason,
+    vkey?: string,
   ): string {
+    const resolvedKey = vkey ?? activeVehicleKey ?? String(sysid);
+    const targetTag = formatControllerTargetTag(sysid, resolvedKey);
+    const liveSafety = resolveActiveSafety(resolvedKey);
+    const enabledLabels = liveSafety
+      ? deriveControlButtonEnablement({
+          canIssueStandardCommand: liveSafety.canIssueStandardCommand,
+          canEmergencyDisarm: liveSafety.canEmergencyDisarm,
+          armed: liveSafety.armed,
+          isCommandPending:
+            submittingAction !== null || latestCommand?.phase === "pending",
+          submittingAction,
+          signingMotionBlocked: true,
+        }).enabledLabels
+      : [];
+    const availability = formatSigningAvailabilityClause(enabledLabels);
     switch (reason) {
       case "status_pending":
-        return `UXS #${sysid} awaiting current signing warmup status (Hold Position and Disarm remain available)`;
+        return `${targetTag} awaiting current signing warmup status (${availability})`;
       case "warmup_holdoff": {
         const remSec = (activeHoldoffRemainingMsAt(perfNow()) / 1000).toFixed(
           1,
         );
-        return `UXS #${sysid} signed post-connect warmup active (${remSec}s remaining; Hold Position and Disarm remain available)`;
+        return `${targetTag} signed post-connect warmup active (${remSec}s remaining; ${availability})`;
       }
       case "clock_sync_unlocked":
-        return `UXS #${sysid} clock sync is unlocked — signed start, mode, and velocity commands are blocked (Hold Position and Disarm remain available)`;
+        return `${targetTag} clock sync is unlocked — signed start, mode, and velocity commands are blocked (${availability})`;
     }
   }
 
@@ -2433,6 +2827,11 @@ export function createActuationController(
       optimisticByKey.delete(evictedKey);
       seenCommandIdsByKey.delete(evictedKey);
       latestResolvedSeqByKey.delete(evictedKey);
+      for (const [cmdId, known] of knownCommandTargetById.entries()) {
+        if (known.vehicleKey === evictedKey) {
+          knownCommandTargetById.delete(cmdId);
+        }
+      }
     }
   }
 
@@ -2470,111 +2869,130 @@ export function createActuationController(
       retireControllerKey(evictedKey);
     }) ?? null;
 
-  function resolveControllerEventVehicleKey(ev: TransitionEvent): string {
+  function resolveControllerEventVehicleKeys(
+    ev: TransitionEvent,
+  ): readonly string[] {
     const rawKey = resolveTransitionEventVehicleKey(ev);
     if (isEndpointVehicleKey(rawKey)) {
-      return rawKey;
+      return [rawKey];
     }
-    const sameSysIdVehicles = skgStore.commandableVehicles.filter(
-      (v) => v.sysid === ev.sysid,
-    );
-    if (sameSysIdVehicles.length === 1 && sameSysIdVehicles[0] !== undefined) {
-      return resolveVehicleKey(sameSysIdVehicles[0]);
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const matchedKeys = new Set<string>();
+    for (const v of skgStore.vehicles) {
+      if (v.sysid === ev.sysid) {
+        matchedKeys.add(resolveVehicleKey(v));
+      }
     }
-    return rawKey;
+    if (activeVehicleKey !== null && activeSysId === ev.sysid) {
+      matchedKeys.add(activeVehicleKey);
+    }
+    if (engagedVehicleKey !== null && engagedSysId === ev.sysid) {
+      matchedKeys.add(engagedVehicleKey);
+    }
+    return matchedKeys.size > 0 ? Array.from(matchedKeys) : [rawKey];
+  }
+
+  function applyControllerTransitionForKey(
+    ev: TransitionEvent,
+    evKey: string,
+  ): void {
+    const evScope = statusScopeKey(evKey);
+    // Update signing state first without returning early so base preemption
+    // handlers run unchanged for every event on signed and unsigned links.
+    if (typeof client.getStatus === "function") {
+      if (ev.kind === "link_lost") {
+        invalidateSigningStatusForKey(evKey, true);
+      } else if (ev.kind === "link_restored") {
+        invalidateSigningStatusForKey(evKey, false);
+        if (signingActive || !signingStatusKnown) {
+          void startSigningStatusRead(evKey);
+        }
+      } else if (!ev.flags.clock_sync_locked) {
+        const existing = vehicleSigningStatusByKey.get(evKey);
+        if (existing !== undefined) {
+          vehicleSigningStatusByKey.set(evKey, {
+            holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
+            clockSyncLocked: false,
+          });
+        }
+        if (
+          existing !== undefined ||
+          statusInFlightGenByScope.has(evScope) ||
+          statusGenByScope.has(evScope) ||
+          activeVehicleKey === evKey
+        ) {
+          bumpStatusGeneration(evScope);
+        }
+        if (
+          activeVehicleKey === evKey &&
+          signingActive &&
+          !statusInFlightGenByScope.has(evScope) &&
+          !statusRetryTimersByScope.has(evScope)
+        ) {
+          scheduleStatusRetry(evKey);
+        }
+      }
+    }
+    if (activeVehicleKey === evKey) {
+      const liveSafety = resolveActiveSafety(evKey);
+      activeClockSyncLocked = liveSafety
+        ? liveSafety.clockSyncLocked
+        : ev.flags.clock_sync_locked;
+    }
+
+    if (ev.kind === "link_lost") {
+      const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "link-lost",
+        `${evTargetTag} link lost — teleop disengaged`,
+      );
+      return;
+    }
+    if (ev.authority === "direct-crsf-override") {
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "direct-crsf-override",
+        "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
+      );
+      return;
+    }
+    if (ev.authority === "mcu-failsafe") {
+      applyPreemptionEdge(
+        evKey,
+        ev.sysid,
+        "mcu-failsafe",
+        "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
+      );
+      return;
+    }
+    if (
+      engagedVehicleKey === evKey &&
+      (ev.link_tier === "mesh-supervisory" ||
+        !ev.armed ||
+        ev.authority !== "companion-teleop")
+    ) {
+      clearEngagedSessionLocal();
+    }
+
+    if (engagedVehicleKey === evKey && signingActive) {
+      if (ev.kind === "link_restored") {
+        lastError = signingMotionGateMessage(ev.sysid, "status_pending", evKey);
+        void disengageTeleop({ sendZero: true });
+      } else if (!ev.flags.clock_sync_locked) {
+        const evTargetTag = formatControllerTargetTag(ev.sysid, evKey);
+        lastError = `${evTargetTag} clock sync unlocked — teleop disengaged`;
+        void disengageTeleop({ sendZero: true });
+      }
+    }
   }
 
   const unsubscribeTransitions =
     telemetryStore.onTransitionEvent?.((ev) => {
-      const evKey = resolveControllerEventVehicleKey(ev);
-      const evScope = statusScopeKey(evKey);
-      // Update signing state first without returning early so base preemption
-      // handlers run unchanged for every event on signed and unsigned links.
-      if (typeof client.getStatus === "function") {
-        if (ev.kind === "link_lost") {
-          invalidateSigningStatusForKey(evKey, true);
-        } else if (ev.kind === "link_restored") {
-          invalidateSigningStatusForKey(evKey, false);
-          if (signingActive || !signingStatusKnown) {
-            void startSigningStatusRead(evKey);
-          }
-        } else if (!ev.flags.clock_sync_locked) {
-          const existing = vehicleSigningStatusByKey.get(evKey);
-          if (existing !== undefined) {
-            vehicleSigningStatusByKey.set(evKey, {
-              holdoffDeadlinePerf: existing.holdoffDeadlinePerf,
-              clockSyncLocked: false,
-            });
-          }
-          if (
-            existing !== undefined ||
-            statusInFlightGenByScope.has(evScope) ||
-            statusGenByScope.has(evScope) ||
-            activeVehicleKey === evKey
-          ) {
-            bumpStatusGeneration(evScope);
-          }
-          if (
-            activeVehicleKey === evKey &&
-            signingActive &&
-            !statusInFlightGenByScope.has(evScope) &&
-            !statusRetryTimersByScope.has(evScope)
-          ) {
-            scheduleStatusRetry(evKey);
-          }
-        }
-      }
-      if (activeVehicleKey === evKey) {
-        const liveSafety = resolveActiveSafety(evKey);
-        activeClockSyncLocked = liveSafety
-          ? liveSafety.clockSyncLocked
-          : ev.flags.clock_sync_locked;
-      }
-
-      if (ev.kind === "link_lost") {
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "link-lost",
-          `UXS #${ev.sysid} link lost — teleop disengaged`,
-        );
-        return;
-      }
-      if (ev.authority === "direct-crsf-override") {
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "direct-crsf-override",
-          "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
-        );
-        return;
-      }
-      if (ev.authority === "mcu-failsafe") {
-        applyPreemptionEdge(
-          evKey,
-          ev.sysid,
-          "mcu-failsafe",
-          "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
-        );
-        return;
-      }
-      if (
-        engagedVehicleKey === evKey &&
-        (ev.link_tier === "mesh-supervisory" ||
-          !ev.armed ||
-          ev.authority !== "companion-teleop")
-      ) {
-        clearEngagedSessionLocal();
-      }
-
-      if (engagedVehicleKey === evKey && signingActive) {
-        if (ev.kind === "link_restored") {
-          lastError = signingMotionGateMessage(ev.sysid, "status_pending");
-          void disengageTeleop({ sendZero: true });
-        } else if (!ev.flags.clock_sync_locked) {
-          lastError = `UXS #${ev.sysid} clock sync unlocked — teleop disengaged`;
-          void disengageTeleop({ sendZero: true });
-        }
+      for (const evKey of resolveControllerEventVehicleKeys(ev)) {
+        applyControllerTransitionForKey(ev, evKey);
       }
     }) ?? null;
 
@@ -2706,6 +3124,16 @@ export function createActuationController(
     freshnessContext?: FleetFreshnessContext,
   ): LiveActuationSafety | null {
     lastFreshnessContext = freshnessContext;
+    const nextCtxSysIdsCsv = freshnessContext?.collisionIndex
+      ? Array.from(freshnessContext.collisionIndex.collidingSysIds)
+          .sort((a, b) => a - b)
+          .join(",")
+      : "";
+    untrack(() => {
+      if (contextCollidingSysIdsCsv !== nextCtxSysIdsCsv) {
+        contextCollidingSysIdsCsv = nextCtxSysIdsCsv;
+      }
+    });
     if (!vehicle || vehicle.poisoned) {
       untrack(() => {
         const prevEngagedKey = engagedVehicleKey;
@@ -2804,26 +3232,31 @@ export function createActuationController(
         }
       }
 
+      const recTargetTag = formatControllerTargetTag(
+        vehicle.sysid,
+        vkey,
+        vehicle,
+      );
       if (safety.authority === "direct-crsf-override") {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "direct-crsf-override",
-          "P1 RC PILOT OVERRIDE preempted teleop — click Engage Teleop after P2 returns",
+          "RC pilot override · ground station locked — click Engage Teleop after manual control returns (P1 DirectCrsfOverride)",
         );
       } else if (safety.authority === "mcu-failsafe") {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "mcu-failsafe",
-          "P0 MCU FAILSAFE preempted teleop — click Engage Teleop after recovery",
+          "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
         );
       } else if (safety.linkLost && engagedVehicleKey === vkey) {
         applyPreemptionEdge(
           vkey,
           vehicle.sysid,
           "link-lost",
-          `UXS #${vehicle.sysid} link lost — teleop disengaged`,
+          `${recTargetTag} link lost — teleop disengaged`,
         );
       } else if (
         engagedVehicleKey === vkey &&
@@ -2833,7 +3266,7 @@ export function createActuationController(
       ) {
         clearEngagedSessionLocal();
       } else if (engagedVehicleKey === vkey && !safety.fresh) {
-        lastError = `UXS #${vehicle.sysid} telemetry is stale (${safety.statusLabel}) — teleop disengaged`;
+        lastError = `${recTargetTag} telemetry is stale (${safety.statusLabel}) — teleop disengaged`;
         void disengageTeleop({ sendZero: true });
       } else if (engagedVehicleKey === vkey) {
         const reconcileGateReason = computeSigningMotionGateReasonForKey(
@@ -2844,10 +3277,11 @@ export function createActuationController(
           lastError = signingMotionGateMessage(
             vehicle.sysid,
             reconcileGateReason,
+            vkey,
           );
           void disengageTeleop({ sendZero: true });
         } else if (leaseAccepted && !hasSessionOrRenewalWindow()) {
-          expireConfirmedLeaseLocal(vehicle.sysid);
+          expireConfirmedLeaseLocal(vehicle.sysid, vkey);
         }
       }
     });
@@ -2865,21 +3299,25 @@ export function createActuationController(
     }
     const vkey = resolveVehicleKey(vehicle);
     const safety = reconcileVehicle(vehicle, freshnessContext);
+    const targetTag = formatControllerTargetTag(vehicle.sysid, vkey, vehicle);
     if (!safety || !safety.canEngageTeleop) {
+      const authView = formatAuthorityBadge(
+        safety?.authority ?? vehicle.authority,
+      );
       lastError = safety?.isSupervisoryOnly
         ? "Continuous #84 velocity teleop is disabled on mesh-supervisory links"
         : safety?.linkLost
-          ? `UXS #${vehicle.sysid} link is silent (LINK LOST)`
+          ? `${targetTag} link is silent (LINK LOST)`
           : safety && !safety.fresh
-            ? `UXS #${vehicle.sysid} telemetry is stale (${safety.statusLabel})`
+            ? `${targetTag} telemetry is stale (${safety.statusLabel})`
             : !safety?.armed
-              ? `UXS #${vehicle.sysid} must be ARMED before engaging velocity teleop`
-              : `UXS #${vehicle.sysid} authority is ${safety?.authority ?? vehicle.authority} (companion-teleop required)`;
+              ? `${targetTag} must be ARMED before engaging velocity teleop`
+              : `${targetTag} authority is ${authView.label} (${authView.protocolLabel}; manual mode required)`;
       return false;
     }
     const gateReason = computeSigningMotionGateReason();
     if (gateReason !== null) {
-      lastError = signingMotionGateMessage(vehicle.sysid, gateReason);
+      lastError = signingMotionGateMessage(vehicle.sysid, gateReason, vkey);
       return false;
     }
 
@@ -3162,9 +3600,20 @@ export function createActuationController(
         priorGraphIds.add(prevId);
       }
     }
+    const collisionIndex =
+      freshnessContext?.collisionIndex ??
+      lastFreshnessContext?.collisionIndex ??
+      buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
+        telemetryStore.getVehicleKeysForSysId?.(s),
+      );
+    const sysidCollides = collisionIndex.collidingSysIds.has(vehicle.sysid);
     for (const entity of skgStore.entities.values()) {
-      const parsed = parseVehicleCommandEntity(entity);
-      if (parsed && commandRecordMatchesFilter(parsed, filter)) {
+      const rawParsed = parseVehicleCommandEntity(entity);
+      if (!rawParsed) {
+        continue;
+      }
+      const parsed = enrichGraphCommandRecord(rawParsed);
+      if (commandRecordMatchesFilter(parsed, filter, sysidCollides)) {
         priorGraphIds.add(parsed.id);
       }
     }
@@ -3178,10 +3627,30 @@ export function createActuationController(
           isEndpointVehicleKey(resp.result.vehicle_id)
             ? resp.result.vehicle_id
             : vkey;
+        const resolvedPeer =
+          (isEndpointVehicleKey(resolvedKey)
+            ? parseEndpointVehicleKey(resolvedKey)?.endpoint
+            : undefined) ??
+          resolveVehicleEndpoint(vehicle) ??
+          undefined;
+        const resolvedTargetEntityId =
+          isEndpointVehicleKey(resolvedKey) && resolvedKey === vkey
+            ? vehicle.id
+            : undefined;
         const cmdId = resp.result.command_id;
         const newInst = parseCommandEntityInstance(cmdId);
         rememberCommandId(resolvedKey, cmdId);
         recordCommandSubmitSeq(cmdId, submitSeq);
+        if (isEndpointVehicleKey(resolvedKey)) {
+          recordKnownCommandIdentity(cmdId, {
+            sysid: resolvedSysid,
+            vehicleKey: resolvedKey,
+            ...(resolvedTargetEntityId !== undefined
+              ? { target: resolvedTargetEntityId }
+              : {}),
+            ...(resolvedPeer !== undefined ? { peer: resolvedPeer } : {}),
+          });
+        }
         priorGraphIds.delete(cmdId);
         const existingOpt = optimisticByKey.get(resolvedKey);
         const prevResolvedSeq = latestResolvedSeqByKey.get(resolvedKey) ?? 0;
@@ -3243,8 +3712,12 @@ export function createActuationController(
           const httpRecord: VehicleCommandRecord = {
             id: cmdId,
             sysid: resolvedSysid,
+            ...(resolvedTargetEntityId !== undefined
+              ? { target: resolvedTargetEntityId }
+              : {}),
+            ...(resolvedPeer !== undefined ? { peer: resolvedPeer } : {}),
             ...(isEndpointVehicleKey(resolvedKey)
-              ? { target: vehicle.id, vehicleKey: resolvedKey }
+              ? { vehicleKey: resolvedKey }
               : {}),
             cmdId: resp.result.cmd_id,
             action: resp.result.action,

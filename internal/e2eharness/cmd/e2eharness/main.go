@@ -33,6 +33,7 @@ type commandReply struct {
 	ID        string                `json:"id"`
 	OK        bool                  `json:"ok"`
 	Error     string                `json:"error,omitempty"`
+	EntityID  string                `json:"entity_id,omitempty"`
 	PeerStats *e2eharness.PeerStats `json:"peer_stats,omitempty"`
 }
 
@@ -186,6 +187,14 @@ func main() {
 					reply.Error = actErr.Error()
 				} else {
 					reply.PeerStats = &stats
+				}
+			case "spawnCollidingPeer":
+				entityID, actErr := stack.SpawnCollidingPeer(ctx, req.SysID)
+				if actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				} else {
+					reply.EntityID = entityID
 				}
 			case "upsertExternalContact":
 				if req.Contact == nil {

@@ -357,4 +357,481 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  // spec: cop-ui / Fleet health readiness, per-vehicle observation freshness, and last-known fault retention
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  test("verifies active teleop Escape release inside SITL drawer, fresh P4 keeping Telemetry Live, live-video stale lock copy, and colliding <host:port> target disambiguation across Roster, headers, ControlPanel, and confirmations (#137)", async ({
+    whepVideoStack,
+  }) => {
+    test.setTimeout(120_000);
+    const {
+      page,
+      info,
+      pageErrors,
+      consoleErrors,
+      triggerTrunkPull,
+      restoreTrunkHealth,
+      setPeriodicPaused,
+      spawnCollidingPeer,
+    } = whepVideoStack;
+
+    const teleopPosts: Array<{
+      sysid?: number;
+      engage?: boolean;
+      stop?: boolean;
+    }> = [];
+    page.on("request", (req) => {
+      if (
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/control/teleop"
+      ) {
+        try {
+          const parsed = JSON.parse(req.postData() ?? "{}") as {
+            sysid?: number;
+            engage?: boolean;
+            stop?: boolean;
+          };
+          teleopPosts.push(parsed);
+        } catch {
+          // Ignore malformed payloads.
+        }
+      }
+    });
+
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto(
+      `${info.baseURL}/#mode=pilot&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+
+    const banner = page.getByTestId("vehicle-authority-banner").first();
+    const controlPanel = page.getByTestId("control-panel");
+    const engageBtn = controlPanel.getByTestId("teleop-engage-btn");
+    await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control ready",
+    );
+
+    // Pause software WebRTC video during the 240ms-lease teleop Escape check so 30fps SwiftShader VP8
+    // encode/decode does not starve renewal timers, then resume live video for the stale-telemetry check.
+    const videoPauseBtn = page.getByTestId("pilot-video-pause-btn");
+    await videoPauseBtn.click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Paused",
+    );
+
+    // 1. Open SITL drawer, engage teleop -> "Manual control active · Esc to release", focus inside drawer,
+    //    and press unmodified Escape: releases teleop ONCE, closes drawer, and returns focus to sitl-lab-toggle.
+    const sitlToggle = controlPanel.getByTestId("sitl-lab-toggle");
+    await sitlToggle.click();
+    const sitlDrawer = controlPanel.getByTestId("sitl-lab-drawer");
+    await expect(sitlDrawer).toBeVisible();
+    const sitlBlackoutBtn = sitlDrawer.getByTestId("sitl-blackout-btn");
+
+    // Let SwiftShader complete initial MapLibre/HUD canvas paint/GC before starting the 240ms teleop lease.
+    await page.waitForTimeout(250);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const expiredBanner = page.getByTestId("control-error-banner");
+      if (await expiredBanner.isVisible()) {
+        await expiredBanner.getByRole("button", { name: "Dismiss" }).click();
+      }
+      await engageBtn.click();
+      try {
+        await expect(controlPanel).toHaveAttribute("data-engaged", "true", {
+          timeout: 2_000,
+        });
+        break;
+      } catch (err) {
+        if (attempt === 3) {
+          throw err;
+        }
+      }
+    }
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control active · Esc to release",
+    );
+    await expect(
+      controlPanel.getByTestId("control-engagement-banner"),
+    ).toContainText("Manual control active · Esc to release");
+
+    await sitlBlackoutBtn.focus();
+    await expect(controlPanel).toHaveAttribute("data-engaged", "true");
+
+    const stopsBeforeEsc = teleopPosts.filter((p) => p.stop === true).length;
+    await page.keyboard.press("Escape");
+    await expect(controlPanel).toHaveAttribute("data-engaged", "false", {
+      timeout: 3_000,
+    });
+    await expect(sitlDrawer).toHaveCount(0);
+    await expect(sitlToggle).toBeFocused();
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual control ready",
+    );
+    await expect
+      .poll(() => teleopPosts.filter((p) => p.stop === true).length, {
+        timeout: 3_000,
+      })
+      .toBe(stopsBeforeEsc + 1);
+
+    // Resume live WHEP video before testing fresh P4 burst and live-video telemetry aging.
+    await videoPauseBtn.click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+
+    // 2. Fresh P4 trunk-pull burst keeps Telemetry: Live (3) while surfacing plain-English P4 (zero P0),
+    //    and unique-peer <host:port> tooltips remain available across Filmstrip, Exceptions, Diagnostics, and Analysis!
+    const extractEndpointFromEntityId = (entityId: string): string => {
+      const m = /\.v4-127-0-0-1-p(\d+)-s1$/.exec(entityId);
+      if (!m) {
+        throw new Error(`unexpected colliding entityId ${entityId}`);
+      }
+      return `127.0.0.1:${m[1]}`;
+    };
+    const peer1Endpoint = extractEndpointFromEntityId(info.vehicles.quadcopter);
+
+    await triggerTrunkPull(1);
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Vehicle failsafe active · manual control unavailable",
+      { timeout: 5_000 },
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
+      "title",
+      "P4 McuFailsafe · mcu-failsafe",
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+    );
+    await expect(page.locator("body")).not.toContainText("P0 MCU FAILSAFE");
+
+    const uniquePeer1Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+    );
+    await expect(uniquePeer1Card).toHaveAttribute(
+      "title",
+      new RegExp(
+        `\\(${peer1Endpoint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)$`,
+      ),
+    );
+
+    // Check unique-peer endpoint tooltips on Fleet Exceptions, Diagnostics, and Analysis before returning to Vehicle workspace.
+    await page.getByTestId("workspace-tab-cop").click();
+    await page.getByTestId("cop-solo-tab-alerts").click();
+    await expect(page.locator(".exception-select").first()).toHaveAttribute(
+      "title",
+      `UXS #1 (${peer1Endpoint}) · P4 McuFailsafe · mcu-failsafe`,
+    );
+    await page.getByTestId("workspace-tab-bench").click();
+    await expect(page.getByTestId("bench-scope-target")).toHaveAttribute(
+      "title",
+      `UXS #1 · quadcopter (${peer1Endpoint})`,
+    );
+    await page.getByTestId("workspace-tab-cortex").click();
+    await expect(page.getByTestId("cortex-target-context")).toHaveAttribute(
+      "title",
+      new RegExp(
+        `\\(${peer1Endpoint.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)$`,
+      ),
+    );
+    await page.getByTestId("workspace-tab-pilot").click();
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+
+    // 3. Pause UXS #1 telemetry while WHEP video remains Live -> Telemetry degrades to Partial (2/3 live),
+    //    retains last-known P4 fault, and once link_lost locks all buttons shows "Video live · vehicle data <N>s old · controls locked".
+    await setPeriodicPaused(1, true);
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+    );
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Partial (2/3 live)",
+      { timeout: 12_000 },
+    );
+    await expect(banner.getByTestId("vehicle-freshness-badge")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+      { timeout: 12_000 },
+    );
+    await expect(page.getByTestId("pilot-freshness-chip")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+    );
+    await expect(controlPanel.getByTestId("teleop-pad-hint")).toHaveText(
+      /^Video live · vehicle data \d+s old · controls locked$/,
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Vehicle failsafe active · manual control unavailable",
+    );
+
+    // Restore UXS #1 telemetry and trunk health.
+    await setPeriodicPaused(1, false);
+    await restoreTrunkHealth(1);
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (3)",
+      { timeout: 10_000 },
+    );
+
+    // 4. Spawn colliding sysid=1 peer on a second loopback UDP port and verify <host:port> across
+    //    FleetFilmstrip, Fleet Roster, AuthorityBanner, VehicleHud, ControlPanel, and #76 -> #77 COMMAND ACCEPTED.
+    const peer2EntityId = await spawnCollidingPeer(1);
+    const peer2Endpoint = extractEndpointFromEntityId(peer2EntityId);
+    expect(peer1Endpoint).not.toBe(peer2Endpoint);
+
+    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+      "Telemetry: Live (4)",
+      { timeout: 10_000 },
+    );
+    const peer1Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+    );
+    const peer2Card = page.locator(
+      `[data-testid="filmstrip-item"][data-entity-id="${peer2EntityId}"]`,
+    );
+    await expect(peer1Card).toContainText(`#1 · ${peer1Endpoint}`);
+    await expect(peer2Card).toContainText(`#1 · ${peer2Endpoint}`);
+
+    // Select colliding peer 2 (disarmed Bench P2) in Vehicle workspace and issue Hold Position -> COMMAND ACCEPTED naming peer2Endpoint!
+    await peer2Card.click();
+    await expect(banner).toContainText(
+      `UXS #1 · ${peer2Endpoint} · quadcopter`,
+    );
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Manual mode selected · disarmed",
+    );
+    await expect(page.getByTestId("vehicle-hud")).toContainText(
+      `SYS#1 · ${peer2Endpoint} · quadcopter`,
+    );
+    await expect(controlPanel).toContainText(
+      `UXS #1 · ${peer2Endpoint} · quadcopter`,
+    );
+
+    await controlPanel.getByTestId("cmd-hold-position").click();
+    const cmdStatus = controlPanel.getByTestId("control-command-status");
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 10_000,
+    });
+    await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
+    await expect(controlPanel.getByTestId("control-command-target")).toHaveText(
+      `UXS #1 · ${peer2Endpoint}`,
+    );
+
+    // Switch to Fleet workspace and verify Roster + Summary disambiguate <host:port> without clipping the endpoint element
+    // across 1024x768 (196px rail, both panels open), 1440x900 (220px rail, both panels open), and 200% zoom (720x450, 512x384),
+    // including 160-character vehicle names and full IPv6 [2001:db8:85a3:0:0:8a2e:370:7334]:14563 endpoints!
+    await page.getByTestId("workspace-tab-cop").click();
+    await page.getByTestId("cop-solo-tab-summary").click();
+    const rosterToggle = page.getByTestId("cop-roster-toggle");
+    const inspectorToggle = page.getByTestId("cop-inspector-toggle");
+    if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+      await rosterToggle.click();
+    }
+    if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+      await inspectorToggle.click();
+    }
+    const rosterPanel = page.getByTestId("cop-roster");
+    await expect(rosterPanel).toContainText(peer1Endpoint);
+    await expect(rosterPanel).toContainText(peer2Endpoint);
+    await expect(page.getByTestId("cop-summary-identity")).toContainText(
+      `UXS #1 · ${peer2Endpoint}`,
+    );
+
+    const assertRosterEndpointsUnclipped = async (
+      expectedEndpoints: readonly string[],
+    ) => {
+      const metrics = await page.evaluate(() => {
+        const els = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            '[data-testid="cop-roster-endpoint"]',
+          ),
+        );
+        return els.map((el) => {
+          const btn = el.closest("button");
+          const elRect = el.getBoundingClientRect();
+          const btnRect = btn?.getBoundingClientRect() ?? elRect;
+          const style = window.getComputedStyle(el);
+          return {
+            text: el.textContent?.trim() ?? "",
+            clientWidth: el.clientWidth,
+            scrollWidth: el.scrollWidth,
+            clientHeight: el.clientHeight,
+            scrollHeight: el.scrollHeight,
+            rectWidth: elRect.width,
+            rectHeight: elRect.height,
+            withinButtonHoriz:
+              elRect.left >= btnRect.left - 1 &&
+              elRect.right <= btnRect.right + 1,
+            textOverflow: style.textOverflow,
+          };
+        });
+      });
+      expect(metrics.map((m) => m.text)).toEqual(
+        expect.arrayContaining([...expectedEndpoints]),
+      );
+      for (const m of metrics) {
+        expect(m.clientWidth).toBeGreaterThan(40);
+        expect(m.clientHeight).toBeGreaterThan(10);
+        expect(m.scrollWidth).toBeLessThanOrEqual(m.clientWidth + 1);
+        expect(m.scrollHeight).toBeLessThanOrEqual(m.clientHeight + 1);
+        expect(m.withinButtonHoriz).toBe(true);
+        expect(m.textOverflow).not.toBe("ellipsis");
+      }
+    };
+
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+        await rosterToggle.click();
+      }
+      if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+        await inspectorToggle.click();
+      }
+      await assertRosterEndpointsUnclipped([peer1Endpoint, peer2Endpoint]);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    // Inject a 160-character callsign + full IPv6 colliding sysid=1 peer over /ws/graph and verify zero endpoint clipping across all 4 viewports!
+    const ipv6Endpoint = "[2001:db8:85a3::8a2e:370:7334]:14563";
+    const ipv6EntityId = `${info.org}.${info.platform}.robotics.uxs.vehicle.v6-20010db885a3000000008a2e03707334-p14563-s1`;
+    const longName160 = "CALLSIGN-LONG-MARITIME-PATROL-"
+      .repeat(6)
+      .slice(0, 160);
+    let activeGraphRoute: { send(data: string): void } | null = null;
+    await page.routeWebSocket("**/ws/graph", (ws) => {
+      const server = ws.connectToServer();
+      activeGraphRoute = ws;
+      ws.onMessage((msg) => {
+        if (typeof msg === "string") {
+          server.send(msg);
+        }
+      });
+      server.onMessage((msg) => {
+        if (typeof msg === "string") {
+          ws.send(msg);
+        }
+      });
+    });
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.reload();
+    await expect
+      .poll(() => activeGraphRoute !== null, { timeout: 10_000 })
+      .toBe(true);
+    await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+      "Live · synced",
+      { timeout: 10_000 },
+    );
+
+    const nowIso = new Date().toISOString();
+    const mkTriple = (subject: string, predicate: string, object: unknown) => ({
+      subject,
+      predicate,
+      object,
+      source: "e2e",
+      timestamp: nowIso,
+      confidence: 1,
+    });
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: ipv6EntityId,
+        revision: 99_999,
+        payload: {
+          id: ipv6EntityId,
+          updated_at: nowIso,
+          triples: [
+            mkTriple(ipv6EntityId, "dc.terms.title", longName160),
+            mkTriple(ipv6EntityId, "uxs.domain.kind", "quadcopter"),
+            mkTriple(ipv6EntityId, "uxs.authority.state", "companion-teleop"),
+            mkTriple(ipv6EntityId, "uxs.mode.companion", "teleop-velocity"),
+            mkTriple(ipv6EntityId, "uxs.link.tier", "mesh-high-rate"),
+            mkTriple(ipv6EntityId, "uxs.health.armed", true),
+            mkTriple(ipv6EntityId, "uxs.health.flags", {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            }),
+            mkTriple(ipv6EntityId, "uxs.health.failsafes", 0),
+            mkTriple(ipv6EntityId, "uxs.health.crcerrors", 0),
+            mkTriple(ipv6EntityId, "uxs.health.loopdtus", 1000),
+            mkTriple(ipv6EntityId, "uxs.health.maxloopdtus", 1200),
+            mkTriple(ipv6EntityId, "uxs.health.rttus", 650),
+            mkTriple(ipv6EntityId, "uxs.attitude.quaternion", [1, 0, 0, 0]),
+            mkTriple(ipv6EntityId, "uxs.attitude.rates", [0.01, -0.02, 0.03]),
+            mkTriple(ipv6EntityId, "uxs.kinematics.ned", [12, -8, -18]),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vx", 1.5),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vy", -0.4),
+            mkTriple(ipv6EntityId, "uxs.kinematics.vz", 0.0),
+            mkTriple(ipv6EntityId, "uxs.kinematics.headingdeg", 90),
+            mkTriple(ipv6EntityId, "geo.location.latitude", 30.2672),
+            mkTriple(ipv6EntityId, "geo.location.longitude", -97.7431),
+            mkTriple(ipv6EntityId, "geo.location.altitude", 150),
+            mkTriple(ipv6EntityId, "entity.indexing.profile", "signal"),
+            mkTriple(ipv6EntityId, "uxs.observation.timestamp", nowIso),
+          ],
+        },
+      }),
+    );
+
+    await page.getByTestId("workspace-tab-cop").click();
+    await expect(rosterToggle).toContainText("Roster (", { timeout: 5_000 });
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${ipv6EntityId}"]`,
+      ),
+    ).toHaveCount(1, { timeout: 5_000 });
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+        await rosterToggle.click();
+      }
+      if ((await inspectorToggle.getAttribute("aria-expanded")) === "false") {
+        await inspectorToggle.click();
+      }
+      await assertRosterEndpointsUnclipped([
+        peer1Endpoint,
+        peer2Endpoint,
+        ipv6Endpoint,
+      ]);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });
