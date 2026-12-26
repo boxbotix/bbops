@@ -2954,6 +2954,76 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       timeout: 5_000,
     });
 
+    // 6b. #138 state-aware Disarm & 600 ms Hold to Arm on airborne Quadcopter (#1 at 30 m on sitl-local):
+    // single click on "Hold to Disarm (Cuts Motors)" sends 0 commands, while 600 ms hold disarms and 600 ms Hold to Arm re-arms.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    const quadDisarmBtn = page.getByTestId("cmd-disarm");
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "hold");
+    await expect(quadDisarmBtn).toContainText("Hold to Disarm (Cuts Motors)");
+
+    const highRateSeparation = await page.evaluate(() => {
+      const disarmRect = document
+        .querySelector('[data-testid="cmd-disarm"]')!
+        .getBoundingClientRect();
+      const autoRect = document
+        .querySelector('[data-testid="cmd-mode-autonomous"]')!
+        .getBoundingClientRect();
+      const engageRect = document
+        .querySelector('[data-testid="teleop-engage-btn"]')!
+        .getBoundingClientRect();
+      const gap = (a: DOMRect, b: DOMRect) =>
+        Math.max(
+          0,
+          a.top - b.bottom,
+          b.top - a.bottom,
+          a.left - b.right,
+          b.left - a.right,
+        );
+      return {
+        disarmHeight: disarmRect.height,
+        gapFromAuto: gap(disarmRect, autoRect),
+        gapFromEngage: gap(disarmRect, engageRect),
+      };
+    });
+    expect(highRateSeparation.disarmHeight).toBeGreaterThanOrEqual(36);
+    expect(highRateSeparation.gapFromAuto).toBeGreaterThanOrEqual(12);
+    expect(highRateSeparation.gapFromEngage).toBeGreaterThanOrEqual(12);
+
+    const cmdsBeforeQuadSingleClick = commandPosts.length;
+    await quadDisarmBtn.click();
+    await page.waitForTimeout(100);
+    expect(commandPosts.length).toBe(cmdsBeforeQuadSingleClick);
+    await expect(page.getByTestId("armed-badge")).toContainText("ARMED");
+
+    await quadDisarmBtn.hover();
+    await page.mouse.down();
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("armed-badge")).toContainText("DISARMED", {
+      timeout: 5_000,
+    });
+
+    const quadArmBtn = page.getByTestId("cmd-arm");
+    await expect(quadArmBtn).toContainText("Hold to Arm UXS #1");
+    await quadArmBtn.hover();
+    await page.mouse.down();
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("armed-badge")).toContainText("ARMED", {
+      timeout: 5_000,
+    });
+
     // 7. MeshSupervisory LinkTier collapses active 10-30 Hz velocity pad while keeping discrete 1 Hz supervisory commands operational.
     await page
       .locator(
@@ -2980,20 +3050,128 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "SUPERVISORY LINK TIER (1 Hz)",
     );
 
-    await page.getByTestId("cmd-disarm").click();
+    const supervisorySeparation = await page.evaluate(() => {
+      const disarmRect = document
+        .querySelector('[data-testid="cmd-disarm"]')!
+        .getBoundingClientRect();
+      const autoRect = document
+        .querySelector('[data-testid="cmd-mode-autonomous"]')!
+        .getBoundingClientRect();
+      const gap = (a: DOMRect, b: DOMRect) =>
+        Math.max(
+          0,
+          a.top - b.bottom,
+          b.top - a.bottom,
+          a.left - b.right,
+          b.left - a.right,
+        );
+      return {
+        disarmHeight: disarmRect.height,
+        gapFromAuto: gap(disarmRect, autoRect),
+      };
+    });
+    expect(supervisorySeparation.disarmHeight).toBeGreaterThanOrEqual(36);
+    expect(supervisorySeparation.gapFromAuto).toBeGreaterThanOrEqual(12);
+
+    const roverDisarmBtn = page.getByTestId("cmd-disarm");
+    await expect(roverDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
+    await roverDisarmBtn.click();
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
     await expect(page.getByTestId("armed-badge")).toContainText("DISARMED", {
       timeout: 5_000,
     });
-    await page.getByTestId("cmd-arm").click();
+
+    const roverArmBtn = page.getByTestId("cmd-arm");
+    await expect(roverArmBtn).toContainText("Hold to Arm UXS #2");
+
+    // Early pointer release (250 ms) and touch slide-outside under implicit capture held past 600 ms MUST emit 0 requests!
+    const cmdsBeforeCancelledHolds = commandPosts.length;
+    await roverArmBtn.hover();
+    await page.mouse.down();
+    await page.waitForTimeout(250);
+    await page.mouse.up();
+    await page.waitForTimeout(450);
+    expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
+
+    await page.evaluate(async () => {
+      const btn = document.querySelector(
+        '[data-testid="cmd-arm"]',
+      ) as HTMLButtonElement;
+      const rect = btn.getBoundingClientRect();
+      btn.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 77,
+          pointerType: "touch",
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+          bubbles: true,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 200));
+      // Slide finger outside button bounds without firing pointerleave (implicit touch capture):
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          isPrimary: true,
+          pointerId: 77,
+          pointerType: "touch",
+          clientX: rect.right + 18,
+          clientY: rect.top + rect.height / 2,
+          bubbles: true,
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 520));
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 77,
+          pointerType: "touch",
+          clientX: rect.right + 18,
+          clientY: rect.top + rect.height / 2,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
+    await expect(page.getByTestId("armed-badge")).toContainText("DISARMED");
+
+    // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await roverArmBtn.focus();
+    await page.keyboard.down(" ");
+    const reducedMotionAnimName = await page
+      .getByTestId("cmd-arm-progress")
+      .evaluate((el) => window.getComputedStyle(el).animationName);
+    expect(reducedMotionAnimName).not.toBe("none");
+    await page.waitForTimeout(680);
+    await page.keyboard.up(" ");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
     await expect(page.getByTestId("armed-badge")).toContainText("ARMED", {
       timeout: 5_000,
     });
+
+    // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(80);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
 
     expect(copStack.pageErrors).toEqual([]);
     const unexpectedConsoleErrors = copStack.consoleErrors.filter(

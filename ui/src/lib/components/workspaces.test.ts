@@ -5033,11 +5033,33 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         pad: "Video live · vehicle data 6s old · manual control locked (Hold Position, Teleop Mode, Auto Mode, Disarm available)",
       });
 
-      // (b) During Disarm HTTP submission (submittingAction === "disarm"): ALL 5 buttons disabled -> "controls locked"!
+      // (b) During Disarm HTTP submission (submittingAction === "disarm") after 600 ms hold on stale Quadcopter: ALL 5 buttons disabled -> "controls locked"!
+      const holdButtonFor600ms = async (btn: HTMLButtonElement) => {
+        btn.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            isPrimary: true,
+            pointerId: 91,
+            bubbles: true,
+          }),
+        );
+        flushSync();
+        await vi.advanceTimersByTimeAsync(600);
+        flushSync();
+        window.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            isPrimary: true,
+            pointerId: 91,
+            bubbles: true,
+          }),
+        );
+        flushSync();
+      };
       holdCommandPromise = true;
-      (
-        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
-      ).click();
+      await holdButtonFor600ms(
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement,
+      );
       flushSync();
       expect(readEnabledButtonLabels()).toEqual([]);
       expect(readLiveVideoNotices()).toEqual({
@@ -5895,9 +5917,9 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       putVehicle("127.0.0.1:14562", 1, { "dc.terms.title": "UXS-1" }, rev++);
       viewportStore.selectEntity(vehA.id);
       flushSync();
-      (
-        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
-      ).click();
+      await holdButtonFor600ms(
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement,
+      );
       await flushMicro();
       const unscopedGraphKnownHttpId = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
       for (const [ph, ack] of [
@@ -6066,7 +6088,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
       flushSync();
 
-      // Authority, armed badge, Arm button, and fleet health all agree immediately before WS2 updates!
+      // Authority, armed badge, hidden preempted Arm button, enabled Hold Position, and fleet health all agree immediately before WS2 updates!
       expect(topbarAuth()).toBe(
         "Vehicle failsafe active · manual control unavailable",
       );
@@ -6075,9 +6097,13 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           .querySelector('[data-testid="armed-badge"]')
           ?.textContent?.trim(),
       ).toBe("DISARMED");
+      expect(hostEl.querySelector('[data-testid="cmd-arm"]')).toBeNull();
       expect(
-        (hostEl.querySelector('[data-testid="cmd-arm"]') as HTMLButtonElement)
-          .disabled,
+        (
+          hostEl.querySelector(
+            '[data-testid="cmd-hold-position"]',
+          ) as HTMLButtonElement
+        ).disabled,
       ).toBe(false);
       expect(hostEl.querySelector('[data-testid="fleet-nominal-badge"]')).toBe(
         null,
@@ -6923,9 +6949,9 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
       // Submit optimistic Disarm on A, then settle THAT SAME command_id in graph with target: A and peer: B (:14562):
       // A must NOT display B's settlement, and B MUST display it!
-      (
-        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
-      ).click();
+      await holdButtonFor600ms(
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement,
+      );
       await flushMicro();
       const sameIdConflictToB = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
       clockMs += 10;
@@ -6961,9 +6987,9 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       // invalid-scope row is withheld on BOTH A and B and preemption does NOT fabricate PREEMPTED on A!
       viewportStore.selectEntity(vehA.id);
       flushSync();
-      (
-        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement
-      ).click();
+      await holdButtonFor600ms(
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement,
+      );
       await flushMicro();
       const sameIdInvalidScope = `boxbotix.local.robotics.uxs.command.s1t100nbootc${cmdSeq}`;
       clockMs += 10;
@@ -7586,6 +7612,943 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       telemetryStore.disconnect();
       skgStore.disconnect();
       vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("enforces #138 600ms target-named Hold to Arm, shared gesture-lifetime transitions, touch-capture bounds cancellation, link_lost vs P1/P4 preemption focus recovery, and state-aware Disarm", async () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-12-25T20:00:00.000Z");
+    let clockMs = baseMs;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.setWorkspace("pilot");
+
+    const commandCalls: Array<{
+      sysid: number;
+      vehicle_id?: string;
+      action: string;
+    }> = [];
+    let cmdSeq = 0;
+    const controlClient = {
+      async submitCommand(req: {
+        sysid: number;
+        vehicle_id?: string;
+        action: string;
+      }) {
+        commandCalls.push({ ...req });
+        cmdSeq += 1;
+        return {
+          ok: true as const,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.s${req.sysid}t200nbootc${cmdSeq}`,
+            sysid: req.sysid,
+            ...(req.vehicle_id ? { vehicle_id: req.vehicle_id } : {}),
+            cmd_id: req.action === "arm" || req.action === "disarm" ? 400 : 17,
+            action: req.action,
+            phase: "confirmed" as const,
+            ack_result: 0,
+            detail: "Accepted",
+            issued_ms: clockMs,
+          },
+        };
+      },
+      async submitTeleop() {
+        return {
+          ok: true as const,
+          result: { sysid: 1, lease_active: false },
+        };
+      },
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        controlClient: controlClient as never,
+        now: () => clockMs,
+      },
+    });
+
+    const flushMicro = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      flushSync();
+    };
+
+    let rev = 1;
+    const putPeer = (
+      endpoint: string,
+      sysid: number,
+      overrides: Partial<Record<string, unknown>>,
+      opts: { observedOffsetMs?: number } = {},
+    ) => {
+      const obsIso = new Date(
+        clockMs + (opts.observedOffsetMs ?? 0),
+      ).toISOString();
+      const stored = buildVehicleStoredPayload(sysid, overrides, {
+        endpoint,
+        observedAt: obsIso,
+        updatedAt: obsIso,
+      });
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: stored.id,
+          revision: rev++,
+          payload: stored,
+        }),
+      );
+      return stored;
+    };
+
+    const emitWs1Kinematics = (
+      vkey: string,
+      endpoint: string,
+      sysid: number,
+      ned: [number, number, number],
+      vel: [number, number, number],
+      msgId = 32,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.${vkey}`,
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: vkey,
+            endpoint,
+            sysid,
+            domain: "quadcopter",
+            seq: rev++ % 256,
+            msg_id: msgId,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: ned,
+            has_local_pos: true,
+            ned_vel: vel,
+            lat_lon_alt: [37.7749, -122.4194, 20],
+            has_global_pos: true,
+            hdg_deg: 90,
+            has_heading: true,
+            timestamp: clockMs,
+          },
+        }),
+      );
+    };
+
+    try {
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1Rig.latest.serverOpen();
+      ws2Rig.latest.serverOpen();
+
+      // Colliding sysid=1 endpoints: vehA (127.0.0.1:14561, disarmed P2 sitl-local) and vehB (127.0.0.1:14562, disarmed P2 direct-bench)
+      const vehA = putPeer("127.0.0.1:14561", 1, {
+        "dc.terms.title": "UXS-1",
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "disarmed",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": false,
+      });
+      const vehB = putPeer("127.0.0.1:14562", 1, {
+        "dc.terms.title": "UXS-1",
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "disarmed",
+        "uxs.link.tier": "direct-bench",
+        "uxs.health.armed": false,
+      });
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: rev++,
+        }),
+      );
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+
+      // Four-zone DOM separation check
+      expect(
+        hostEl.querySelector('[data-testid="control-discrete-strip"]'),
+      ).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="control-mode-group"]')?.textContent,
+      ).toContain("FLIGHT MODE");
+      expect(
+        hostEl.querySelector('[data-testid="control-teleop-section"]')
+          ?.textContent,
+      ).toContain("MANUAL VELOCITY TELEOP");
+      expect(
+        hostEl.querySelector('[data-testid="control-hazard-slot"]'),
+      ).not.toBeNull();
+
+      const getArmBtn = () =>
+        hostEl.querySelector(
+          '[data-testid="cmd-arm"]',
+        ) as HTMLButtonElement | null;
+      const getDisarmBtn = () =>
+        hostEl.querySelector('[data-testid="cmd-disarm"]') as HTMLButtonElement;
+      const getHoldBtn = () =>
+        hostEl.querySelector(
+          '[data-testid="cmd-hold-position"]',
+        ) as HTMLButtonElement;
+
+      // 1. Colliding target label on Arm + 0 requests on single click, early release, Escape, blur, and touch slide-outside under implicit capture!
+      expect(getArmBtn()?.textContent?.trim()).toBe(
+        "Hold to Arm UXS #1 · 127.0.0.1:14561",
+      );
+      getArmBtn()!.click();
+      getArmBtn()!.dispatchEvent(
+        new MouseEvent("click", { detail: 1, bubbles: true }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // Early pointer release at 550 ms -> 0 requests!
+      getArmBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="cmd-arm-progress"]')
+          ?.getAttribute("data-active"),
+      ).toBe("true");
+      await vi.advanceTimersByTimeAsync(550);
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      getArmBtn()!.dispatchEvent(
+        new MouseEvent("click", { detail: 1, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // Touch slide outside button bounds under implicit capture (no pointerleave!) at 250 ms with finger held down through 800 ms -> 0 requests!
+      vi.spyOn(getArmBtn()!, "getBoundingClientRect").mockReturnValue({
+        left: 100,
+        top: 100,
+        right: 260,
+        bottom: 136,
+        width: 160,
+        height: 36,
+        x: 100,
+        y: 100,
+        toJSON: () => ({}),
+      });
+      getArmBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+          clientX: 150,
+          clientY: 118,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()?.getAttribute("data-holding")).toBe("true");
+      await vi.advanceTimersByTimeAsync(250);
+      window.dispatchEvent(
+        new PointerEvent("pointermove", {
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+          clientX: 275,
+          clientY: 118,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()?.getAttribute("data-holding")).toBe("false");
+      await vi.advanceTimersByTimeAsync(550);
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 7,
+          pointerType: "touch",
+          clientX: 275,
+          clientY: 118,
+          bubbles: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // Escape during keyboard Space hold cancels immediately with 0 requests (even as repeat keydowns fire and past 600 ms)!
+      getArmBtn()!.focus();
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()?.getAttribute("data-holding")).toBe("true");
+      await vi.advanceTimersByTimeAsync(250);
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()?.getAttribute("data-holding")).toBe("false");
+      await vi.advanceTimersByTimeAsync(500);
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // Blur during Enter hold cancels with 0 requests!
+      getArmBtn()!.focus();
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      getArmBtn()!.dispatchEvent(new FocusEvent("blur"));
+      await vi.advanceTimersByTimeAsync(500);
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // Target replacement (vehicleKey switch vehA -> vehB) mid-hold across pointer, Space, and Enter sends 0 requests to either peer!
+      for (const modality of ["pointer", "Space", "Enter"] as const) {
+        viewportStore.selectEntity(vehA.id);
+        flushSync();
+        if (modality === "pointer") {
+          getArmBtn()!.dispatchEvent(
+            new PointerEvent("pointerdown", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 11,
+              bubbles: true,
+            }),
+          );
+        } else {
+          getArmBtn()!.focus();
+          getArmBtn()!.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await vi.advanceTimersByTimeAsync(250);
+        viewportStore.selectEntity(vehB.id);
+        flushSync();
+        await vi.advanceTimersByTimeAsync(500);
+        if (modality === "pointer") {
+          window.dispatchEvent(
+            new PointerEvent("pointerup", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 11,
+              bubbles: true,
+            }),
+          );
+          getArmBtn()!.dispatchEvent(
+            new MouseEvent("click", { detail: 1, bubbles: true }),
+          );
+        } else {
+          getArmBtn()!.dispatchEvent(
+            new KeyboardEvent("keyup", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await flushMicro();
+        expect(commandCalls).toHaveLength(0);
+      }
+
+      // Full 600 ms Enter hold (with auto-repeats and delayed release at 800 ms) dispatches Arm strictly ONCE to vehA!
+      viewportStore.selectEntity(vehA.id);
+      flushSync();
+      getArmBtn()!.focus();
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(300);
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(commandCalls).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(300);
+      await flushMicro();
+      expect(commandCalls).toEqual([
+        {
+          sysid: 1,
+          vehicle_id: "v4-127-0-0-1-p14561-s1",
+          action: "arm",
+        },
+      ]);
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      getArmBtn()!.dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(1);
+
+      // 2. link_lost while P2 remains selected keeps cmd-arm mounted and disabled/blocked, whereas P4/P1 hides cmd-arm and recovers focus!
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs + 50,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 30,
+            msg_id: 0,
+            kind: "link_lost",
+            reasons: ["link_timeout"],
+            armed: false,
+            authority: "companion-teleop",
+            companion_mode: "disarmed",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs + 50,
+          },
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()).not.toBeNull();
+      expect(getArmBtn()!.disabled).toBe(true);
+
+      // Restore link on vehA, focus cmd-arm, start a hold, and inject P4 preemption mid-hold:
+      // cancels with 0 requests, hides cmd-arm, and recovers focus to enabled Hold Position (never document.body)!
+      clockMs += 100;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 31,
+            msg_id: 0,
+            kind: "link_restored",
+            reasons: ["link_restored"],
+            armed: false,
+            authority: "companion-teleop",
+            companion_mode: "disarmed",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      putPeer("127.0.0.1:14561", 1, {
+        "dc.terms.title": "UXS-1",
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "disarmed",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": false,
+      });
+      flushSync();
+      expect(getArmBtn()!.disabled).toBe(false);
+      getArmBtn()!.focus();
+      expect(document.activeElement).toBe(getArmBtn());
+      getArmBtn()!.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 19,
+          bubbles: true,
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      clockMs += 20;
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14561-s1",
+          timestamp: clockMs,
+          payload: {
+            vehicle_key: "v4-127-0-0-1-p14561-s1",
+            endpoint: "127.0.0.1:14561",
+            sysid: 1,
+            entity_id: vehA.id,
+            domain: "quadcopter",
+            seq: 32,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: false,
+            authority: "mcu-failsafe",
+            companion_mode: "disarmed",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: true,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: false,
+            },
+            failsafes: 1,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(getArmBtn()).toBeNull();
+      expect(document.activeElement).toBe(getHoldBtn());
+      await vi.advanceTimersByTimeAsync(600);
+      await flushMicro();
+      expect(commandCalls).toHaveLength(1);
+
+      // 3. Shared gesture-lifetime rule on Disarm across BOTH transitions (hold -> instant and instant -> hold)
+      //    and across pointer, Space, and Enter, plus target replacement!
+      for (const modality of ["pointer", "Space", "Enter"] as const) {
+        clockMs += 100;
+        putPeer("127.0.0.1:14561", 1, {
+          "dc.terms.title": "UXS-1",
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.kinematics.ned": [0, 0, -25],
+          "uxs.kinematics.vx": 2,
+          "uxs.kinematics.vy": 0,
+          "uxs.kinematics.vz": 0,
+        });
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, -25],
+          [2, 0, 0],
+        );
+        viewportStore.selectEntity(vehA.id);
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("hold");
+        expect(getDisarmBtn().textContent?.trim()).toBe(
+          "Hold to Disarm (Cuts Motors)",
+        );
+
+        const countBefore = commandCalls.length;
+        if (modality === "pointer") {
+          getDisarmBtn().dispatchEvent(
+            new PointerEvent("pointerdown", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 31,
+              bubbles: true,
+            }),
+          );
+        } else {
+          getDisarmBtn().focus();
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await vi.advanceTimersByTimeAsync(200);
+        clockMs += 200;
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, -0.1],
+          [0, 0, 0],
+        );
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("instant");
+        expect(getDisarmBtn().textContent?.trim()).toBe("Disarm");
+
+        await vi.advanceTimersByTimeAsync(100);
+        clockMs += 100;
+        if (modality === "pointer") {
+          window.dispatchEvent(
+            new PointerEvent("pointerup", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 31,
+              bubbles: true,
+            }),
+          );
+          getDisarmBtn().dispatchEvent(
+            new MouseEvent("click", { detail: 1, bubbles: true }),
+          );
+        } else {
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keyup", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await vi.advanceTimersByTimeAsync(400);
+        await flushMicro();
+        expect(commandCalls).toHaveLength(countBefore);
+
+        // Guarded press held past 600 ms across hold -> instant transition and released at 750 ms -> STRICTLY ONE request!
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, -20],
+          [1, 0, 0],
+        );
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("hold");
+        if (modality === "pointer") {
+          getDisarmBtn().dispatchEvent(
+            new PointerEvent("pointerdown", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 32,
+              bubbles: true,
+            }),
+          );
+        } else {
+          getDisarmBtn().focus();
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await vi.advanceTimersByTimeAsync(200);
+        clockMs += 200;
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, 0],
+          [0, 0, 0],
+        );
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("instant");
+        await vi.advanceTimersByTimeAsync(400);
+        clockMs += 400;
+        await flushMicro();
+        expect(commandCalls).toHaveLength(countBefore + 1);
+        expect(commandCalls.at(-1)).toEqual({
+          sysid: 1,
+          vehicle_id: "v4-127-0-0-1-p14561-s1",
+          action: "disarm",
+        });
+        await vi.advanceTimersByTimeAsync(150);
+        if (modality === "pointer") {
+          window.dispatchEvent(
+            new PointerEvent("pointerup", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 32,
+              bubbles: true,
+            }),
+          );
+          getDisarmBtn().dispatchEvent(
+            new MouseEvent("click", { detail: 1, bubbles: true }),
+          );
+        } else {
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keyup", {
+              key: modality === "Space" ? " " : "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await flushMicro();
+        expect(commandCalls).toHaveLength(countBefore + 1);
+      }
+
+      // Reverse transition (instant -> hold mid-press on pointer and Space) cancels instant press and requires a fresh 600 ms hold!
+      for (const modality of ["pointer", "Space"] as const) {
+        clockMs += 100;
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, 0],
+          [0, 0, 0],
+        );
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("instant");
+        const countBefore = commandCalls.length;
+        if (modality === "pointer") {
+          getDisarmBtn().dispatchEvent(
+            new PointerEvent("pointerdown", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 41,
+              bubbles: true,
+            }),
+          );
+        } else {
+          getDisarmBtn().focus();
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: " ",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        clockMs += 80;
+        emitWs1Kinematics(
+          "v4-127-0-0-1-p14561-s1",
+          "127.0.0.1:14561",
+          1,
+          [0, 0, -3],
+          [0, 0, -1.5],
+        );
+        flushSync();
+        expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("hold");
+        await vi.advanceTimersByTimeAsync(700);
+        if (modality === "pointer") {
+          window.dispatchEvent(
+            new PointerEvent("pointerup", {
+              button: 0,
+              isPrimary: true,
+              pointerId: 41,
+              bubbles: true,
+            }),
+          );
+          getDisarmBtn().dispatchEvent(
+            new MouseEvent("click", { detail: 1, bubbles: true }),
+          );
+        } else {
+          getDisarmBtn().dispatchEvent(
+            new KeyboardEvent("keyup", {
+              key: " ",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        await flushMicro();
+        expect(commandCalls).toHaveLength(countBefore);
+      }
+
+      // Fresh instant activation on grounded Quadcopter across pointer, Space, and Enter dispatches immediately to the bound target!
+      clockMs += 100;
+      emitWs1Kinematics(
+        "v4-127-0-0-1-p14561-s1",
+        "127.0.0.1:14561",
+        1,
+        [0, 0, -0.2],
+        [0.05, 0, 0],
+      );
+      flushSync();
+      expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("instant");
+      const beforeInstant = commandCalls.length;
+      getDisarmBtn().dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 51,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 51,
+          bubbles: true,
+        }),
+      );
+      getDisarmBtn().dispatchEvent(
+        new MouseEvent("click", { detail: 1, bubbles: true }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeInstant + 1);
+      getDisarmBtn().focus();
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeInstant + 2);
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeInstant + 3);
+
+      // Instant Space press cancelled by target replacement (vehA -> armed direct-bench vehB) before Space keyup sends ZERO requests to vehB!
+      putPeer("127.0.0.1:14562", 1, {
+        "dc.terms.title": "UXS-1",
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "direct-bench",
+        "uxs.health.armed": true,
+        "uxs.kinematics.ned": [0, 0, -30],
+      });
+      flushSync();
+      const beforeTargetReplaceInstant = commandCalls.length;
+      getDisarmBtn().focus();
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      viewportStore.selectEntity(vehB.id);
+      flushSync();
+      expect(getDisarmBtn().getAttribute("data-hold-mode")).toBe("instant");
+      getDisarmBtn().dispatchEvent(
+        new KeyboardEvent("keyup", {
+          key: " ",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeTargetReplaceInstant);
+
+      // Fresh single click on airborne direct-bench vehB fires immediately to vehB (:14562) because direct-bench wins over flight state!
+      getDisarmBtn().click();
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeTargetReplaceInstant + 1);
+      expect(commandCalls.at(-1)).toEqual({
+        sysid: 1,
+        vehicle_id: "v4-127-0-0-1-p14562-s1",
+        action: "disarm",
+      });
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });

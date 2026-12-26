@@ -72,6 +72,13 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "direct-bench",
   );
   await expect(controlPanel.getByTestId("sitl-lab-section")).toHaveCount(0);
+  await expect(controlPanel.getByTestId("cmd-arm")).toContainText(
+    "Hold to Arm UXS #1",
+  );
+  await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
+    "data-hold-mode",
+    "instant",
+  );
 
   const frameSelect = controlPanel.getByTestId("teleop-frame-select");
   await expect(frameSelect).toHaveValue("local-ned");
@@ -95,6 +102,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(
     controlPanel.getByTestId("control-preemption-banner"),
   ).toBeVisible();
+  await expect(controlPanel.getByTestId("cmd-arm")).toHaveCount(0);
   await expect(controlPanel.getByTestId("cmd-hold-position")).toBeDisabled();
 
   await benchGate4Stack.restoreCompanionTeleop(1);
@@ -102,6 +110,11 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "Manual mode selected · disarmed",
     { timeout: 2_000 },
   );
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeVisible();
+
+  // Focus Hold to Arm before trunk-pull so P4 preemption verifies both hiding cmd-arm and recovering focus off document.body onto enabled Hold Position.
+  await controlPanel.getByTestId("cmd-arm").focus();
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeFocused();
 
   // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe while Telemetry stays Live.
   await benchGate4Stack.triggerTrunkPull(1);
@@ -109,6 +122,9 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "Vehicle failsafe active · manual control unavailable",
     { timeout: 2_000 },
   );
+  await expect(controlPanel.getByTestId("cmd-arm")).toHaveCount(0);
+  await expect(controlPanel.getByTestId("cmd-hold-position")).toBeEnabled();
+  await expect(controlPanel.getByTestId("cmd-hold-position")).toBeFocused();
   await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
     "title",
     "P4 McuFailsafe · mcu-failsafe",

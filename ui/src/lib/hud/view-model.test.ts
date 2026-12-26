@@ -29,7 +29,11 @@ import {
   type CopPanelName,
   type CopPanelOverrides,
   HUD_READOUT_THROTTLE_MS,
+  HOLD_CONFIRM_DURATION_MS,
   INITIAL_COP_PANEL_OVERRIDES,
+  QUADCOPTER_GROUNDED_MAX_ALT_M,
+  QUADCOPTER_GROUNDED_MAX_SPEED_MPS,
+  type ResolvedVehiclePose,
   SKG_VEHICLE_FRESH_MS,
   USV_HUD_CRAB_DEADBAND_MPS,
   VEHICLE_FRESH_DEFAULT_MS,
@@ -62,6 +66,7 @@ import {
   measureDistinctTelemetryFreshness,
   quaternionToEulerDeg,
   resolveCopPanelLayout,
+  resolveDisarmGuardState,
   resolveLiveVehiclePose,
   resolveVehicleFreshnessThresholdMs,
   revealCopInspectorOnSelect,
@@ -5713,6 +5718,7 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       const actual = deriveControlButtonEnablement({
         canIssueStandardCommand: Boolean(mask & 1),
         canEmergencyDisarm: Boolean(mask & 2),
+        authorityPreempted: false,
         armed: Boolean(mask & 4),
         isCommandPending: Boolean(mask & 8),
         submittingAction: mask & 16 ? "disarm" : null,
@@ -5725,6 +5731,25 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
         autoMode: expAuto,
         disarm: expDisarm,
         enabledLabels: [...expectedLabels],
+      });
+
+      const preemptedActual = deriveControlButtonEnablement({
+        canIssueStandardCommand: Boolean(mask & 1),
+        canEmergencyDisarm: Boolean(mask & 2),
+        authorityPreempted: true,
+        armed: Boolean(mask & 4),
+        isCommandPending: Boolean(mask & 8),
+        submittingAction: mask & 16 ? "disarm" : null,
+        signingMotionBlocked: Boolean(mask & 32),
+      });
+      const expectedPreemptedLabels = expectedLabels.filter((l) => l !== "Arm");
+      expect(preemptedActual).toEqual({
+        arm: false,
+        holdPosition: expHold,
+        teleopMode: expTeleop,
+        autoMode: expAuto,
+        disarm: expDisarm,
+        enabledLabels: expectedPreemptedLabels,
       });
 
       const copy = formatLiveVideoStaleCopy(6_000, actual.enabledLabels);
@@ -6719,5 +6744,182 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
 
     telStore.disconnect();
     skgStore.disconnect();
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("classifies Disarm guard mode strictly by LinkTier, domain, and fresh grounded local-position evidence (#138)", () => {
+    expect(HOLD_CONFIRM_DURATION_MS).toBe(600);
+    expect(QUADCOPTER_GROUNDED_MAX_ALT_M).toBe(0.5);
+    expect(QUADCOPTER_GROUNDED_MAX_SPEED_MPS).toBe(0.2);
+
+    const t0 = Date.parse("2026-12-25T18:00:00.000Z");
+    const mkPose = (
+      overrides: Partial<ResolvedVehiclePose> = {},
+    ): ResolvedVehiclePose => ({
+      source: "ws1",
+      stale: false,
+      hasAttitude: true,
+      hasHeading: true,
+      hasLocalPos: true,
+      hasVerifiedFrameReference: true,
+      quat: [1, 0, 0, 0],
+      ned: [0, 0, -0.5],
+      vel: [0.12, 0.16, 0],
+      headingDeg: 0,
+      headingRad: 0,
+      lla: [37.7749, -122.4194, 10],
+      localPosObservedAtMs: t0,
+      globalPosObservedAtMs: t0,
+      ...overrides,
+    });
+
+    const INSTANT = { mode: "instant", label: "Disarm" } as const;
+    const HOLD = {
+      mode: "hold",
+      label: "Hold to Disarm (Cuts Motors)",
+    } as const;
+
+    // 1. direct-bench wins over flight state across airborne, fast-moving, stale, and missing pose!
+    expect(
+      resolveDisarmGuardState(
+        "quadcopter",
+        "direct-bench",
+        mkPose({ ned: [0, 0, -30], vel: [5, 4, -2], stale: true }),
+        { poseObservationRefMs: t0, nowMs: t0 },
+      ),
+    ).toEqual(INSTANT);
+    expect(
+      resolveDisarmGuardState("quadcopter", "direct-bench", null, {
+        nowMs: t0,
+      }),
+    ).toEqual(INSTANT);
+
+    // 2. Rover and SurfaceBoat are always instant across all tiers and pose states.
+    for (const domain of ["rover", "surface-boat"] as const) {
+      for (const tier of [
+        "sitl-local",
+        "direct-bench",
+        "mesh-high-rate",
+        "mesh-supervisory",
+      ] as const) {
+        expect(resolveDisarmGuardState(domain, tier, null)).toEqual(INSTANT);
+        expect(
+          resolveDisarmGuardState(
+            domain,
+            tier,
+            mkPose({ ned: [0, 0, -15], vel: [3, 0, 0], stale: true }),
+          ),
+        ).toEqual(INSTANT);
+      }
+    }
+
+    // 3. Quadcopter on non-bench tiers: exact grounded boundaries (alt <= 0.5 m and 3D speed <= 0.2 m/s).
+    for (const tier of [
+      "sitl-local",
+      "mesh-high-rate",
+      "mesh-supervisory",
+    ] as const) {
+      expect(
+        resolveDisarmGuardState("quadcopter", tier, mkPose(), {
+          poseObservationRefMs: t0,
+          nowMs: t0,
+        }),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ ned: [0, 0, 0.2], vel: [0, 0, 0] }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ ned: [0, 0, -0.501], vel: [0, 0, 0] }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ ned: [0, 0, -0.2], vel: [0, 0, -0.21] }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ ned: [0, 0, 0], vel: [0.21, 0, 0] }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(HOLD);
+      expect(resolveDisarmGuardState("quadcopter", tier, null)).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState("quadcopter", tier, mkPose({ stale: true }), {
+          poseObservationRefMs: t0,
+          nowMs: t0,
+        }),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ hasLocalPos: false }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ localPosObservedAtMs: null }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "ws1", localPosObservedAtMs: t0 }),
+          { poseObservationRefMs: t0 + 1_000, nowMs: t0 + 1_000 },
+        ),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "ws1", localPosObservedAtMs: t0 }),
+          { poseObservationRefMs: t0 + 1_001, nowMs: t0 + 1_001 },
+        ),
+      ).toEqual(HOLD);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "skg", localPosObservedAtMs: t0 }),
+          {
+            poseObservationRefMs: t0 + 2_500,
+            skgIngestedLive: true,
+            nowMs: t0 + 2_500,
+          },
+        ),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "skg", localPosObservedAtMs: t0 }),
+          {
+            poseObservationRefMs: t0 + 2_501,
+            skgIngestedLive: true,
+            nowMs: t0 + 2_501,
+          },
+        ),
+      ).toEqual(HOLD);
+    }
   });
 });

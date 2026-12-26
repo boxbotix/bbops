@@ -17,7 +17,9 @@
   } from "$lib/control/actuation.svelte";
   import {
     type ActiveVehicleControlPanelState,
+    type DisarmGuardMode,
     type FleetFreshnessContext,
+    HOLD_CONFIRM_DURATION_MS,
     type P2ReadinessState,
     type VehicleCollisionIndex,
     buildVehicleCollisionIndex,
@@ -30,7 +32,11 @@
   } from "$lib/hud/view-model";
   import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
-  import { resolveVehicleKey } from "$lib/uxs";
+  import {
+    formatVehicleKey,
+    isEndpointVehicleKey,
+    resolveVehicleKey,
+  } from "$lib/uxs";
 
   interface Props {
     vehicle: VehicleEntityState;
@@ -75,15 +81,18 @@
 
   const controller = $derived(externalController ?? getPanelController());
 
-  const safety = $derived(
-    resolveLiveActuationSafety(
+  let ws1GuardFlipTick = $state(0);
+
+  const safety = $derived.by(() => {
+    void ws1GuardFlipTick;
+    return resolveLiveActuationSafety(
       vehicle,
       telemetryStore,
       skgStore,
       freshnessContext,
       now?.(),
-    ),
-  );
+    );
+  });
 
   const vehicleKey = $derived(resolveVehicleKey(vehicle));
 
@@ -121,6 +130,10 @@
     controller.reconcileVehicle(vehicle, freshnessContext);
   });
 
+  let panelSectionEl: HTMLElement | undefined = $state();
+  let armBtnEl: HTMLButtonElement | undefined = $state();
+  let holdBtnEl: HTMLButtonElement | undefined = $state();
+  let disarmBtnEl: HTMLButtonElement | undefined = $state();
   let padEl: HTMLDivElement | undefined = $state();
   let engageBtnEl: HTMLButtonElement | undefined = $state();
   let frameSelectEl: HTMLSelectElement | undefined = $state();
@@ -142,6 +155,296 @@
     readonly sysid: number;
     readonly session: string | null;
   } | null = null;
+
+  type GuardedAction = "arm" | "disarm";
+
+  interface BoundActionPress {
+    readonly id: number;
+    readonly action: GuardedAction;
+    readonly vehicleKey: string;
+    readonly sysid: number;
+    readonly initialMode: DisarmGuardMode;
+    readonly source: "pointer" | "keyboard";
+    readonly pointerId: number | null;
+    readonly key: "Enter" | "Space" | null;
+    settled: "active" | "cancelled" | "completed";
+    released: boolean;
+    deadlineTimer: ReturnType<typeof setTimeout> | null;
+  }
+
+  let pressSeq = 0;
+  let activePress = $state<BoundActionPress | null>(null);
+  let lastObservedDisarmMode: DisarmGuardMode | null = null;
+
+  function clearPressDeadline(press: BoundActionPress | null): void {
+    if (press && press.deadlineTimer !== null) {
+      clearTimeout(press.deadlineTimer);
+      press.deadlineTimer = null;
+    }
+  }
+
+  function cancelBoundPress(press = activePress): void {
+    if (!press) {
+      return;
+    }
+    clearPressDeadline(press);
+    if (press.settled === "active") {
+      press.settled = "cancelled";
+    }
+  }
+
+  function normalizeActionHoldKey(key: string): "Enter" | "Space" | null {
+    if (key === "Enter") {
+      return "Enter";
+    }
+    if (key === " " || key === "Spacebar") {
+      return "Space";
+    }
+    return null;
+  }
+
+  function evaluateFreshActionEligibility(action: GuardedAction): {
+    readonly eligible: boolean;
+    readonly mode: DisarmGuardMode;
+  } {
+    const liveSafety = resolveLiveActuationSafety(
+      vehicle,
+      telemetryStore,
+      skgStore,
+      freshnessContext,
+      now?.(),
+    );
+    const livePending =
+      controller.submittingAction !== null ||
+      controller.latestCommand?.phase === "pending";
+    const liveButtons = deriveControlButtonEnablement({
+      canIssueStandardCommand: liveSafety.canIssueStandardCommand,
+      canEmergencyDisarm: liveSafety.canEmergencyDisarm,
+      authorityPreempted: liveSafety.isHardwarePreempted,
+      armed: liveSafety.armed,
+      isCommandPending: livePending,
+      submittingAction: controller.submittingAction,
+      signingMotionBlocked: controller.signingMotionGateReason !== null,
+    });
+    if (action === "arm") {
+      return {
+        eligible: liveButtons.arm && !liveSafety.isHardwarePreempted,
+        mode: "hold",
+      };
+    }
+    return {
+      eligible: liveButtons.disarm,
+      mode: liveSafety.disarmGuard.mode,
+    };
+  }
+
+  function completeGuardedHold(pressId: number): void {
+    if (
+      activePress === null ||
+      activePress.id !== pressId ||
+      activePress.initialMode !== "hold" ||
+      activePress.settled !== "active" ||
+      activePress.released
+    ) {
+      return;
+    }
+    activePress.deadlineTimer = null;
+    const currentKey = resolveVehicleKey(vehicle);
+    const live = evaluateFreshActionEligibility(activePress.action);
+    if (activePress.vehicleKey !== currentKey || !live.eligible) {
+      activePress.settled = "cancelled";
+      return;
+    }
+    activePress.settled = "completed";
+    sendAction(activePress.action);
+  }
+
+  function onActionPointerDown(action: GuardedAction, ev: PointerEvent): void {
+    if (ev.button !== 0 || !ev.isPrimary) {
+      return;
+    }
+    if (activePress !== null && !activePress.released) {
+      return;
+    }
+    clearPressDeadline(activePress);
+    const live = evaluateFreshActionEligibility(action);
+    if (!live.eligible) {
+      activePress = null;
+      return;
+    }
+    const id = ++pressSeq;
+    const deadlineTimer =
+      live.mode === "hold"
+        ? setTimeout(() => {
+            completeGuardedHold(id);
+          }, HOLD_CONFIRM_DURATION_MS)
+        : null;
+    activePress = {
+      id,
+      action,
+      vehicleKey,
+      sysid: vehicle.sysid,
+      initialMode: live.mode,
+      source: "pointer",
+      pointerId: ev.pointerId,
+      key: null,
+      settled: "active",
+      released: false,
+      deadlineTimer,
+    };
+  }
+
+  function onActionPointerLeave(action: GuardedAction, ev: PointerEvent): void {
+    if (
+      activePress !== null &&
+      !activePress.released &&
+      activePress.action === action &&
+      activePress.source === "pointer" &&
+      ev.pointerId === activePress.pointerId
+    ) {
+      cancelBoundPress(activePress);
+    }
+  }
+
+  function onActionKeyDown(action: GuardedAction, ev: KeyboardEvent): void {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) {
+      return;
+    }
+    const normKey = normalizeActionHoldKey(ev.key);
+    if (normKey === null) {
+      return;
+    }
+    const live = evaluateFreshActionEligibility(action);
+    // Prevent native activation on Enter/Space (including repeats) so guarded holds
+    // never fire instant clicks and instant activations dispatch deterministically once.
+    ev.preventDefault();
+    if (ev.repeat || (activePress !== null && !activePress.released)) {
+      return;
+    }
+    clearPressDeadline(activePress);
+    if (!live.eligible) {
+      activePress = null;
+      return;
+    }
+    const id = ++pressSeq;
+    if (live.mode === "instant" && normKey === "Enter") {
+      activePress = {
+        id,
+        action,
+        vehicleKey,
+        sysid: vehicle.sysid,
+        initialMode: "instant",
+        source: "keyboard",
+        pointerId: null,
+        key: "Enter",
+        settled: "completed",
+        released: false,
+        deadlineTimer: null,
+      };
+      sendAction(action);
+      return;
+    }
+    const deadlineTimer =
+      live.mode === "hold"
+        ? setTimeout(() => {
+            completeGuardedHold(id);
+          }, HOLD_CONFIRM_DURATION_MS)
+        : null;
+    activePress = {
+      id,
+      action,
+      vehicleKey,
+      sysid: vehicle.sysid,
+      initialMode: live.mode,
+      source: "keyboard",
+      pointerId: null,
+      key: normKey,
+      settled: "active",
+      released: false,
+      deadlineTimer,
+    };
+  }
+
+  function handleActionKeyUp(ev: KeyboardEvent): void {
+    if (
+      activePress === null ||
+      activePress.source !== "keyboard" ||
+      activePress.released
+    ) {
+      return;
+    }
+    const normKey = normalizeActionHoldKey(ev.key);
+    if (normKey === null || normKey !== activePress.key) {
+      return;
+    }
+    ev.preventDefault();
+    const press = activePress;
+    clearPressDeadline(press);
+    press.released = true;
+    activePress = null;
+    if (
+      normKey === "Space" &&
+      press.initialMode === "instant" &&
+      press.settled === "active" &&
+      press.vehicleKey === vehicleKey
+    ) {
+      const live = evaluateFreshActionEligibility(press.action);
+      if (live.eligible && live.mode === "instant") {
+        sendAction(press.action);
+      }
+    }
+  }
+
+  function onActionBlur(action: GuardedAction): void {
+    if (
+      activePress !== null &&
+      !activePress.released &&
+      activePress.action === action
+    ) {
+      cancelBoundPress(activePress);
+      if (activePress.source === "keyboard") {
+        activePress.released = true;
+        activePress = null;
+      }
+    }
+  }
+
+  function onActionClick(action: GuardedAction, ev: MouseEvent): void {
+    if (ev.detail === 0) {
+      if (
+        activePress !== null &&
+        activePress.released &&
+        activePress.source === "pointer"
+      ) {
+        clearPressDeadline(activePress);
+        activePress = null;
+      }
+      if (activePress !== null) {
+        return;
+      }
+      const live = evaluateFreshActionEligibility(action);
+      if (action === "disarm" && live.eligible && live.mode === "instant") {
+        sendAction("disarm");
+      }
+      return;
+    }
+    const bound = activePress;
+    clearPressDeadline(bound);
+    activePress = null;
+    if (
+      bound === null ||
+      bound.action !== action ||
+      bound.initialMode !== "instant" ||
+      bound.settled !== "active" ||
+      bound.vehicleKey !== vehicleKey
+    ) {
+      return;
+    }
+    const live = evaluateFreshActionEligibility(action);
+    if (live.eligible && live.mode === "instant") {
+      sendAction(action);
+    }
+  }
 
   function cancelPendingToggleIntent(): void {
     if (pendingToggleIntent !== null) {
@@ -167,6 +470,38 @@
     }
   });
 
+  $effect(() => {
+    lastObservedDisarmMode = safety.disarmGuard.mode;
+  });
+
+  let armHadFocusBeforePreemptHide = false;
+  $effect.pre(() => {
+    if (
+      safety.isHardwarePreempted &&
+      typeof document !== "undefined" &&
+      armBtnEl &&
+      document.activeElement instanceof Node &&
+      armBtnEl.contains(document.activeElement)
+    ) {
+      armHadFocusBeforePreemptHide = true;
+    }
+  });
+
+  $effect(() => {
+    if (safety.isHardwarePreempted && armHadFocusBeforePreemptHide) {
+      armHadFocusBeforePreemptHide = false;
+      const fallbackFocus =
+        holdBtnEl && !holdBtnEl.disabled
+          ? holdBtnEl
+          : frameSelectEl && !frameSelectEl.disabled
+            ? frameSelectEl
+            : panelSectionEl;
+      fallbackFocus?.focus({ preventScroll: true });
+    } else if (!safety.isHardwarePreempted) {
+      armHadFocusBeforePreemptHide = false;
+    }
+  });
+
   onMount(() => {
     const onWindowEscapeCapture = (ev: KeyboardEvent): void => {
       if (
@@ -179,8 +514,19 @@
       ) {
         return;
       }
+      const hadActiveActionHold =
+        activePress !== null &&
+        !activePress.released &&
+        activePress.settled === "active";
+      if (hadActiveActionHold) {
+        cancelBoundPress(activePress);
+      }
       if (!controller.engaged) {
         cancelPendingToggleIntent();
+        if (hadActiveActionHold) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
         return;
       }
       const targetNode = ev.target instanceof Node ? ev.target : null;
@@ -195,10 +541,16 @@
       void controller.disengageTeleop({ sendZero: true });
     };
     const onWindowBlur = (): void => {
+      cancelBoundPress(activePress);
+      if (activePress?.source === "keyboard") {
+        activePress.released = true;
+        activePress = null;
+      }
       cancelPendingToggleIntent();
       controller.handleFocusLoss();
     };
     const onWindowKeyUp = (ev: KeyboardEvent): void => {
+      handleActionKeyUp(ev);
       if (
         activeButtonKey !== null &&
         !buttonKeyReleased &&
@@ -208,7 +560,54 @@
       }
       controller.handlePadKeyUp(ev);
     };
+    const onWindowPointerMove = (ev: PointerEvent): void => {
+      if (
+        activePress === null ||
+        activePress.released ||
+        activePress.settled !== "active" ||
+        activePress.source !== "pointer" ||
+        ev.pointerId !== activePress.pointerId
+      ) {
+        return;
+      }
+      const targetBtn = activePress.action === "arm" ? armBtnEl : disarmBtnEl;
+      if (!targetBtn) {
+        cancelBoundPress(activePress);
+        return;
+      }
+      const rect = targetBtn.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const outside =
+          ev.clientX < rect.left ||
+          ev.clientX > rect.right ||
+          ev.clientY < rect.top ||
+          ev.clientY > rect.bottom;
+        if (outside) {
+          cancelBoundPress(activePress);
+        }
+      }
+    };
     const onWindowPointerEnd = (ev: PointerEvent): void => {
+      if (
+        activePress !== null &&
+        !activePress.released &&
+        activePress.source === "pointer" &&
+        ev.pointerId === activePress.pointerId
+      ) {
+        if (ev.type === "pointercancel") {
+          cancelBoundPress(activePress);
+          activePress.released = true;
+          activePress = null;
+        } else {
+          if (
+            activePress.initialMode === "hold" &&
+            activePress.settled === "active"
+          ) {
+            cancelBoundPress(activePress);
+          }
+          activePress.released = true;
+        }
+      }
       if (engagePointerId === null || ev.pointerId !== engagePointerId) {
         return;
       }
@@ -228,20 +627,59 @@
         typeof document !== "undefined" &&
         document.visibilityState === "hidden"
       ) {
+        cancelBoundPress(activePress);
+        if (activePress?.source === "keyboard") {
+          activePress.released = true;
+          activePress = null;
+        }
         cancelPendingToggleIntent();
         controller.handleFocusLoss();
       }
     };
+    const unsubscribeKinematics =
+      telemetryStore.onKinematicsAccepted?.((kin) => {
+        if (vehicle.domain !== "quadcopter" || kin.sysid !== vehicle.sysid) {
+          return;
+        }
+        if (isEndpointVehicleKey(vehicleKey)) {
+          const kinKey =
+            (typeof kin.vehicle_key === "string" && kin.vehicle_key.length > 0
+              ? kin.vehicle_key
+              : undefined) ??
+            (typeof kin.endpoint === "string" && kin.endpoint.length > 0
+              ? (formatVehicleKey(kin.endpoint, kin.sysid) ?? undefined)
+              : undefined);
+          if (kinKey !== undefined && kinKey !== vehicleKey) {
+            return;
+          }
+        }
+        const nextSafety = resolveLiveActuationSafety(
+          vehicle,
+          telemetryStore,
+          skgStore,
+          freshnessContext,
+          now?.(),
+        );
+        if (nextSafety.disarmGuard.mode !== lastObservedDisarmMode) {
+          lastObservedDisarmMode = nextSafety.disarmGuard.mode;
+          ws1GuardFlipTick += 1;
+        }
+      }) ?? null;
     window.addEventListener("keydown", onWindowEscapeCapture, true);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keyup", onWindowKeyUp);
+    window.addEventListener("pointermove", onWindowPointerMove);
     window.addEventListener("pointerup", onWindowPointerEnd);
     window.addEventListener("pointercancel", onWindowPointerEnd);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      clearPressDeadline(activePress);
+      activePress = null;
+      unsubscribeKinematics?.();
       window.removeEventListener("keydown", onWindowEscapeCapture, true);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keyup", onWindowKeyUp);
+      window.removeEventListener("pointermove", onWindowPointerMove);
       window.removeEventListener("pointerup", onWindowPointerEnd);
       window.removeEventListener("pointercancel", onWindowPointerEnd);
       document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -275,12 +713,56 @@
     deriveControlButtonEnablement({
       canIssueStandardCommand: safety.canIssueStandardCommand,
       canEmergencyDisarm: safety.canEmergencyDisarm,
+      authorityPreempted: safety.isHardwarePreempted,
       armed: safety.armed,
       isCommandPending,
       submittingAction: controller.submittingAction,
       signingMotionBlocked,
     }),
   );
+
+  const isHoldingArm = $derived(
+    activePress !== null &&
+      activePress.action === "arm" &&
+      activePress.initialMode === "hold" &&
+      activePress.settled === "active" &&
+      !activePress.released,
+  );
+
+  const isHoldingDisarm = $derived(
+    activePress !== null &&
+      activePress.action === "disarm" &&
+      activePress.initialMode === "hold" &&
+      activePress.settled === "active" &&
+      !activePress.released,
+  );
+
+  $effect(() => {
+    const curKey = vehicleKey;
+    const armEligible = buttonStates.arm && !safety.isHardwarePreempted;
+    const disarmEligible = buttonStates.disarm;
+    const disarmMode = safety.disarmGuard.mode;
+    if (!activePress || activePress.settled !== "active") {
+      return;
+    }
+    if (activePress.vehicleKey !== curKey) {
+      cancelBoundPress(activePress);
+      return;
+    }
+    if (activePress.action === "arm" && !armEligible) {
+      cancelBoundPress(activePress);
+      return;
+    }
+    if (activePress.action === "disarm") {
+      if (!disarmEligible) {
+        cancelBoundPress(activePress);
+        return;
+      }
+      if (activePress.initialMode === "instant" && disarmMode === "hold") {
+        cancelBoundPress(activePress);
+      }
+    }
+  });
 
   const p2Readiness = $derived.by<P2ReadinessState>(() => {
     if (safety.authority !== "companion-teleop") {
@@ -860,6 +1342,7 @@
 </script>
 
 <section
+  bind:this={panelSectionEl}
   class="control-panel"
   data-testid="control-panel"
   data-sysid={vehicle.sysid}
@@ -867,6 +1350,7 @@
   data-link-tier={safety.linkTier}
   data-authority={safety.authority}
   data-engaged={controller.engaged ? "true" : "false"}
+  tabindex="-1"
   aria-label="Vehicle guarded actuation panel"
 >
   <header class="panel-header">
@@ -966,53 +1450,47 @@
     class="discrete-strip"
     data-testid="control-discrete-strip"
     role="group"
-    aria-label="Supervisory discrete commands"
+    aria-label="Supervisory stop and arm commands"
   >
     <button
+      bind:this={holdBtnEl}
       type="button"
-      class="cmd-btn"
-      data-testid="cmd-arm"
-      disabled={!buttonStates.arm}
-      onclick={() => sendAction("arm")}
-    >
-      Arm
-    </button>
-    <button
-      type="button"
-      class="cmd-btn"
+      class="cmd-btn hold-pos-btn"
       data-testid="cmd-hold-position"
       disabled={!buttonStates.holdPosition}
       onclick={() => sendAction("hold-position")}
     >
       Hold Position
     </button>
-    <button
-      type="button"
-      class="cmd-btn"
-      data-testid="cmd-mode-teleop"
-      disabled={!buttonStates.teleopMode}
-      onclick={() => sendAction("mode-teleop")}
-    >
-      Teleop Mode
-    </button>
-    <button
-      type="button"
-      class="cmd-btn"
-      data-testid="cmd-mode-autonomous"
-      disabled={!buttonStates.autoMode}
-      onclick={() => sendAction("mode-autonomous")}
-    >
-      Auto Mode
-    </button>
-    <button
-      type="button"
-      class="cmd-btn danger"
-      data-testid="cmd-disarm"
-      disabled={!buttonStates.disarm}
-      onclick={() => sendAction("disarm")}
-    >
-      Disarm
-    </button>
+    {#if !safety.isHardwarePreempted}
+      <button
+        bind:this={armBtnEl}
+        type="button"
+        class="cmd-btn arm-hold-btn"
+        class:holding={isHoldingArm}
+        data-testid="cmd-arm"
+        data-hold-mode="hold"
+        data-holding={isHoldingArm ? "true" : "false"}
+        disabled={!buttonStates.arm}
+        onpointerdown={(ev) => onActionPointerDown("arm", ev)}
+        onpointerleave={(ev) => onActionPointerLeave("arm", ev)}
+        onkeydown={(ev) => onActionKeyDown("arm", ev)}
+        onkeyup={handleActionKeyUp}
+        onblur={() => onActionBlur("arm")}
+        onclick={(ev) => onActionClick("arm", ev)}
+      >
+        {#key isHoldingArm ? activePress?.id : 0}
+          <span
+            class="hold-progress-fill arm-fill"
+            class:active={isHoldingArm}
+            data-testid="cmd-arm-progress"
+            data-active={isHoldingArm ? "true" : "false"}
+            aria-hidden="true"
+          ></span>
+        {/key}
+        <span class="hold-btn-label">Hold to Arm {targetTag}</span>
+      </button>
+    {/if}
   </div>
 
   {#if controller.latestCommand}
@@ -1049,6 +1527,37 @@
     </div>
   {/if}
 
+  <div
+    class="mode-section"
+    data-testid="control-mode-group"
+    role="group"
+    aria-label="Flight mode selection"
+  >
+    <span class="zone-eyebrow">FLIGHT MODE</span>
+    <div class="mode-buttons-row">
+      <button
+        type="button"
+        class="cmd-btn mode-btn"
+        class:mode-active={safety.companionMode === "teleop-velocity"}
+        data-testid="cmd-mode-teleop"
+        disabled={!buttonStates.teleopMode}
+        onclick={() => sendAction("mode-teleop")}
+      >
+        Teleop Mode
+      </button>
+      <button
+        type="button"
+        class="cmd-btn mode-btn"
+        class:mode-active={safety.companionMode === "autonomous-velocity"}
+        data-testid="cmd-mode-autonomous"
+        disabled={!buttonStates.autoMode}
+        onclick={() => sendAction("mode-autonomous")}
+      >
+        Auto Mode
+      </button>
+    </div>
+  </div>
+
   {#if safety.isSupervisoryOnly}
     <div
       class="supervisory-notice"
@@ -1058,11 +1567,12 @@
       <strong>SUPERVISORY LINK TIER (1 Hz)</strong>
       <span>
         Continuous 10–30 Hz #84 velocity pad collapsed on mesh-supervisory;
-        issue discrete Hold Position, Mode, or Disarm commands above.
+        issue discrete Hold Position, Mode, or Disarm commands.
       </span>
     </div>
   {:else}
     <div class="teleop-section" data-testid="control-teleop-section">
+      <span class="zone-eyebrow">MANUAL VELOCITY TELEOP · ESC TO RELEASE</span>
       <div class="teleop-bar">
         <label class="frame-label">
           <span>Frame</span>
@@ -1174,6 +1684,41 @@
       </div>
     </div>
   {/if}
+
+  <div
+    class="hazard-slot"
+    data-testid="control-hazard-slot"
+    role="group"
+    aria-label="Motor cutoff and disarm hazard control"
+  >
+    <button
+      bind:this={disarmBtnEl}
+      type="button"
+      class="cmd-btn danger disarm-hazard-btn"
+      class:holding={isHoldingDisarm}
+      data-testid="cmd-disarm"
+      data-hold-mode={safety.disarmGuard.mode}
+      data-holding={isHoldingDisarm ? "true" : "false"}
+      disabled={!buttonStates.disarm}
+      onpointerdown={(ev) => onActionPointerDown("disarm", ev)}
+      onpointerleave={(ev) => onActionPointerLeave("disarm", ev)}
+      onkeydown={(ev) => onActionKeyDown("disarm", ev)}
+      onkeyup={handleActionKeyUp}
+      onblur={() => onActionBlur("disarm")}
+      onclick={(ev) => onActionClick("disarm", ev)}
+    >
+      {#key isHoldingDisarm ? activePress?.id : 0}
+        <span
+          class="hold-progress-fill danger-fill"
+          class:active={isHoldingDisarm}
+          data-testid="cmd-disarm-progress"
+          data-active={isHoldingDisarm ? "true" : "false"}
+          aria-hidden="true"
+        ></span>
+      {/key}
+      <span class="hold-btn-label">{safety.disarmGuard.label}</span>
+    </button>
+  </div>
 
   {#if safety.isSitlLocal}
     <div class="sitl-section" data-testid="sitl-lab-section">
@@ -1375,7 +1920,40 @@
   .discrete-strip {
     display: flex;
     flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .zone-eyebrow {
+    font-size: 0.61rem;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #94a3b8;
+  }
+
+  .mode-section {
+    display: flex;
+    flex-direction: column;
     gap: 5px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    border: 1px solid #334155;
+    background: rgba(15, 23, 42, 0.65);
+  }
+
+  .mode-buttons-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .mode-btn {
+    flex: 1 1 110px;
+    min-height: 28px;
+  }
+
+  .mode-btn.mode-active {
+    border-color: #38bdf8;
+    background: rgba(14, 116, 144, 0.28);
   }
 
   .cmd-btn {
@@ -1387,6 +1965,80 @@
     font-size: 0.72rem;
     font-weight: 700;
     cursor: pointer;
+  }
+
+  .hold-pos-btn {
+    flex: 1 1 112px;
+    min-height: 32px;
+    border-color: #38bdf8;
+    background: #0c4a6e;
+    color: #f8fafc;
+    font-weight: 800;
+  }
+
+  .arm-hold-btn {
+    position: relative;
+    overflow: hidden;
+    flex: 1 1 136px;
+    min-width: 0;
+    min-height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-color: #f59e0b;
+    background: rgba(120, 53, 15, 0.45);
+    color: #fef3c7;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .arm-hold-btn.holding,
+  .disarm-hazard-btn.holding {
+    border-color: #fbbf24;
+  }
+
+  .hold-btn-label {
+    position: relative;
+    z-index: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
+  .hold-progress-fill {
+    position: absolute;
+    inset: 0;
+    transform-origin: left center;
+    transform: scaleX(0);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .hold-progress-fill.arm-fill {
+    background: rgba(245, 158, 11, 0.52);
+  }
+
+  .hold-progress-fill.danger-fill {
+    background: rgba(239, 68, 68, 0.55);
+  }
+
+  .hold-progress-fill.active {
+    animation: hold-confirm-fill 600ms linear forwards;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hold-progress-fill.active {
+      animation: hold-confirm-fill 600ms linear forwards !important;
+    }
+  }
+
+  @keyframes hold-confirm-fill {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
+    }
   }
 
   .cmd-btn:hover:not(:disabled) {
@@ -1403,6 +2055,49 @@
     border-color: #ef4444;
     background: rgba(127, 29, 29, 0.72);
     color: #fee2e2;
+  }
+
+  .cmd-btn.danger:hover:not(:disabled) {
+    border-color: #f87171;
+    background: rgba(153, 27, 27, 0.88);
+  }
+
+  .hazard-slot {
+    display: flex;
+    flex-direction: column;
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(239, 68, 68, 0.35);
+  }
+
+  .disarm-hazard-btn {
+    position: relative;
+    overflow: hidden;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.74rem;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    touch-action: none;
+    user-select: none;
+  }
+
+  @media (pointer: coarse) {
+    .disarm-hazard-btn {
+      min-height: 44px;
+      min-width: 44px;
+    }
+
+    .hold-pos-btn,
+    .arm-hold-btn,
+    .mode-btn,
+    .engage-btn {
+      min-height: 44px;
+    }
   }
 
   .cmd-btn.warning {
@@ -1493,6 +2188,10 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    padding: 7px 8px;
+    border-radius: 5px;
+    border: 1px solid #334155;
+    background: rgba(15, 23, 42, 0.65);
   }
 
   .teleop-bar {
