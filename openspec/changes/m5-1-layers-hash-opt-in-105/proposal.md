@@ -4,7 +4,7 @@
 
 Approving accepts the recommended option of each decision unless you name another.
 
-- When an operator opens a page address that explicitly lists which map layers to show, enable only the known map layers named in that address and keep any unlisted or newly introduced map layers hidden without silently adding them, while continuing to show every map layer by default when the page address omits a map layer list and collapsing the map layer parameter back out of the address once all map layers are turned on through the map layers and view panel.
+- When an operator opens a page address that explicitly lists which map layers to show, enable only the known map layers named in that address and keep any unlisted or newly introduced map layers hidden without silently adding them, while continuing to show every map layer by default when the page address omits a map layer list and omitting only the map layer parameter from the address while preserving any other view settings once all map layers are turned on through the map layers and view panel.
 
 Track: quick (codifies and verifies existing strict opt-in `#layers=` URL hash hydration and `Layers & View` alignment in `openspec/specs/cop-ui/spec.md` without adding a new spec Requirement, touching a second capability, adding exported surface, or changing boot, durability/ack, or gate files).
 Issue: #105
@@ -17,10 +17,10 @@ PR #103 (`M4.4`) added `"annotations"` to `COP_LAYERS` in `ui/src/lib/stores/vie
 
 ## What changes
 
-- Update `openspec/specs/cop-ui/spec.md` (`Requirement: Deterministic COP viewport controller verbs and URL hash serialization`) and document the strict opt-in `#layers=` invariant at `ui/src/lib/stores/viewport.svelte.ts:712-727` with zero new runtime migration mechanism or unrequested UI banners.
-- Add an exhaustive `2^6` (`64`-subset) `COP_LAYERS` reference-model test in `ui/src/lib/stores/viewport.test.ts` covering empty/non-`layers` hashes, pre-M4.4 `#layers=vehicles,contacts,alerts` and `#layers=vehicles,contacts,trails,grid,alerts`, `#layers=none`, shuffled/duplicate/mixed-unknown tokens, malformed fallbacks, and URL hash collapse to `""` when `"annotations"` completes `COP_LAYERS`.
-- Add mounted `TacticalCanvas` `Layers & View` verification in `ui/src/lib/director/director.test.ts`, live Chromium pixel + `Layers & View` opt-in E2E verification in `ui/e2e/cop-director.spec.ts`, and 6-step UI mutation checks on `viewport.svelte.ts` and `TacticalCanvas.svelte`.
+- Update `openspec/specs/cop-ui/spec.md` (`Requirement: Deterministic COP viewport controller verbs and URL hash serialization`) and document the strict opt-in `#layers=` invariant at `ui/src/lib/stores/viewport.svelte.ts:712-727` with zero migration logic, UI banner, new dependency, or runtime edit.
+- Add a `2^6` (`64`-subset) `COP_LAYERS` reference-model test in `ui/src/lib/stores/viewport.test.ts` reusing existing malformed and mixed-token assertions while covering both pre-M4.4 legacy lists (`#layers=vehicles,contacts,alerts` remaining a subset after opt-in, `#layers=vehicles,contacts,trails,grid,alerts` becoming `""` with no other state, and omitting only `layers=` while preserving unrelated viewport state once all layers are active), plus the 6-step store mutation check on `ui/src/lib/stores/viewport.svelte.ts`.
+- Extend the existing persisted-pin flow in `ui/e2e/cop-director.spec.ts` before deletion: load `#layers=vehicles,contacts,trails,grid,alerts` and verify the URL stays unchanged, `Draw (1)` persists, `Annotations` is unpressed, and the pin is absent; enable `Annotations` in `Layers & View` and verify pressed state, visible pin, and empty hash; and prove `TacticalCanvas.svelte` mutation detection with the 6-step browser procedure before running `ateam test-spec` and `task verify` on a clean tree.
 
 ## Capabilities and impact
 
-Modifies one existing requirement in `openspec/specs/cop-ui/spec.md`. Touches `ui/src/lib/stores/viewport.svelte.ts`, `ui/src/lib/stores/viewport.test.ts`, `ui/src/lib/director/director.test.ts`, and `ui/e2e/cop-director.spec.ts` only; zero Go packages, zero new dependencies, and zero gate files are modified.
+Modifies one existing requirement in `openspec/specs/cop-ui/spec.md`. Touches `ui/src/lib/stores/viewport.svelte.ts`, `ui/src/lib/stores/viewport.test.ts`, and `ui/e2e/cop-director.spec.ts` only; zero Go packages, zero new dependencies, and zero gate files are modified.
