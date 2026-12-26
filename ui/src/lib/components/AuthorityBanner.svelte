@@ -35,12 +35,19 @@
     <div class="banner-primary">
       <span
         class="entity-tag"
+        data-testid="banner-target-id"
         title={presentation.endpoint
           ? `${presentation.targetTag} · ${presentation.domain} (${presentation.endpoint})`
           : `${presentation.targetTag} · ${presentation.domain}`}
       >
-        {presentation.targetTag} · {presentation.domain}
-      </span>
+        {presentation.targetTag}
+      </span><span
+        class="entity-domain"
+        title={presentation.endpoint
+          ? `${presentation.targetTag} · ${presentation.domain} (${presentation.endpoint})`
+          : `${presentation.targetTag} · ${presentation.domain}`}
+        >{` · ${presentation.domain}`}</span
+      >
 
       <span
         class="safety-badge severity-{presentation.authorityBadge.severity}"
@@ -55,11 +62,16 @@
       <span
         class="safety-badge severity-{presentation.armedBadge.severity}"
         data-testid="armed-badge"
+        title={presentation.armedBadge.label}
       >
         {presentation.armedBadge.label}
       </span>
 
-      <span class="link-pill" data-testid="banner-link-tier">
+      <span
+        class="link-pill"
+        data-testid="banner-link-tier"
+        title={`Link tier: ${presentation.linkBadge.label}`}
+      >
         {presentation.linkBadge.label}
       </span>
 
@@ -69,8 +81,9 @@
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
           title={presentation.freshness.lastObservedAt
-            ? `${presentation.freshness.statusLabel} · Last observed ${presentation.freshness.lastObservedAt}`
-            : presentation.freshness.statusLabel}
+            ? `${presentation.freshnessDisplayLabel ?? presentation.freshness.statusLabel} · Last observed ${presentation.freshness.lastObservedAt}`
+            : (presentation.freshnessDisplayLabel ??
+              presentation.freshness.statusLabel)}
         >
           {presentation.freshnessDisplayLabel ??
             presentation.freshness.statusLabel}
@@ -78,7 +91,13 @@
       {/if}
 
       {#if presentation.poisoned}
-        <span class="safety-badge severity-error" data-testid="poisoned-badge">
+        <span
+          class="safety-badge severity-error"
+          data-testid="poisoned-badge"
+          title={presentation.poisonError
+            ? `POISONED: ${presentation.poisonError}`
+            : "POISONED"}
+        >
           POISONED{presentation.poisonError
             ? `: ${presentation.poisonError}`
             : ""}
@@ -113,13 +132,20 @@
     <div class="banner-primary">
       <span
         class="entity-tag"
+        data-testid="banner-target-id"
         title={presentation.endpoint
           ? `${presentation.targetTag} (${presentation.endpoint})`
           : presentation.targetTag}
       >
         {presentation.targetTag}
       </span>
-      <span class="safety-badge severity-error" data-testid="poisoned-badge">
+      <span
+        class="safety-badge severity-error"
+        data-testid="poisoned-badge"
+        title={presentation.poisonError
+          ? `POISONED: ${presentation.poisonError}`
+          : "POISONED"}
+      >
         POISONED{presentation.poisonError
           ? `: ${presentation.poisonError}`
           : ""}
@@ -129,7 +155,8 @@
           class="safety-badge severity-warning"
           data-testid="vehicle-freshness-badge"
           data-stale-reason={presentation.freshness.staleReason}
-          title={presentation.freshness.statusLabel}
+          title={presentation.freshnessDisplayLabel ??
+            presentation.freshness.statusLabel}
         >
           {presentation.freshnessDisplayLabel ??
             presentation.freshness.statusLabel}
@@ -146,31 +173,58 @@
     aria-label="External COP contact provenance"
   >
     <div class="banner-primary">
-      <span class="contact-tag">EXTERNAL CONTACT</span>
+      <span class="contact-tag" title="EXTERNAL CONTACT">EXTERNAL CONTACT</span>
       <strong class="contact-title" title={presentation.title}
         >{presentation.title}</strong
       >
-      <span class="contact-pill" title={`type: ${presentation.contactType}`}
-        >type: {presentation.contactType}</span
+      <span
+        class="contact-pill contact-feed-pill"
+        title={`feed: ${presentation.feedStatus}`}
+        >feed: {presentation.feedStatus}</span
       >
-      <span class="contact-pill">feed: {presentation.feedStatus}</span>
       {#if presentation.stale}
         <span
           class="contact-pill contact-stale-pill"
-          data-testid="contact-stale-badge">STALE</span
+          data-testid="contact-stale-badge"
+          title="STALE">STALE</span
         >
       {/if}
+      <span
+        class="contact-pill contact-secondary-pill"
+        title={`type: ${presentation.contactType}`}
+        >type: {presentation.contactType}</span
+      >
       {#if compact}
-        <span class="contact-pill" title={`source: ${presentation.source}`}
+        <span
+          class="contact-pill contact-secondary-pill"
+          title={`source: ${presentation.source}`}
           >source: {presentation.source}</span
         >
-        <span class="contact-pill">observed: {presentation.observedAt}</span>
+        <span
+          class="contact-pill contact-secondary-pill"
+          title={`observed: ${presentation.observedAt}`}
+          >observed: {presentation.observedAt}</span
+        >
         {#if presentation.resultTime}
-          <span class="contact-pill">result: {presentation.resultTime}</span>
+          <span
+            class="contact-pill contact-secondary-pill"
+            title={`result: ${presentation.resultTime}`}
+            >result: {presentation.resultTime}</span
+          >
         {/if}
-        <span class="contact-pill">received: {presentation.receivedAt}</span>
-        <span class="contact-pill">expires: {presentation.expiresAt}</span>
-        <span class="contact-pill"
+        <span
+          class="contact-pill contact-secondary-pill"
+          title={`received: ${presentation.receivedAt}`}
+          >received: {presentation.receivedAt}</span
+        >
+        <span
+          class="contact-pill contact-secondary-pill"
+          title={`expires: ${presentation.expiresAt}`}
+          >expires: {presentation.expiresAt}</span
+        >
+        <span
+          class="contact-pill contact-secondary-pill"
+          title={`uncertainty: ${presentation.uncertaintyLabel}`}
           >uncertainty: {presentation.uncertaintyLabel}</span
         >
       {/if}
@@ -227,19 +281,26 @@
 
   @media (min-width: 900px) and (min-height: 540px) {
     .banner.compact {
-      height: 30px;
-      min-height: 30px;
-      max-height: 30px;
+      height: 52px;
+      min-height: 52px;
+      max-height: 52px;
+      width: auto;
+      max-width: 100%;
       box-sizing: border-box;
       justify-content: center;
       overflow: hidden;
-      padding: 2px 8px;
+      padding: 1px 6px;
+      font-size: 10px;
+      line-height: 1.15;
     }
 
     .banner.compact .banner-primary {
-      flex-wrap: nowrap;
+      flex-wrap: wrap;
+      align-content: flex-start;
+      max-height: 48px;
       overflow: hidden;
-      gap: 5px;
+      row-gap: 1px;
+      column-gap: 4px;
     }
 
     .standby-banner.compact span {
@@ -248,19 +309,105 @@
       white-space: nowrap;
     }
 
-    .banner.compact .entity-tag,
-    .banner.compact .safety-badge,
-    .banner.compact .contact-title,
-    .banner.compact .contact-pill {
-      flex: 0 1 auto;
-      min-width: 36px;
+    .banner.compact .entity-tag {
+      order: -3;
+      flex: 0 0 auto;
+      max-width: 100%;
     }
 
+    .banner.compact .entity-domain {
+      order: -2;
+      flex: 0 10 auto;
+      min-width: 0;
+    }
+
+    .vehicle-banner.compact [data-testid="armed-badge"] {
+      order: -1;
+      flex: 0 0 auto;
+      padding: 1px 5px;
+    }
+
+    .vehicle-banner.compact [data-testid="authority-badge"] {
+      order: 0;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      padding: 1px 5px;
+    }
+
+    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
+      order: 1;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      padding: 1px 5px;
+    }
+
+    .vehicle-banner.compact [data-testid="poisoned-badge"] {
+      order: 2;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      padding: 1px 5px;
+    }
+
+    .vehicle-banner.compact [data-testid="banner-link-tier"] {
+      order: 10;
+      flex: 0 20 auto;
+      min-width: 0;
+      max-width: 100%;
+      padding: 1px 5px;
+      font-size: 9.5px;
+    }
+
+    .contact-banner.compact .contact-tag,
+    .contact-banner.compact .contact-feed-pill,
+    .contact-banner.compact [data-testid="contact-stale-badge"] {
+      flex: 0 0 auto;
+      padding: 1px 5px;
+      font-size: 9.5px;
+    }
+
+    .contact-banner.compact .contact-title {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .contact-banner.compact .contact-secondary-pill {
+      order: 10;
+      flex: 0 20 auto;
+      min-width: 0;
+      padding: 1px 5px;
+      font-size: 9.5px;
+    }
+  }
+
+  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
+    .banner.compact {
+      padding: 1px 5px;
+      font-size: 9.5px;
+      letter-spacing: -0.01em;
+    }
+
+    .banner.compact .banner-primary {
+      row-gap: 1px;
+      column-gap: 3px;
+    }
+
+    .vehicle-banner.compact [data-testid="authority-badge"],
     .vehicle-banner.compact [data-testid="armed-badge"],
+    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"],
+    .vehicle-banner.compact [data-testid="poisoned-badge"] {
+      padding: 1px 4px;
+    }
+
     .vehicle-banner.compact [data-testid="banner-link-tier"],
     .contact-banner.compact .contact-tag,
+    .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
-      flex-shrink: 0;
+      padding: 1px 4px;
+      font-size: 9px;
     }
   }
 
@@ -282,6 +429,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .entity-domain {
+    font-weight: 700;
+    color: var(--ui-text-primary, #e2e8f0);
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .safety-badge {

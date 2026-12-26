@@ -211,17 +211,29 @@ function createAnalyticalMapLibreMock(options?: {
       const eastPx = dxWorld;
       const upPx = northPx * cosB + eastPx * sinB;
       const rightPx = -northPx * sinB + eastPx * cosB;
-      const cosP = Math.cos(mock.pitchDeg * degToRad);
+      const pRad = mock.pitchDeg * degToRad;
+      const cosP = Math.cos(pRad);
+      const sinP = Math.sin(pRad);
+      const camDist = 1.5 * heightPx;
+      const depth = Math.max(24, camDist + upPx * sinP);
+      const persp = camDist / depth;
       return {
-        x: widthPx * 0.5 + rightPx,
-        y: heightPx * 0.5 - upPx * cosP,
+        x: widthPx * 0.5 + rightPx * persp,
+        y: heightPx * 0.5 - upPx * cosP * persp,
       };
     },
     unproject([x, y]: [number, number]) {
       const worldPx = 512 * Math.pow(2, mock.zoom);
-      const cosP = Math.max(Math.cos(mock.pitchDeg * degToRad), 0.25);
-      const rightPx = x - widthPx * 0.5;
-      const upPx = (heightPx * 0.5 - y) / cosP;
+      const pRad = mock.pitchDeg * degToRad;
+      const cosP = Math.max(Math.cos(pRad), 0.25);
+      const sinP = Math.sin(pRad);
+      const camDist = 1.5 * heightPx;
+      const dx = x - widthPx * 0.5;
+      const dy = heightPx * 0.5 - y;
+      const denom = Math.max(24, cosP * camDist - dy * sinP);
+      const upPx = (dy * camDist) / denom;
+      const depth = Math.max(24, camDist + upPx * sinP);
+      const rightPx = dx * (depth / camDist);
       const bRad = mock.bearingDeg * degToRad;
       const cosB = Math.cos(bRad);
       const sinB = Math.sin(bRad);
@@ -3417,6 +3429,103 @@ describe("MapLibreAdapter, PMTiles v3 decoding, OGC edge builders, and pitched t
       flushSync();
       expect(adapter.getCamera().centerNed).toEqual([0, 0]);
       expect(adapter.getCamera().zoomPxPerM).toBe(4);
+      unmount(app);
+      host.remove();
+      skg.disconnect();
+    }
+
+    // 3. Elevated single aircraft [0, 0, -250] under 35 deg and 60 deg tilt stays inside usable bounds
+    // across initial grid fit -> async MapLibre WebGL mount (including DEM terrain) -> Show fleet -> #cam= reload.
+    for (const pitchDeg of [35, 60] as const) {
+      const highQuadLla = localNedToLla(
+        [0, 0, -250],
+        [37.7749, -122.4194, 15],
+      )!;
+      const highQuad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": highQuadLla[0],
+          "geo.location.longitude": highQuadLla[1],
+          "geo.location.altitude": highQuadLla[2],
+          "uxs.kinematics.ned": [0, 0, -250],
+          "uxs.kinematics.headingdeg": 0,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      const skg = makeSkg();
+      const viewport = createViewportStore({
+        skgStore: skg,
+        initialHash: `#pitch=${pitchDeg}`,
+      });
+      const mockMap = createAnalyticalMapLibreMock({
+        widthPx: 700,
+        heightPx: 540,
+        terrainElevationM: 90,
+        demState: "loaded",
+      });
+      const adapter = new MapLibreAdapter({
+        widthPx: 700,
+        heightPx: 540,
+      });
+      const settledHashes: string[] = [];
+      const host = document.createElement("div");
+      Object.defineProperty(host, "clientWidth", { value: 700 });
+      Object.defineProperty(host, "clientHeight", { value: 540 });
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore: createTelemetryStore(),
+          skgStore: skg,
+          viewportStore: viewport,
+          adapter,
+          now: () => nowMs,
+          onSyncHash: (h) => settledHashes.push(h),
+        },
+      });
+      flushSync();
+      adapter.setViewportSize(700, 540);
+
+      // Initial data arrives while WebGL map is still unmounted (grid fallback active).
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: highQuad.id,
+          revision: 1,
+          payload: highQuad,
+        }),
+      );
+      skg.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+      flushSync();
+
+      // Now attach perspective + DEM MapLibre double and click Show fleet: point must stay visible & inside padded bounds.
+      adapter.attachMap(mockMap);
+      const showBtn = host.querySelector<HTMLButtonElement>(
+        '[data-testid="show-fleet-btn"]',
+      )!;
+      showBtn.click();
+      flushSync();
+
+      const projLive = adapter.project({
+        ned: [0, 0, -250],
+        lla: highQuadLla,
+        clampToGround: false,
+      });
+      expect(projLive.visible).toBe(true);
+      expect(projLive.x).toBeGreaterThanOrEqual(48);
+      expect(projLive.x).toBeLessThanOrEqual(700 - 48);
+      expect(projLive.y).toBeGreaterThanOrEqual(76);
+      expect(projLive.y).toBeLessThanOrEqual(540 - 48);
+      expect(settledHashes.at(-1)).toContain("cam=");
+
       unmount(app);
       host.remove();
       skg.disconnect();

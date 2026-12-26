@@ -24,6 +24,11 @@ import {
   createViewportStore,
 } from "../stores/viewport.svelte";
 import { handleViewportHotkey } from "../viewport/hotkeys";
+import {
+  NedGridAdapter,
+  llaToLocalNed,
+  localNedToLla,
+} from "../viewport/ned-grid";
 import { createVideoStreamStore } from "../video/whep.svelte";
 import Page from "../../routes/+page.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
@@ -1207,6 +1212,39 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         );
         expect(hashParams.get("sel")).toBe(cardEntityId);
       }
+
+      // Opening Roster hides FleetFilmstrip while keeping canonical [1, 2, 3] membership, ordering, and count (including poisoned-first row 1)!
+      const rosterToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="cop-roster-toggle"]',
+      )!;
+      expect(rosterToggle.textContent).toContain("Roster (3)");
+      rosterToggle.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).toBeNull();
+      const rosterRows = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>(
+          '[data-testid="cop-roster-vehicle"], [data-testid="cop-roster-contact"]',
+        ),
+      );
+      expect(
+        rosterRows.map((row) => ({
+          key: row.querySelector("kbd")?.textContent?.trim(),
+          entityId: row.getAttribute("data-entity-id"),
+          poisoned: row.getAttribute("data-poisoned"),
+        })),
+      ).toEqual([
+        { key: "1", entityId: poisonedFirstId, poisoned: "true" },
+        { key: "2", entityId: healthySecond.id, poisoned: null },
+        { key: "3", entityId: contactThirdId, poisoned: null },
+      ]);
+      expect(rosterRows[0]?.textContent).toContain("POISONED");
+      rosterRows[0]!.click();
+      flushSync();
+      expect(
+        new URLSearchParams(window.location.hash.replace(/^#/, "")).get("sel"),
+      ).toBe(poisonedFirstId);
     } finally {
       if (app) {
         unmount(app);
@@ -10686,4 +10724,297 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       vi.useRealTimers();
     }
   }, 30_000);
+
+  // spec: cop-ui / Compact desktop viewport layout, persistent safety header, and non-modal Fleet panel controls
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  it("bounds collapsed-Inspector Show fleet URLs to fresh-load Inspector-open width without overriding explicit camera hashes and keeps PilotWorkspace toolbar mounted across standby, ownship, poisoned, and contact", () => {
+    const originLla: [number, number, number] = [37.7749, -122.4194, 15];
+    const westNed: [number, number, number] = [0, 0, -15];
+    const eastNed: [number, number, number] = [0, 25_000, 0];
+    const nowMs = Date.now();
+    const isoNow = new Date(nowMs).toISOString();
+
+    // Test both #cam= (anchored LLA) and #ned= (local-only without global LLA) Show fleet URL reload from collapsed Inspector (1002 px) into fresh-load open Inspector (698 px).
+    for (const anchored of [true, false] as const) {
+      const ws1 = new MockWebSocketRig();
+      const ws2 = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        url: "ws://127.0.0.1:8081/ws",
+        createSocket: ws1.createSocket,
+      });
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8082/ws",
+        createSocket: ws2.createSocket,
+      });
+      const viewportStore = createViewportStore({ skgStore });
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1.latest.serverOpen();
+      ws2.latest.serverOpen();
+
+      const westLla = anchored ? localNedToLla(westNed, originLla)! : null;
+      const eastLla = anchored ? localNedToLla(eastNed, originLla)! : null;
+      const vehWest = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": westLla ? westLla[0] : 0,
+          "geo.location.longitude": westLla ? westLla[1] : 0,
+          "geo.location.altitude": westLla ? westLla[2] : 0,
+          "uxs.kinematics.ned": westNed,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      const vehEast = !anchored
+        ? buildVehicleStoredPayload(
+            2,
+            {
+              "uxs.domain.kind": "rover",
+              "geo.location.latitude": 0,
+              "geo.location.longitude": 0,
+              "geo.location.altitude": 0,
+              "uxs.kinematics.ned": eastNed,
+            },
+            { observedAt: isoNow, updatedAt: isoNow },
+          )
+        : null;
+      const poisonedId = "boxbotix.local.robotics.uxs.vehicle.3";
+      const contactId = "boxbotix.local.tak.cop.vessel.delta";
+
+      const prevW = window.innerWidth;
+      const prevH = window.innerHeight;
+      Object.defineProperty(window, "innerWidth", {
+        value: 1024,
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: 768,
+        configurable: true,
+      });
+
+      let mockCanvasWidth = 1002;
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.getAttribute("data-testid") === "tactical-viewport") {
+            return mockCanvasWidth;
+          }
+          return 0;
+        });
+      const clientHeightSpy = vi
+        .spyOn(HTMLElement.prototype, "clientHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.getAttribute("data-testid") === "tactical-viewport") {
+            return 650;
+          }
+          return 0;
+        });
+
+      let latestHash = "";
+      const hostEl = document.createElement("div");
+      document.body.appendChild(hostEl);
+      const app = mount(WorkspaceShell, {
+        target: hostEl,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          now: () => nowMs,
+          onSyncHash: (h) => {
+            latestHash = h;
+          },
+        },
+      });
+      flushSync();
+
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: vehWest.id,
+          revision: 1,
+          payload: vehWest,
+        }),
+      );
+      if (vehEast) {
+        ws2.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: vehEast.id,
+            revision: 2,
+            payload: vehEast,
+          }),
+        );
+      }
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: poisonedId,
+          revision: 3,
+          error: "corrupt frame",
+        }),
+      );
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: contactId,
+          revision: 4,
+          payload: {
+            id: contactId,
+            triples: [
+              {
+                subject: contactId,
+                predicate: "dc.terms.title",
+                object: "Delta Vessel",
+                source: "ais",
+                timestamp: isoNow,
+                confidence: 1,
+              },
+              {
+                subject: contactId,
+                predicate: "cop.contact.source",
+                object: "ais",
+                source: "ais",
+                timestamp: isoNow,
+                confidence: 1,
+              },
+              ...(eastLla
+                ? [
+                    {
+                      subject: contactId,
+                      predicate: "geo.location.latitude",
+                      object: eastLla[0],
+                      source: "ais",
+                      timestamp: isoNow,
+                      confidence: 1,
+                    },
+                    {
+                      subject: contactId,
+                      predicate: "geo.location.longitude",
+                      object: eastLla[1],
+                      source: "ais",
+                      timestamp: isoNow,
+                      confidence: 1,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        }),
+      );
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 4,
+        }),
+      );
+      flushSync();
+
+      // Collapse Inspector (canvas expands to 1002 px) while Roster stays closed, then click Show fleet!
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="cop-inspector-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="cop-workspace"]')
+          ?.getAttribute("data-inspector-open"),
+      ).toBe("false");
+
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="show-fleet-btn"]')!
+        .click();
+      flushSync();
+      expect(latestHash).toContain(anchored ? "cam=" : "ned=");
+
+      // Fresh same-window reload restores Inspector open (698 px canvas) WITHOUT overriding explicit camera hash!
+      const restoredViewport = createViewportStore({
+        skgStore,
+        initialHash: latestHash,
+      });
+      expect(restoredViewport.hasExplicitCamera).toBe(true);
+      const pose = restoredViewport.cameraPose!;
+      expect(pose).not.toBeNull();
+      const restoredCenterNed: [number, number] =
+        anchored && pose.latDeg !== null && pose.lonDeg !== null
+          ? (() => {
+              const n = llaToLocalNed(
+                [pose.latDeg, pose.lonDeg, originLla[2]],
+                originLla,
+              )!;
+              return [n[0], n[1]];
+            })()
+          : [pose.northM, pose.eastM];
+
+      const reloadAdapter = new NedGridAdapter({
+        widthPx: 698,
+        heightPx: 650,
+        originLla: anchored ? originLla : null,
+        centerNed: restoredCenterNed,
+        zoomPxPerM: pose.zoomPxPerM,
+      });
+      for (const pt of [
+        { ned: westNed, clampToGround: false },
+        { ned: eastNed, clampToGround: true },
+      ]) {
+        const px = reloadAdapter.project(pt);
+        expect(px.visible).toBe(true);
+        expect(px.x).toBeGreaterThanOrEqual(48);
+        expect(px.x).toBeLessThanOrEqual(698 - 48);
+      }
+
+      // Switch to Vehicle workspace and verify pilot-toolbar stays mounted across standby, ownship (map & split), poisoned, and contact with contact isolation!
+      viewportStore.setWorkspace("pilot");
+      for (const selId of [null, vehWest.id, poisonedId, contactId]) {
+        viewportStore.selectEntity(selId);
+        for (const layout of ["map", "split"] as const) {
+          viewportStore.setPilotLayout(layout);
+          flushSync();
+          expect(
+            hostEl.querySelector('[data-testid="pilot-toolbar"]'),
+          ).not.toBeNull();
+          if (selId === contactId) {
+            expect(
+              hostEl.querySelector('[data-testid="pilot-contact-isolation"]'),
+            ).not.toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="pilot-video-controls"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="pilot-layout-toggle"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="authority-badge"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="armed-badge"]'),
+            ).toBeNull();
+          }
+        }
+      }
+
+      clientWidthSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      Object.defineProperty(window, "innerWidth", {
+        value: prevW,
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: prevH,
+        configurable: true,
+      });
+    }
+  });
 });

@@ -239,7 +239,82 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await northUpBtn.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "false");
     expect(new URL(page.url()).hash).not.toContain("pitch=35");
-    await page.keyboard.press("Escape");
+    await page.getByTestId("layers-view-close").click();
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
+
+    // 5. Verify single-row .viewport-toolbar-row + bounded scrolling Layers & View WITH basemap layers (map-layers-group)
+    // across 1024x768 Fleet, 1024x768 Vehicle 50/50 Split, and 512x384 200% zoom: actual button y equality, Tab visibility, and pointer hit test on 35° Tilt!
+    for (const cfg of [
+      { w: 1024, h: 768, hash: "", ws: "cop" },
+      {
+        w: 1024,
+        h: 768,
+        hash: `#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+        ws: "pilot",
+      },
+      { w: 512, h: 384, hash: "", ws: "cop" },
+    ] as const) {
+      await page.setViewportSize({ width: cfg.w, height: cfg.h });
+      await page.evaluate((h) => {
+        window.location.hash = h;
+      }, cfg.hash);
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        cfg.ws,
+      );
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+      const rowAligned = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(rowAligned).toBe(true);
+
+      await layersToggle.scrollIntoViewIfNeeded();
+      await layersToggle.click();
+      await expect(page.getByTestId("layers-view-drawer")).toBeVisible();
+      for (let step = 0; step < 30; step += 1) {
+        if (await obliqueBtn.evaluate((el) => document.activeElement === el)) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(obliqueBtn).toBeFocused();
+      const boundsOk = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerBounded: drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisible:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(boundsOk).toEqual({ drawerBounded: true, tiltVisible: true });
+      await obliqueBtn.click();
+      await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await obliqueBtn.click();
+      await expect(obliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+      await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
+    }
 
     expect(outboundNonLoopbackUrls).toEqual([]);
     expect(copStack.pageErrors).toEqual([]);
@@ -579,6 +654,87 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       "data-clearance-kind",
       "relative-only",
     );
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+
+    // Verify single-row .viewport-toolbar-row + bounded scrolling Layers & View WITH basemap layers (map-layers-group)
+    // across 1024x768 Fleet, 1024x768 Vehicle 50/50 Split, and 512x384 200% zoom!
+    const customObliqueBtn = page.getByTestId("oblique-pitch-btn");
+    for (const cfg of [
+      { w: 1024, h: 768, hash: "", ws: "cop" },
+      {
+        w: 1024,
+        h: 768,
+        hash: `#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+        ws: "pilot",
+      },
+      { w: 512, h: 384, hash: "", ws: "cop" },
+    ] as const) {
+      await page.setViewportSize({ width: cfg.w, height: cfg.h });
+      await page.evaluate((h) => {
+        window.location.hash = h;
+      }, cfg.hash);
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        cfg.ws,
+      );
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+      const rowAligned = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(rowAligned).toBe(true);
+
+      await layersViewToggle.scrollIntoViewIfNeeded();
+      await layersViewToggle.click();
+      await expect(page.getByTestId("map-layers-group")).toBeVisible({
+        timeout: 10_000,
+      });
+      for (let step = 0; step < 32; step += 1) {
+        if (
+          await customObliqueBtn.evaluate((el) => document.activeElement === el)
+        ) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(customObliqueBtn).toBeFocused();
+      const boundsOk = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerBounded: drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisible:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(boundsOk).toEqual({ drawerBounded: true, tiltVisible: true });
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+      await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+    }
 
     expect(copStackCustomTiles.pageErrors).toEqual([]);
     expect(copStackCustomTiles.consoleErrors).toEqual([]);

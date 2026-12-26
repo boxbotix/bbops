@@ -2357,6 +2357,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         };
       });
 
+    // Collapse Inspector first (with Roster closed, widening live canvas to ~1002 px) before clicking Show fleet on the 25 km spread,
+    // so the settled #cam= URL must still fit both 25 km endpoints when reloaded in the same 1024x768 window with Inspector defaulted open (~698 px)!
+    await inspectorToggle.click();
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
+
     await page.getByTestId("show-fleet-btn").click();
     await expect(tetherToolbarBtn).toHaveAttribute("aria-pressed", "false");
     await expect.poll(() => new URL(page.url()).hash).toContain("cam=");
@@ -2392,7 +2397,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     };
     await assertBoth25KmEndpointsInUsableBounds(page);
 
-    // Collapse again, verify digit hotkey "1" also reopens collapsed Inspector, and Focus Map moves focus directly to TacticalCanvas!
+    // Reopen Inspector, then collapse again, verify digit hotkey "1" also reopens collapsed Inspector, and Focus Map moves focus directly to TacticalCanvas!
+    await inspectorToggle.click();
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
     await inspectorToggle.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
     await page.keyboard.press("1");
@@ -2700,6 +2707,71 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(afterFocusMap.withinBottom).toBe(true);
       expect(afterFocusMap.visibleHeight).toBeGreaterThanOrEqual(180);
       expect(afterFocusMap.unobscuredCanvasHit).toBe(true);
+
+      // At 200% zoom (including 512x384 stacked ~240px canvas), .viewport-toolbar-row stays on one horizontal row,
+      // and opening Layers & View bounds the drawer inside .tactical-viewport with internal scroll so Tab and pointer hit-testing reach 35° Tilt!
+      const toolbarSingleRow = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(toolbarSingleRow).toBe(true);
+
+      const lvToggleZoom = page.getByTestId("layers-view-toggle");
+      await lvToggleZoom.scrollIntoViewIfNeeded();
+      await lvToggleZoom.click();
+      await expect(lvToggleZoom).toHaveAttribute("aria-expanded", "true");
+      for (let tabStep = 0; tabStep < 24; tabStep += 1) {
+        if (
+          await page
+            .getByTestId("oblique-pitch-btn")
+            .evaluate((el) => document.activeElement === el)
+        ) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(page.getByTestId("oblique-pitch-btn")).toBeFocused();
+      const drawerBoundsZoom = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerInsideViewport:
+            drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisibleInDrawer:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(drawerBoundsZoom).toEqual({
+        drawerInsideViewport: true,
+        tiltVisibleInDrawer: true,
+      });
+      await page.getByTestId("oblique-pitch-btn").click();
+      await expect(page.getByTestId("oblique-pitch-btn")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await page.getByTestId("oblique-pitch-btn").click();
+      await expect(page.getByTestId("oblique-pitch-btn")).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      await page.keyboard.press("Escape");
+      await expect(lvToggleZoom).toHaveAttribute("aria-expanded", "false");
     }
 
     // Verify #40 Diagnostics draft on UXS #1 and Analysis session survived all panel toggles and 1024x768 <-> 1440x900 <-> 200% zoom resizes!
@@ -2741,6 +2813,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
       "FLEET NOMINAL (3)",
       { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("cop-inspector-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
     );
     await assertBoth25KmEndpointsInUsableBounds(page);
 

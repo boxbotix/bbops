@@ -324,47 +324,14 @@
   aria-label="Vehicle workspace"
   tabindex="-1"
 >
-  {#if contactSummary}
-    <div
-      class="pilot-contact-isolation"
-      data-testid="pilot-contact-isolation"
-      aria-label="External COP contact read-only view"
-    >
-      <div class="contact-card">
-        <div class="contact-card-head">
-          <span class="contact-badge">EXTERNAL CONTACT · READ-ONLY</span>
-          <strong>{contactSummary.title}</strong>
-        </div>
-        <p class="isolation-copy">
-          External COP tracks carry no BoxBotix 0xB1 authority or actuation
-          channel. Vehicle PFD and guarded command surfaces are withheld.
-        </p>
-        <div class="contact-facts">
-          <span>type: <strong>{contactSummary.contactType}</strong></span>
-          <span>source: <strong>{contactSummary.source}</strong></span>
-          <span>feed: <strong>{contactSummary.feedStatus}</strong></span>
-          <span>observed: <strong>{contactSummary.observedAt}</strong></span>
-          <span>received: <strong>{contactSummary.receivedAt}</strong></span>
-          <span>expires: <strong>{contactSummary.expiresAt}</strong></span>
-          <span
-            >uncertainty: <strong>{contactSummary.uncertaintyLabel}</strong
-            ></span
-          >
-        </div>
+  <div class="pilot-toolbar" data-testid="pilot-toolbar">
+    {#if contactSummary}
+      <div class="pilot-toolbar-left">
+        <span class="pilot-mode-label" data-testid="pilot-mode-label">
+          VEHICLE WORKSPACE · EXTERNAL CONTACT READ-ONLY
+        </span>
       </div>
-
-      <div class="pilot-canvas-fill">
-        <TacticalCanvas
-          {telemetryStore}
-          {skgStore}
-          {viewportStore}
-          {now}
-          {onSyncHash}
-        />
-      </div>
-    </div>
-  {:else}
-    <div class="pilot-toolbar">
+    {:else}
       <div class="pilot-toolbar-left">
         <span class="pilot-mode-label" data-testid="pilot-mode-label">
           VEHICLE WORKSPACE ·
@@ -381,9 +348,9 @@
 
         {#if selectedFreshness && !selectedFreshness.fresh}
           <span
-            class="exception-chip severity-warning"
+            class="exception-chip severity-warning pilot-freshness-chip"
             data-testid="pilot-freshness-chip"
-            title={selectedFreshness.statusLabel}
+            title={pilotFreshnessLabel ?? selectedFreshness.statusLabel}
           >
             {pilotFreshnessLabel ?? selectedFreshness.statusLabel}
           </span>
@@ -399,6 +366,7 @@
               <span
                 class="exception-chip severity-{chip.severity}"
                 data-chip-key={chip.key}
+                title={`${chip.label}: ${chip.value}`}
               >
                 {chip.label}: <strong>{chip.value}</strong>
               </span>
@@ -475,10 +443,136 @@
           {viewportStore.pilotLayout === "map" ? "50/50 Split" : "Map-Primary"}
         </button>
       </div>
-    </div>
+    {/if}
+  </div>
 
-    {#if viewportStore.pilotLayout === "map"}
-      <div class="pilot-map-primary" data-testid="pilot-map-primary">
+  {#if contactSummary}
+    <div
+      class="pilot-contact-isolation"
+      data-testid="pilot-contact-isolation"
+      aria-label="External COP contact read-only view"
+    >
+      <div class="contact-card">
+        <div class="contact-card-head">
+          <span class="contact-badge">EXTERNAL CONTACT · READ-ONLY</span>
+          <strong>{contactSummary.title}</strong>
+        </div>
+        <p class="isolation-copy">
+          External COP tracks carry no BoxBotix 0xB1 authority or actuation
+          channel. Vehicle PFD and guarded command surfaces are withheld.
+        </p>
+        <div class="contact-facts">
+          <span>type: <strong>{contactSummary.contactType}</strong></span>
+          <span>source: <strong>{contactSummary.source}</strong></span>
+          <span>feed: <strong>{contactSummary.feedStatus}</strong></span>
+          <span>observed: <strong>{contactSummary.observedAt}</strong></span>
+          <span>received: <strong>{contactSummary.receivedAt}</strong></span>
+          <span>expires: <strong>{contactSummary.expiresAt}</strong></span>
+          <span
+            >uncertainty: <strong>{contactSummary.uncertaintyLabel}</strong
+            ></span
+          >
+        </div>
+      </div>
+
+      <div class="pilot-canvas-fill">
+        <TacticalCanvas
+          {telemetryStore}
+          {skgStore}
+          {viewportStore}
+          {now}
+          {onSyncHash}
+        />
+      </div>
+    </div>
+  {:else if viewportStore.pilotLayout === "map"}
+    <div class="pilot-map-primary" data-testid="pilot-map-primary">
+      <TacticalCanvas
+        {telemetryStore}
+        {skgStore}
+        {viewportStore}
+        videoPrimary={showPilotLiveVideoSurface}
+        surfaceSlot={pilotVideoSurfaceSlot}
+        {now}
+        {onSyncHash}
+      />
+
+      {#if !viewportStore.lightsOut}
+        <div class="pilot-pip-hud" data-testid="pilot-hud-pip">
+          <VehicleHud
+            {telemetryStore}
+            vehicle={selectedVehicle}
+            {collisionIndex}
+            skgStatus={skgStore.status}
+            {now}
+          />
+        </div>
+
+        {#if commandableVehicle}
+          <div
+            class="pilot-action-seam floating"
+            data-testid="pilot-guarded-actions"
+          >
+            {#if guardedActions}
+              {@render guardedActions(commandableVehicle)}
+            {:else}
+              <ControlPanel
+                vehicle={commandableVehicle}
+                {telemetryStore}
+                {skgStore}
+                {freshnessContext}
+                {collisionIndex}
+                videoLive={videoLiveForSelected}
+                onControlStateChange={handlePanelControlStateChange}
+                controller={actuationController}
+                {now}
+              />
+            {/if}
+          </div>
+        {:else if isPoisonedOwnshipSelected}
+          <div class="pilot-poisoned-guard" data-testid="pilot-poisoned-guard">
+            POISONED ENTITY — commandable actuation slot withheld.
+          </div>
+        {/if}
+      {/if}
+    </div>
+  {:else}
+    <div class="pilot-split-view" data-testid="pilot-split-view">
+      <div class="pilot-pfd-column">
+        <VehicleHud
+          {telemetryStore}
+          vehicle={selectedVehicle}
+          {collisionIndex}
+          skgStatus={skgStore.status}
+          {now}
+        />
+
+        {#if commandableVehicle}
+          <div class="pilot-action-seam" data-testid="pilot-guarded-actions">
+            {#if guardedActions}
+              {@render guardedActions(commandableVehicle)}
+            {:else}
+              <ControlPanel
+                vehicle={commandableVehicle}
+                {telemetryStore}
+                {skgStore}
+                {freshnessContext}
+                {collisionIndex}
+                videoLive={videoLiveForSelected}
+                onControlStateChange={handlePanelControlStateChange}
+                controller={actuationController}
+                {now}
+              />
+            {/if}
+          </div>
+        {:else if isPoisonedOwnshipSelected}
+          <div class="pilot-poisoned-guard" data-testid="pilot-poisoned-guard">
+            POISONED ENTITY — commandable actuation slot withheld.
+          </div>
+        {/if}
+      </div>
+
+      <div class="pilot-canvas-fill">
         <TacticalCanvas
           {telemetryStore}
           {skgStore}
@@ -488,101 +582,8 @@
           {now}
           {onSyncHash}
         />
-
-        {#if !viewportStore.lightsOut}
-          <div class="pilot-pip-hud" data-testid="pilot-hud-pip">
-            <VehicleHud
-              {telemetryStore}
-              vehicle={selectedVehicle}
-              {collisionIndex}
-              skgStatus={skgStore.status}
-              {now}
-            />
-          </div>
-
-          {#if commandableVehicle}
-            <div
-              class="pilot-action-seam floating"
-              data-testid="pilot-guarded-actions"
-            >
-              {#if guardedActions}
-                {@render guardedActions(commandableVehicle)}
-              {:else}
-                <ControlPanel
-                  vehicle={commandableVehicle}
-                  {telemetryStore}
-                  {skgStore}
-                  {freshnessContext}
-                  {collisionIndex}
-                  videoLive={videoLiveForSelected}
-                  onControlStateChange={handlePanelControlStateChange}
-                  controller={actuationController}
-                  {now}
-                />
-              {/if}
-            </div>
-          {:else if isPoisonedOwnshipSelected}
-            <div
-              class="pilot-poisoned-guard"
-              data-testid="pilot-poisoned-guard"
-            >
-              POISONED ENTITY — commandable actuation slot withheld.
-            </div>
-          {/if}
-        {/if}
       </div>
-    {:else}
-      <div class="pilot-split-view" data-testid="pilot-split-view">
-        <div class="pilot-pfd-column">
-          <VehicleHud
-            {telemetryStore}
-            vehicle={selectedVehicle}
-            {collisionIndex}
-            skgStatus={skgStore.status}
-            {now}
-          />
-
-          {#if commandableVehicle}
-            <div class="pilot-action-seam" data-testid="pilot-guarded-actions">
-              {#if guardedActions}
-                {@render guardedActions(commandableVehicle)}
-              {:else}
-                <ControlPanel
-                  vehicle={commandableVehicle}
-                  {telemetryStore}
-                  {skgStore}
-                  {freshnessContext}
-                  {collisionIndex}
-                  videoLive={videoLiveForSelected}
-                  onControlStateChange={handlePanelControlStateChange}
-                  controller={actuationController}
-                  {now}
-                />
-              {/if}
-            </div>
-          {:else if isPoisonedOwnshipSelected}
-            <div
-              class="pilot-poisoned-guard"
-              data-testid="pilot-poisoned-guard"
-            >
-              POISONED ENTITY — commandable actuation slot withheld.
-            </div>
-          {/if}
-        </div>
-
-        <div class="pilot-canvas-fill">
-          <TacticalCanvas
-            {telemetryStore}
-            {skgStore}
-            {viewportStore}
-            videoPrimary={showPilotLiveVideoSurface}
-            surfaceSlot={pilotVideoSurfaceSlot}
-            {now}
-            {onSyncHash}
-          />
-        </div>
-      </div>
-    {/if}
+    </div>
   {/if}
 </div>
 
@@ -646,6 +647,68 @@
     color: var(--status-warning, #f59e0b);
     background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border-color: var(--status-warning, #f59e0b);
+  }
+
+  @media (min-width: 900px) and (min-height: 540px) {
+    .pilot-toolbar {
+      height: 38px;
+      min-height: 38px;
+      max-height: 38px;
+      box-sizing: border-box;
+      flex-wrap: nowrap;
+      gap: 6px;
+      padding: 4px 10px;
+      overflow: hidden;
+    }
+
+    .pilot-toolbar-left {
+      flex: 1 1 0;
+      min-width: 0;
+      flex-wrap: nowrap;
+      gap: 6px;
+      overflow: hidden;
+    }
+
+    .pilot-mode-label {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .pilot-freshness-chip {
+      flex: 0 2 auto;
+      min-width: 96px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .abnormal-strip {
+      flex: 0 15 auto;
+      min-width: 0;
+      flex-wrap: nowrap;
+      gap: 4px;
+      overflow: hidden;
+    }
+
+    .abnormal-strip .exception-chip {
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pilot-toolbar-right,
+    .pilot-video-controls {
+      flex: 0 0 auto;
+      flex-wrap: nowrap;
+      gap: 5px;
+    }
+
+    .swap-btn,
+    .video-ctrl-btn {
+      white-space: nowrap;
+    }
   }
 
   .swap-btn {

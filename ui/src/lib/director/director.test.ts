@@ -12,6 +12,7 @@ import { handleViewportHotkey } from "../viewport/hotkeys";
 import { NedGridAdapter } from "../viewport/ned-grid";
 import {
   ANNOTATION_KINDS,
+  type AnnotationClient,
   ANNOTATION_PALETTE,
   RESERVED_SAFETY_HEXES,
   buildAnnotationGeoJSON,
@@ -21,7 +22,11 @@ import {
   initialBearingDeg,
   parseAnnotationGeometry,
 } from "./annotations";
-import { CopilotAuthError, createCopilotClient } from "./copilot-client";
+import {
+  CopilotAuthError,
+  type CopilotClient,
+  createCopilotClient,
+} from "./copilot-client";
 import {
   type EventSourceLike,
   applyViewportDirective,
@@ -498,5 +503,307 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
 
     unmount(instance);
     target.remove();
+  });
+
+  // spec: cop-ui / Tactical geo-whiteboard overlays, SSE viewport director consumer, and compact Copilot drawer
+  // spec: cop-ui / Zero-dependency browser WHEP live video store, bandwidth-shedding pause control, and Pilot/COP workspace integration
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("preserves WhiteboardTools staged geometry/form fields and CopilotPanel history/draft across Layers & View switches and async/manual videoPrimary transitions while suspending hidden drawing gestures", async () => {
+    const telemetryStore = createTelemetryStore();
+    const skgStore = createSkgStore();
+    const viewportStore = createViewportStore({ skgStore });
+    const isoNow = "2026-12-26T12:00:00.000Z";
+    const quad = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "geo.location.latitude": 37.7749,
+        "geo.location.longitude": -122.4194,
+        "geo.location.altitude": 25,
+        "uxs.kinematics.ned": [0, 0, -10],
+      },
+      { observedAt: isoNow, updatedAt: isoNow },
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad.id,
+        revision: 1,
+        payload: quad,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    const savedAnnotations: Array<{ title: string; kind: string }> = [];
+    const annotationClient: AnnotationClient = {
+      async save(req) {
+        savedAnnotations.push({ title: req.title, kind: req.kind });
+        return {
+          entity_id: "boxbotix.local.cop.annotation.pin-1",
+          kind: req.kind,
+          title: req.title,
+          role: req.role,
+          notes: req.notes,
+          anchor_lat: 37.7749,
+          anchor_lon: -122.4194,
+        };
+      },
+      async remove() {},
+    };
+    const copilotClient: CopilotClient = {
+      async getStatus() {
+        return {
+          enabled: true,
+          mode: "live",
+          model: "test-model",
+          session_ttl_sec: 300,
+        };
+      },
+      async createSession() {
+        return {
+          token: "tok-1",
+          expires_at: "2026-12-26T12:05:00.000Z",
+          session_ttl_sec: 300,
+          mode: "live",
+          model: "test-model",
+        };
+      },
+      async sendTurn(_token, prompt) {
+        return {
+          reply: `Ack: ${prompt}`,
+          actions: [{ tool: "fly_to", status: "ok" }],
+          blocked_actions: [],
+          attribution: {
+            queried_at: isoNow,
+            damaged_entities: 0,
+            truncated: false,
+            feeds: [],
+          },
+        };
+      },
+    };
+
+    const adapter = new NedGridAdapter({ widthPx: 800, heightPx: 600 });
+    const host = document.createElement("div");
+    Object.defineProperty(host, "clientWidth", { value: 800 });
+    Object.defineProperty(host, "clientHeight", { value: 600 });
+    document.body.appendChild(host);
+
+    let videoFlag = false;
+    const setVideoPrimary = (next: boolean) => {
+      videoFlag = next;
+      viewportStore.setLightsOut(!viewportStore.lightsOut);
+      flushSync();
+    };
+    const instance = mount(TacticalCanvas, {
+      target: host,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        annotationClient,
+        copilotClient,
+        get videoPrimary() {
+          void viewportStore.lightsOut;
+          return videoFlag;
+        },
+      },
+    });
+    flushSync();
+
+    const overlayCanvas =
+      host.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+    vi.spyOn(overlayCanvas, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 600,
+      width: 800,
+      height: 600,
+      toJSON: () => ({}),
+    });
+
+    const clickCanvasAt = (x: number, y: number) => {
+      overlayCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: x,
+          clientY: y,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      overlayCanvas.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          clientX: x,
+          clientY: y,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+    };
+
+    // 1. Stage a Route (2+ vertices, currently 1 vertex staged) and populate Title/Role/Notes.
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="whiteboard-drawer-toggle"]',
+      )!
+      .click();
+    flushSync();
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="wb-mode-polyline"]')!
+      .click();
+    flushSync();
+    clickCanvasAt(240, 180);
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("1 vertex staged");
+
+    const setInputValue = (selector: string, val: string) => {
+      const el = host.querySelector<HTMLInputElement>(selector)!;
+      el.value = val;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    setInputValue('[data-testid="wb-title-input"]', "Alpha");
+    setInputValue('[data-testid="wb-role-input"]', "route");
+    setInputValue('[data-testid="wb-notes-input"]', "Sector 4");
+
+    // 2. Open Layers & View, toggle Trails, click canvas while Draw is closed (hidden drawing gesture MUST be suspended!), then reopen Draw.
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="layers-view-toggle"]')!
+      .click();
+    flushSync();
+    host.querySelector<HTMLButtonElement>('[data-layer-id="trails"]')!.click();
+    flushSync();
+    clickCanvasAt(510, 420); // Must NOT add a second vertex while Draw drawer is closed!
+
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="whiteboard-drawer-toggle"]',
+      )!
+      .click();
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("1 vertex staged");
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="wb-title-input"]')
+        ?.value,
+    ).toBe("Alpha");
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="wb-role-input"]')
+        ?.value,
+    ).toBe("route");
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="wb-notes-input"]')
+        ?.value,
+    ).toBe("Sector 4");
+
+    // 3. Populate Copilot history + unsent prompt draft, then trigger async videoPrimary=true arrival and manual return to map.
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="copilot-drawer-toggle"]',
+      )!
+      .click();
+    flushSync();
+    await new Promise((r) => setTimeout(r, 10));
+    flushSync();
+    setInputValue('[data-testid="copilot-prompt-input"]', "Frame north fleet");
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="copilot-send-btn"]')!
+      .click();
+    await new Promise((r) => setTimeout(r, 10));
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="copilot-history"]')?.textContent,
+    ).toContain("Ack: Frame north fleet");
+    setInputValue(
+      '[data-testid="copilot-prompt-input"]',
+      "Unsent follow-up draft",
+    );
+
+    // Async live video arrives while Copilot is open -> hides map-only drawers without destroying state!
+    setVideoPrimary(true);
+    expect(host.querySelector('[data-testid="copilot-drawer"]')).toBeNull();
+    expect(host.querySelector('[data-testid="whiteboard-drawer"]')).toBeNull();
+
+    // Return to map -> reopen Draw and Copilot -> both staged geometry/form fields and Copilot history/draft remain intact!
+    setVideoPrimary(false);
+
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="copilot-drawer-toggle"]',
+      )!
+      .click();
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="copilot-history"]')?.textContent,
+    ).toContain("Ack: Frame north fleet");
+    expect(
+      host.querySelector<HTMLInputElement>(
+        '[data-testid="copilot-prompt-input"]',
+      )?.value,
+    ).toBe("Unsent follow-up draft");
+
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-testid="whiteboard-drawer-toggle"]',
+      )!
+      .click();
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("1 vertex staged");
+    expect(
+      host.querySelector<HTMLInputElement>('[data-testid="wb-title-input"]')
+        ?.value,
+    ).toBe("Alpha");
+
+    // Place 2nd vertex while Draw is open -> explicit Clear clears vertices -> stage 2 vertices and Save clears form + resets mode.
+    clickCanvasAt(460, 310);
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("2 pts");
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="wb-clear-btn"]')!
+      .click();
+    flushSync();
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("Click map to place route vertices");
+
+    clickCanvasAt(240, 180);
+    clickCanvasAt(460, 310);
+    host
+      .querySelector<HTMLButtonElement>('[data-testid="wb-save-btn"]')!
+      .click();
+    await new Promise((r) => setTimeout(r, 10));
+    flushSync();
+    expect(savedAnnotations).toEqual([{ title: "Alpha", kind: "polyline" }]);
+    expect(
+      host.querySelector('[data-testid="whiteboard-draft-summary"]')
+        ?.textContent,
+    ).toContain("Pick a tool");
+
+    unmount(instance);
+    host.remove();
   });
 });

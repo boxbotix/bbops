@@ -336,15 +336,64 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
       .toBeGreaterThan(0);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
+
+    // Stage a Pin + Title "Alpha" in Draw, toggle Layers & View, and round-trip Show Video -> Show Map:
+    // both staged geometry and form fields MUST persist without silent reset!
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await page.getByTestId("wb-mode-pin").click();
+    const mapSplitBox = (await page
+      .locator(".safety-hud-canvas")
+      .boundingBox())!;
+    await page.mouse.click(
+      mapSplitBox.x + mapSplitBox.width * 0.5,
+      mapSplitBox.y + mapSplitBox.height * 0.78,
+    );
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await page.getByTestId("wb-title-input").fill("Alpha");
+
+    await page.getByTestId("layers-view-toggle").click();
+    await expect(page.getByTestId("whiteboard-drawer")).toHaveCount(0);
+    await page
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: "Trails" })
+      .click();
+    await page
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: "Trails" })
+      .click();
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await expect(page.getByTestId("wb-title-input")).toHaveValue("Alpha");
+
     await page.getByTestId("layers-view-toggle").click();
     await page.getByTestId("oblique-pitch-btn").focus();
     await surfaceToggle.evaluate((el) => (el as HTMLButtonElement).click());
     await expect(pilotVideo).toBeVisible();
     await expect(page.getByTestId("layers-view-drawer")).toHaveCount(0);
+    await expect(page.getByTestId("whiteboard-drawer")).toHaveCount(0);
     await expect(page.getByTestId("optics-drawer-toggle")).toBeFocused();
     await expect
       .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
       .toBe(0);
+
+    // Return to Show Map -> reopen Draw -> confirm staged vertex and "Alpha" title survived video transition, then Clear explicitly and return to Show Video.
+    await surfaceToggle.click();
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await expect(page.getByTestId("wb-title-input")).toHaveValue("Alpha");
+    await page.getByTestId("wb-clear-btn").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "Click map to place pin vertices",
+    );
+    await page.keyboard.press("Escape");
+    await surfaceToggle.click();
+    await expect(pilotVideo).toBeVisible();
 
     // 4. Pause Video immediately closes local WebRTC, sends HTTP DELETE for session s-1, and leaves 0xB1 C2 undisturbed.
     const pauseBtn = page.getByTestId("pilot-video-pause-btn");
@@ -897,6 +946,298 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
       expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    // Verify topbar text widths + ancestor non-clipping, Roster poisoned-first + named/stale rows, and Vehicle canvas y stability
+    // across 1024x768, 1280x720, and 1440x900 with Shortcuts: On, active faults, stale data, colliding peers, and external contacts!
+    const stalePastIso = new Date(Date.now() - 35_000).toISOString();
+    const mkStaleTriple = (
+      subject: string,
+      predicate: string,
+      object: unknown,
+    ) => ({
+      ...mkTriple(subject, predicate, object),
+      timestamp: stalePastIso,
+    });
+    const staleCollideEndpoint = "127.0.0.1:14564";
+    const staleCollideId = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p14564-s1`;
+    const poisonedRosterId = `${info.org}.${info.platform}.robotics.uxs.vehicle.5`;
+    const staleContactId = `${info.org}.${info.platform}.tak.cop.vessel.stale-harbor`;
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: staleCollideId,
+        revision: 100_001,
+        payload: {
+          id: staleCollideId,
+          updated_at: stalePastIso,
+          triples: [
+            mkStaleTriple(staleCollideId, "dc.terms.title", "Harbor Boat"),
+            mkStaleTriple(staleCollideId, "cop.feed.status", "stale"),
+            mkStaleTriple(staleCollideId, "uxs.domain.kind", "surface-boat"),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.authority.state",
+              "mcu-failsafe",
+            ),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.mode.companion",
+              "teleop-velocity",
+            ),
+            mkStaleTriple(staleCollideId, "uxs.link.tier", "mesh-supervisory"),
+            mkStaleTriple(staleCollideId, "uxs.health.armed", false),
+            mkStaleTriple(staleCollideId, "uxs.health.flags", {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: true,
+              crsf_link_healthy: false,
+              companion_trunk_healthy: false,
+            }),
+            mkStaleTriple(staleCollideId, "uxs.health.failsafes", 3),
+            mkStaleTriple(staleCollideId, "uxs.health.crcerrors", 2),
+            mkStaleTriple(staleCollideId, "uxs.health.loopdtus", 1100),
+            mkStaleTriple(staleCollideId, "uxs.health.maxloopdtus", 1500),
+            mkStaleTriple(staleCollideId, "uxs.health.rttus", 900),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.attitude.quaternion",
+              [1, 0, 0, 0],
+            ),
+            mkStaleTriple(staleCollideId, "uxs.attitude.rates", [0.01, 0, 0]),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.ned", [8, -6, 0]),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vx", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vy", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vz", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.headingdeg", 45),
+            mkStaleTriple(staleCollideId, "geo.location.latitude", 37.7751),
+            mkStaleTriple(staleCollideId, "geo.location.longitude", -122.4191),
+            mkStaleTriple(staleCollideId, "geo.location.altitude", 0),
+            mkStaleTriple(staleCollideId, "entity.indexing.profile", "signal"),
+          ],
+        },
+      }),
+    );
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: poisonedRosterId,
+        revision: 100_002,
+        error: "corrupt telemetry assertion",
+      }),
+    );
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: staleContactId,
+        revision: 100_003,
+        payload: {
+          id: staleContactId,
+          updated_at: stalePastIso,
+          triples: [
+            mkTriple(staleContactId, "dc.terms.title", "AIS Tanker Delta"),
+            mkTriple(staleContactId, "cop.contact.type", "cargo-vessel"),
+            mkTriple(staleContactId, "cop.contact.source", "ais-relay"),
+            mkTriple(staleContactId, "cop.contact.feed_status", "stale"),
+            mkTriple(staleContactId, "geo.location.latitude", 37.776),
+            mkTriple(staleContactId, "geo.location.longitude", -122.421),
+          ],
+        },
+      }),
+    );
+
+    const assertUnclippedInAncestors = async (selector: string) => {
+      const check = await page.evaluate((sel) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) return { ok: false, reason: `missing ${sel}` };
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return { ok: false, reason: `zero rect ${sel}` };
+        }
+        if (el.scrollWidth > el.clientWidth + 1) {
+          return {
+            ok: false,
+            reason: `text clipped ${sel}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (${el.textContent})`,
+          };
+        }
+        let cur = el.parentElement;
+        while (cur && cur !== document.body) {
+          const st = window.getComputedStyle(cur);
+          if (st.overflowX === "hidden" || st.overflow === "hidden") {
+            const cr = cur.getBoundingClientRect();
+            if (rect.left < cr.left - 1 || rect.right > cr.right + 1) {
+              return {
+                ok: false,
+                reason: `ancestor X-clipped ${sel} inside ${cur.className}: [${rect.left}, ${rect.right}] vs [${cr.left}, ${cr.right}]`,
+              };
+            }
+          }
+          if (st.overflowY === "hidden" || st.overflow === "hidden") {
+            const cr = cur.getBoundingClientRect();
+            if (rect.top < cr.top - 1 || rect.bottom > cr.bottom + 1) {
+              return {
+                ok: false,
+                reason: `ancestor Y-clipped ${sel} inside ${cur.className}: [${rect.top}, ${rect.bottom}] vs [${cr.top}, ${cr.bottom}]`,
+              };
+            }
+          }
+          cur = cur.parentElement;
+        }
+        return { ok: true, text: el.textContent?.trim() ?? "" };
+      }, selector);
+      expect(check).toEqual({ ok: true, text: expect.any(String) });
+    };
+
+    // Check Roster poisoned-first row + named/stale SurfaceBoat row at 1024x768 with Shortcuts: On and Off.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByTestId("workspace-tab-cop").click();
+    if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+      await rosterToggle.click();
+    }
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${staleCollideId}"]`,
+      ),
+    ).toBeVisible();
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${poisonedRosterId}"][data-poisoned="true"]`,
+      ),
+    ).toBeVisible();
+    for (const toggleShortcuts of [false, true]) {
+      if (toggleShortcuts) {
+        await page.getByTestId("character-shortcuts-toggle").click();
+      }
+      const rosterRowMetrics = await page.evaluate(
+        ({ boatId, poisonId }) => {
+          const checkRow = (id: string) => {
+            const btn = document.querySelector<HTMLElement>(
+              `[data-testid="cop-roster-vehicle"][data-entity-id="${id}"]`,
+            );
+            if (!btn) return null;
+            const title = btn.querySelector<HTMLElement>(".roster-title")!;
+            const sub = btn.querySelector<HTMLElement>(".roster-sub")!;
+            const arm = btn.querySelector<HTMLElement>(".roster-arming")!;
+            return {
+              titleOk: title.scrollWidth <= title.clientWidth + 1,
+              subOk: sub.scrollWidth <= sub.clientWidth + 1,
+              armOk: arm.scrollWidth <= arm.clientWidth + 1,
+              subText: sub.textContent?.trim() ?? "",
+            };
+          };
+          return {
+            boat: checkRow(boatId),
+            poison: checkRow(poisonId),
+          };
+        },
+        { boatId: staleCollideId, poisonId: poisonedRosterId },
+      );
+      expect(rosterRowMetrics.boat?.titleOk).toBe(true);
+      expect(rosterRowMetrics.boat?.subOk).toBe(true);
+      expect(rosterRowMetrics.boat?.armOk).toBe(true);
+      expect(rosterRowMetrics.boat?.subText).toContain(
+        "surface-boat · DISARMED",
+      );
+      expect(rosterRowMetrics.poison?.titleOk).toBe(true);
+      expect(rosterRowMetrics.poison?.subOk).toBe(true);
+      expect(rosterRowMetrics.poison?.armOk).toBe(true);
+      expect(rosterRowMetrics.poison?.subText).toContain("POISONED");
+      if (toggleShortcuts) {
+        await page.getByTestId("character-shortcuts-toggle").click();
+      }
+    }
+
+    // Check topbar safety legibility + Vehicle workspace 0 px topbar & canvas y shift across 1024x768, 1280x720, and 1440x900 in both map and split layouts!
+    await page.getByTestId("workspace-tab-pilot").click();
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      for (const pilotLayout of ["map", "split"] as const) {
+        await page.evaluate((ly) => {
+          window.location.hash =
+            ly === "split" ? "#mode=pilot&pilot=split" : "#mode=pilot";
+        }, pilotLayout);
+        await expect(
+          page.getByTestId("authority-banner-standby"),
+        ).toBeVisible();
+        const standbyTb = (await page
+          .getByTestId("invariant-safety-topbar")
+          .boundingBox())!;
+        const standbyCv = (await page
+          .getByTestId("tactical-viewport")
+          .boundingBox())!;
+
+        for (const selId of [
+          info.vehicles.rover,
+          staleCollideId,
+          poisonedRosterId,
+          staleContactId,
+        ]) {
+          await page.evaluate(
+            ({ ly, id }) => {
+              const p = new URLSearchParams();
+              p.set("mode", "pilot");
+              if (ly === "split") p.set("pilot", "split");
+              p.set("sel", id);
+              window.location.hash = `#${p.toString()}`;
+            },
+            { ly: pilotLayout, id: selId },
+          );
+          if (selId === staleCollideId) {
+            await expect(page.getByTestId("banner-target-id")).toContainText(
+              staleCollideEndpoint,
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="banner-target-id"]',
+            );
+            await assertUnclippedInAncestors('[data-testid="authority-badge"]');
+            await assertUnclippedInAncestors('[data-testid="armed-badge"]');
+            await assertUnclippedInAncestors(
+              '[data-testid="vehicle-freshness-badge"]',
+            );
+            const hasTooltips = await page.evaluate(() =>
+              [
+                '[data-testid="stream-pill-telemetry"]',
+                '[data-testid="stream-pill-fleet"]',
+                '[data-testid="fleet-fault-badge"]',
+                '[data-testid="banner-link-tier"]',
+              ].every((s) =>
+                Boolean(
+                  document.querySelector(s)?.getAttribute("title")?.length,
+                ),
+              ),
+            );
+            expect(hasTooltips).toBe(true);
+          } else if (selId === poisonedRosterId) {
+            await expect(page.getByTestId("poisoned-badge")).toBeVisible();
+            await assertUnclippedInAncestors(
+              '[data-testid="banner-target-id"]',
+            );
+            await assertUnclippedInAncestors('[data-testid="poisoned-badge"]');
+          } else if (selId === staleContactId) {
+            await expect(
+              page.getByTestId("external-contact-banner"),
+            ).toBeVisible();
+            await assertUnclippedInAncestors(".contact-banner .contact-title");
+            await assertUnclippedInAncestors(
+              '[data-testid="contact-stale-badge"]',
+            );
+          }
+          const curTb = (await page
+            .getByTestId("invariant-safety-topbar")
+            .boundingBox())!;
+          const curCv = (await page
+            .getByTestId("tactical-viewport")
+            .boundingBox())!;
+          expect(curTb.height).toBe(standbyTb.height);
+          expect(curCv.y).toBe(standbyCv.y);
+        }
+      }
     }
 
     expect(pageErrors).toEqual([]);

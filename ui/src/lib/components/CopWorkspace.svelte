@@ -20,6 +20,7 @@
     closeCopPanelOnEscape,
     computeFlightMetrics,
     doesVehicleCollide,
+    evaluatePoisonedVehicleFreshness,
     evaluateVehicleFreshness,
     evaluateVehicleSafetySeverity,
     formatRosterVehicleBaseLabel,
@@ -41,6 +42,7 @@
     formatTransitionEvent,
   } from "$lib/skg/graphology-adapter";
   import {
+    type CopEntityState,
     type SkgStore,
     type VehicleEntityState,
     isExternalContactEntity,
@@ -48,6 +50,7 @@
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import {
+    parseVehicleEntityId,
     resolveVehicleKey,
     telemetryLookupKey,
     telemetryLookupKeyFromParts,
@@ -119,33 +122,51 @@
   const panelLayout = $derived(
     resolveCopPanelLayout(resolvedWidth, resolvedHeight, resolvedOverrides),
   );
-  const rosterShortcutByEntityId = $derived.by(() => {
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity
-    const map = new Map<string, string>();
-    for (const item of selectFilmstripItems(skgStore, freshnessContext)) {
-      if (item.shortcutKey !== null) {
-        map.set(item.entityId, item.shortcutKey);
-      }
+  const freshLoadCanvasFitDelta = $derived.by(() => {
+    if (viewportStore.lightsOut || !panelLayout.boundedShell) {
+      return { widthDeltaPx: 0, heightDeltaPx: 0 };
     }
-    return map;
+    const defaultLayout = resolveCopPanelLayout(resolvedWidth, resolvedHeight);
+    const rosterRailW = panelLayout.tier === "wide" ? 228 : 204;
+    const inspectorRailW = panelLayout.tier === "wide" ? 318 : 304;
+    const currentRailsW =
+      (panelLayout.rosterOpen ? rosterRailW : 0) +
+      (panelLayout.inspectorOpen ? inspectorRailW : 0);
+    const defaultRailsW =
+      (defaultLayout.rosterOpen ? rosterRailW : 0) +
+      (defaultLayout.inspectorOpen ? inspectorRailW : 0);
+    const widthDeltaPx = currentRailsW - defaultRailsW;
+    // Opening Roster hides FleetFilmstrip (~66 px) and moves the collapsed Roster header (~44 px) out of row 1.
+    const heightDeltaPx =
+      panelLayout.rosterOpen && !defaultLayout.rosterOpen ? -114 : 0;
+    return { widthDeltaPx, heightDeltaPx };
   });
 
-  function formatRosterVehicleSubtitle(
+  function formatRosterVehicleSubtitleParts(
     vehicle: VehicleEntityState,
     vFresh: VehicleFreshnessView | null,
     isStale: boolean,
-  ): string {
+  ): {
+    readonly domainPrefix: string | null;
+    readonly armLabel: string;
+    readonly staleSuffix: string | null;
+  } {
     const trimmedTitle = vehicle.title?.trim() ?? "";
     const hasDistinctTitle =
       trimmedTitle.length > 0 &&
       trimmedTitle.toLowerCase() !== vehicle.domain.toLowerCase();
     const armLabel = vehicle.armed ? "ARMED" : "DISARMED";
-    const prefix = hasDistinctTitle
-      ? `${vehicle.domain} · ${armLabel}`
-      : armLabel;
-    return isStale && vFresh
-      ? `${prefix} · LAST KNOWN (${vFresh.ageLabel})`
-      : prefix;
+    const staleDetail =
+      isStale && vFresh
+        ? vFresh.decodeErrorAgeLabel
+          ? `${vFresh.ageLabel} · decode error ${vFresh.decodeErrorAgeLabel}`
+          : vFresh.ageLabel
+        : null;
+    return {
+      domainPrefix: hasDistinctTitle ? vehicle.domain : null,
+      armLabel,
+      staleSuffix: staleDetail ? `LAST KNOWN (${staleDetail})` : null,
+    };
   }
 
   let stageEl: HTMLDivElement | undefined = $state();
@@ -419,6 +440,93 @@
     ),
   );
 
+  function getPoisonedVehicleFreshness(
+    entity: Pick<CopEntityState, "observedAt" | "poisonedAtMs">,
+    sysid: number,
+    vehicleKey: string,
+  ): VehicleFreshnessView | null {
+    const ctx = resolvedFreshnessContext ?? fallbackFreshnessContext;
+    const telemetryLink =
+      ctx.telemetryLink ??
+      (ctx.getTelemetryLinkByKey
+        ? ctx.getTelemetryLinkByKey(vehicleKey, sysid)
+        : ctx.getTelemetryLink?.(sysid));
+    return evaluatePoisonedVehicleFreshness(entity, {
+      telemetryLink,
+      telemetryStatus: ctx.telemetryStatus,
+      skgStatus: ctx.skgStatus,
+      skgSynced: ctx.skgSynced,
+      nowMs: ctx.nowMs,
+    });
+  }
+
+  type CanonicalOwnshipRosterEntry =
+    | {
+        readonly kind: "decoded";
+        readonly sysid: number;
+        readonly id: string;
+        readonly rawVehicle: VehicleEntityState;
+      }
+    | {
+        readonly kind: "poisoned";
+        readonly sysid: number;
+        readonly id: string;
+        readonly vehicleKey: string;
+        readonly endpoint: string | null;
+        readonly poisonedEntity: CopEntityState;
+      };
+
+  const ownshipRosterEntries = $derived.by(
+    (): readonly CanonicalOwnshipRosterEntry[] => {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      const byId = new Map<string, CanonicalOwnshipRosterEntry>();
+      for (const v of skgStore.vehicles) {
+        byId.set(v.id, {
+          kind: "decoded",
+          sysid: v.sysid,
+          id: v.id,
+          rawVehicle: v,
+        });
+      }
+      for (const entity of skgStore.entities.values()) {
+        if (entity.poisoned && !byId.has(entity.id)) {
+          const parsed = parseVehicleEntityId(entity.id);
+          if (parsed !== null) {
+            byId.set(entity.id, {
+              kind: "poisoned",
+              sysid: parsed.sysid,
+              id: entity.id,
+              vehicleKey: parsed.vehicleKey,
+              endpoint: parsed.endpoint ?? null,
+              poisonedEntity: entity,
+            });
+          }
+        }
+      }
+      return Array.from(byId.values()).sort(
+        (a, b) => a.sysid - b.sysid || a.id.localeCompare(b.id),
+      );
+    },
+  );
+
+  const orderedRosterContacts = $derived(
+    [...skgStore.externalContacts].sort((a, b) => a.id.localeCompare(b.id)),
+  );
+
+  const rosterShortcutByEntityId = $derived.by(() => {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    const map = new Map<string, string>();
+    for (const item of selectFilmstripItems(
+      skgStore,
+      resolvedFreshnessContext ?? fallbackFreshnessContext,
+    )) {
+      if (item.shortcutKey !== null) {
+        map.set(item.entityId, item.shortcutKey);
+      }
+    }
+    return map;
+  });
+
   const recentEvents = $derived(
     [...telemetryStore.events]
       .reverse()
@@ -427,7 +535,7 @@
   );
   const tripleRows = $derived(formatEntityTriples(selectedEntity).slice(0, 16));
   const totalRosterCount = $derived(
-    skgStore.vehicles.length + skgStore.externalContacts.length,
+    ownshipRosterEntries.length + orderedRosterContacts.length,
   );
 
   const summaryHasFocusableContent = $derived(
@@ -704,8 +812,10 @@
         hidden={!panelLayout.rosterOpen}
       >
         <div class="roster-group">
-          <h2 class="rail-heading">OWNSHIP UXS ({skgStore.vehicles.length})</h2>
-          {#if skgStore.vehicles.length === 0}
+          <h2 class="rail-heading">
+            OWNSHIP UXS ({ownshipRosterEntries.length})
+          </h2>
+          {#if ownshipRosterEntries.length === 0}
             <p class="rail-empty">
               {#if fleetHealth.state === "connecting"}
                 Waiting for Fleet data sync…
@@ -717,87 +827,157 @@
             </p>
           {:else}
             <ul class="roster-list">
-              {#each skgStore.vehicles as rawVehicle (rawVehicle.id)}
-                {@const vehicle = overlayLatestTelemetryTransition(
-                  rawVehicle,
-                  resolvedTelemetryEvents,
-                  collisionIndex,
-                )}
-                {@const vFresh = getVehicleFreshness(vehicle)}
-                {@const isStale = Boolean(vFresh && !vFresh.fresh)}
-                {@const sev = evaluateVehicleSafetySeverity(vehicle, {
-                  isStale,
-                })}
-                {@const rosterLabel = formatRosterVehicleLabel(
-                  vehicle,
-                  collisionIndex,
-                )}
-                {@const rosterBaseLabel = formatRosterVehicleBaseLabel(vehicle)}
-                {@const rosterEndpoint = resolveVehicleEndpoint(vehicle)}
-                {@const showRosterEndpointLine = Boolean(
-                  rosterEndpoint && doesVehicleCollide(vehicle, collisionIndex),
-                )}
-                {@const rosterShortcut = rosterShortcutByEntityId.get(
-                  vehicle.id,
-                )}
-                {@const rosterSubtitle = formatRosterVehicleSubtitle(
-                  vehicle,
-                  vFresh,
-                  isStale,
-                )}
-                <li>
-                  <button
-                    type="button"
-                    class="roster-btn"
-                    class:colliding={showRosterEndpointLine}
-                    class:selected={viewportStore.selectedEntityId ===
-                      vehicle.id}
-                    data-testid="cop-roster-vehicle"
-                    data-entity-id={vehicle.id}
-                    data-stale={isStale ? "true" : "false"}
-                    aria-keyshortcuts={viewportStore.characterShortcutsEnabled &&
-                    rosterShortcut
-                      ? rosterShortcut
-                      : undefined}
-                    title={rosterEndpoint &&
-                    !rosterLabel.includes(rosterEndpoint)
-                      ? `${rosterLabel} · ${rosterEndpoint}`
-                      : rosterLabel}
-                    onclick={() => handleSelectEntity(vehicle.id)}
-                  >
-                    {#if showRosterEndpointLine}
+              {#each ownshipRosterEntries as entry (entry.id)}
+                {#if entry.kind === "decoded"}
+                  {@const vehicle = overlayLatestTelemetryTransition(
+                    entry.rawVehicle,
+                    resolvedTelemetryEvents,
+                    collisionIndex,
+                  )}
+                  {@const vFresh = getVehicleFreshness(vehicle)}
+                  {@const isStale = Boolean(vFresh && !vFresh.fresh)}
+                  {@const sev = evaluateVehicleSafetySeverity(vehicle, {
+                    isStale,
+                  })}
+                  {@const rosterLabel = formatRosterVehicleLabel(
+                    vehicle,
+                    collisionIndex,
+                  )}
+                  {@const rosterBaseLabel =
+                    formatRosterVehicleBaseLabel(vehicle)}
+                  {@const rosterEndpoint = resolveVehicleEndpoint(vehicle)}
+                  {@const showRosterEndpointLine = Boolean(
+                    rosterEndpoint &&
+                    doesVehicleCollide(vehicle, collisionIndex),
+                  )}
+                  {@const rosterShortcut = rosterShortcutByEntityId.get(
+                    vehicle.id,
+                  )}
+                  {@const subtitleParts = formatRosterVehicleSubtitleParts(
+                    vehicle,
+                    vFresh,
+                    isStale,
+                  )}
+                  <li>
+                    <button
+                      type="button"
+                      class="roster-btn"
+                      class:colliding={showRosterEndpointLine}
+                      class:selected={viewportStore.selectedEntityId ===
+                        vehicle.id}
+                      data-testid="cop-roster-vehicle"
+                      data-entity-id={vehicle.id}
+                      data-stale={isStale ? "true" : "false"}
+                      aria-keyshortcuts={viewportStore.characterShortcutsEnabled &&
+                      rosterShortcut
+                        ? rosterShortcut
+                        : undefined}
+                      title={rosterEndpoint &&
+                      !rosterLabel.includes(rosterEndpoint)
+                        ? `${rosterLabel} · ${rosterEndpoint}`
+                        : rosterLabel}
+                      onclick={() => handleSelectEntity(vehicle.id)}
+                    >
                       <span class="roster-primary-row">
                         <span class="dot vehicle-dot severity-{sev}"></span>
                         {#if viewportStore.characterShortcutsEnabled && rosterShortcut}
                           <kbd class="roster-kbd">{rosterShortcut}</kbd>
                         {/if}
                         <span class="roster-title">
-                          {rosterBaseLabel}
-                        </span>
-                        <span class="roster-sub">
-                          {rosterSubtitle}
+                          {showRosterEndpointLine
+                            ? rosterBaseLabel
+                            : rosterLabel}
                         </span>
                       </span>
-                      <span
-                        class="roster-endpoint"
-                        data-testid="cop-roster-endpoint"
-                      >
-                        {rosterEndpoint}
-                      </span>
-                    {:else}
-                      <span class="dot vehicle-dot severity-{sev}"></span>
-                      {#if viewportStore.characterShortcutsEnabled && rosterShortcut}
-                        <kbd class="roster-kbd">{rosterShortcut}</kbd>
+                      {#if showRosterEndpointLine}
+                        <span
+                          class="roster-endpoint"
+                          data-testid="cop-roster-endpoint"
+                        >
+                          {rosterEndpoint}
+                        </span>
                       {/if}
-                      <span class="roster-title">
-                        {rosterLabel}
-                      </span>
                       <span class="roster-sub">
-                        {rosterSubtitle}
+                        {#if subtitleParts.domainPrefix}{`${subtitleParts.domainPrefix} · `}{/if}<span
+                          class="roster-arming">{subtitleParts.armLabel}</span
+                        >{#if subtitleParts.staleSuffix}{` · ${subtitleParts.staleSuffix}`}{/if}
                       </span>
-                    {/if}
-                  </button>
-                </li>
+                    </button>
+                  </li>
+                {:else}
+                  {@const pIdentity = {
+                    id: entry.id,
+                    sysid: entry.sysid,
+                    vehicleKey: entry.vehicleKey,
+                    endpoint: entry.endpoint ?? undefined,
+                    title: entry.poisonedEntity.title,
+                  }}
+                  {@const pFresh = getPoisonedVehicleFreshness(
+                    entry.poisonedEntity,
+                    entry.sysid,
+                    entry.vehicleKey,
+                  )}
+                  {@const pStale = Boolean(pFresh && !pFresh.fresh)}
+                  {@const pStaleDetail =
+                    pStale && pFresh
+                      ? pFresh.decodeErrorAgeLabel
+                        ? `${pFresh.ageLabel} · decode error ${pFresh.decodeErrorAgeLabel}`
+                        : pFresh.ageLabel
+                      : null}
+                  {@const pBaseLabel = entry.poisonedEntity.title
+                    ? `#${entry.sysid} ${entry.poisonedEntity.title}`
+                    : `#${entry.sysid} UXS #${entry.sysid}`}
+                  {@const showPoisonedEndpointLine = Boolean(
+                    entry.endpoint &&
+                    doesVehicleCollide(pIdentity, collisionIndex),
+                  )}
+                  {@const rosterShortcut = rosterShortcutByEntityId.get(
+                    entry.id,
+                  )}
+                  <li>
+                    <button
+                      type="button"
+                      class="roster-btn poisoned-row"
+                      class:colliding={showPoisonedEndpointLine}
+                      class:selected={viewportStore.selectedEntityId ===
+                        entry.id}
+                      data-testid="cop-roster-vehicle"
+                      data-entity-id={entry.id}
+                      data-poisoned="true"
+                      data-stale={pStale ? "true" : "false"}
+                      aria-keyshortcuts={viewportStore.characterShortcutsEnabled &&
+                      rosterShortcut
+                        ? rosterShortcut
+                        : undefined}
+                      title={entry.endpoint
+                        ? `${pBaseLabel} · POISONED (${entry.endpoint})`
+                        : `${pBaseLabel} · POISONED`}
+                      onclick={() => handleSelectEntity(entry.id)}
+                    >
+                      <span class="roster-primary-row">
+                        <span class="dot vehicle-dot severity-error"></span>
+                        {#if viewportStore.characterShortcutsEnabled && rosterShortcut}
+                          <kbd class="roster-kbd">{rosterShortcut}</kbd>
+                        {/if}
+                        <span class="roster-title">
+                          {pBaseLabel}
+                        </span>
+                      </span>
+                      {#if showPoisonedEndpointLine && entry.endpoint}
+                        <span
+                          class="roster-endpoint"
+                          data-testid="cop-roster-endpoint"
+                        >
+                          {entry.endpoint}
+                        </span>
+                      {/if}
+                      <span class="roster-sub">
+                        <span class="roster-arming">POISONED</span
+                        >{#if pStaleDetail}{` · LAST KNOWN (${pStaleDetail})`}{/if}
+                      </span>
+                    </button>
+                  </li>
+                {/if}
               {/each}
             </ul>
           {/if}
@@ -805,13 +985,13 @@
 
         <div class="roster-group">
           <h2 class="rail-heading">
-            EXTERNAL CONTACTS ({skgStore.externalContacts.length})
+            EXTERNAL CONTACTS ({orderedRosterContacts.length})
           </h2>
-          {#if skgStore.externalContacts.length === 0}
+          {#if orderedRosterContacts.length === 0}
             <p class="rail-empty">No external contacts ingested.</p>
           {:else}
             <ul class="roster-list">
-              {#each skgStore.externalContacts as contact (contact.id)}
+              {#each orderedRosterContacts as contact (contact.id)}
                 {@const contactShortcut = rosterShortcutByEntityId.get(
                   contact.id,
                 )}
@@ -830,13 +1010,15 @@
                     title={contact.title ?? contact.id}
                     onclick={() => handleSelectEntity(contact.id)}
                   >
-                    <span class="dot contact-dot"></span>
-                    {#if viewportStore.characterShortcutsEnabled && contactShortcut}
-                      <kbd class="roster-kbd">{contactShortcut}</kbd>
-                    {/if}
-                    <span class="roster-title"
-                      >{contact.title ?? contact.id}</span
-                    >
+                    <span class="roster-primary-row">
+                      <span class="dot contact-dot"></span>
+                      {#if viewportStore.characterShortcutsEnabled && contactShortcut}
+                        <kbd class="roster-kbd">{contactShortcut}</kbd>
+                      {/if}
+                      <span class="roster-title"
+                        >{contact.title ?? contact.id}</span
+                      >
+                    </span>
                     <span class="roster-sub">{contact.feedStatus}</span>
                   </button>
                 </li>
@@ -853,6 +1035,8 @@
       {telemetryStore}
       {skgStore}
       {viewportStore}
+      freshLoadWidthDeltaPx={freshLoadCanvasFitDelta.widthDeltaPx}
+      freshLoadHeightDeltaPx={freshLoadCanvasFitDelta.heightDeltaPx}
       {now}
       {onSyncHash}
       onPickEntity={handleCanvasPickEntity}
@@ -1552,8 +1736,9 @@
     max-width: 100%;
     min-width: 0;
     display: flex;
-    align-items: center;
-    gap: 6px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
     padding: 5px 7px;
     border-radius: 4px;
     border: 1px solid var(--ui-border-subtle, #1e293b);
@@ -1568,10 +1753,8 @@
     border-color: var(--ui-border-interactive, #3b82f6);
   }
 
-  .roster-btn.colliding {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 2px;
+  .roster-btn.poisoned-row {
+    border-color: rgba(239, 68, 68, 0.45);
   }
 
   .roster-primary-row {
@@ -1617,13 +1800,20 @@
   }
 
   .roster-sub {
+    display: block;
+    padding-left: 13px;
     font-size: 10px;
+    line-height: 1.25;
     color: var(--ui-text-muted, #64748b);
-    max-width: calc(100% - 48px);
-    overflow: hidden;
-    text-overflow: ellipsis;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: break-word;
+    overflow: visible;
+  }
+
+  .roster-arming {
     white-space: nowrap;
-    flex-shrink: 0;
+    font-weight: 600;
   }
 
   .dot {

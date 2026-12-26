@@ -97,6 +97,8 @@
     viewportStore: ViewportStore;
     adapter?: ViewportAdapter;
     videoPrimary?: boolean;
+    freshLoadWidthDeltaPx?: number;
+    freshLoadHeightDeltaPx?: number;
     surfaceSlot?: Snippet;
     annotationClient?: AnnotationClient;
     copilotClient?: CopilotClient;
@@ -111,6 +113,8 @@
     viewportStore,
     adapter = new MapLibreAdapter(),
     videoPrimary = false,
+    freshLoadWidthDeltaPx = 0,
+    freshLoadHeightDeltaPx = 0,
     surfaceSlot,
     annotationClient,
     copilotClient,
@@ -214,6 +218,7 @@
   let staleVehicleIdsCsv = $state("");
   let webglMapActive = $state(false);
   let canvasMeasured = $state(false);
+  let measuredCanvasHeightPx = $state(240);
   let layersDrawerOpen = $state(false);
   let opticsDrawerOpen = $state(false);
   let whiteboardDrawerOpen = $state(false);
@@ -231,6 +236,7 @@
     initialAdapterCam.centerNed[0] !== 0 ||
     initialAdapterCam.centerNed[1] !== 0 ||
     initialAdapterCam.zoomPxPerM !== DEFAULT_ZOOM_PX_PER_M;
+  let autoFitNeedsMapVerify = false;
   let appliedHashRevision = 0;
   let lastHydratedAdapter: ViewportAdapter | null = null;
   let pendingGeoCenter: {
@@ -414,12 +420,58 @@
     };
   }
 
+  function computeBoundedFleetFit(
+    points: readonly FleetFitPoint[],
+    targetBearingRad: number,
+    targetPitchDeg: number,
+  ) {
+    const { widthPx, heightPx } = adapter.getViewportSize();
+    const fitWidthPx = Math.max(
+      64,
+      Math.min(widthPx, widthPx + freshLoadWidthDeltaPx),
+    );
+    const fitHeightPx = Math.max(
+      64,
+      Math.min(heightPx, heightPx + freshLoadHeightDeltaPx),
+    );
+    const prevCam = adapter.getCamera();
+    const fit = computeFleetFitCamera({
+      points,
+      widthPx: fitWidthPx,
+      heightPx: fitHeightPx,
+      bearingRad: targetBearingRad,
+      pitchDeg: targetPitchDeg,
+      originLla: prevCam.originLla,
+      insets: measureFleetFitInsets(),
+      adapterEvaluator: {
+        adapterWidthPx: widthPx,
+        adapterHeightPx: heightPx,
+        project: (candidate, worldPoint) => {
+          adapter.setCamera({
+            centerNed: candidate.centerNed,
+            zoomPxPerM: candidate.zoomPxPerM,
+            bearingRad: targetBearingRad,
+            pitchDeg: targetPitchDeg,
+          });
+          return adapter.project(worldPoint);
+        },
+      },
+    });
+    adapter.setCamera({
+      centerNed: prevCam.centerNed,
+      zoomPxPerM: prevCam.zoomPxPerM,
+      bearingRad: prevCam.bearingRad,
+      pitchDeg: prevCam.pitchDeg,
+    });
+    return fit;
+  }
+
   function maybeRunInitialAutoFit(
     vehicles: readonly VehicleEntityState[],
     poses: ReadonlyMap<string, ResolvedVehiclePose>,
     nowMs = now(),
   ): void {
-    if (!canvasMeasured || autoFitConsumed || videoPrimary) {
+    if (!canvasMeasured || videoPrimary) {
       return;
     }
     if (
@@ -428,27 +480,73 @@
       viewportStore.cameraPose !== null
     ) {
       autoFitConsumed = true;
+      autoFitNeedsMapVerify = false;
+      return;
+    }
+    if (autoFitConsumed) {
+      if (autoFitNeedsMapVerify && webglMapActive) {
+        autoFitNeedsMapVerify = false;
+        const points = collectEligibleFleetFitPoints(vehicles, poses, nowMs);
+        if (points.length === 0) {
+          return;
+        }
+        const { widthPx, heightPx } = adapter.getViewportSize();
+        const insets = measureFleetFitInsets();
+        const padX = Math.min(
+          Math.max(insets.leftPx, insets.rightPx),
+          widthPx * 0.3,
+        );
+        const padY = Math.min(
+          Math.max(insets.topPx, insets.bottomPx),
+          heightPx * 0.3,
+        );
+        const needsRefit = points.some((pt) => {
+          const proj = adapter.project({
+            ...(pt.ned ? { ned: [pt.ned[0], pt.ned[1], pt.ned[2]] } : {}),
+            ...(pt.lla ? { lla: [pt.lla[0], pt.lla[1], pt.lla[2] ?? 0] } : {}),
+            clampToGround: pt.clampToGround,
+          });
+          return (
+            !proj.visible ||
+            proj.x < padX ||
+            proj.x > widthPx - padX ||
+            proj.y < padY ||
+            proj.y > heightPx - padY
+          );
+        });
+        if (needsRefit) {
+          const cam = adapter.getCamera();
+          const refit = computeBoundedFleetFit(
+            points,
+            cam.bearingRad,
+            resolveEffectivePitchDeg(),
+          );
+          if (refit) {
+            adapter.setCamera({
+              centerNed: refit.centerNed,
+              zoomPxPerM: refit.zoomPxPerM,
+            });
+          }
+        }
+      }
       return;
     }
     const points = collectEligibleFleetFitPoints(vehicles, poses, nowMs);
     if (points.length === 0) {
       return;
     }
-    const { widthPx, heightPx } = adapter.getViewportSize();
     const cam = adapter.getCamera();
-    const fit = computeFleetFitCamera({
+    const fit = computeBoundedFleetFit(
       points,
-      widthPx,
-      heightPx,
-      bearingRad: cam.bearingRad,
-      pitchDeg: resolveEffectivePitchDeg(),
-      originLla: cam.originLla,
-      insets: measureFleetFitInsets(),
-    });
+      cam.bearingRad,
+      resolveEffectivePitchDeg(),
+    );
     if (!fit) {
       return;
     }
     autoFitConsumed = true;
+    autoFitNeedsMapVerify =
+      adapter instanceof MapLibreAdapter && !webglMapActive;
     adapter.setCamera({
       centerNed: fit.centerNed,
       zoomPxPerM: fit.zoomPxPerM,
@@ -467,6 +565,7 @@
       return;
     }
     autoFitConsumed = true;
+    autoFitNeedsMapVerify = false;
     pendingGeoCenter = null;
     if (wheelSettleTimer !== null) {
       clearTimeout(wheelSettleTimer);
@@ -478,17 +577,11 @@
     const storedFreeBearingDeg = viewportStore.cameraPose?.bearingDeg ?? 0;
     const targetBearingRad = (storedFreeBearingDeg * Math.PI) / 180;
     const targetPitchDeg = resolveEffectivePitchDeg();
-    const { widthPx, heightPx } = adapter.getViewportSize();
-    const cam = adapter.getCamera();
-    const fit = computeFleetFitCamera({
+    const fit = computeBoundedFleetFit(
       points,
-      widthPx,
-      heightPx,
-      bearingRad: targetBearingRad,
-      pitchDeg: targetPitchDeg,
-      originLla: cam.originLla,
-      insets: measureFleetFitInsets(),
-    });
+      targetBearingRad,
+      targetPitchDeg,
+    );
     if (!fit) {
       return;
     }
@@ -771,6 +864,7 @@
   $effect(() => {
     const vehicles = skgStore.vehicles;
     void canvasMeasured;
+    void webglMapActive;
     void videoPrimary;
     void telemetryStore.status;
     void skgStore.status;
@@ -819,8 +913,6 @@
       layersDrawerOpen = false;
       whiteboardDrawerOpen = false;
       copilotDrawerOpen = false;
-      drawMode = "select";
-      draftPoints = [];
       const { widthPx, heightPx } = adapter.getViewportSize();
       if (surfaceCanvasEl) {
         get2dContext(surfaceCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
@@ -1908,6 +2000,9 @@
     const widthPx = Math.max(1, Math.floor(innerWidth));
     const heightPx = Math.max(1, Math.floor(innerHeight));
     const dpr = Math.max(1, window.devicePixelRatio || 1);
+    if (measuredCanvasHeightPx !== heightPx) {
+      measuredCanvasHeightPx = heightPx;
+    }
 
     adapter.setViewportSize(widthPx, heightPx);
 
@@ -2255,6 +2350,7 @@
       }
       dragMoved = true;
       autoFitConsumed = true;
+      autoFitNeedsMapVerify = false;
       pendingGeoCenter = null;
       if (viewportStore.tetheredEntityId !== null) {
         viewportStore.tetherEntity(null);
@@ -2286,7 +2382,7 @@
     const rect = overlayCanvasEl.getBoundingClientRect();
     const localX = ev.clientX - rect.left;
     const localY = ev.clientY - rect.top;
-    if (drawMode !== "select") {
+    if (whiteboardDrawerOpen && !videoPrimary && drawMode !== "select") {
       const world = adapter.unproject(localX, localY);
       const cam = adapter.getCamera();
       const origin = cam.originLla ?? [0, 0, 0];
@@ -2317,6 +2413,7 @@
     const hitId = findHitEntity(ev.clientX - rect.left, ev.clientY - rect.top);
     if (hitId) {
       autoFitConsumed = true;
+      autoFitNeedsMapVerify = false;
       viewportStore.selectEntity(hitId);
       viewportStore.tetherEntity(hitId);
       onPickEntity?.(hitId);
@@ -2330,6 +2427,7 @@
     }
     ev.preventDefault();
     autoFitConsumed = true;
+    autoFitNeedsMapVerify = false;
     const cam = adapter.getCamera();
     const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
     adapter.setCamera({ zoomPxPerM: cam.zoomPxPerM * factor });
@@ -2363,8 +2461,6 @@
 
   function closeWhiteboardDrawer(): void {
     whiteboardDrawerOpen = false;
-    drawMode = "select";
-    draftPoints = [];
     whiteboardToggleEl?.focus({ preventScroll: true });
   }
 
@@ -2373,11 +2469,29 @@
     copilotToggleEl?.focus({ preventScroll: true });
   }
 
+  function handleToolbarRowFocusIn(ev: FocusEvent): void {
+    const target = ev.target;
+    if (
+      target instanceof HTMLElement &&
+      !target.closest('[data-testid="layers-view-drawer"]')
+    ) {
+      target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  function handleDrawerFocusIn(ev: FocusEvent): void {
+    const target = ev.target;
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }
+
   function focusAnnotation(ann: AnnotationEntityState): void {
     if (!ann.location) {
       return;
     }
     autoFitConsumed = true;
+    autoFitNeedsMapVerify = false;
     viewportStore.tetherEntity(null);
     viewportStore.setCameraPose({
       latDeg: ann.location.latitude,
@@ -2460,6 +2574,7 @@
 <div
   class="tactical-viewport"
   bind:this={containerEl}
+  style:--tactical-canvas-h="{measuredCanvasHeightPx}px"
   data-testid="tactical-viewport"
   data-origin-anchored={originAnchored ? "true" : "false"}
   data-stale-vehicles={staleVehicleIdsCsv}
@@ -2556,359 +2671,363 @@
     role="toolbar"
     aria-label="COP tactical controls"
   >
-    {#if !videoPrimary}
-      <div class="chip-group" role="group" aria-label="Camera tracking">
-        <button
-          type="button"
-          class="chip"
-          data-testid="show-fleet-btn"
-          disabled={!hasFrameableFleetPoints}
-          title="Fit all visible positioned vehicles and contacts into view"
-          onclick={handleShowFleet}
-        >
-          Show fleet
-        </button>
-        <button
-          type="button"
-          class="chip"
-          aria-pressed={viewportStore.tetheredEntityId !== null}
-          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-            ? "T"
-            : undefined}
-          disabled={viewportStore.selectedEntityId === null &&
-            viewportStore.tetheredEntityId === null}
-          title={viewportStore.characterShortcutsEnabled
-            ? "Follow selected entity with camera (T)"
-            : "Follow selected entity with camera"}
-          onclick={() => {
-            viewportStore.tetherEntity(
-              viewportStore.tetheredEntityId !== null
-                ? null
-                : viewportStore.selectedEntityId,
-            );
-            onSyncHash?.(viewportStore.toUrlHash());
-          }}
-        >
-          {viewportStore.characterShortcutsEnabled ? "Tether [T]" : "Tether"}
-        </button>
-        <button
-          type="button"
-          class="chip"
-          aria-pressed={viewportStore.chaseLock}
-          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-            ? "C"
-            : undefined}
-          disabled={viewportStore.selectedEntityId === null &&
-            viewportStore.tetheredEntityId === null}
-          title={viewportStore.characterShortcutsEnabled
-            ? "Lock camera heading behind followed entity (C)"
-            : "Lock camera heading behind followed entity"}
-          onclick={() => {
-            viewportStore.setChaseLock(!viewportStore.chaseLock);
-            onSyncHash?.(viewportStore.toUrlHash());
-          }}
-        >
-          {viewportStore.characterShortcutsEnabled ? "Chase [C]" : "Chase"}
-        </button>
-        <button
-          type="button"
-          class="chip"
-          data-testid="cockpit-lock-btn"
-          aria-pressed={viewportStore.cockpitLock}
-          disabled={viewportStore.selectedEntityId === null &&
-            viewportStore.tetheredEntityId === null}
-          title="First-person 60-degree forward camera view from followed entity"
-          onclick={() => {
-            viewportStore.setCockpitLock(!viewportStore.cockpitLock);
-            onSyncHash?.(viewportStore.toUrlHash());
-          }}
-        >
-          Cockpit
-        </button>
-        <button
-          type="button"
-          class="chip"
-          data-testid="north-up-btn"
-          aria-label="North-Up reset"
-          title="Reset camera heading to North-Up and tilt to flat 0 degrees"
-          onclick={() => {
-            viewportStore.resetNorthUp();
-            onSyncHash?.(viewportStore.toUrlHash());
-          }}
-        >
-          North-Up
-        </button>
-      </div>
-    {/if}
-
-    <div class="chip-group optics-group">
+    <div class="viewport-toolbar-row" onfocusin={handleToolbarRowFocusIn}>
       {#if !videoPrimary}
-        <button
-          bind:this={layersToggleEl}
-          type="button"
-          class="chip"
-          data-testid="layers-view-toggle"
-          aria-expanded={layersDrawerOpen}
-          aria-controls="{instanceId}-layers-view-drawer"
-          title="Open vehicle domain filters, map layers, label declutter presets, and camera tilt"
-          onclick={() => {
-            const next = !layersDrawerOpen;
-            layersDrawerOpen = next;
-            if (next) {
-              opticsDrawerOpen = false;
-              whiteboardDrawerOpen = false;
-              copilotDrawerOpen = false;
-              drawMode = "select";
-              draftPoints = [];
-            }
-          }}
-          onkeydown={handleLayersEscapeKeydown}
-        >
-          Layers &amp; View
-        </button>
+        <div class="chip-group" role="group" aria-label="Camera tracking">
+          <button
+            type="button"
+            class="chip"
+            data-testid="show-fleet-btn"
+            disabled={!hasFrameableFleetPoints}
+            title="Fit all visible positioned vehicles and contacts into view"
+            onclick={handleShowFleet}
+          >
+            Show fleet
+          </button>
+          <button
+            type="button"
+            class="chip"
+            aria-pressed={viewportStore.tetheredEntityId !== null}
+            aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+              ? "T"
+              : undefined}
+            disabled={viewportStore.selectedEntityId === null &&
+              viewportStore.tetheredEntityId === null}
+            title={viewportStore.characterShortcutsEnabled
+              ? "Follow selected entity with camera (T)"
+              : "Follow selected entity with camera"}
+            onclick={() => {
+              viewportStore.tetherEntity(
+                viewportStore.tetheredEntityId !== null
+                  ? null
+                  : viewportStore.selectedEntityId,
+              );
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          >
+            {viewportStore.characterShortcutsEnabled ? "Tether [T]" : "Tether"}
+          </button>
+          <button
+            type="button"
+            class="chip"
+            aria-pressed={viewportStore.chaseLock}
+            aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+              ? "C"
+              : undefined}
+            disabled={viewportStore.selectedEntityId === null &&
+              viewportStore.tetheredEntityId === null}
+            title={viewportStore.characterShortcutsEnabled
+              ? "Lock camera heading behind followed entity (C)"
+              : "Lock camera heading behind followed entity"}
+            onclick={() => {
+              viewportStore.setChaseLock(!viewportStore.chaseLock);
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          >
+            {viewportStore.characterShortcutsEnabled ? "Chase [C]" : "Chase"}
+          </button>
+          <button
+            type="button"
+            class="chip"
+            data-testid="cockpit-lock-btn"
+            aria-pressed={viewportStore.cockpitLock}
+            disabled={viewportStore.selectedEntityId === null &&
+              viewportStore.tetheredEntityId === null}
+            title="First-person 60-degree forward camera view from followed entity"
+            onclick={() => {
+              viewportStore.setCockpitLock(!viewportStore.cockpitLock);
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          >
+            Cockpit
+          </button>
+          <button
+            type="button"
+            class="chip"
+            data-testid="north-up-btn"
+            aria-label="North-Up reset"
+            title="Reset camera heading to North-Up and tilt to flat 0 degrees"
+            onclick={() => {
+              viewportStore.resetNorthUp();
+              onSyncHash?.(viewportStore.toUrlHash());
+            }}
+          >
+            North-Up
+          </button>
+        </div>
+      {/if}
 
-        {#if layersDrawerOpen}
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            id="{instanceId}-layers-view-drawer"
-            class="layers-view-drawer"
-            data-testid="layers-view-drawer"
-            role="region"
-            aria-label="Layers and view controls"
+      <div class="chip-group optics-group">
+        {#if !videoPrimary}
+          <button
+            bind:this={layersToggleEl}
+            type="button"
+            class="chip"
+            data-testid="layers-view-toggle"
+            aria-expanded={layersDrawerOpen}
+            aria-controls="{instanceId}-layers-view-drawer"
+            title="Open vehicle domain filters, map layers, label declutter presets, and camera tilt"
+            onclick={() => {
+              const next = !layersDrawerOpen;
+              layersDrawerOpen = next;
+              if (next) {
+                opticsDrawerOpen = false;
+                whiteboardDrawerOpen = false;
+                copilotDrawerOpen = false;
+              }
+            }}
             onkeydown={handleLayersEscapeKeydown}
           >
-            <div class="optics-drawer-head">
-              <span class="optics-drawer-title">LAYERS &amp; VIEW</span>
-              <button
-                type="button"
-                class="chip"
-                data-testid="layers-view-close"
-                title="Close Layers and View panel (Escape)"
-                onclick={closeLayersDrawer}
-              >
-                Close
-              </button>
-            </div>
+            Layers &amp; View
+          </button>
 
-            <div class="layers-section">
-              <span class="drawer-group-heading">Vehicle Domains</span>
-              <div
-                class="optics-row"
-                role="group"
-                aria-label="UXS domain filter"
-              >
-                {#each UXS_DOMAIN_KINDS as domain (domain)}
-                  <button
-                    type="button"
-                    class="chip"
-                    data-domain={domain}
-                    aria-pressed={viewportStore.isDomainVisible(domain)}
-                    title={DOMAIN_DISPLAY[domain].tooltip}
-                    onclick={() => toggleDomain(domain)}
-                  >
-                    {DOMAIN_DISPLAY[domain].label}
-                  </button>
-                {/each}
+          {#if layersDrawerOpen}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div
+              id="{instanceId}-layers-view-drawer"
+              class="layers-view-drawer"
+              data-testid="layers-view-drawer"
+              role="region"
+              aria-label="Layers and view controls"
+              onfocusin={handleDrawerFocusIn}
+              onkeydown={handleLayersEscapeKeydown}
+            >
+              <div class="optics-drawer-head">
+                <span class="optics-drawer-title">LAYERS &amp; VIEW</span>
+                <button
+                  type="button"
+                  class="chip"
+                  data-testid="layers-view-close"
+                  title="Close Layers and View panel (Escape)"
+                  onclick={closeLayersDrawer}
+                >
+                  Close
+                </button>
               </div>
-            </div>
 
-            <div class="layers-section">
-              <span class="drawer-group-heading">Map Layers</span>
-              <div class="optics-row" role="group" aria-label="Tactical layers">
-                {#each COP_LAYERS as layer (layer)}
-                  <button
-                    type="button"
-                    class="chip"
-                    data-layer-id={layer}
-                    aria-pressed={viewportStore.isLayerVisible(layer)}
-                    title={COP_LAYER_DISPLAY[layer].tooltip}
-                    onclick={() => {
-                      viewportStore.toggleLayer(layer);
-                      onSyncHash?.(viewportStore.toUrlHash());
-                    }}
-                  >
-                    {COP_LAYER_DISPLAY[layer].label}
-                  </button>
-                {/each}
-              </div>
-            </div>
-
-            {#if availableMapLayers.length > 1}
               <div class="layers-section">
-                <span class="drawer-group-heading">
-                  Basemap &amp; OGC Layers
-                </span>
+                <span class="drawer-group-heading">Vehicle Domains</span>
                 <div
                   class="optics-row"
                   role="group"
-                  data-testid="map-layers-group"
-                  aria-label="Basemap and OGC layers"
+                  aria-label="UXS domain filter"
                 >
-                  {#each availableMapLayers as mapLayerId (mapLayerId)}
+                  {#each UXS_DOMAIN_KINDS as domain (domain)}
                     <button
                       type="button"
                       class="chip"
-                      aria-pressed={viewportStore.isMapLayerVisible(mapLayerId)}
-                      title={`Show or hide basemap layer ${mapLayerId}`}
-                      onclick={() => {
-                        viewportStore.toggleMapLayer(
-                          mapLayerId,
-                          availableMapLayers,
-                        );
-                        onSyncHash?.(viewportStore.toUrlHash());
-                      }}
+                      data-domain={domain}
+                      aria-pressed={viewportStore.isDomainVisible(domain)}
+                      title={DOMAIN_DISPLAY[domain].tooltip}
+                      onclick={() => toggleDomain(domain)}
                     >
-                      {mapLayerId}
+                      {DOMAIN_DISPLAY[domain].label}
                     </button>
                   {/each}
                 </div>
               </div>
-            {/if}
 
-            <div class="layers-section">
-              <span class="drawer-group-heading">Label Declutter</span>
-              <div
-                class="optics-row"
-                role="group"
-                data-testid="declutter-group"
-                aria-label="HUD declutter"
-                aria-describedby={viewportStore.characterShortcutsEnabled
-                  ? `${instanceId}-declutter-shortcut`
-                  : undefined}
-              >
-                {#if viewportStore.characterShortcutsEnabled}
-                  <span
-                    id="{instanceId}-declutter-shortcut"
-                    class="sr-only"
-                    data-testid="declutter-shortcut-hint"
-                  >
-                    Press H to cycle HUD declutter levels
+              <div class="layers-section">
+                <span class="drawer-group-heading">Map Layers</span>
+                <div
+                  class="optics-row"
+                  role="group"
+                  aria-label="Tactical layers"
+                >
+                  {#each COP_LAYERS as layer (layer)}
+                    <button
+                      type="button"
+                      class="chip"
+                      data-layer-id={layer}
+                      aria-pressed={viewportStore.isLayerVisible(layer)}
+                      title={COP_LAYER_DISPLAY[layer].tooltip}
+                      onclick={() => {
+                        viewportStore.toggleLayer(layer);
+                        onSyncHash?.(viewportStore.toUrlHash());
+                      }}
+                    >
+                      {COP_LAYER_DISPLAY[layer].label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              {#if availableMapLayers.length > 1}
+                <div class="layers-section">
+                  <span class="drawer-group-heading">
+                    Basemap &amp; OGC Layers
                   </span>
-                {/if}
-                {#each DECLUTTER_LEVELS as level (level)}
+                  <div
+                    class="optics-row"
+                    role="group"
+                    data-testid="map-layers-group"
+                    aria-label="Basemap and OGC layers"
+                  >
+                    {#each availableMapLayers as mapLayerId (mapLayerId)}
+                      <button
+                        type="button"
+                        class="chip"
+                        aria-pressed={viewportStore.isMapLayerVisible(
+                          mapLayerId,
+                        )}
+                        title={`Show or hide basemap layer ${mapLayerId}`}
+                        onclick={() => {
+                          viewportStore.toggleMapLayer(
+                            mapLayerId,
+                            availableMapLayers,
+                          );
+                          onSyncHash?.(viewportStore.toUrlHash());
+                        }}
+                      >
+                        {mapLayerId}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              <div class="layers-section">
+                <span class="drawer-group-heading">Label Declutter</span>
+                <div
+                  class="optics-row"
+                  role="group"
+                  data-testid="declutter-group"
+                  aria-label="HUD declutter"
+                  aria-describedby={viewportStore.characterShortcutsEnabled
+                    ? `${instanceId}-declutter-shortcut`
+                    : undefined}
+                >
+                  {#if viewportStore.characterShortcutsEnabled}
+                    <span
+                      id="{instanceId}-declutter-shortcut"
+                      class="sr-only"
+                      data-testid="declutter-shortcut-hint"
+                    >
+                      Press H to cycle HUD declutter levels
+                    </span>
+                  {/if}
+                  {#each DECLUTTER_LEVELS as level (level)}
+                    <button
+                      type="button"
+                      class="chip"
+                      data-declutter-level={level}
+                      aria-pressed={viewportStore.declutter === level}
+                      title={viewportStore.characterShortcutsEnabled
+                        ? `${DECLUTTER_DISPLAY[level].tooltip} (H cycles density)`
+                        : DECLUTTER_DISPLAY[level].tooltip}
+                      onclick={() => {
+                        viewportStore.setDeclutter(level);
+                        onSyncHash?.(viewportStore.toUrlHash());
+                      }}
+                    >
+                      {DECLUTTER_DISPLAY[level].label}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="layers-section">
+                <span class="drawer-group-heading">Camera Tilt</span>
+                <div class="optics-row" role="group" aria-label="Camera tilt">
                   <button
                     type="button"
                     class="chip"
-                    data-declutter-level={level}
-                    aria-pressed={viewportStore.declutter === level}
-                    title={viewportStore.characterShortcutsEnabled
-                      ? `${DECLUTTER_DISPLAY[level].tooltip} (H cycles density)`
-                      : DECLUTTER_DISPLAY[level].tooltip}
+                    data-testid="oblique-pitch-btn"
+                    aria-pressed={!viewportStore.cockpitLock &&
+                      viewportStore.pitchDeg === OBLIQUE_CAMERA_PITCH_DEG}
+                    title="Tilt map camera between flat 0-degree overhead and 35-degree oblique perspective"
                     onclick={() => {
-                      viewportStore.setDeclutter(level);
+                      viewportStore.toggleObliquePitch();
                       onSyncHash?.(viewportStore.toUrlHash());
                     }}
                   >
-                    {DECLUTTER_DISPLAY[level].label}
+                    35° Tilt
                   </button>
-                {/each}
+                </div>
               </div>
             </div>
-
-            <div class="layers-section">
-              <span class="drawer-group-heading">Camera Tilt</span>
-              <div class="optics-row" role="group" aria-label="Camera tilt">
-                <button
-                  type="button"
-                  class="chip"
-                  data-testid="oblique-pitch-btn"
-                  aria-pressed={!viewportStore.cockpitLock &&
-                    viewportStore.pitchDeg === OBLIQUE_CAMERA_PITCH_DEG}
-                  title="Tilt map camera between flat 0-degree overhead and 35-degree oblique perspective"
-                  onclick={() => {
-                    viewportStore.toggleObliquePitch();
-                    onSyncHash?.(viewportStore.toUrlHash());
-                  }}
-                >
-                  35° Tilt
-                </button>
-              </div>
-            </div>
-          </div>
+          {/if}
         {/if}
-      {/if}
 
-      <button
-        bind:this={opticsToggleEl}
-        type="button"
-        class="chip"
-        data-testid="optics-drawer-toggle"
-        aria-expanded={opticsDrawerOpen}
-        aria-controls="{instanceId}-optics-drawer"
-        aria-pressed={viewportStore.opticsPreset !== "normal"}
-        aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-          ? "O"
-          : undefined}
-        title={viewportStore.characterShortcutsEnabled
-          ? "Open sensor optics presets, FLIR thermal ramps, contrast, gain, and fine declutter slider (O cycles presets)"
-          : "Open sensor optics presets, FLIR thermal ramps, contrast, gain, and fine declutter slider"}
-        onclick={() => {
-          const next = !opticsDrawerOpen;
-          opticsDrawerOpen = next;
-          if (next) {
-            layersDrawerOpen = false;
-            whiteboardDrawerOpen = false;
-            copilotDrawerOpen = false;
-          }
-        }}
-        onkeydown={handleOpticsEscapeKeydown}
-      >
-        Optics: {OPTICS_PRESET_LABELS[
-          viewportStore.opticsPreset
-        ]}{viewportStore.characterShortcutsEnabled ? " [O]" : ""}
-      </button>
-
-      {#if !videoPrimary}
         <button
-          bind:this={whiteboardToggleEl}
+          bind:this={opticsToggleEl}
           type="button"
           class="chip"
-          data-testid="whiteboard-drawer-toggle"
-          aria-expanded={whiteboardDrawerOpen}
-          aria-controls="{instanceId}-whiteboard-drawer"
-          aria-pressed={whiteboardDrawerOpen || drawMode !== "select"}
-          title="Open tactical map drawing, measurement, and shared annotations"
+          data-testid="optics-drawer-toggle"
+          aria-expanded={opticsDrawerOpen}
+          aria-controls="{instanceId}-optics-drawer"
+          aria-pressed={viewportStore.opticsPreset !== "normal"}
+          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+            ? "O"
+            : undefined}
+          title={viewportStore.characterShortcutsEnabled
+            ? "Open sensor optics presets, FLIR thermal ramps, contrast, gain, and fine declutter slider (O cycles presets)"
+            : "Open sensor optics presets, FLIR thermal ramps, contrast, gain, and fine declutter slider"}
           onclick={() => {
-            const next = !whiteboardDrawerOpen;
-            whiteboardDrawerOpen = next;
+            const next = !opticsDrawerOpen;
+            opticsDrawerOpen = next;
             if (next) {
               layersDrawerOpen = false;
-              opticsDrawerOpen = false;
-              copilotDrawerOpen = false;
-            } else {
-              drawMode = "select";
-              draftPoints = [];
-            }
-          }}
-          onkeydown={handleWhiteboardEscapeKeydown}
-        >
-          Draw{skgStore.annotations.length > 0
-            ? ` (${skgStore.annotations.length})`
-            : ""}
-        </button>
-        <button
-          bind:this={copilotToggleEl}
-          type="button"
-          class="chip"
-          data-testid="copilot-drawer-toggle"
-          aria-expanded={copilotDrawerOpen}
-          aria-controls="{instanceId}-copilot-drawer"
-          aria-pressed={copilotDrawerOpen}
-          title="Open tactical Copilot viewport query panel"
-          onclick={() => {
-            const next = !copilotDrawerOpen;
-            copilotDrawerOpen = next;
-            if (next) {
-              layersDrawerOpen = false;
-              opticsDrawerOpen = false;
               whiteboardDrawerOpen = false;
+              copilotDrawerOpen = false;
             }
           }}
-          onkeydown={handleCopilotEscapeKeydown}
+          onkeydown={handleOpticsEscapeKeydown}
         >
-          Copilot
+          Optics: {OPTICS_PRESET_LABELS[
+            viewportStore.opticsPreset
+          ]}{viewportStore.characterShortcutsEnabled ? " [O]" : ""}
         </button>
-      {/if}
+
+        {#if !videoPrimary}
+          <button
+            bind:this={whiteboardToggleEl}
+            type="button"
+            class="chip"
+            data-testid="whiteboard-drawer-toggle"
+            aria-expanded={whiteboardDrawerOpen}
+            aria-controls="{instanceId}-whiteboard-drawer"
+            aria-pressed={whiteboardDrawerOpen || drawMode !== "select"}
+            title="Open tactical map drawing, measurement, and shared annotations"
+            onclick={() => {
+              const next = !whiteboardDrawerOpen;
+              whiteboardDrawerOpen = next;
+              if (next) {
+                layersDrawerOpen = false;
+                opticsDrawerOpen = false;
+                copilotDrawerOpen = false;
+              }
+            }}
+            onkeydown={handleWhiteboardEscapeKeydown}
+          >
+            Draw{skgStore.annotations.length > 0
+              ? ` (${skgStore.annotations.length})`
+              : ""}
+          </button>
+          <button
+            bind:this={copilotToggleEl}
+            type="button"
+            class="chip"
+            data-testid="copilot-drawer-toggle"
+            aria-expanded={copilotDrawerOpen}
+            aria-controls="{instanceId}-copilot-drawer"
+            aria-pressed={copilotDrawerOpen}
+            title="Open tactical Copilot viewport query panel"
+            onclick={() => {
+              const next = !copilotDrawerOpen;
+              copilotDrawerOpen = next;
+              if (next) {
+                layersDrawerOpen = false;
+                opticsDrawerOpen = false;
+                whiteboardDrawerOpen = false;
+              }
+            }}
+            onkeydown={handleCopilotEscapeKeydown}
+          >
+            Copilot
+          </button>
+        {/if}
+      </div>
     </div>
 
     {#if opticsDrawerOpen}
@@ -2920,6 +3039,7 @@
         data-testid="optics-drawer"
         role="region"
         aria-label="Sensor optics and LOD declutter controls"
+        onfocusin={handleDrawerFocusIn}
         onkeydown={handleOpticsEscapeKeydown}
       >
         <div class="optics-drawer-head">
@@ -3048,33 +3168,33 @@
       </div>
     {/if}
 
-    {#if !videoPrimary}
-      <WhiteboardTools
-        open={whiteboardDrawerOpen}
-        {drawMode}
-        {draftPoints}
-        annotations={skgStore.annotations}
-        {originAnchored}
-        {annotationClient}
-        drawerId="{instanceId}-whiteboard-drawer"
-        onSelectMode={(nextMode) => {
+    <WhiteboardTools
+      open={whiteboardDrawerOpen && !videoPrimary}
+      {drawMode}
+      {draftPoints}
+      annotations={skgStore.annotations}
+      {originAnchored}
+      {annotationClient}
+      drawerId="{instanceId}-whiteboard-drawer"
+      onSelectMode={(nextMode) => {
+        if (nextMode !== drawMode) {
           drawMode = nextMode;
           draftPoints = [];
-        }}
-        onClearDraft={() => {
-          draftPoints = [];
-        }}
-        onFocusAnnotation={focusAnnotation}
-        onClose={closeWhiteboardDrawer}
-      />
+        }
+      }}
+      onClearDraft={() => {
+        draftPoints = [];
+      }}
+      onFocusAnnotation={focusAnnotation}
+      onClose={closeWhiteboardDrawer}
+    />
 
-      <CopilotPanel
-        open={copilotDrawerOpen}
-        drawerId="{instanceId}-copilot-drawer"
-        {copilotClient}
-        onClose={closeCopilotDrawer}
-      />
-    {/if}
+    <CopilotPanel
+      open={copilotDrawerOpen && !videoPrimary}
+      drawerId="{instanceId}-copilot-drawer"
+      {copilotClient}
+      onClose={closeCopilotDrawer}
+    />
   </div>
 </div>
 
@@ -3180,21 +3300,30 @@
 
   .viewport-toolbar {
     position: absolute;
-    top: 8px;
-    left: 8px;
-    right: 8px;
+    top: 6px;
+    left: 6px;
+    right: 6px;
     z-index: 3;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
     pointer-events: none;
+  }
+
+  .viewport-toolbar-row {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    pointer-events: auto;
   }
 
   .chip-group {
     display: inline-flex;
-    flex-wrap: wrap;
-    gap: 4px;
-    padding: 4px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    gap: 3px;
+    padding: 3px;
     background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.88));
     border: 1px solid var(--ui-border-subtle, #1e293b);
     border-radius: 6px;
@@ -3214,12 +3343,14 @@
   }
 
   .chip {
+    flex-shrink: 0;
+    white-space: nowrap;
     background: transparent;
     color: var(--ui-text-secondary, #94a3b8);
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 2px 7px;
-    font-size: 11px;
+    padding: 2px 5px;
+    font-size: 10px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     cursor: pointer;
   }
@@ -3237,10 +3368,14 @@
 
   .layers-view-drawer {
     position: absolute;
-    top: calc(100% + 6px);
+    top: calc(100% + 4px);
     left: 0;
     z-index: 5;
-    width: min(350px, calc(100% - 8px));
+    box-sizing: border-box;
+    width: min(350px, calc(100% - 4px));
+    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -3269,10 +3404,14 @@
 
   .optics-drawer {
     position: absolute;
-    top: calc(100% + 6px);
+    top: calc(100% + 4px);
     right: 0;
     z-index: 5;
-    width: min(320px, calc(100% - 8px));
+    box-sizing: border-box;
+    width: min(320px, calc(100% - 4px));
+    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -3284,6 +3423,14 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     color: var(--ui-text-primary, #e2e8f0);
+  }
+
+  .viewport-toolbar :global(.whiteboard-drawer),
+  .viewport-toolbar :global(.copilot-drawer) {
+    top: calc(100% + 4px);
+    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    overscroll-behavior: contain;
+    box-sizing: border-box;
   }
 
   .optics-drawer-head {

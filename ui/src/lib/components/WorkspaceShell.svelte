@@ -542,7 +542,7 @@
           data-stream="ws1"
           data-status={streamPills.telemetry.status}
           data-tone={streamPills.telemetry.tone}
-          title={streamPills.telemetry.detailLabel}
+          title={`${streamPills.telemetry.label}: ${streamPills.telemetry.stateLabel} · ${streamPills.telemetry.detailLabel}`}
         >
           {streamPills.telemetry.label}:
           <strong>{streamPills.telemetry.stateLabel}</strong>
@@ -553,7 +553,7 @@
           data-stream="ws2"
           data-status={streamPills.fleetData.status}
           data-tone={streamPills.fleetData.tone}
-          title={streamPills.fleetData.detailLabel}
+          title={`${streamPills.fleetData.label}: ${streamPills.fleetData.stateLabel} · ${streamPills.fleetData.detailLabel}`}
         >
           {streamPills.fleetData.label}:
           <strong>{streamPills.fleetData.stateLabel}</strong>
@@ -569,6 +569,7 @@
           data-testid="fleet-fault-badge"
           data-fleet-state="fault"
           data-stale-fault={fleetHealth.hasStaleFaultContext ? "true" : "false"}
+          title={fleetHealth.badgeLabel}
           onclick={jumpToFirstFault}
         >
           {fleetHealth.badgeLabel}
@@ -578,6 +579,7 @@
           class="fleet-nominal-pill"
           data-testid="fleet-nominal-badge"
           data-fleet-state="nominal"
+          title={fleetHealth.badgeLabel}
         >
           {fleetHealth.badgeLabel}
         </span>
@@ -586,6 +588,7 @@
           class="fleet-status-pill state-{fleetHealth.state}"
           data-testid="fleet-health-badge"
           data-fleet-state={fleetHealth.state}
+          title={fleetHealth.badgeLabel}
         >
           {fleetHealth.badgeLabel}
         </span>
@@ -914,60 +917,70 @@
 
   @media (min-width: 900px) and (min-height: 540px) {
     .invariant-topbar {
-      height: 42px;
-      min-height: 42px;
-      max-height: 42px;
+      height: 60px;
+      min-height: 60px;
+      max-height: 60px;
       box-sizing: border-box;
       flex-wrap: nowrap;
-      gap: 6px;
-      padding: 5px 8px;
+      gap: 5px;
+      padding: 3px 6px;
       overflow: hidden;
     }
 
     .topbar-brand-cluster {
-      flex: 0 1 auto;
-      flex-wrap: nowrap;
-      gap: 5px;
-      overflow: hidden;
-    }
-
-    .workspace-title {
-      flex-shrink: 0;
-    }
-
-    .stream-pills {
-      flex: 0 1 auto;
+      flex: 0 4 auto;
+      min-width: 120px;
       flex-wrap: nowrap;
       gap: 4px;
       overflow: hidden;
     }
 
+    .workspace-title {
+      flex-shrink: 0;
+      font-size: 12px;
+    }
+
+    .stream-pills {
+      flex: 0 8 auto;
+      min-width: 0;
+      flex-wrap: nowrap;
+      gap: 3px;
+      overflow: hidden;
+    }
+
     .stream-pill {
-      flex: 0 1 auto;
-      min-width: 44px;
+      flex: 0 8 auto;
+      min-width: 0;
+      padding: 2px 6px;
+      font-size: 10px;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      flex-shrink: 0;
+      flex: 0 5 auto;
+      min-width: 44px;
+      max-width: 220px;
+      padding: 2px 6px;
+      font-size: 10px;
     }
 
     .topbar-authority-slot {
-      flex: 1 1 0;
-      min-width: 140px;
+      flex: 1 1 360px;
+      min-width: 340px;
     }
 
     .workspace-switcher {
       flex: 0 0 auto;
       flex-wrap: nowrap;
       gap: 3px;
+      font-size: 10.5px;
     }
 
     .mode-btn,
     .chrome-btn {
-      padding: 3px 6px;
-      gap: 4px;
+      padding: 3px 5px;
+      gap: 3px;
     }
   }
 
@@ -1003,19 +1016,67 @@
     .invariant-topbar {
       position: relative;
       top: auto;
-      gap: 8px;
-      padding: 6px 10px;
+      gap: 6px;
+      padding: 3px 10px;
       box-shadow: none;
     }
 
     .topbar-brand-cluster {
-      gap: 8px;
+      gap: 6px;
     }
 
     .workspace-stage-host {
       flex: 1 1 0;
       overflow-y: auto;
       overflow-x: hidden;
+    }
+  }
+
+  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
+    .invariant-topbar {
+      gap: 4px;
+      padding: 3px 5px;
+    }
+
+    .topbar-brand-cluster {
+      min-width: 104px;
+      gap: 3px;
+    }
+
+    .workspace-title {
+      font-size: 11px;
+    }
+
+    .stream-pill {
+      padding: 1px 4px;
+      font-size: 9.5px;
+    }
+
+    .fleet-nominal-pill,
+    .fleet-status-pill,
+    .fleet-fault-btn {
+      min-width: 40px;
+      max-width: 140px;
+      padding: 1px 5px;
+      font-size: 9.5px;
+    }
+
+    .workspace-switcher {
+      gap: 2px;
+      font-size: 9.5px;
+      letter-spacing: -0.02em;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 2px 4px;
+      gap: 2px;
+    }
+
+    .mode-btn kbd,
+    .chrome-btn kbd {
+      padding: 0 2px;
+      font-size: 8.5px;
     }
   }
 </style>

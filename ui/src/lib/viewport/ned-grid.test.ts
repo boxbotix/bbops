@@ -3609,26 +3609,196 @@ describe("NedGridAdapter, tactical kinematics, and viewport hotkeys", () => {
       if (res!.zoomPxPerM < 0.05) {
         sawSub005WideExtent = true;
       }
+      const checkOrigin: [number, number, number] = [37.7749, -122.4194, 15];
       const checkAdapter = new NedGridAdapter({
         widthPx,
         heightPx,
+        originLla: checkOrigin,
         centerNed: res!.centerNed,
         zoomPxPerM: res!.zoomPxPerM,
         bearingRad,
         pitchDeg,
       });
-      for (const p of pts) {
-        const proj = checkAdapter.project(p);
-        expect(proj.visible).toBe(true);
-        expect(proj.x).toBeGreaterThanOrEqual(res!.usableBounds.leftPx - 1e-6);
-        expect(proj.x).toBeLessThanOrEqual(res!.usableBounds.rightPx + 1e-6);
-        expect(proj.y).toBeGreaterThanOrEqual(res!.usableBounds.topPx - 1e-6);
-        expect(proj.y).toBeLessThanOrEqual(res!.usableBounds.bottomPx + 1e-6);
+      const checkMlAdapter = new MapLibreAdapter({
+        widthPx,
+        heightPx,
+        originLla: checkOrigin,
+        centerNed: res!.centerNed,
+        zoomPxPerM: res!.zoomPxPerM,
+        bearingRad,
+        pitchDeg,
+        map: createMercatorMapDouble(widthPx, heightPx),
+      });
+      for (const activeAdapter of [checkAdapter, checkMlAdapter]) {
+        for (const p of pts) {
+          const proj = activeAdapter.project(p);
+          expect(proj.visible).toBe(true);
+          expect(proj.x).toBeGreaterThanOrEqual(
+            res!.usableBounds.leftPx - 1e-6,
+          );
+          expect(proj.x).toBeLessThanOrEqual(res!.usableBounds.rightPx + 1e-6);
+          expect(proj.y).toBeGreaterThanOrEqual(res!.usableBounds.topPx - 1e-6);
+          expect(proj.y).toBeLessThanOrEqual(res!.usableBounds.bottomPx + 1e-6);
+        }
       }
     }
     expect(sawSingleDefaultCap).toBe(true);
     expect(sawSub005WideExtent).toBe(true);
     expect(sawObliqueElevated).toBe(true);
+
+    // 5. Tilted (35 deg and 60 deg) elevated single aircraft [0, 0, -250] and mixed 3D spreads fit inside usable bounds
+    // in both NedGridAdapter and perspective MapLibreAdapter immediately and after #cam=/#ned= URL restore.
+    for (const pitchDeg of [35, 60] as const) {
+      const tiltedCases: ReadonlyArray<
+        ReadonlyArray<{
+          readonly ned?: [number, number, number];
+          readonly lla?: [number, number, number];
+          readonly clampToGround: boolean;
+        }>
+      > = [
+        [{ ned: [0, 0, -250], clampToGround: false }],
+        [
+          { ned: [0, 0, 0], clampToGround: true },
+          { ned: [-400, 300, -350], clampToGround: false },
+          {
+            lla: localNedToLla([1_200, -800, -600], originLla)!,
+            clampToGround: false,
+          },
+        ],
+      ];
+      for (const casePoints of tiltedCases) {
+        const fitTilted = computeFleetFitCamera({
+          points: casePoints,
+          originLla,
+          widthPx: 700,
+          heightPx: 540,
+          pitchDeg,
+          insets,
+        });
+        expect(fitTilted).not.toBeNull();
+
+        const assertTiltedBounds = (
+          centerNed: [number, number],
+          zoomPxPerM: number,
+        ): void => {
+          const grid = new NedGridAdapter({
+            widthPx: 700,
+            heightPx: 540,
+            originLla,
+            centerNed,
+            zoomPxPerM,
+            pitchDeg,
+          });
+          const ml = new MapLibreAdapter({
+            widthPx: 700,
+            heightPx: 540,
+            originLla,
+            centerNed,
+            zoomPxPerM,
+            pitchDeg,
+            map: createMercatorMapDouble(700, 540),
+          });
+          for (const active of [grid, ml]) {
+            for (const pt of casePoints) {
+              const px = active.project(pt);
+              expect(px.visible).toBe(true);
+              expect(px.x).toBeGreaterThanOrEqual(
+                fitTilted!.usableBounds.leftPx,
+              );
+              expect(px.x).toBeLessThanOrEqual(fitTilted!.usableBounds.rightPx);
+              expect(px.y).toBeGreaterThanOrEqual(
+                fitTilted!.usableBounds.topPx,
+              );
+              expect(px.y).toBeLessThanOrEqual(
+                fitTilted!.usableBounds.bottomPx,
+              );
+            }
+          }
+        };
+
+        assertTiltedBounds(fitTilted!.centerNed, fitTilted!.zoomPxPerM);
+
+        // #cam= and #ned= URL round-trip at 35/60 deg pitch.
+        const tiltedCenterLla = localNedToLla(
+          [fitTilted!.centerNed[0], fitTilted!.centerNed[1], 0],
+          originLla,
+        )!;
+        const camStore = createViewportStore();
+        camStore.setPitchDeg(pitchDeg);
+        camStore.setCameraPose({
+          latDeg: tiltedCenterLla[0],
+          lonDeg: tiltedCenterLla[1],
+          zoomPxPerM: fitTilted!.zoomPxPerM,
+          bearingDeg: 0,
+        });
+        const restoredCam = createViewportStore({
+          initialHash: camStore.toUrlHash(),
+        });
+        const restoredCamNed = llaToLocalNed(
+          [
+            restoredCam.cameraPose!.latDeg!,
+            restoredCam.cameraPose!.lonDeg!,
+            originLla[2],
+          ],
+          originLla,
+        )!;
+        assertTiltedBounds(
+          [restoredCamNed[0], restoredCamNed[1]],
+          restoredCam.cameraPose!.zoomPxPerM,
+        );
+
+        const nedOnlyStore = createViewportStore();
+        nedOnlyStore.setPitchDeg(pitchDeg);
+        nedOnlyStore.setCameraPose({
+          northM: fitTilted!.centerNed[0],
+          eastM: fitTilted!.centerNed[1],
+          zoomPxPerM: fitTilted!.zoomPxPerM,
+          bearingDeg: 0,
+        });
+        const restoredLocal = createViewportStore({
+          initialHash: nedOnlyStore.toUrlHash(),
+        });
+        assertTiltedBounds(
+          [restoredLocal.cameraPose!.northM, restoredLocal.cameraPose!.eastM],
+          restoredLocal.cameraPose!.zoomPxPerM,
+        );
+      }
+    }
+
+    // 6. Collapsed-Inspector width bound (1002 px live canvas bounded by 698 px fresh-load width on a 25 km east-west spread)
+    // keeps both endpoints inside usable bounds on both the wide current canvas and the narrower 698 px reload canvas.
+    const ewPts: ReadonlyArray<{
+      readonly ned: [number, number, number];
+      readonly clampToGround: boolean;
+    }> = [
+      { ned: [0, -12_500, -20], clampToGround: false },
+      { ned: [0, 12_500, 0], clampToGround: true },
+    ];
+    const fitBounded = computeFleetFitCamera({
+      points: ewPts,
+      originLla,
+      widthPx: 698,
+      heightPx: 650,
+      insets,
+    });
+    expect(fitBounded).not.toBeNull();
+    for (const checkW of [1002, 698]) {
+      const ml = new MapLibreAdapter({
+        widthPx: checkW,
+        heightPx: 650,
+        originLla,
+        centerNed: fitBounded!.centerNed,
+        zoomPxPerM: fitBounded!.zoomPxPerM,
+        map: createMercatorMapDouble(checkW, 650),
+      });
+      for (const pt of ewPts) {
+        const px = ml.project(pt);
+        expect(px.visible).toBe(true);
+        expect(px.x).toBeGreaterThanOrEqual(48);
+        expect(px.x).toBeLessThanOrEqual(checkW - 48);
+      }
+    }
+
     expect(WGS84_SEMI_MAJOR_M).toBe(6_378_137);
   });
 });
