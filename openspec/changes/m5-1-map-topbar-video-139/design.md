@@ -50,7 +50,7 @@
 ## Risks / Trade-offs
 
 - **Wide-extent projection differences (`NedGridAdapter` WGS-84 ellipsoid vs `MapLibreAdapter` Web Mercator) and URL rounding:** `computeFleetFitCamera`'s inner fit margin + `6`-decimal floored zoom keep both `25 km` endpoints inside usable bounds across direct application and `#cam=`/`#ned=` URL restore.
-- **Single-row `1024×768` topbar density & 2-vCPU CI WebGL2 contention:** Verified across colliding `<host:port>` names, multi-faults, contacts, and `200%` zoom in E2E while serializing `cop-workspace.spec.ts`'s `coarseCtx` sub-context after primary `page` navigates to `about:blank`.
+- **Single-row `1024×768` topbar density.** Check colliding `host:port` names, multiple faults, contacts and `200%` zoom in E2E.
 
 ## Migration Plan
 
