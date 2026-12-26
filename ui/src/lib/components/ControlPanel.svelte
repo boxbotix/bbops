@@ -115,26 +115,17 @@
 
   let trackedVehicleKey: string | null = null;
   $effect(() => {
-    const nextVehicleKey = resolveVehicleKey(vehicle);
-    if (trackedVehicleKey !== null && trackedVehicleKey !== nextVehicleKey) {
-      if (pendingToggleIntent?.kind === "engage") {
-        pendingToggleIntent = {
-          kind: "cancelled",
-          vehicleKey: pendingToggleIntent.vehicleKey,
-          sysid: pendingToggleIntent.sysid,
-          session: null,
-        };
-        if (engagePointerId !== null) {
-          pointerIntentConsumed = true;
-        }
-        if (activeButtonKey !== null) {
-          buttonKeyConsumed = true;
-        }
-        suppressPadBlur = false;
-      }
+    const current = readCurrentVehicleProp();
+    const nextVehicleKey = current ? resolveVehicleKey(current) : null;
+    if (
+      trackedVehicleKey !== null &&
+      nextVehicleKey !== null &&
+      trackedVehicleKey !== nextVehicleKey
+    ) {
+      cancelPendingToggleIntent();
     }
     trackedVehicleKey = nextVehicleKey;
-    controller.reconcileVehicle(vehicle, freshnessContext);
+    controller.reconcileVehicle(current, freshnessContext);
   });
 
   let panelSectionEl: HTMLElement | undefined = $state();
@@ -152,6 +143,7 @@
   let currentEastMps = $state("1.2");
   let activePointerId: number | null = null;
   let engagePointerId: number | null = null;
+  let engagePointerClickArmed = false;
   let pointerIntentConsumed = false;
   let suppressPadBlur = false;
   let activeButtonKey: string | null = null;
@@ -169,6 +161,7 @@
   interface BoundActionPress {
     readonly id: number;
     readonly action: GuardedAction;
+    readonly entityId: string;
     readonly vehicleKey: string;
     readonly sysid: number;
     readonly initialMode: DisarmGuardMode;
@@ -244,27 +237,53 @@
     return null;
   }
 
-  function resolveLatestTargetVehicle(): VehicleEntityState | null {
-    const rawFromStore = skgStore.getEntity?.(vehicle.id);
-    if (rawFromStore !== undefined && rawFromStore !== null) {
-      return isVehicleEntity(rawFromStore) && !rawFromStore.poisoned
-        ? rawFromStore
-        : null;
+  function readCurrentVehicleProp(): VehicleEntityState | null {
+    const current = (vehicle as VehicleEntityState | null | undefined) ?? null;
+    return current !== null && isVehicleEntity(current) ? current : null;
+  }
+
+  function resolveLatestTargetVehicle(
+    expectedEntityId?: string,
+  ): VehicleEntityState | null {
+    const current = readCurrentVehicleProp();
+    if (
+      current === null ||
+      (expectedEntityId !== undefined && current.id !== expectedEntityId)
+    ) {
+      return null;
     }
-    return vehicle.poisoned ? null : vehicle;
+    if (skgStore.getEntity) {
+      const rawFromStore = skgStore.getEntity(current.id);
+      if (rawFromStore === null) {
+        return null;
+      }
+      if (rawFromStore !== undefined) {
+        return isVehicleEntity(rawFromStore) && !rawFromStore.poisoned
+          ? rawFromStore
+          : null;
+      }
+    }
+    return current.poisoned ? null : current;
   }
 
   function evaluateFreshActionEligibility(
     action: GuardedAction,
     liveSafetyOverride?: LiveActuationSafety,
+    expectedEntityId?: string,
   ): {
     readonly eligible: boolean;
     readonly mode: DisarmGuardMode;
     readonly liveSafety: LiveActuationSafety | null;
+    readonly targetVehicle: VehicleEntityState | null;
   } {
-    const latestVehicle = resolveLatestTargetVehicle();
+    const latestVehicle = resolveLatestTargetVehicle(expectedEntityId);
     if (!latestVehicle) {
-      return { eligible: false, mode: "hold", liveSafety: null };
+      return {
+        eligible: false,
+        mode: "hold",
+        liveSafety: null,
+        targetVehicle: null,
+      };
     }
     const liveSafety =
       liveSafetyOverride ??
@@ -292,12 +311,14 @@
         eligible: liveButtons.arm && !liveSafety.isHardwarePreempted,
         mode: "hold",
         liveSafety,
+        targetVehicle: latestVehicle,
       };
     }
     return {
       eligible: liveButtons.disarm,
       mode: liveSafety.disarmGuard.mode,
       liveSafety,
+      targetVehicle: latestVehicle,
     };
   }
 
@@ -308,7 +329,7 @@
     if (!press || press.settled !== "active") {
       return;
     }
-    const latestVehicle = resolveLatestTargetVehicle();
+    const latestVehicle = resolveLatestTargetVehicle(press.entityId);
     if (
       !latestVehicle ||
       resolveVehicleKey(latestVehicle) !== press.vehicleKey
@@ -319,6 +340,7 @@
     const live = evaluateFreshActionEligibility(
       press.action,
       liveSafetyOverride,
+      press.entityId,
     );
     if (!live.liveSafety) {
       cancelBoundPress(press);
@@ -358,14 +380,21 @@
     if (activePress === null || activePress.settled !== "active") {
       return;
     }
-    const currentKey = resolveVehicleKey(vehicle);
-    const live = evaluateFreshActionEligibility(activePress.action);
-    if (activePress.vehicleKey !== currentKey || !live.eligible) {
+    const live = evaluateFreshActionEligibility(
+      activePress.action,
+      undefined,
+      activePress.entityId,
+    );
+    if (
+      !live.targetVehicle ||
+      resolveVehicleKey(live.targetVehicle) !== activePress.vehicleKey ||
+      !live.eligible
+    ) {
       activePress.settled = "cancelled";
       return;
     }
     activePress.settled = "completed";
-    sendAction(activePress.action);
+    sendAction(activePress.action, undefined, live.targetVehicle);
   }
 
   function onActionPointerDown(action: GuardedAction, ev: PointerEvent): void {
@@ -377,7 +406,7 @@
     }
     clearPressDeadline(activePress);
     const live = evaluateFreshActionEligibility(action);
-    if (!live.eligible || !live.liveSafety) {
+    if (!live.eligible || !live.liveSafety || !live.targetVehicle) {
       activePress = null;
       return;
     }
@@ -391,8 +420,9 @@
     activePress = {
       id,
       action,
-      vehicleKey,
-      sysid: vehicle.sysid,
+      entityId: live.targetVehicle.id,
+      vehicleKey: resolveVehicleKey(live.targetVehicle),
+      sysid: live.targetVehicle.sysid,
       initialMode: live.mode,
       source: "pointer",
       pointerId: ev.pointerId,
@@ -433,17 +463,19 @@
       return;
     }
     clearPressDeadline(activePress);
-    if (!live.eligible || !live.liveSafety) {
+    if (!live.eligible || !live.liveSafety || !live.targetVehicle) {
       activePress = null;
       return;
     }
+    const targetKey = resolveVehicleKey(live.targetVehicle);
     const id = ++pressSeq;
     if (live.mode === "instant" && normKey === "Enter") {
       activePress = {
         id,
         action,
-        vehicleKey,
-        sysid: vehicle.sysid,
+        entityId: live.targetVehicle.id,
+        vehicleKey: targetKey,
+        sysid: live.targetVehicle.sysid,
         initialMode: "instant",
         source: "keyboard",
         pointerId: null,
@@ -454,7 +486,7 @@
         released: false,
         deadlineTimer: null,
       };
-      sendAction(action);
+      sendAction(action, undefined, live.targetVehicle);
       return;
     }
     const deadlineTimer =
@@ -466,8 +498,9 @@
     activePress = {
       id,
       action,
-      vehicleKey,
-      sysid: vehicle.sysid,
+      entityId: live.targetVehicle.id,
+      vehicleKey: targetKey,
+      sysid: live.targetVehicle.sysid,
       initialMode: live.mode,
       source: "keyboard",
       pointerId: null,
@@ -504,12 +537,20 @@
     if (
       normKey === "Space" &&
       press.initialMode === "instant" &&
-      press.settled === "active" &&
-      press.vehicleKey === vehicleKey
+      press.settled === "active"
     ) {
-      const live = evaluateFreshActionEligibility(press.action);
-      if (live.eligible && live.mode === "instant") {
-        sendAction(press.action);
+      const live = evaluateFreshActionEligibility(
+        press.action,
+        undefined,
+        press.entityId,
+      );
+      if (
+        live.targetVehicle !== null &&
+        resolveVehicleKey(live.targetVehicle) === press.vehicleKey &&
+        live.eligible &&
+        live.mode === "instant"
+      ) {
+        sendAction(press.action, undefined, live.targetVehicle);
       }
     }
   }
@@ -534,8 +575,13 @@
         return;
       }
       const live = evaluateFreshActionEligibility(action);
-      if (action === "disarm" && live.eligible && live.mode === "instant") {
-        sendAction("disarm");
+      if (
+        action === "disarm" &&
+        live.targetVehicle !== null &&
+        live.eligible &&
+        live.mode === "instant"
+      ) {
+        sendAction("disarm", undefined, live.targetVehicle);
       }
       return;
     }
@@ -553,14 +599,22 @@
     if (
       bound === null ||
       bound.action !== action ||
-      bound.settled !== "active" ||
-      bound.vehicleKey !== vehicleKey
+      bound.settled !== "active"
     ) {
       return;
     }
-    const live = evaluateFreshActionEligibility(action);
-    if (live.eligible && live.mode === "instant") {
-      sendAction(action);
+    const live = evaluateFreshActionEligibility(
+      action,
+      undefined,
+      bound.entityId,
+    );
+    if (
+      live.targetVehicle !== null &&
+      resolveVehicleKey(live.targetVehicle) === bound.vehicleKey &&
+      live.eligible &&
+      live.mode === "instant"
+    ) {
+      sendAction(action, undefined, live.targetVehicle);
     }
   }
 
@@ -573,9 +627,9 @@
         session: null,
       };
     }
-    if (engagePointerId !== null) {
-      pointerIntentConsumed = true;
-    }
+    engagePointerId = null;
+    engagePointerClickArmed = false;
+    pointerIntentConsumed = false;
     if (activeButtonKey !== null) {
       buttonKeyConsumed = true;
     }
@@ -688,13 +742,9 @@
     const clearAllTransientInputStateOnFocusLoss = (): void => {
       retireBoundPress(activePress);
       cancelPendingToggleIntent();
-      engagePointerId = null;
-      pointerIntentConsumed = false;
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      pendingToggleIntent = null;
-      suppressPadBlur = false;
       activePointerId = null;
       controller.handleFocusLoss();
     };
@@ -754,7 +804,13 @@
       if (activeButtonKey === null) {
         suppressPadBlur = false;
       }
-      if (ev.type === "pointercancel") {
+      if (
+        ev.type === "pointercancel" ||
+        (ev.target instanceof Node &&
+          engageBtnEl !== undefined &&
+          !engageBtnEl.contains(ev.target))
+      ) {
+        engagePointerClickArmed = false;
         pointerIntentConsumed = false;
         if (activeButtonKey === null) {
           pendingToggleIntent = null;
@@ -797,29 +853,37 @@
       }) ?? null;
     const unsubscribeSkgUpdates =
       skgStore.onEntityUpdated?.((ent, entityId) => {
-        if (!activePress || activePress.settled !== "active") {
+        const press = activePress;
+        if (!press || press.settled !== "active") {
           return;
         }
         if (
-          entityId !== vehicle.id &&
-          (!ent ||
+          entityId !== press.entityId &&
+          (ent === null ||
             !isVehicleEntity(ent) ||
-            resolveVehicleKey(ent) !== activePress.vehicleKey)
+            resolveVehicleKey(ent) !== press.vehicleKey)
         ) {
-          return;
-        }
-        if (!ent || !isVehicleEntity(ent) || ent.poisoned) {
-          cancelBoundPress(activePress);
           return;
         }
         observeTargetSafetyForActivePress();
       }) ?? null;
     const unsubscribeKinematics =
       telemetryStore.onKinematicsAccepted?.((kin) => {
-        if (vehicle.domain !== "quadcopter" || kin.sysid !== vehicle.sysid) {
+        const currentVehicle = resolveLatestTargetVehicle();
+        if (!currentVehicle) {
+          if (activePress !== null && activePress.settled === "active") {
+            cancelBoundPress(activePress);
+          }
           return;
         }
-        if (isEndpointVehicleKey(vehicleKey)) {
+        if (
+          currentVehicle.domain !== "quadcopter" ||
+          kin.sysid !== currentVehicle.sysid
+        ) {
+          return;
+        }
+        const currentKey = resolveVehicleKey(currentVehicle);
+        if (isEndpointVehicleKey(currentKey)) {
           const kinKey =
             (typeof kin.vehicle_key === "string" && kin.vehicle_key.length > 0
               ? kin.vehicle_key
@@ -827,17 +891,25 @@
             (typeof kin.endpoint === "string" && kin.endpoint.length > 0
               ? (formatVehicleKey(kin.endpoint, kin.sysid) ?? undefined)
               : undefined);
-          if (kinKey !== undefined && kinKey !== vehicleKey) {
+          if (kinKey !== undefined && kinKey !== currentKey) {
             return;
           }
         }
         const nextSafety = resolveLiveActuationSafety(
-          vehicle,
+          currentVehicle,
           telemetryStore,
           skgStore,
           freshnessContext,
           now?.(),
         );
+        if (
+          activePress !== null &&
+          activePress.settled === "active" &&
+          activePress.entityId === currentVehicle.id &&
+          activePress.vehicleKey === currentKey
+        ) {
+          observeTargetSafetyForActivePress(nextSafety);
+        }
         if (nextSafety.disarmGuard.mode !== lastObservedDisarmMode) {
           lastObservedDisarmMode = nextSafety.disarmGuard.mode;
           ws1GuardFlipTick += 1;
@@ -1161,13 +1233,16 @@
   }
 
   function captureEngageToggleIntent(): void {
+    const currentVehicle = resolveLatestTargetVehicle();
     if (controller.engaged || controller.leaseRenewalPending) {
       suppressPadBlur = true;
     }
     pendingToggleIntent = {
       kind: controller.engaged ? "disengage" : "engage",
-      vehicleKey: controller.engagedVehicleKey ?? vehicleKey,
-      sysid: controller.engagedSysId ?? vehicle.sysid,
+      vehicleKey:
+        controller.engagedVehicleKey ??
+        (currentVehicle ? resolveVehicleKey(currentVehicle) : ""),
+      sysid: controller.engagedSysId ?? currentVehicle?.sysid ?? 0,
       session: controller.engagedSession,
     };
   }
@@ -1180,7 +1255,11 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      if (engagePointerId === null && !pointerIntentConsumed) {
+      if (
+        engagePointerId === null &&
+        !engagePointerClickArmed &&
+        !pointerIntentConsumed
+      ) {
         pendingToggleIntent = null;
       }
     }
@@ -1195,7 +1274,12 @@
       return;
     }
     buttonKeyConsumed = false;
-    if (engagePointerId === null || pendingToggleIntent === null) {
+    if (
+      engagePointerId === null ||
+      pendingToggleIntent === null ||
+      pendingToggleIntent.kind === "cancelled"
+    ) {
+      engagePointerClickArmed = false;
       pointerIntentConsumed = false;
       captureEngageToggleIntent();
     }
@@ -1215,10 +1299,14 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      if (engagePointerId === null && !pointerIntentConsumed) {
+      if (
+        engagePointerId === null &&
+        !engagePointerClickArmed &&
+        !pointerIntentConsumed
+      ) {
         pendingToggleIntent = null;
       }
-      if (engagePointerId === null) {
+      if (engagePointerId === null && !engagePointerClickArmed) {
         suppressPadBlur = false;
       }
       return;
@@ -1231,10 +1319,14 @@
         activeButtonKey = null;
         buttonKeyConsumed = false;
         buttonKeyReleased = false;
-        if (engagePointerId === null && !pointerIntentConsumed) {
+        if (
+          engagePointerId === null &&
+          !engagePointerClickArmed &&
+          !pointerIntentConsumed
+        ) {
           pendingToggleIntent = null;
         }
-        if (engagePointerId === null) {
+        if (engagePointerId === null && !engagePointerClickArmed) {
           suppressPadBlur = false;
         }
       }
@@ -1246,10 +1338,14 @@
       activeButtonKey = null;
       buttonKeyConsumed = false;
       buttonKeyReleased = false;
-      if (engagePointerId === null && !pointerIntentConsumed) {
+      if (
+        engagePointerId === null &&
+        !engagePointerClickArmed &&
+        !pointerIntentConsumed
+      ) {
         pendingToggleIntent = null;
       }
-      if (engagePointerId === null) {
+      if (engagePointerId === null && !engagePointerClickArmed) {
         suppressPadBlur = false;
       }
     }
@@ -1262,13 +1358,36 @@
       activeButtonKey === null &&
       engagePointerId === null;
     if (isPresslessActivation) {
+      engagePointerClickArmed = false;
       pointerIntentConsumed = false;
       pendingToggleIntent = null;
       suppressPadBlur = false;
-    } else {
-      if (clickEv !== undefined && clickEv.detail > 0) {
-        engagePointerId = null;
+    } else if (clickEv !== undefined && clickEv.detail > 0) {
+      const hasValidPointerIntent =
+        engagePointerClickArmed &&
+        !pointerIntentConsumed &&
+        pendingToggleIntent !== null &&
+        pendingToggleIntent.kind !== "cancelled";
+      engagePointerId = null;
+      engagePointerClickArmed = false;
+      pointerIntentConsumed = false;
+      if (!hasValidPointerIntent) {
+        if (activeButtonKey === null) {
+          pendingToggleIntent = null;
+          suppressPadBlur = false;
+        }
+        return;
       }
+      if (activeButtonKey !== null) {
+        if (buttonKeyReleased) {
+          activeButtonKey = null;
+          buttonKeyConsumed = false;
+          buttonKeyReleased = false;
+        } else {
+          buttonKeyConsumed = true;
+        }
+      }
+    } else {
       const pointerBlocked = pointerIntentConsumed;
       if (engagePointerId !== null) {
         pointerIntentConsumed = true;
@@ -1282,7 +1401,11 @@
             buttonKeyConsumed = false;
             buttonKeyReleased = false;
           }
-          if (activeButtonKey === null && engagePointerId === null) {
+          if (
+            activeButtonKey === null &&
+            engagePointerId === null &&
+            !engagePointerClickArmed
+          ) {
             pendingToggleIntent = null;
             suppressPadBlur = false;
           }
@@ -1297,26 +1420,37 @@
         }
       }
       if (pointerBlocked) {
-        if (activeButtonKey === null && engagePointerId === null) {
+        if (
+          activeButtonKey === null &&
+          engagePointerId === null &&
+          !engagePointerClickArmed
+        ) {
           pendingToggleIntent = null;
           suppressPadBlur = false;
         }
         return;
       }
     }
-    if (engagePointerId === null) {
+    if (engagePointerId === null && !engagePointerClickArmed) {
       suppressPadBlur = false;
     }
+    const currentVehicle = resolveLatestTargetVehicle();
+    const currentKey = currentVehicle
+      ? resolveVehicleKey(currentVehicle)
+      : null;
     const intent = pendingToggleIntent;
     if (
       intent?.kind !== "cancelled" ||
-      (activeButtonKey === null && engagePointerId === null)
+      (activeButtonKey === null &&
+        engagePointerId === null &&
+        !engagePointerClickArmed)
     ) {
       pendingToggleIntent = null;
     }
     if (
       intent?.kind === "cancelled" ||
-      (intent?.kind === "engage" && intent.vehicleKey !== vehicleKey)
+      (intent?.kind === "engage" &&
+        (currentKey === null || intent.vehicleKey !== currentKey))
     ) {
       return;
     }
@@ -1339,7 +1473,10 @@
         }
         return;
       }
-      const ok = await controller.engageTeleop(vehicle, freshnessContext);
+      const ok = await controller.engageTeleop(
+        currentVehicle,
+        freshnessContext,
+      );
       if (ok && controller.engaged) {
         await tick();
         if (controller.engaged) {
@@ -1352,7 +1489,7 @@
       await controller.disengageTeleop({ sendZero: true });
       return;
     }
-    const ok = await controller.engageTeleop(vehicle, freshnessContext);
+    const ok = await controller.engageTeleop(currentVehicle, freshnessContext);
     if (ok && controller.engaged) {
       await tick();
       if (controller.engaged) {
@@ -1364,9 +1501,10 @@
   function sendAction(
     action: DiscreteCommandAction,
     params?: { param1?: number; param2?: number; param3?: number },
+    targetOverride?: VehicleEntityState | null,
   ): void {
     void controller.sendDiscreteCommand(
-      vehicle,
+      targetOverride ?? resolveLatestTargetVehicle(),
       action,
       params,
       freshnessContext,
@@ -1763,16 +1901,31 @@
           disabled={!controller.engaged &&
             (!safety.canEngageTeleop || signingMotionBlocked)}
           onpointerdown={(ev) => {
-            if (ev.button !== 0 || !ev.isPrimary) {
+            if (
+              ev.button !== 0 ||
+              !ev.isPrimary ||
+              (ev.currentTarget as HTMLButtonElement | null)?.disabled
+            ) {
               return;
+            }
+            if (buttonKeyReleased) {
+              activeButtonKey = null;
+              buttonKeyConsumed = false;
+              buttonKeyReleased = false;
             }
             engagePointerId = ev.pointerId;
             if (activeButtonKey !== null && buttonKeyConsumed) {
+              engagePointerClickArmed = false;
               pointerIntentConsumed = true;
               return;
             }
+            engagePointerClickArmed = true;
             pointerIntentConsumed = false;
-            if (activeButtonKey === null || pendingToggleIntent === null) {
+            if (
+              activeButtonKey === null ||
+              pendingToggleIntent === null ||
+              pendingToggleIntent.kind === "cancelled"
+            ) {
               captureEngageToggleIntent();
             } else if (controller.engaged || controller.leaseRenewalPending) {
               suppressPadBlur = true;
