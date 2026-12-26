@@ -2392,41 +2392,6 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     };
     await assertBoth25KmEndpointsInUsableBounds(page);
 
-    // Restore settled Show fleet #cam= URL in a fresh page (preserving primary page's #40 session & activeGraphSocket)
-    // and verify both 25 km endpoints remain inside usable bounds, plus #ned=0,0,4,0 explicit camera precedence.
-    const restorePage = await page.context().newPage();
-    try {
-      await restorePage.setViewportSize({ width: 1024, height: 768 });
-      await restorePage.goto(settledShowFleetUrl);
-      await expect(restorePage.getByTestId("fleet-nominal-badge")).toHaveText(
-        "FLEET NOMINAL (3)",
-        { timeout: 15_000 },
-      );
-      await assertBoth25KmEndpointsInUsableBounds(restorePage);
-
-      // Explicit #ned=0,0,4,0 suppresses initial auto-fit, keeping camera at [0, 0], 4 px/m so Quadcopter #1 ([24, -14]) hits at (w/2 - 56, h/2 - 96).
-      await restorePage.goto("about:blank");
-      await restorePage.goto(`${info.baseURL}#ned=0,0,4,0`);
-      await expect(restorePage.getByTestId("fleet-nominal-badge")).toHaveText(
-        "FLEET NOMINAL (3)",
-        { timeout: 15_000 },
-      );
-      const explicitSize = await restorePage
-        .locator(".safety-hud-canvas")
-        .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
-      await restorePage.locator(".safety-hud-canvas").click({
-        position: {
-          x: explicitSize.w * 0.5 + -14 * 4,
-          y: explicitSize.h * 0.5 - 24 * 4,
-        },
-      });
-      await expect
-        .poll(() => new URL(restorePage.url()).hash)
-        .toContain(`sel=${info.vehicles.quadcopter}`);
-    } finally {
-      await restorePage.close();
-    }
-
     // Collapse again, verify digit hotkey "1" also reopens collapsed Inspector, and Focus Map moves focus directly to TacticalCanvas!
     await inspectorToggle.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
@@ -2758,6 +2723,45 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "data-status",
       "completed",
     );
+
+    // After #40 in-memory drafts are verified, verify settled Show fleet #cam= URL restore and #ned=0,0,4,0 precedence on primary page sequentially (zero concurrent WebGL2 SwiftShader contexts).
+    await copStack.upsertExternalContact({
+      id: `${info.org}.${info.platform}.tak.cop.vessel.longtrack`,
+      title: longContactTitle,
+      contact_type: "surface-vessel",
+      source: "ais-coastal-gateway-long-source-identifier",
+      feed_status: "live",
+      latitude: 37.7755,
+      longitude: -122.4185,
+      uncertainty_meters: 25,
+    });
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto("about:blank");
+    await page.goto(settledShowFleetUrl);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await assertBoth25KmEndpointsInUsableBounds(page);
+
+    await page.goto("about:blank");
+    await page.goto(`${info.baseURL}#ned=0,0,4,0`);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    const explicitSize = await page
+      .locator(".safety-hud-canvas")
+      .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+    await page.locator(".safety-hud-canvas").click({
+      position: {
+        x: explicitSize.w * 0.5 + -14 * 4,
+        y: explicitSize.h * 0.5 - 24 * 4,
+      },
+    });
+    await expect
+      .poll(() => new URL(page.url()).hash)
+      .toContain(`sel=${info.vehicles.quadcopter}`);
 
     expect(copStack.pageErrors).toEqual([]);
     expect(copStack.consoleErrors).toEqual([]);
@@ -3554,6 +3558,59 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED");
 
+    // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
+    const cmdsBeforeRoverRearm = commandPosts.length;
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await roverArmBtn.focus();
+    await page.keyboard.down(" ");
+    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
+    const reducedMotionAnimName = await page
+      .getByTestId("cmd-arm-progress")
+      .evaluate((el) => window.getComputedStyle(el).animationName);
+    expect(reducedMotionAnimName).not.toBe("none");
+    await page.waitForTimeout(680);
+    await page.keyboard.up(" ");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 2,
+      vehicle_id: roverVehicleKey,
+      action: "arm",
+    });
+
+    // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(80);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    // Disarm Rover #2 and navigate primary page to about:blank before opening coarseCtx so two WebGL2 SwiftShader clients never contend concurrently on 2-vCPU CI runners.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await roverDisarmBtn.click();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    await page.goto("about:blank");
+
     // Real coarse-pointer browser context (@media (pointer: coarse)) verifies >= 44x44 px Disarm hazard target,
     // >= 12 px clearance, and touch hold + slide-outside cancellation under implicit touch capture!
     const coarseCtx = await page
@@ -3674,48 +3731,6 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       );
     } finally {
       await coarseCtx.close();
-    }
-
-    // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
-    const cmdsBeforeRoverRearm = commandPosts.length;
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await roverArmBtn.focus();
-    await page.keyboard.down(" ");
-    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
-    const reducedMotionAnimName = await page
-      .getByTestId("cmd-arm-progress")
-      .evaluate((el) => window.getComputedStyle(el).animationName);
-    expect(reducedMotionAnimName).not.toBe("none");
-    await page.waitForTimeout(680);
-    await page.keyboard.up(" ");
-    await page.emulateMedia({ reducedMotion: "no-preference" });
-
-    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
-      timeout: 5_000,
-    });
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
-    expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
-    expect(commandPosts.at(-1)).toMatchObject({
-      sysid: 2,
-      vehicle_id: roverVehicleKey,
-      action: "arm",
-    });
-
-    // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).
-    for (const vp of [
-      { width: 1024, height: 768 },
-      { width: 1440, height: 900 },
-      { width: 720, height: 450 },
-      { width: 512, height: 384 },
-    ]) {
-      await page.setViewportSize(vp);
-      await page.waitForTimeout(80);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
     }
 
     expect(copStack.pageErrors).toEqual([]);
