@@ -7,6 +7,7 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
   // spec: cop-director / Tactical geo-whiteboard annotation vocabulary, persistence, and deletion
   // spec: cop-director / Read-only MCP COP analyst and viewport director surface with hard actuation firewall
   // spec: cop-ui / Tactical geo-whiteboard overlays, SSE viewport director consumer, and compact Copilot drawer
+  // spec: cop-ui / Deterministic COP viewport controller verbs and URL hash serialization
   test("persists and deletes whiteboard annotations via ENTITY_STATES, applies SSE MCP viewport verbs, blocks actuation, and renders offline Copilot cleanly at 1024x768", async ({
     copStack,
   }) => {
@@ -15,14 +16,75 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
+    const PIN_NORM_X = 0.82;
+    const PIN_NORM_Y = 0.78;
+    const sampleSafetyHudPixels = async () =>
+      page.evaluate(
+        ({ normX, normY }) => {
+          const hud = document.querySelector(
+            ".safety-hud-canvas",
+          ) as HTMLCanvasElement | null;
+          const ctx = hud?.getContext("2d");
+          if (
+            !hud ||
+            !ctx ||
+            hud.width === 0 ||
+            hud.height === 0 ||
+            hud.clientWidth === 0 ||
+            hud.clientHeight === 0
+          ) {
+            return { ownshipGreenPixels: 0, pinRoiPixels: 0 };
+          }
+          const { data } = ctx.getImageData(0, 0, hud.width, hud.height);
+          let ownshipGreenPixels = 0;
+          for (let i = 0; i < data.length; i += 4) {
+            const a = data[i + 3]!;
+            if (a === 0) {
+              continue;
+            }
+            const r = data[i]!;
+            const g = data[i + 1]!;
+            const b = data[i + 2]!;
+            if (g >= 170 && g - r >= 110 && g - b >= 70) {
+              ownshipGreenPixels += 1;
+            }
+          }
+          const scaleX = hud.width / hud.clientWidth;
+          const scaleY = hud.height / hud.clientHeight;
+          const cx = normX * hud.clientWidth;
+          const cy = normY * hud.clientHeight;
+          const minX = Math.max(0, Math.floor((cx - 18) * scaleX));
+          const maxX = Math.min(hud.width - 1, Math.ceil((cx + 56) * scaleX));
+          const minY = Math.max(0, Math.floor((cy - 22) * scaleY));
+          const maxY = Math.min(hud.height - 1, Math.ceil((cy + 18) * scaleY));
+          let pinRoiPixels = 0;
+          for (let y = minY; y <= maxY; y += 1) {
+            for (let x = minX; x <= maxX; x += 1) {
+              const idx = (y * hud.width + x) * 4;
+              if (data[idx + 3]! >= 40) {
+                pinRoiPixels += 1;
+              }
+            }
+          }
+          return { ownshipGreenPixels, pinRoiPixels };
+        },
+        { normX: PIN_NORM_X, normY: PIN_NORM_Y },
+      );
+
     await page.setViewportSize({ width: 1024, height: 768 });
     await page.goto(info.baseURL);
     await expect(page.getByTestId("stream-pill-fleet")).toContainText(
       "Fleet data: Live · synced",
       { timeout: 15_000 },
     );
+    await expect
+      .poll(async () => (await sampleSafetyHudPixels()).ownshipGreenPixels, {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(0);
+    expect((await sampleSafetyHudPixels()).pinRoiPixels).toBe(0);
 
-    // 1. Open Draw drawer, place a Pin via canvas click, save to ENTITY_STATES, confirm persistence, and delete via operator button.
+    // 1. Open Draw drawer, place an in-view Pin, save to ENTITY_STATES, confirm persistence and painted pin, exercise pre-M4.4 #layers= opt-in via Layers & View, and delete via operator button.
     const drawToggle = page.getByTestId("whiteboard-drawer-toggle");
     await drawToggle.click();
     await expect(page.getByTestId("whiteboard-drawer")).toBeVisible();
@@ -32,8 +94,8 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     await page.mouse.click(
-      box!.x + box!.width * 0.82,
-      box!.y + box!.height * 0.78,
+      box!.x + box!.width * PIN_NORM_X,
+      box!.y + box!.height * PIN_NORM_Y,
     );
     await page.getByTestId("wb-title-input").fill("LZ Alpha");
     await page.getByTestId("wb-save-btn").click();
@@ -41,6 +103,55 @@ test.describe("M4.4 MCP & copilot COP director, SSE viewport verbs & tactical ge
     const list = page.getByTestId("whiteboard-annotation-list");
     await expect(list).toContainText("LZ Alpha", { timeout: 10_000 });
     await expect(drawToggle).toContainText("Draw (1)");
+    await expect
+      .poll(async () => (await sampleSafetyHudPixels()).pinRoiPixels, {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(0);
+
+    // Load pre-M4.4 five-layer legacy URL omitting `annotations`: URL stays unchanged on load, Draw (1) persists, Annotations is unpressed in Layers & View, and the in-view pin is absent after HUD paint.
+    const legacyFiveLayerHash = "#layers=vehicles,contacts,trails,grid,alerts";
+    await page.goto(`${info.baseURL}/${legacyFiveLayerHash}`);
+    await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+      "Fleet data: Live · synced",
+      { timeout: 15_000 },
+    );
+    await expect(drawToggle).toContainText("Draw (1)", { timeout: 10_000 });
+    await expect
+      .poll(async () => (await sampleSafetyHudPixels()).ownshipGreenPixels, {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(0);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(new URL(page.url()).hash).toBe(legacyFiveLayerHash);
+
+    const layersViewToggle = page.getByTestId("layers-view-toggle");
+    await layersViewToggle.click();
+    const annotationsBtn = page
+      .getByTestId("layers-view-drawer")
+      .locator('[data-layer-id="annotations"]');
+    await expect(annotationsBtn).toHaveAttribute("aria-pressed", "false");
+    expect((await sampleSafetyHudPixels()).pinRoiPixels).toBe(0);
+
+    // Enable Annotations in Layers & View without moving the camera: pressed state flips true, the pin renders at this exact ROI, and the 5-layer URL collapses to empty hash.
+    await annotationsBtn.click();
+    await expect(annotationsBtn).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(async () => (await sampleSafetyHudPixels()).pinRoiPixels, {
+        timeout: 10_000,
+      })
+      .toBeGreaterThan(0);
+    expect(new URL(page.url()).hash).toBe("");
+
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+    await drawToggle.click();
+    await expect(list).toContainText("LZ Alpha");
 
     // Delete via operator button and verify removal propagates via ENTITY_STATES.
     await list.getByRole("button", { name: "Delete" }).click();

@@ -208,6 +208,118 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
   });
 
   // spec: cop-ui / Deterministic COP viewport controller verbs and URL hash serialization
+  it("enforces strict opt-in across all 64 COP_LAYERS subsets and pre-M4.4 legacy #layers= hashes while preserving unrelated state on full opt-in", () => {
+    const expectedAllLayers: readonly CopLayer[] = [
+      "vehicles",
+      "contacts",
+      "trails",
+      "grid",
+      "alerts",
+      "annotations",
+    ];
+    expect(COP_LAYERS).toEqual(expectedAllLayers);
+
+    // Empty, bare `#`, non-`layers`, and empty `layers=` hashes default all layers (including annotations) on.
+    for (const defaultLayersHash of [
+      "",
+      "#",
+      "#sel=boxbotix.local.robotics.uxs.vehicle.7",
+      "#layers=",
+    ]) {
+      const parsed = parseViewportHash(defaultLayersHash);
+      expect(parsed.visibleLayers).toEqual(expectedAllLayers);
+      expect(parsed.visibleLayers).toContain("annotations");
+    }
+
+    // Exhaustively check all 2^6 = 64 subsets against the independent expected layer order.
+    for (let mask = 0; mask < 64; mask += 1) {
+      const expectedSubset = expectedAllLayers.filter(
+        (_, idx) => (mask & (1 << idx)) !== 0,
+      );
+      const rawTokens =
+        expectedSubset.length === 0
+          ? "none"
+          : [...expectedSubset]
+              .reverse()
+              .concat([expectedSubset[0]!])
+              .join(",");
+
+      const store = createViewportStore({
+        initialHash: `#sel=boxbotix.local.robotics.uxs.vehicle.7&layers=${rawTokens}&declutter=minimal`,
+      });
+      expect(store.visibleLayers).toEqual(expectedSubset);
+      expect(store.isLayerVisible("annotations")).toBe(
+        expectedSubset.includes("annotations"),
+      );
+
+      const serialized = store.toUrlHash();
+      if (mask === 63) {
+        // When all layers are active, only `layers=` is omitted while preserving other viewport state.
+        expect(serialized).toBe(
+          "#sel=boxbotix.local.robotics.uxs.vehicle.7&declutter=minimal",
+        );
+      } else if (mask === 0) {
+        expect(serialized).toBe(
+          "#sel=boxbotix.local.robotics.uxs.vehicle.7&layers=none&declutter=minimal",
+        );
+      } else {
+        expect(serialized).toBe(
+          `#sel=boxbotix.local.robotics.uxs.vehicle.7&layers=${encodeURIComponent(expectedSubset.join(","))}&declutter=minimal`,
+        );
+      }
+      expect(parseViewportHash(serialized)).toEqual(store.snapshot());
+    }
+
+    // Pre-M4.4 three-layer explicit URL stays strict opt-in (annotations hidden) and remains a 4-layer subset after opt-in.
+    const threeLayerLegacy = createViewportStore({
+      initialHash: "#layers=vehicles,contacts,alerts",
+    });
+    expect(threeLayerLegacy.visibleLayers).toEqual([
+      "vehicles",
+      "contacts",
+      "alerts",
+    ]);
+    expect(threeLayerLegacy.isLayerVisible("annotations")).toBe(false);
+    threeLayerLegacy.toggleLayer("annotations", true);
+    expect(threeLayerLegacy.visibleLayers).toEqual([
+      "vehicles",
+      "contacts",
+      "alerts",
+      "annotations",
+    ]);
+    expect(threeLayerLegacy.toUrlHash()).toBe(
+      "#layers=vehicles%2Ccontacts%2Calerts%2Cannotations",
+    );
+
+    // Pre-M4.4 five-layer explicit URL with no other state hides annotations and collapses to empty hash once annotations is enabled.
+    const fiveLayerLegacy = createViewportStore({
+      initialHash: "#layers=vehicles,contacts,trails,grid,alerts",
+    });
+    expect(fiveLayerLegacy.visibleLayers).toEqual([
+      "vehicles",
+      "contacts",
+      "trails",
+      "grid",
+      "alerts",
+    ]);
+    expect(fiveLayerLegacy.isLayerVisible("annotations")).toBe(false);
+    fiveLayerLegacy.toggleLayer("annotations", true);
+    expect(fiveLayerLegacy.visibleLayers).toEqual(expectedAllLayers);
+    expect(fiveLayerLegacy.toUrlHash()).toBe("");
+
+    // Pre-M4.4 five-layer explicit URL with other state omits only `layers=` once annotations is enabled.
+    const fiveLayerWithSelection = createViewportStore({
+      initialHash:
+        "#sel=boxbotix.local.robotics.uxs.vehicle.7&layers=vehicles,contacts,trails,grid,alerts&declutter=tactical",
+    });
+    expect(fiveLayerWithSelection.isLayerVisible("annotations")).toBe(false);
+    fiveLayerWithSelection.toggleLayer("annotations", true);
+    expect(fiveLayerWithSelection.toUrlHash()).toBe(
+      "#sel=boxbotix.local.robotics.uxs.vehicle.7&declutter=tactical",
+    );
+  });
+
+  // spec: cop-ui / Deterministic COP viewport controller verbs and URL hash serialization
   it("satisfies round-trip, idempotence, and reference-model equivalence across seeded controller verb histories", () => {
     const rng = createSeededRng(0x71e39047);
     const store = createViewportStore();
