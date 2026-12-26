@@ -159,6 +159,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     const chaseBtn = page
       .getByTestId("viewport-toolbar")
       .getByRole("button", { name: /^Chase\b/ });
+    const layersToggle = page.getByTestId("layers-view-toggle");
     const obliqueBtn = page.getByTestId("oblique-pitch-btn");
     const northUpBtn = page.getByTestId("north-up-btn");
 
@@ -185,16 +186,20 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     expect(new URL(page.url()).hash).not.toContain("tether=");
     expect(new URL(page.url()).hash).not.toContain("cockpit=1");
 
-    // Engage 35° Oblique tilt, toggle trails layer off, and wheel-zoom to trigger settle-synced camera pose in URL hash.
+    // Engage 35° Tilt and toggle Trails layer off inside non-modal Layers & View, then wheel-zoom to trigger settle-synced camera pose in URL hash.
+    await layersToggle.click();
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "true");
     await obliqueBtn.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
     await expect.poll(() => new URL(page.url()).hash).toContain("pitch=35");
 
     const trailsChip = page
-      .getByTestId("viewport-toolbar")
-      .getByRole("button", { name: /^trails$/i });
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: /^Trails$/i });
     await trailsChip.click();
     await expect(trailsChip).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Escape");
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
 
     const hudBox = await page.locator(".safety-hud-canvas").boundingBox();
     expect(hudBox).not.toBeNull();
@@ -225,6 +230,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await expect(page.getByTestId("vehicle-authority-banner")).toContainText(
       "UXS #1 · quadcopter",
     );
+    await layersToggle.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
     await expect(trailsChip).toHaveAttribute("aria-pressed", "false");
     expect(new URL(page.url()).hash).toBe(sharedHash);
@@ -233,6 +239,82 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await northUpBtn.click();
     await expect(obliqueBtn).toHaveAttribute("aria-pressed", "false");
     expect(new URL(page.url()).hash).not.toContain("pitch=35");
+    await page.getByTestId("layers-view-close").click();
+    await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
+
+    // 5. Verify single-row .viewport-toolbar-row + bounded scrolling Layers & View WITH basemap layers (map-layers-group)
+    // across 1024x768 Fleet, 1024x768 Vehicle 50/50 Split, and 512x384 200% zoom: actual button y equality, Tab visibility, and pointer hit test on 35° Tilt!
+    for (const cfg of [
+      { w: 1024, h: 768, hash: "", ws: "cop" },
+      {
+        w: 1024,
+        h: 768,
+        hash: `#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+        ws: "pilot",
+      },
+      { w: 512, h: 384, hash: "", ws: "cop" },
+    ] as const) {
+      await page.setViewportSize({ width: cfg.w, height: cfg.h });
+      await page.evaluate((h) => {
+        window.location.hash = h;
+      }, cfg.hash);
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        cfg.ws,
+      );
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+      const rowAligned = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(rowAligned).toBe(true);
+
+      await layersToggle.scrollIntoViewIfNeeded();
+      await layersToggle.click();
+      await expect(page.getByTestId("layers-view-drawer")).toBeVisible();
+      for (let step = 0; step < 30; step += 1) {
+        if (await obliqueBtn.evaluate((el) => document.activeElement === el)) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(obliqueBtn).toBeFocused();
+      const boundsOk = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerBounded: drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisible:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(boundsOk).toEqual({ drawerBounded: true, tiltVisible: true });
+      await obliqueBtn.click();
+      await expect(obliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await obliqueBtn.click();
+      await expect(obliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+      await expect(layersToggle).toHaveAttribute("aria-expanded", "false");
+    }
 
     expect(outboundNonLoopbackUrls).toEqual([]);
     expect(copStack.pageErrors).toEqual([]);
@@ -347,7 +429,9 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     );
     await expect(clearancePill).toHaveText(/AGL 120\.\dm/);
 
-    // Toggling local-dem off immediately invalidates DEM clearance back to relative-only (AGL N/A).
+    // Toggling local-dem off inside Layers & View immediately invalidates DEM clearance back to relative-only (AGL N/A).
+    const layersViewToggle = page.getByTestId("layers-view-toggle");
+    await layersViewToggle.click();
     const layersGroup = page.getByTestId("map-layers-group");
     const demChip = layersGroup.getByRole("button", { name: /^local-dem$/i });
     const surveyChip = layersGroup.getByRole("button", {
@@ -368,19 +452,21 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     // 2. Verify custom _NorthSurvey.pmtiles ("roads" vector_layers) actually paints blue (#3b82f6) road pixels on the WebGL2 globe.
     await coastlineChip.click();
     await expect(coastlineChip).toHaveAttribute("aria-pressed", "false");
-    // Hide 2D HUD overlays temporarily so screenshot samples purely the MapLibre surface.
+    // Hide 2D HUD overlays temporarily so screenshot samples purely the MapLibre surface, then close Layers & View so the popover never covers the center sample band.
     for (const copLayer of [
-      "vehicles",
-      "contacts",
-      "trails",
-      "grid",
-      "alerts",
+      "Vehicles",
+      "Contacts",
+      "Trails",
+      "Grid",
+      "Alerts",
     ]) {
       await page
-        .getByTestId("viewport-toolbar")
+        .getByRole("group", { name: "Tactical layers" })
         .getByRole("button", { name: new RegExp(`^${copLayer}$`, "i") })
         .click();
     }
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
 
     const countBlueRoadPixels = async (): Promise<number> => {
       const pngBuf = await page.getByTestId("tactical-viewport").screenshot();
@@ -417,16 +503,20 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       .poll(countBlueRoadPixels, { timeout: 10_000 })
       .toBeGreaterThan(30);
 
+    await layersViewToggle.click();
     await surveyChip.click();
     await expect(surveyChip).toHaveAttribute("aria-pressed", "false");
+    await page.keyboard.press("Escape");
     await expect.poll(countBlueRoadPixels, { timeout: 10_000 }).toBe(0);
 
     // Re-enable grid + coastline for tethered wheel-zoom scale check.
+    await layersViewToggle.click();
     await page
-      .getByTestId("viewport-toolbar")
-      .getByRole("button", { name: /^grid$/i })
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: /^Grid$/i })
       .click();
     await coastlineChip.click();
+    await page.keyboard.press("Escape");
 
     // 3. Wheel-zoom WHILE tethered in Cockpit lock, reload the shared link, and verify displayed scale persists.
     const cockpitBtn = page.getByTestId("cockpit-lock-btn");
@@ -439,13 +529,13 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       hudBox!.x + hudBox!.width * 0.5,
       hudBox!.y + hudBox!.height * 0.5,
     );
-    // Four zoom-in wheel ticks while tethered (4 * 1.15^4 ≈ 6.996 px/m -> ring step shifts from 20m to 10m).
+    // Four zoom-in wheel ticks while tethered (4 * 1.15^4 = 6.996025 px/m -> ring step shifts from 20m to 10m).
     for (let i = 0; i < 4; i += 1) {
       await page.mouse.wheel(0, -120);
     }
     await expect
       .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
-      .toContain("ned=0%2C0%2C6.996%2C0");
+      .toContain("ned=0%2C0%2C6.996025%2C0");
 
     const tetheredShareUrl = page.url();
     expect(tetheredShareUrl).toContain("cockpit=1");
@@ -458,7 +548,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       { timeout: 15_000 },
     );
     await expect(cockpitBtn).toHaveAttribute("aria-pressed", "true");
-    expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996%2C0");
+    expect(new URL(page.url()).hash).toContain("ned=0%2C0%2C6.996025%2C0");
 
     // Prove the restored adapter scale (6.996 px/m, ringStepM = 10m -> first ring at ~70 CSS px,
     // NOT default 4 px/m where ringStepM = 20m -> first ring at 80 CSS px) both on the rendered
@@ -514,7 +604,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     await page.mouse.wheel(0, -120);
     await expect
       .poll(() => new URL(page.url()).hash, { timeout: 5_000 })
-      .toContain("ned=0%2C0%2C8.045%2C0");
+      .toContain("ned=0%2C0%2C8.045429%2C0");
 
     // 4. Hash change during delayed /tiles/manifest.json loading applies the updated layer selection when manifest arrives.
     let releaseDelayedManifest: (() => void) | null = null;
@@ -554,6 +644,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     releaseDelayedManifest!();
     await manifestContinued;
 
+    await layersViewToggle.click();
     await expect(coastlineChip).toHaveAttribute("aria-pressed", "true", {
       timeout: 10_000,
     });
@@ -563,6 +654,221 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       "data-clearance-kind",
       "relative-only",
     );
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+
+    // Verify single-row .viewport-toolbar-row + bounded scrolling Layers & View WITH basemap layers (map-layers-group)
+    // across 1024x768 Fleet, 1024x768 Vehicle 50/50 Split, and 512x384 200% zoom!
+    const customObliqueBtn = page.getByTestId("oblique-pitch-btn");
+    for (const cfg of [
+      { w: 1024, h: 768, hash: "", ws: "cop" },
+      {
+        w: 1024,
+        h: 768,
+        hash: `#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+        ws: "pilot",
+      },
+      { w: 512, h: 384, hash: "", ws: "cop" },
+    ] as const) {
+      await page.setViewportSize({ width: cfg.w, height: cfg.h });
+      await page.evaluate((h) => {
+        window.location.hash = h;
+      }, cfg.hash);
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        cfg.ws,
+      );
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+      const rowAligned = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(rowAligned).toBe(true);
+
+      await layersViewToggle.scrollIntoViewIfNeeded();
+      await layersViewToggle.click();
+      await expect(page.getByTestId("map-layers-group")).toBeVisible({
+        timeout: 10_000,
+      });
+      for (let step = 0; step < 32; step += 1) {
+        if (
+          await customObliqueBtn.evaluate((el) => document.activeElement === el)
+        ) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(customObliqueBtn).toBeFocused();
+      const boundsOk = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerBounded: drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisible:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(boundsOk).toEqual({ drawerBounded: true, tiltVisible: true });
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+      await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+    }
+
+    // Verify Vehicle Map-Primary at 1024x768 and 1280x720 with BOTH left VehicleHud (pilot-hud-pip) AND right ControlPanel (pilot-guarded-actions)
+    // mounted + basemap layers active: open Layers & View, Optics, Draw, and Copilot drawers stay completely clear of both floating panels
+    // and pass Tab focus + elementFromPoint + real pointer hits through their bottom controls!
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      await page.evaluate((id) => {
+        window.location.hash = `#mode=pilot&sel=${encodeURIComponent(id)}`;
+      }, info.vehicles.quadcopter);
+      await expect(page.getByTestId("pilot-map-primary")).toBeVisible();
+      await expect(page.getByTestId("pilot-hud-pip")).toBeVisible();
+      await expect(page.getByTestId("pilot-guarded-actions")).toBeVisible();
+      await expect(page.getByTestId("maplibre-surface-host")).toHaveAttribute(
+        "data-webgl-active",
+        "true",
+        { timeout: 15_000 },
+      );
+
+      const assertDrawerClearAndHit = async (
+        drawerTestId: string,
+        bottomTargetTestId: string,
+      ) => {
+        const targetLoc = page.getByTestId(bottomTargetTestId);
+        for (let step = 0; step < 34; step += 1) {
+          if (await targetLoc.evaluate((el) => document.activeElement === el)) {
+            break;
+          }
+          await page.keyboard.press("Tab");
+        }
+        await expect(targetLoc).toBeFocused();
+        const check = await page.evaluate(
+          ({ dId, tId }) => {
+            const vpEl = document.querySelector<HTMLElement>(
+              '[data-testid="tactical-viewport"]',
+            )!;
+            const hudEl = document.querySelector<HTMLElement>(
+              '[data-testid="pilot-hud-pip"]',
+            )!;
+            const actEl = document.querySelector<HTMLElement>(
+              '[data-testid="pilot-guarded-actions"]',
+            )!;
+            const drEl = document.querySelector<HTMLElement>(
+              `[data-testid="${dId}"]`,
+            )!;
+            const tgtEl = document.querySelector<HTMLElement>(
+              `[data-testid="${tId}"]`,
+            )!;
+            const vpR = vpEl.getBoundingClientRect();
+            const hudR = hudEl.getBoundingClientRect();
+            const actR = actEl.getBoundingClientRect();
+            const drR = drEl.getBoundingClientRect();
+            const tgtR = tgtEl.getBoundingClientRect();
+            const overlaps = (a: DOMRect, b: DOMRect) =>
+              a.left < b.right - 1 &&
+              a.right > b.left + 1 &&
+              a.top < b.bottom - 1 &&
+              a.bottom > b.top + 1;
+            const hit = document.elementFromPoint(
+              tgtR.left + tgtR.width * 0.5,
+              tgtR.top + tgtR.height * 0.5,
+            );
+            return {
+              drawerBounded:
+                drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+              clearOfHud: !overlaps(drR, hudR),
+              clearOfActions: !overlaps(drR, actR),
+              targetInDrawer:
+                tgtR.top >= drR.top - 1 && tgtR.bottom <= drR.bottom + 1,
+              unobstructedHit: Boolean(
+                hit && (hit === tgtEl || tgtEl.contains(hit)),
+              ),
+            };
+          },
+          { dId: drawerTestId, tId: bottomTargetTestId },
+        );
+        expect(check).toEqual({
+          drawerBounded: true,
+          clearOfHud: true,
+          clearOfActions: true,
+          targetInDrawer: true,
+          unobstructedHit: true,
+        });
+      };
+
+      // 1) Layers & View (with basemap layers active -> 5 sections -> 35° Tilt at bottom)
+      await layersViewToggle.click();
+      await expect(page.getByTestId("map-layers-group")).toBeVisible();
+      await assertDrawerClearAndHit("layers-view-drawer", "oblique-pitch-btn");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "true");
+      await customObliqueBtn.click();
+      await expect(customObliqueBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("Escape");
+
+      // 2) Optics drawer (bottom control: declutter-density-slider + real pointer click)
+      await page.getByTestId("optics-drawer-toggle").click();
+      await assertDrawerClearAndHit(
+        "optics-drawer",
+        "declutter-density-slider",
+      );
+      await page.getByTestId("declutter-density-slider").click();
+      await page.getByTestId("optics-preset-nvg").click();
+      await page.getByTestId("optics-preset-normal").click();
+      await page.keyboard.press("Escape");
+
+      // 3) Draw / WhiteboardTools drawer (stage 1 Pin vertex so wb-clear-btn enables at bottom, Tab + real pointer click)
+      await page.getByTestId("whiteboard-drawer-toggle").click();
+      await page.getByTestId("wb-mode-pin").click();
+      const mapBox = (await page.locator(".safety-hud-canvas").boundingBox())!;
+      await page.mouse.click(
+        mapBox.x + mapBox.width * 0.5,
+        mapBox.y + mapBox.height * 0.88,
+      );
+      await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+        "1 vertex staged",
+      );
+      await page.getByTestId("whiteboard-drawer-toggle").focus();
+      await assertDrawerClearAndHit("whiteboard-drawer", "wb-clear-btn");
+      await page.getByTestId("wb-clear-btn").click();
+      await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+        "Click map to place pin vertices",
+      );
+      await page.getByTestId("wb-mode-select").click();
+      await page.keyboard.press("Escape");
+
+      // 4) Copilot drawer
+      await page.getByTestId("copilot-drawer-toggle").click();
+      await assertDrawerClearAndHit("copilot-drawer", "copilot-drawer-close");
+      await page.getByTestId("copilot-drawer-close").click();
+      await expect(page.getByTestId("copilot-drawer")).toHaveCount(0);
+    }
 
     expect(copStackCustomTiles.pageErrors).toEqual([]);
     expect(copStackCustomTiles.consoleErrors).toEqual([]);

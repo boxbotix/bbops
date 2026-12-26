@@ -121,6 +121,7 @@ export interface ViewportStore {
   readonly cockpitLock: boolean;
   readonly pitchDeg: number;
   readonly cameraPose: ViewportCameraPose | null;
+  readonly hasExplicitCamera: boolean;
   readonly domainFilter: readonly UxsDomainKind[];
   readonly visibleLayers: readonly CopLayer[];
   readonly activeMapLayers: readonly string[] | null;
@@ -204,10 +205,38 @@ function normalizePitchDeg(raw: number): number {
   return roundDecimals(clamped, 1);
 }
 
+function isValidCameraPoseInput(
+  pose: Partial<ViewportCameraPose> | null | undefined,
+): boolean {
+  if (!pose) {
+    return false;
+  }
+  if (
+    pose.latDeg !== null &&
+    pose.latDeg !== undefined &&
+    pose.lonDeg !== null &&
+    pose.lonDeg !== undefined &&
+    !isValidLatLon(pose.latDeg, pose.lonDeg)
+  ) {
+    return false;
+  }
+  const rawNorth = pose.northM ?? 0;
+  const rawEast = pose.eastM ?? 0;
+  if (!isFiniteNumber(rawNorth) || !isFiniteNumber(rawEast)) {
+    return false;
+  }
+  const rawZoom = pose.zoomPxPerM ?? DEFAULT_ZOOM_PX_PER_M;
+  if (!isFiniteNumber(rawZoom) || rawZoom <= 0) {
+    return false;
+  }
+  const rawBearing = pose.bearingDeg ?? 0;
+  return isFiniteNumber(rawBearing);
+}
+
 function normalizeCameraPose(
   pose: Partial<ViewportCameraPose> | null | undefined,
 ): ViewportCameraPose | null {
-  if (!pose) {
+  if (!pose || !isValidCameraPoseInput(pose)) {
     return null;
   }
   let latDeg: number | null = null;
@@ -218,17 +247,11 @@ function normalizeCameraPose(
     pose.lonDeg !== null &&
     pose.lonDeg !== undefined
   ) {
-    if (!isValidLatLon(pose.latDeg, pose.lonDeg)) {
-      return null;
-    }
     latDeg = roundDecimals(pose.latDeg, 6);
     lonDeg = roundDecimals(pose.lonDeg, 6);
   }
   const rawNorth = pose.northM ?? 0;
   const rawEast = pose.eastM ?? 0;
-  if (!isFiniteNumber(rawNorth) || !isFiniteNumber(rawEast)) {
-    return null;
-  }
   const northM = roundDecimals(
     Math.max(-MAX_NED_COORD_ABS_M, Math.min(MAX_NED_COORD_ABS_M, rawNorth)),
     2,
@@ -238,17 +261,11 @@ function normalizeCameraPose(
     2,
   );
   const rawZoom = pose.zoomPxPerM ?? DEFAULT_ZOOM_PX_PER_M;
-  if (!isFiniteNumber(rawZoom) || rawZoom <= 0) {
-    return null;
-  }
   const zoomPxPerM = roundDecimals(
     Math.max(MIN_ZOOM_PX_PER_M, Math.min(MAX_ZOOM_PX_PER_M, rawZoom)),
-    3,
+    6,
   );
   const rawBearing = pose.bearingDeg ?? 0;
-  if (!isFiniteNumber(rawBearing)) {
-    return null;
-  }
   const bearingDeg = roundDecimals(wrapSignedDeg(rawBearing), 2);
 
   if (
@@ -534,6 +551,60 @@ export function serializeViewportHash(state: ViewportSnapshot): string {
   return encoded.length > 0 ? `#${encoded}` : "";
 }
 
+export function hasExplicitCameraInHash(hash: string): boolean {
+  if (typeof hash !== "string") {
+    return false;
+  }
+  const stripped = hash.trim().replace(/^#/, "");
+  if (stripped.length === 0) {
+    return false;
+  }
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const params = new URLSearchParams(stripped);
+  if (sanitizeEntityIdInput(params.get("tether")) !== null) {
+    return true;
+  }
+  const rawCam = params.get("cam");
+  const rawNed = params.get("ned");
+  if (rawCam !== null) {
+    const parts = rawCam.split(",");
+    if (parts.length === 4) {
+      const lat = parseStrictFiniteNumber(parts[0]);
+      const lon = parseStrictFiniteNumber(parts[1]);
+      const zoom = parseStrictFiniteNumber(parts[2]);
+      const bearing = parseStrictFiniteNumber(parts[3]);
+      if (
+        lat !== null &&
+        lon !== null &&
+        zoom !== null &&
+        bearing !== null &&
+        zoom > 0 &&
+        isValidLatLon(lat, lon)
+      ) {
+        return true;
+      }
+    }
+  } else if (rawNed !== null) {
+    const parts = rawNed.split(",");
+    if (parts.length === 4) {
+      const north = parseStrictFiniteNumber(parts[0]);
+      const east = parseStrictFiniteNumber(parts[1]);
+      const zoom = parseStrictFiniteNumber(parts[2]);
+      const bearing = parseStrictFiniteNumber(parts[3]);
+      if (
+        north !== null &&
+        east !== null &&
+        zoom !== null &&
+        bearing !== null &&
+        zoom > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function parseViewportHash(hash: string): ViewportSnapshot {
   const defaults = defaultViewportSnapshot();
   if (typeof hash !== "string") {
@@ -745,6 +816,11 @@ export function createViewportStore(
   let cockpitLock = $state(initial.cockpitLock);
   let pitchDeg = $state<number>(initial.pitchDeg);
   let cameraPose = $state.raw<ViewportCameraPose | null>(initial.cameraPose);
+  let hasExplicitCamera = $state<boolean>(
+    options.initialHash !== undefined
+      ? hasExplicitCameraInHash(options.initialHash)
+      : false,
+  );
   let domainFilter = $state.raw<readonly UxsDomainKind[]>(initial.domainFilter);
   let visibleLayers = $state.raw<readonly CopLayer[]>(initial.visibleLayers);
   let activeMapLayers = $state.raw<readonly string[] | null>(
@@ -857,6 +933,9 @@ export function createViewportStore(
     get cameraPose() {
       return cameraPose;
     },
+    get hasExplicitCamera() {
+      return hasExplicitCamera;
+    },
     get domainFilter() {
       return domainFilter;
     },
@@ -928,7 +1007,9 @@ export function createViewportStore(
     tetherEntity(entityId: string | null) {
       const sanitized = sanitizeEntityIdInput(entityId);
       tetheredEntityId = sanitized;
-      if (sanitized === null) {
+      if (sanitized !== null) {
+        hasExplicitCamera = true;
+      } else {
         chaseLock = false;
         cockpitLock = false;
       }
@@ -940,12 +1021,14 @@ export function createViewportStore(
         return;
       }
       if (tetheredEntityId !== null) {
+        hasExplicitCamera = true;
         cockpitLock = false;
         chaseLock = true;
         return;
       }
       if (selectedEntityId !== null) {
         tetheredEntityId = selectedEntityId;
+        hasExplicitCamera = true;
         cockpitLock = false;
         chaseLock = true;
         return;
@@ -959,12 +1042,14 @@ export function createViewportStore(
         return;
       }
       if (tetheredEntityId !== null) {
+        hasExplicitCamera = true;
         chaseLock = false;
         cockpitLock = true;
         return;
       }
       if (selectedEntityId !== null) {
         tetheredEntityId = selectedEntityId;
+        hasExplicitCamera = true;
         chaseLock = false;
         cockpitLock = true;
         return;
@@ -1000,6 +1085,11 @@ export function createViewportStore(
 
     setCameraPose(pose: Partial<ViewportCameraPose> | null) {
       cameraPose = normalizeCameraPose(pose);
+      if (pose === null) {
+        hasExplicitCamera = tetheredEntityId !== null;
+      } else if (isValidCameraPoseInput(pose)) {
+        hasExplicitCamera = true;
+      }
     },
 
     setDomainFilter(domains: Iterable<UxsDomainKind>) {
@@ -1125,11 +1215,13 @@ export function createViewportStore(
 
     applyUrlHash(hash: string) {
       applySnapshot(parseViewportHash(hash));
+      hasExplicitCamera = hasExplicitCameraInHash(hash);
       hashRevision += 1;
     },
 
     reset() {
       applySnapshot(defaultViewportSnapshot());
+      hasExplicitCamera = false;
       hashRevision += 1;
     },
   };

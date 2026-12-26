@@ -402,24 +402,34 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
       );
     };
 
-    const gridToggleBtn = page.getByRole("button", {
-      name: "grid",
-      exact: true,
-    });
+    const layersViewToggle = page.getByTestId("layers-view-toggle");
+    const layersViewClose = page.getByTestId("layers-view-close");
+    await layersViewToggle.click();
+    const gridToggleBtn = page
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", {
+        name: "Grid",
+        exact: true,
+      });
     const gridPollOpts = { intervals: [300, 500], timeout: 10_000 };
 
     // 1. Normal mode + MapLibre: Grid ON renders #60a5fa North marker in composited output; OFF clears it.
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+    await layersViewClose.click();
     await expect
       .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
       .toBeGreaterThan(0);
+    await layersViewToggle.click();
     await gridToggleBtn.click();
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
+    await layersViewClose.click();
     await expect
       .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
       .toBe(0);
+    await layersViewToggle.click();
     await gridToggleBtn.click();
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+    await layersViewClose.click();
 
     // 2. Active Noir WebGL2 optics + MapLibre: enabled Grid stays visible above .optics-surface-canvas
     // and disappears when toggled off.
@@ -432,13 +442,17 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
     await expect
       .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
       .toBeGreaterThan(0);
+    await layersViewToggle.click();
     await gridToggleBtn.click();
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "false");
+    await layersViewClose.click();
     await expect
       .poll(async () => countDisplayedNorthGridPixels(), gridPollOpts)
       .toBe(0);
+    await layersViewToggle.click();
     await gridToggleBtn.click();
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
+    await layersViewClose.click();
 
     // 3. Escape on the open Optics toggle button closes the drawer without untethering;
     // pressing Escape again once closed untethers normally.

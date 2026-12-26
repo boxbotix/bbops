@@ -128,15 +128,59 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       .toBeGreaterThan(0);
 
     // 3. Switch to Vehicle (PilotWorkspace) via [D]: reuses the active WebRTC session (still 1 created, 0 deleted),
-    // mounts full-surface 16:9 letterboxed <video> inside non-16:9 1024x768 viewport, and preserves Pilot map access.
+    // mounts full-surface 16:9 letterboxed <video> inside non-16:9 1024x768 viewport, clears 2D map canvases,
+    // suppresses map drag & map-only controls while keeping WebGL2 Optics active, and updates heading to VIDEO-PRIMARY.
     await page.keyboard.press("d");
     await expect(page.getByTestId("pilot-workspace")).toBeVisible();
     await expect(page.getByTestId("pilot-video-controls")).toHaveCount(1);
     await expect(page.getByTestId("pilot-video-status")).toHaveText(
       "Video: Live",
     );
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "VIDEO-PRIMARY + ATTITUDE PIP",
+    );
+    await expect(page.getByTestId("layers-view-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("show-fleet-btn")).toHaveCount(0);
+    await expect(page.getByTestId("optics-drawer-toggle")).toBeVisible();
     expect(getWhepStats().createdSessions).toHaveLength(1);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
+
+    const countAnyMapCanvasPixels = async () =>
+      page.evaluate(() => {
+        let nonZero = 0;
+        for (const sel of [".safety-hud-canvas", ".surface-grid-canvas"]) {
+          const c = document.querySelector(sel) as HTMLCanvasElement | null;
+          const ctx = c?.getContext("2d");
+          if (!c || !ctx || c.width === 0 || c.height === 0) continue;
+          const data = ctx.getImageData(0, 0, c.width, c.height).data;
+          for (let i = 3; i < data.length; i += 16) {
+            if (data[i]! > 0) nonZero += 1;
+          }
+        }
+        return nonZero;
+      });
+    await expect
+      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
+      .toBe(0);
+
+    // Pointer drag across full-surface video is ignored (zero cam=/ned= pan mutation).
+    const videoBox = await page
+      .getByTestId("pilot-video-element")
+      .boundingBox();
+    expect(videoBox).not.toBeNull();
+    await page.mouse.move(
+      videoBox!.x + videoBox!.width * 0.4,
+      videoBox!.y + videoBox!.height * 0.4,
+    );
+    await page.mouse.down();
+    await page.mouse.move(
+      videoBox!.x + videoBox!.width * 0.65,
+      videoBox!.y + videoBox!.height * 0.6,
+      { steps: 4 },
+    );
+    await page.mouse.up();
+    expect(new URL(page.url()).hash).not.toContain("cam=");
+    expect(new URL(page.url()).hash).not.toContain("ned=");
 
     const pilotVideo = page.getByTestId("pilot-video-element");
     await expect(pilotVideo).toBeVisible();
@@ -211,7 +255,8 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
 
     const pollOpts = { timeout: 15_000, intervals: [250, 400, 500] };
 
-    // Map-Primary (~1.93:1 wider than 16:9): NVG center video is bright phosphor green while left/right pillarbox bars stay dark (#05080f < 25).
+    // Wide Video-Primary (1280x720 -> ~2.3:1 wider than 16:9): NVG center video is bright phosphor green while left/right pillarbox bars stay dark (#05080f < 25).
+    await page.setViewportSize({ width: 1280, height: 720 });
     await expect
       .poll(async () => {
         const bands = await samplePilotOpticsBands();
@@ -225,10 +270,14 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         );
       }, pollOpts)
       .toBe(true);
+    await page.setViewportSize({ width: 1024, height: 768 });
 
-    // Swap to 50/50 Split [M] (~0.96:1 taller than 16:9) -> switches from left/right pillarbox to top/bottom letterbox!
+    // Swap to 50/50 Split [M] (~0.96:1 taller than 16:9) -> switches from left/right pillarbox to top/bottom letterbox and VIDEO SPLIT heading!
     await page.keyboard.press("m");
     await expect(page.getByTestId("pilot-split-view")).toBeVisible();
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "50/50 PFD + VIDEO SPLIT",
+    );
 
     // Switch to FLIR Black-Hot in 50/50 Split: center video is grayscale while scissored top/bottom letterbox bars
     // STILL stay dark (#05080f < 25) rather than inverting to white 255!
@@ -265,9 +314,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         );
       }, pollOpts)
       .toBe(true);
-    await expect
-      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
-      .toBeGreaterThan(0);
+    expect(await countGreenSafetyHudPixels()).toBe(0);
 
     await page.keyboard.press("Shift+Digit1");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "normal");
@@ -275,13 +322,76 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       timeout: 5_000,
     });
 
-    // Show Map / Show Video preserves Pilot map access without closing or deleting the active WebRTC session.
+    // Show Map restores 2D map markers (#22c55e), map controls, and MAP SPLIT heading without closing or deleting the WebRTC session;
+    // returning to Show Video recovers unmounted map-toolbar focus to optics-drawer-toggle and clears map canvases again.
     const surfaceToggle = page.getByTestId("pilot-surface-toggle");
     await expect(surfaceToggle).toHaveText("Show Map");
     await surfaceToggle.click();
     await expect(surfaceToggle).toHaveText("Show Video");
     await expect(pilotVideo).toHaveCount(0);
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "50/50 PFD + MAP SPLIT",
+    );
+    await expect
+      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
+      .toBeGreaterThan(0);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
+
+    // Stage a Pin + Title "Alpha" in Draw, toggle Layers & View, and round-trip Show Video -> Show Map:
+    // both staged geometry and form fields MUST persist without silent reset!
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await page.getByTestId("wb-mode-pin").click();
+    const mapSplitBox = (await page
+      .locator(".safety-hud-canvas")
+      .boundingBox())!;
+    await page.mouse.click(
+      mapSplitBox.x + mapSplitBox.width * 0.5,
+      mapSplitBox.y + mapSplitBox.height * 0.78,
+    );
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await page.getByTestId("wb-title-input").fill("Alpha");
+
+    await page.getByTestId("layers-view-toggle").click();
+    await expect(page.getByTestId("whiteboard-drawer")).toHaveCount(0);
+    await page
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: "Trails" })
+      .click();
+    await page
+      .getByRole("group", { name: "Tactical layers" })
+      .getByRole("button", { name: "Trails" })
+      .click();
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await expect(page.getByTestId("wb-title-input")).toHaveValue("Alpha");
+
+    await page.getByTestId("layers-view-toggle").click();
+    await page.getByTestId("oblique-pitch-btn").focus();
+    await surfaceToggle.evaluate((el) => (el as HTMLButtonElement).click());
+    await expect(pilotVideo).toBeVisible();
+    await expect(page.getByTestId("layers-view-drawer")).toHaveCount(0);
+    await expect(page.getByTestId("whiteboard-drawer")).toHaveCount(0);
+    await expect(page.getByTestId("optics-drawer-toggle")).toBeFocused();
+    await expect
+      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
+      .toBe(0);
+
+    // Return to Show Map -> reopen Draw -> confirm staged vertex and "Alpha" title survived video transition, then Clear explicitly and return to Show Video.
+    await surfaceToggle.click();
+    await page.getByTestId("whiteboard-drawer-toggle").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "1 vertex staged",
+    );
+    await expect(page.getByTestId("wb-title-input")).toHaveValue("Alpha");
+    await page.getByTestId("wb-clear-btn").click();
+    await expect(page.getByTestId("whiteboard-draft-summary")).toContainText(
+      "Click map to place pin vertices",
+    );
+    await page.keyboard.press("Escape");
     await surfaceToggle.click();
     await expect(pilotVideo).toBeVisible();
 
@@ -376,6 +486,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       restoreTrunkHealth,
       setPeriodicPaused,
       spawnCollidingPeer,
+      getWhepStats,
     } = whepVideoStack;
 
     const teleopPosts: Array<{
@@ -728,8 +839,19 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     const longName160 = "CALLSIGN-LONG-MARITIME-PATROL-"
       .repeat(6)
       .slice(0, 160);
-    let activeGraphRoute: { send(data: string): void } | null = null;
+    let activeGraphRoute: {
+      send(data: string): void;
+      close(options?: { code?: number; reason?: string }): void;
+    } | null = null;
+    let holdQuadGraphUpdates = false;
+    let blockGraphReconnect = false;
+    let suppressAllServerGraphFrames = false;
+    let lastQuadPutJson: string | null = null;
     await page.routeWebSocket("**/ws/graph", (ws) => {
+      if (blockGraphReconnect) {
+        ws.close({ code: 1006, reason: "simulated ws2 drop" });
+        return;
+      }
       const server = ws.connectToServer();
       activeGraphRoute = ws;
       ws.onMessage((msg) => {
@@ -739,6 +861,18 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       });
       server.onMessage((msg) => {
         if (typeof msg === "string") {
+          if (suppressAllServerGraphFrames) {
+            return;
+          }
+          if (
+            msg.includes('"type":"put"') &&
+            msg.includes(`"key":"${info.vehicles.quadcopter}"`)
+          ) {
+            lastQuadPutJson = msg;
+            if (holdQuadGraphUpdates) {
+              return;
+            }
+          }
           ws.send(msg);
         }
       });
@@ -837,6 +971,755 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       );
       expect(overflow).toBeLessThanOrEqual(0);
     }
+
+    // Verify topbar text widths + ancestor non-clipping, Roster poisoned-first + named/stale rows, and Vehicle canvas y stability
+    // across 1024x768, 1280x720, and 1440x900 with Shortcuts: On, active faults, stale data, colliding peers, and external contacts!
+    const stalePastIso = new Date(Date.now() - 35_000).toISOString();
+    const mkStaleTriple = (
+      subject: string,
+      predicate: string,
+      object: unknown,
+    ) => ({
+      ...mkTriple(subject, predicate, object),
+      timestamp: stalePastIso,
+    });
+    const staleCollideEndpoint = "127.0.0.1:14564";
+    const staleCollideId = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p14564-s1`;
+    const poisonedRosterId = `${info.org}.${info.platform}.robotics.uxs.vehicle.5`;
+    const staleContactId = `${info.org}.${info.platform}.tak.cop.vessel.stale-harbor`;
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: staleCollideId,
+        revision: 100_001,
+        payload: {
+          id: staleCollideId,
+          updated_at: stalePastIso,
+          triples: [
+            mkStaleTriple(staleCollideId, "dc.terms.title", "Harbor Boat"),
+            mkStaleTriple(staleCollideId, "cop.feed.status", "stale"),
+            mkStaleTriple(staleCollideId, "uxs.domain.kind", "surface-boat"),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.authority.state",
+              "mcu-failsafe",
+            ),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.mode.companion",
+              "teleop-velocity",
+            ),
+            mkStaleTriple(staleCollideId, "uxs.link.tier", "mesh-supervisory"),
+            mkStaleTriple(staleCollideId, "uxs.health.armed", false),
+            mkStaleTriple(staleCollideId, "uxs.health.flags", {
+              clock_sync_locked: false,
+              teleop_deadman_clamped: true,
+              crsf_link_healthy: false,
+              companion_trunk_healthy: false,
+            }),
+            mkStaleTriple(staleCollideId, "uxs.health.failsafes", 3),
+            mkStaleTriple(staleCollideId, "uxs.health.crcerrors", 2),
+            mkStaleTriple(staleCollideId, "uxs.health.loopdtus", 1100),
+            mkStaleTriple(staleCollideId, "uxs.health.maxloopdtus", 1500),
+            mkStaleTriple(staleCollideId, "uxs.health.rttus", 900),
+            mkStaleTriple(
+              staleCollideId,
+              "uxs.attitude.quaternion",
+              [1, 0, 0, 0],
+            ),
+            mkStaleTriple(staleCollideId, "uxs.attitude.rates", [0.01, 0, 0]),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.ned", [8, -6, 0]),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vx", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vy", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.vz", 0),
+            mkStaleTriple(staleCollideId, "uxs.kinematics.headingdeg", 45),
+            mkStaleTriple(staleCollideId, "geo.location.latitude", 37.7751),
+            mkStaleTriple(staleCollideId, "geo.location.longitude", -122.4191),
+            mkStaleTriple(staleCollideId, "geo.location.altitude", 0),
+            mkStaleTriple(staleCollideId, "entity.indexing.profile", "signal"),
+          ],
+        },
+      }),
+    );
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: poisonedRosterId,
+        revision: 100_002,
+        error: "corrupt telemetry assertion",
+      }),
+    );
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: staleContactId,
+        revision: 100_003,
+        payload: {
+          id: staleContactId,
+          updated_at: stalePastIso,
+          triples: [
+            mkTriple(staleContactId, "dc.terms.title", "AIS Tanker Delta"),
+            mkTriple(staleContactId, "cop.contact.type", "cargo-vessel"),
+            mkTriple(staleContactId, "cop.contact.source", "ais-relay"),
+            mkTriple(staleContactId, "cop.contact.feed_status", "stale"),
+            mkTriple(staleContactId, "geo.location.latitude", 37.776),
+            mkTriple(staleContactId, "geo.location.longitude", -122.421),
+          ],
+        },
+      }),
+    );
+
+    const assertUnclippedInAncestors = async (selector: string) => {
+      const check = await page.evaluate((sel) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) return { ok: false, reason: `missing ${sel}` };
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return { ok: false, reason: `zero rect ${sel}` };
+        }
+        if (el.scrollWidth > el.clientWidth + 1) {
+          return {
+            ok: false,
+            reason: `text clipped ${sel}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (${el.textContent})`,
+          };
+        }
+        let cur = el.parentElement;
+        while (cur && cur !== document.body) {
+          const st = window.getComputedStyle(cur);
+          if (st.overflowX === "hidden" || st.overflow === "hidden") {
+            const cr = cur.getBoundingClientRect();
+            if (rect.left < cr.left - 1 || rect.right > cr.right + 1) {
+              return {
+                ok: false,
+                reason: `ancestor X-clipped ${sel} inside ${cur.className}: [${rect.left}, ${rect.right}] vs [${cr.left}, ${cr.right}]`,
+              };
+            }
+          }
+          if (st.overflowY === "hidden" || st.overflow === "hidden") {
+            const cr = cur.getBoundingClientRect();
+            if (rect.top < cr.top - 1 || rect.bottom > cr.bottom + 1) {
+              return {
+                ok: false,
+                reason: `ancestor Y-clipped ${sel} inside ${cur.className}: [${rect.top}, ${rect.bottom}] vs [${cr.top}, ${cr.bottom}]`,
+              };
+            }
+          }
+          cur = cur.parentElement;
+        }
+        return { ok: true, text: el.textContent?.trim() ?? "" };
+      }, selector);
+      expect(check).toEqual({ ok: true, text: expect.any(String) });
+    };
+
+    // Check Roster poisoned-first row + named/stale SurfaceBoat row at 1024x768 with Shortcuts: On and Off.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.getByTestId("workspace-tab-cop").click();
+    if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
+      await rosterToggle.click();
+    }
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${staleCollideId}"]`,
+      ),
+    ).toBeVisible();
+    await expect(
+      page.locator(
+        `[data-testid="cop-roster-vehicle"][data-entity-id="${poisonedRosterId}"][data-poisoned="true"]`,
+      ),
+    ).toBeVisible();
+    for (const toggleShortcuts of [false, true]) {
+      if (toggleShortcuts) {
+        await page.getByTestId("character-shortcuts-toggle").click();
+      }
+      const rosterRowMetrics = await page.evaluate(
+        ({ boatId, poisonId }) => {
+          const checkRow = (id: string) => {
+            const btn = document.querySelector<HTMLElement>(
+              `[data-testid="cop-roster-vehicle"][data-entity-id="${id}"]`,
+            );
+            if (!btn) return null;
+            const title = btn.querySelector<HTMLElement>(".roster-title")!;
+            const sub = btn.querySelector<HTMLElement>(".roster-sub")!;
+            const arm = btn.querySelector<HTMLElement>(".roster-arming")!;
+            return {
+              titleOk: title.scrollWidth <= title.clientWidth + 1,
+              subOk: sub.scrollWidth <= sub.clientWidth + 1,
+              armOk: arm.scrollWidth <= arm.clientWidth + 1,
+              subText: sub.textContent?.trim() ?? "",
+            };
+          };
+          return {
+            boat: checkRow(boatId),
+            poison: checkRow(poisonId),
+          };
+        },
+        { boatId: staleCollideId, poisonId: poisonedRosterId },
+      );
+      expect(rosterRowMetrics.boat?.titleOk).toBe(true);
+      expect(rosterRowMetrics.boat?.subOk).toBe(true);
+      expect(rosterRowMetrics.boat?.armOk).toBe(true);
+      expect(rosterRowMetrics.boat?.subText).toContain(
+        "surface-boat · DISARMED",
+      );
+      expect(rosterRowMetrics.poison?.titleOk).toBe(true);
+      expect(rosterRowMetrics.poison?.subOk).toBe(true);
+      expect(rosterRowMetrics.poison?.armOk).toBe(true);
+      expect(rosterRowMetrics.poison?.subText).toContain("POISONED");
+      if (toggleShortcuts) {
+        await page.getByTestId("character-shortcuts-toggle").click();
+      }
+    }
+
+    // Check topbar safety legibility + Vehicle workspace 0 px topbar & canvas y shift across 1024x768, 1280x720, and 1440x900 in both map and split layouts!
+    await page.getByTestId("workspace-tab-pilot").click();
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      for (const pilotLayout of ["map", "split"] as const) {
+        await page.evaluate((ly) => {
+          window.location.hash =
+            ly === "split" ? "#mode=pilot&pilot=split" : "#mode=pilot";
+        }, pilotLayout);
+        await expect(
+          page.getByTestId("authority-banner-standby"),
+        ).toBeVisible();
+        const standbyTb = (await page
+          .getByTestId("invariant-safety-topbar")
+          .boundingBox())!;
+        const standbyCv = (await page
+          .getByTestId("tactical-viewport")
+          .boundingBox())!;
+
+        for (const selId of [
+          info.vehicles.rover,
+          staleCollideId,
+          poisonedRosterId,
+          staleContactId,
+        ]) {
+          await page.evaluate(
+            ({ ly, id }) => {
+              const p = new URLSearchParams();
+              p.set("mode", "pilot");
+              if (ly === "split") p.set("pilot", "split");
+              p.set("sel", id);
+              window.location.hash = `#${p.toString()}`;
+            },
+            { ly: pilotLayout, id: selId },
+          );
+          if (selId === staleCollideId) {
+            await expect(page.getByTestId("banner-target-id")).toContainText(
+              staleCollideEndpoint,
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="stream-pill-telemetry"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="stream-pill-fleet"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="workspace-tab-cop"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="character-shortcuts-toggle"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="banner-target-id"]',
+            );
+            await assertUnclippedInAncestors('[data-testid="authority-badge"]');
+            await assertUnclippedInAncestors('[data-testid="armed-badge"]');
+            await assertUnclippedInAncestors(
+              '[data-testid="vehicle-freshness-badge"]',
+            );
+            await assertUnclippedInAncestors(
+              '[data-testid="pilot-freshness-chip"]',
+            );
+            const hasTooltips = await page.evaluate(() =>
+              [
+                '[data-testid="stream-pill-telemetry"]',
+                '[data-testid="stream-pill-fleet"]',
+                '[data-testid="fleet-fault-badge"]',
+                '[data-testid="banner-link-tier"]',
+              ].every((s) =>
+                Boolean(
+                  document.querySelector(s)?.getAttribute("title")?.length,
+                ),
+              ),
+            );
+            expect(hasTooltips).toBe(true);
+          } else if (selId === poisonedRosterId) {
+            await expect(page.getByTestId("poisoned-badge")).toBeVisible();
+            await assertUnclippedInAncestors(
+              '[data-testid="banner-target-id"]',
+            );
+            await assertUnclippedInAncestors('[data-testid="poisoned-badge"]');
+          } else if (selId === staleContactId) {
+            await expect(
+              page.getByTestId("external-contact-banner"),
+            ).toBeVisible();
+            await assertUnclippedInAncestors(".contact-banner .contact-title");
+            await assertUnclippedInAncestors(
+              '[data-testid="contact-stale-badge"]',
+            );
+          }
+          const curTb = (await page
+            .getByTestId("invariant-safety-topbar")
+            .boundingBox())!;
+          const curCv = (await page
+            .getByTestId("tactical-viewport")
+            .boundingBox())!;
+          expect(curTb.height).toBe(standbyTb.height);
+          expect(curCv.y).toBe(standbyCv.y);
+        }
+      }
+    }
+
+    // Retained-poison sequence: send a poisoned frame TO the previously decoded stale colliding P4 SurfaceBoat (staleCollideId)
+    // so skgStore retains decoded endpoint + domain + DISARMED + 52-char P4 authority + LAST KNOWN (with decode age) + POISONED simultaneously!
+    activeGraphRoute!.send(
+      JSON.stringify({
+        type: "poisoned",
+        bucket: "ENTITY_STATES",
+        key: staleCollideId,
+        revision: 100_004,
+        error: "corrupt telemetry assertion",
+      }),
+    );
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      await page.evaluate((id) => {
+        window.location.hash = `#mode=pilot&sel=${encodeURIComponent(id)}`;
+      }, staleCollideId);
+      await expect(page.getByTestId("poisoned-badge")).toBeVisible();
+      await expect(page.getByTestId("poisoned-badge")).toHaveAttribute(
+        "title",
+        "POISONED: corrupt telemetry assertion",
+      );
+      await expect(page.getByTestId("vehicle-freshness-badge")).toHaveAttribute(
+        "title",
+        /decode error/,
+      );
+      for (const sel of [
+        '[data-testid="stream-pill-telemetry"]',
+        '[data-testid="stream-pill-fleet"]',
+        '[data-testid="banner-target-id"]',
+        '[data-testid="armed-badge"]',
+        '[data-testid="poisoned-badge"]',
+        '[data-testid="authority-badge"]',
+        '[data-testid="vehicle-freshness-badge"]',
+      ]) {
+        await assertUnclippedInAncestors(sel);
+      }
+    }
+
+    // 6-second live-video partial-lock sequence at 1024x768, 1280x720, and 1440x900:
+    // endpoint-qualified WHEP stream on armed P2 ownship + stale SKG feed (WS1 link alive -> 4 buttons enabled)
+    // keeps primary lock status ("Video live · vehicle data ... · manual control locked") unclipped in both topbar and Pilot toolbar while exposing full action list in title and teleop-pad-hint!
+    await page.route("**/video/streams", async (route) => {
+      const whepUrl = getWhepStats().whepUrl;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          streams: [
+            {
+              id: "quad-eo",
+              name: "Quad Front EO",
+              vehicle_key: info.vehicles.quadcopter.split(".").at(-1)!,
+              sysid: 1,
+              has_endpoint: true,
+              protocol: "whep",
+              media_type: "video",
+              whep_url: whepUrl,
+              origin: new URL(whepUrl).origin,
+            },
+          ],
+        }),
+      });
+    });
+    activeGraphRoute = null;
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto(
+      `${info.baseURL}/#mode=pilot&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+    );
+    await page.reload();
+    await expect
+      .poll(() => activeGraphRoute !== null && lastQuadPutJson !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+    holdQuadGraphUpdates = true;
+    const sixSecAgoIso = new Date(Date.now() - 6_000).toISOString();
+    const realQuadFrame = JSON.parse(lastQuadPutJson!) as {
+      type: string;
+      bucket: string;
+      key: string;
+      revision: number;
+      payload: {
+        id: string;
+        updated_at: string;
+        triples: Array<{
+          subject: string;
+          predicate: string;
+          object: unknown;
+          source: string;
+          timestamp: string;
+          confidence: number;
+        }>;
+      };
+    };
+    realQuadFrame.revision += 100_000;
+    realQuadFrame.payload.updated_at = sixSecAgoIso;
+    realQuadFrame.payload.triples = realQuadFrame.payload.triples.map((tr) => ({
+      ...tr,
+      timestamp: sixSecAgoIso,
+      object:
+        tr.predicate === "uxs.observation.timestamp" ? sixSecAgoIso : tr.object,
+    }));
+    activeGraphRoute!.send(JSON.stringify(realQuadFrame));
+    await expect(page.getByTestId("teleop-pad-hint")).toContainText(
+      "manual control locked (",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("vehicle-freshness-badge")).toHaveAttribute(
+      "title",
+      /manual control locked \(.+available\)/,
+    );
+    await expect(page.getByTestId("pilot-freshness-chip")).toHaveAttribute(
+      "title",
+      /manual control locked \(.+available\)/,
+    );
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      for (const sel of [
+        '[data-testid="stream-pill-telemetry"]',
+        '[data-testid="stream-pill-fleet"]',
+        '[data-testid="banner-target-id"]',
+        '[data-testid="armed-badge"]',
+        '[data-testid="authority-badge"]',
+        '[data-testid="vehicle-freshness-badge"]',
+        '[data-testid="pilot-freshness-chip"]',
+      ]) {
+        await assertUnclippedInAncestors(sel);
+      }
+    }
+
+    // Stream-pill wrapping & whole-label ancestor-clipping matrix across 1024x768, 1280x720, and 1440x900:
+    // tests telemetry all-stale (longer age + multi-digit 0/12 live), partial (5/12 live), and reconnecting
+    // paired against fleet data synced (multi-digit 15), reconnecting (last known), and offline (last known + bare offline)!
+    let blockTelemetryReconnect = false;
+    let suppressTelemetryFrames = true;
+    suppressAllServerGraphFrames = true;
+    let activeTelemetryRoute: {
+      send(data: string): void;
+      close(options?: { code?: number; reason?: string }): void;
+    } | null = null;
+    await page.routeWebSocket("**/ws/telemetry", (ws) => {
+      if (blockTelemetryReconnect) {
+        ws.close({ code: 1006, reason: "simulated ws1 drop" });
+        return;
+      }
+      const server = ws.connectToServer();
+      activeTelemetryRoute = ws;
+      ws.onMessage((msg) => {
+        if (typeof msg === "string") {
+          server.send(msg);
+        }
+      });
+      server.onMessage((msg) => {
+        if (typeof msg === "string" && !suppressTelemetryFrames) {
+          ws.send(msg);
+        }
+      });
+    });
+
+    activeGraphRoute = null;
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+
+    const sendFreshWs1Kinematics = (count: number) => {
+      const tsMs = Date.now();
+      for (let i = 1; i <= count; i += 1) {
+        const vkey = `v4-127-0-0-1-p${16000 + i}-s${i}`;
+        activeTelemetryRoute!.send(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.${vkey}`,
+            timestamp: tsMs,
+            payload: {
+              sysid: i,
+              vehicle_key: vkey,
+              endpoint: `127.0.0.1:${16000 + i}`,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 31,
+              quat_wxyz: [1, 0, 0, 0],
+              body_rates: [0, 0, 0],
+              ned_xyz: [0, 0, -10],
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [37.7749, -122.4194, 25],
+              has_global_pos: true,
+              hdg_deg: 0,
+              timestamp: tsMs,
+            },
+          }),
+        );
+      }
+    };
+
+    const sendMatrixFleetSnapshot = (freshCount: number) => {
+      const longStaleIso = new Date(
+        Date.now() - (12 * 60_000 + 34_000),
+      ).toISOString();
+      const liveNowIso = new Date().toISOString();
+      for (let i = freshCount + 1; i <= 12; i += 1) {
+        const vid = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p${16000 + i}-s${i}`;
+        const baseFrame = JSON.parse(lastQuadPutJson!) as {
+          type: string;
+          bucket: string;
+          key: string;
+          revision: number;
+          payload: {
+            id: string;
+            updated_at: string;
+            triples: Array<{
+              subject: string;
+              predicate: string;
+              object: unknown;
+              source: string;
+              timestamp: string;
+              confidence: number;
+            }>;
+          };
+        };
+        baseFrame.key = vid;
+        baseFrame.revision = 210_000 + freshCount * 100 + i;
+        baseFrame.payload.id = vid;
+        baseFrame.payload.updated_at = longStaleIso;
+        baseFrame.payload.triples = baseFrame.payload.triples.map((tr) => ({
+          ...tr,
+          subject: vid,
+          timestamp: longStaleIso,
+          object:
+            tr.predicate === "uxs.observation.timestamp"
+              ? longStaleIso
+              : tr.object,
+        }));
+        activeGraphRoute!.send(JSON.stringify(baseFrame));
+      }
+      for (let c = 1; c <= 3; c += 1) {
+        const cid = `${info.org}.${info.platform}.tak.cop.vessel.matrix-${c}`;
+        activeGraphRoute!.send(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: cid,
+            revision: 220_000 + c,
+            payload: {
+              id: cid,
+              updated_at: liveNowIso,
+              triples: [
+                mkTriple(cid, "dc.terms.title", `Matrix Contact ${c}`),
+                mkTriple(cid, "cop.contact.type", "vessel"),
+                mkTriple(cid, "cop.contact.source", "ais"),
+                mkTriple(cid, "cop.contact.feed_status", "live"),
+                mkTriple(cid, "geo.location.latitude", 37.775 + c * 0.001),
+                mkTriple(cid, "geo.location.longitude", -122.42),
+              ],
+            },
+          }),
+        );
+      }
+      activeGraphRoute!.send(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 230_000 + freshCount,
+        }),
+      );
+      for (let i = 1; i <= freshCount; i += 1) {
+        const vid = `${info.org}.${info.platform}.robotics.uxs.vehicle.v4-127-0-0-1-p${16000 + i}-s${i}`;
+        const baseFrame = JSON.parse(lastQuadPutJson!) as {
+          type: string;
+          bucket: string;
+          key: string;
+          revision: number;
+          payload: {
+            id: string;
+            updated_at: string;
+            triples: Array<{
+              subject: string;
+              predicate: string;
+              object: unknown;
+              source: string;
+              timestamp: string;
+              confidence: number;
+            }>;
+          };
+        };
+        baseFrame.key = vid;
+        baseFrame.revision = 240_000 + freshCount * 100 + i;
+        baseFrame.payload.id = vid;
+        baseFrame.payload.updated_at = liveNowIso;
+        baseFrame.payload.triples = baseFrame.payload.triples.map((tr) => ({
+          ...tr,
+          subject: vid,
+          timestamp: liveNowIso,
+          object:
+            tr.predicate === "uxs.observation.timestamp"
+              ? liveNowIso
+              : tr.object,
+        }));
+        activeGraphRoute!.send(JSON.stringify(baseFrame));
+      }
+      if (freshCount > 0) {
+        sendFreshWs1Kinematics(freshCount);
+      }
+    };
+
+    const assertStreamPillsAcrossDesktopWidths = async (
+      expectedTelSub: string | RegExp,
+      expectedFleetSub: string | RegExp,
+    ) => {
+      await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+        expectedTelSub,
+        { timeout: 10_000 },
+      );
+      await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+        expectedFleetSub,
+        { timeout: 10_000 },
+      );
+      for (const vp of [
+        { width: 1024, height: 768 },
+        { width: 1280, height: 720 },
+        { width: 1440, height: 900 },
+      ] as const) {
+        await page.setViewportSize(vp);
+        const tb = (await page
+          .getByTestId("invariant-safety-topbar")
+          .boundingBox())!;
+        expect(tb.height).toBe(60);
+        await assertUnclippedInAncestors(
+          '[data-testid="stream-pill-telemetry"]',
+        );
+        await assertUnclippedInAncestors('[data-testid="stream-pill-fleet"]');
+      }
+    };
+
+    const assertOfflineVariantsAcrossDesktopWidths = async () => {
+      for (const offlineState of ["Offline · last known", "Offline"] as const) {
+        await page.evaluate((lbl) => {
+          const pill = document.querySelector<HTMLElement>(
+            '[data-testid="stream-pill-fleet"]',
+          )!;
+          pill.setAttribute("data-status", "disconnected");
+          pill.setAttribute("data-tone", "offline");
+          const strong = pill.querySelector("strong")!;
+          strong.textContent = lbl;
+        }, offlineState);
+        for (const vp of [
+          { width: 1024, height: 768 },
+          { width: 1280, height: 720 },
+          { width: 1440, height: 900 },
+        ] as const) {
+          await page.setViewportSize(vp);
+          const tb = (await page
+            .getByTestId("invariant-safety-topbar")
+            .boundingBox())!;
+          expect(tb.height).toBe(60);
+          await assertUnclippedInAncestors(
+            '[data-testid="stream-pill-telemetry"]',
+          );
+          await assertUnclippedInAncestors('[data-testid="stream-pill-fleet"]');
+        }
+      }
+    };
+
+    // 1. Telemetry all-stale ("Vehicle data 12m 34s old (0/12 live)") x Fleet data synced (15), reconnecting, offline.
+    sendMatrixFleetSnapshot(0);
+    await assertStreamPillsAcrossDesktopWidths(
+      /Vehicle data 12m \d+s old \(0\/12 live\)/,
+      "Live · synced (15)",
+    );
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      /Vehicle data 12m \d+s old \(0\/12 live\)/,
+      "Reconnecting · last known",
+    );
+    await assertOfflineVariantsAcrossDesktopWidths();
+
+    // 2. Partial telemetry (5/12 live) x Fleet data synced (15), reconnecting, offline.
+    blockGraphReconnect = false;
+    activeTelemetryRoute = null;
+    activeGraphRoute = null;
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    sendMatrixFleetSnapshot(5);
+    await assertStreamPillsAcrossDesktopWidths(
+      "Partial (5/12 live)",
+      "Live · synced (15)",
+    );
+    sendFreshWs1Kinematics(5);
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Partial (5/12 live)",
+      "Reconnecting · last known",
+    );
+    sendFreshWs1Kinematics(5);
+    await assertOfflineVariantsAcrossDesktopWidths();
+
+    // 3. Telemetry Reconnecting… x Fleet data synced (15), reconnecting, offline.
+    blockGraphReconnect = false;
+    activeTelemetryRoute = null;
+    activeGraphRoute = null;
+    await page.reload();
+    await expect
+      .poll(() => activeTelemetryRoute !== null && activeGraphRoute !== null, {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    sendMatrixFleetSnapshot(0);
+    blockTelemetryReconnect = true;
+    activeTelemetryRoute!.close({ code: 1006, reason: "drop ws1" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Reconnecting…",
+      "Live · synced (15)",
+    );
+    blockGraphReconnect = true;
+    activeGraphRoute!.close({ code: 1006, reason: "drop ws2" });
+    await assertStreamPillsAcrossDesktopWidths(
+      "Reconnecting…",
+      "Reconnecting · last known",
+    );
+    await assertOfflineVariantsAcrossDesktopWidths();
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

@@ -8,6 +8,7 @@ import {
   isValidEntityIdString,
   isValidLatLon,
 } from "../uxs";
+import { MAX_ZOOM_PX_PER_M, MIN_ZOOM_PX_PER_M } from "../viewport/ned-grid";
 import { isFlirRamp, isOpticsPreset } from "../viewport/optics/shaders";
 
 export const DEFAULT_DIRECTOR_EVENTS_PATH = "/cop/director/events";
@@ -62,7 +63,9 @@ export function applyViewportDirective(
       const zoom = payload.zoom_px_per_m;
       if (
         zoom !== undefined &&
-        (!isFiniteNumber(zoom) || zoom < 0.01 || zoom > 50)
+        (!isFiniteNumber(zoom) ||
+          zoom < MIN_ZOOM_PX_PER_M ||
+          zoom > MAX_ZOOM_PX_PER_M)
       ) {
         return { applied: false, reason: "invalid_zoom" };
       }

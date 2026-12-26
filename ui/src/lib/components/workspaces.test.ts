@@ -24,6 +24,11 @@ import {
   createViewportStore,
 } from "../stores/viewport.svelte";
 import { handleViewportHotkey } from "../viewport/hotkeys";
+import {
+  NedGridAdapter,
+  llaToLocalNed,
+  localNedToLla,
+} from "../viewport/ned-grid";
 import { createVideoStreamStore } from "../video/whep.svelte";
 import Page from "../../routes/+page.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
@@ -1207,6 +1212,39 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         );
         expect(hashParams.get("sel")).toBe(cardEntityId);
       }
+
+      // Opening Roster hides FleetFilmstrip while keeping canonical [1, 2, 3] membership, ordering, and count (including poisoned-first row 1)!
+      const rosterToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="cop-roster-toggle"]',
+      )!;
+      expect(rosterToggle.textContent).toContain("Roster (3)");
+      rosterToggle.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).toBeNull();
+      const rosterRows = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>(
+          '[data-testid="cop-roster-vehicle"], [data-testid="cop-roster-contact"]',
+        ),
+      );
+      expect(
+        rosterRows.map((row) => ({
+          key: row.querySelector("kbd")?.textContent?.trim(),
+          entityId: row.getAttribute("data-entity-id"),
+          poisoned: row.getAttribute("data-poisoned"),
+        })),
+      ).toEqual([
+        { key: "1", entityId: poisonedFirstId, poisoned: "true" },
+        { key: "2", entityId: healthySecond.id, poisoned: null },
+        { key: "3", entityId: contactThirdId, poisoned: null },
+      ]);
+      expect(rosterRows[0]?.textContent).toContain("POISONED");
+      rosterRows[0]!.click();
+      flushSync();
+      expect(
+        new URLSearchParams(window.location.hash.replace(/^#/, "")).get("sel"),
+      ).toBe(poisonedFirstId);
     } finally {
       if (app) {
         unmount(app);
@@ -2175,6 +2213,16 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(shortcutsToggle.getAttribute("aria-pressed")).toBe("true");
       expect(hostEl.querySelectorAll("kbd").length).toBeGreaterThan(0);
 
+      const layersToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="layers-view-toggle"]',
+      )!;
+      expect(layersToggle).not.toBeNull();
+      expect(layersToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(layersToggle.getAttribute("aria-controls")).toBeTruthy();
+      layersToggle.click();
+      flushSync();
+      expect(layersToggle.getAttribute("aria-expanded")).toBe("true");
+
       const declutterGroup = hostEl.querySelector(
         '[data-testid="declutter-group"]',
       ) as HTMLElement;
@@ -2187,12 +2235,14 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       const declutterButtons = Array.from(
         declutterGroup.querySelectorAll<HTMLButtonElement>("button.chip"),
       );
-      expect(declutterButtons).toHaveLength(3);
+      expect(declutterButtons.map((b) => b.textContent?.trim())).toEqual([
+        "All labels",
+        "Key labels",
+        "Minimal labels",
+      ]);
       for (const btn of declutterButtons) {
         expect(btn.getAttribute("aria-keyshortcuts")).toBeNull();
-        expect(btn.getAttribute("title")).toBe(
-          `HUD declutter: ${btn.textContent?.trim()}`,
-        );
+        expect(btn.getAttribute("title")).toContain("(H cycles density)");
       }
 
       shortcutsToggle.click();
@@ -2204,6 +2254,10 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(
         hostEl.querySelector('[data-testid="declutter-shortcut-hint"]'),
       ).toBeNull();
+      for (const btn of declutterButtons) {
+        expect(btn.getAttribute("title")).toBeTruthy();
+        expect(btn.getAttribute("title")).not.toContain("H cycles");
+      }
 
       // Zero <kbd> hints remain in topbar or filmstrip, and [D]/[B]/[K]/[T]/[C] suffixes & aria-keyshortcuts are removed.
       expect(hostEl.querySelectorAll("kbd").length).toBe(0);
@@ -2768,7 +2822,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           "uxs.health.armed": sysid % 2 === 1,
           "uxs.health.failsafes": sysid === 2 ? 3 : 0,
           "uxs.health.crcerrors": sysid === 3 ? 9 : 0,
-          "dc.terms.title": sysid === 1 ? longTitle : `Vehicle ${sysid}`,
+          "dc.terms.title":
+            sysid === 1
+              ? longTitle
+              : sysid === 3
+                ? "surface-boat"
+                : `Vehicle ${sysid}`,
           "uxs.observation.timestamp": nowIso,
         });
         ws2Rig.latest.serverMessage(
@@ -2811,22 +2870,64 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
       expect(rosterToggle().textContent).toContain("Roster (17)");
 
-      // Resize to 1440x900 (no manual override yet): Roster auto-opens alongside Inspector.
+      // Concise "bbops" visible branding preserves full formatShellBanner tooltip metadata.
+      const titleEl = hostEl.querySelector('[data-testid="workspace-title"]');
+      expect(titleEl?.textContent?.trim()).toBe("bbops");
+      expect(titleEl?.getAttribute("title")).toBe(
+        "bbops COP/GCS (v0.1.0-dev) — Quadcopter · Rover · SurfaceBoat",
+      );
+
+      // Resize to 1440x900 (no manual override yet): Roster stays collapsed by default so FleetFilmstrip leads without duplicate Fleet lists.
       setWindowSize(1440, 900);
       expect(copStage()?.getAttribute("data-layout-tier")).toBe("wide");
-      expect(copStage()?.getAttribute("data-roster-open")).toBe("true");
+      expect(copStage()?.getAttribute("data-roster-open")).toBe("false");
       expect(copStage()?.getAttribute("data-inspector-open")).toBe("true");
-      expect(rosterToggle().getAttribute("aria-expanded")).toBe("true");
+      expect(rosterToggle().getAttribute("aria-expanded")).toBe("false");
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).not.toBeNull();
 
-      // Focus an item inside #cop-roster-body, then resize down to 1024x768 -> Roster collapses and returns focus to cop-roster-toggle!
-      const firstRosterBtn = hostEl.querySelector(
+      // Opening Roster hides FleetFilmstrip on Fleet (keeping 1-9 <kbd> hints on Roster rows) and Escape closes Roster + restores focus + restores FleetFilmstrip.
+      rosterToggle().click();
+      flushSync();
+      expect(copStage()?.getAttribute("data-roster-open")).toBe("true");
+      expect(rosterToggle().getAttribute("aria-expanded")).toBe("true");
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).toBeNull();
+      const rosterVehicles = hostEl.querySelectorAll<HTMLButtonElement>(
         '[data-testid="cop-roster-vehicle"]',
-      ) as HTMLButtonElement;
+      );
+      const firstRosterBtn = rosterVehicles[0]!;
+      expect(firstRosterBtn.querySelector("kbd")?.textContent?.trim()).toBe(
+        "1",
+      );
+      expect(
+        firstRosterBtn.querySelector(".roster-sub")?.textContent?.trim(),
+      ).toBe("quadcopter · ARMED");
+      expect(
+        rosterVehicles[2]?.querySelector(".roster-title")?.textContent?.trim(),
+      ).toBe("#3 surface-boat");
+      expect(
+        rosterVehicles[2]?.querySelector(".roster-sub")?.textContent?.trim(),
+      ).toBe("ARMED");
       firstRosterBtn.focus();
       expect(document.activeElement).toBe(firstRosterBtn);
-      setWindowSize(1024, 768);
+      firstRosterBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
       expect(copStage()?.getAttribute("data-roster-open")).toBe("false");
       expect(document.activeElement).toBe(rosterToggle());
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).not.toBeNull();
+
+      setWindowSize(1024, 768);
 
       // Select UXS #1 via filmstrip, tether camera ("t"), move focus into #cop-inspector-body, and press Escape:
       // 1st Escape closes Inspector + returns focus to cop-inspector-toggle WITHOUT untethering camera!
@@ -2850,10 +2951,15 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           .querySelector('[data-testid="cop-summary-authority"]')
           ?.getAttribute("title"),
       ).toBe("P2 CompanionTeleop · companion-teleop");
+      // Duplicate Summary Propulsion row is omitted because AuthorityBanner [data-testid="armed-badge"] stays pinned above.
       expect(
-        hostEl.querySelector('[data-testid="cop-summary-propulsion"]')
-          ?.textContent,
-      ).toContain("ARMED");
+        hostEl.querySelector('[data-testid="cop-summary-propulsion"]'),
+      ).toBeNull();
+      expect(
+        hostEl
+          .querySelector('[data-testid="armed-badge"]')
+          ?.textContent?.trim(),
+      ).toBe("ARMED");
       expect(
         hostEl.querySelector('[data-testid="cop-summary-freshness"]')
           ?.textContent,
@@ -2895,13 +3001,30 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
       expect(window.location.hash).not.toContain("tether=");
 
-      // Toggling tactical layers, domain filters, declutter, or camera controls on TacticalCanvas syncs URL hash WITHOUT reopening manually collapsed Inspector!
-      const trailsLayerBtn = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>(
-          '[aria-label="Tactical layers"] button.chip',
-        ),
-      ).find((btn) => btn.textContent?.trim() === "trails");
-      expect(trailsLayerBtn).toBeDefined();
+      // Toggling tactical layers, domain filters, declutter, or camera tilt inside non-modal Layers & View syncs URL hash WITHOUT reopening manually collapsed Inspector!
+      const layersViewBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="layers-view-toggle"]',
+      )!;
+      expect(layersViewBtn.getAttribute("aria-expanded")).toBe("false");
+      for (const tbBtn of hostEl.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="viewport-toolbar"] button',
+      )) {
+        expect(tbBtn.getAttribute("title")?.trim().length).toBeGreaterThan(5);
+      }
+      layersViewBtn.click();
+      flushSync();
+      expect(layersViewBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(hostEl.querySelectorAll("[aria-modal]")).toHaveLength(0);
+      for (const lvBtn of hostEl.querySelectorAll<HTMLButtonElement>(
+        '[data-testid="layers-view-drawer"] button',
+      )) {
+        expect(lvBtn.getAttribute("title")?.trim().length).toBeGreaterThan(5);
+      }
+
+      const trailsLayerBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[aria-label="Tactical layers"] button[data-layer-id="trails"]',
+      );
+      expect(trailsLayerBtn?.textContent?.trim()).toBe("Trails");
       trailsLayerBtn!.click();
       flushSync();
       expect(window.location.hash).not.toContain("trails");
@@ -2911,12 +3034,10 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
       expect(copStage()?.getAttribute("data-inspector-open")).toBe("false");
 
-      const roverDomainBtn = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>(
-          '[aria-label="UXS domain filter"] button.chip',
-        ),
-      ).find((btn) => btn.textContent?.trim() === "rover");
-      expect(roverDomainBtn).toBeDefined();
+      const roverDomainBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[aria-label="UXS domain filter"] button[data-domain="rover"]',
+      );
+      expect(roverDomainBtn?.textContent?.trim()).toBe("Rover");
       roverDomainBtn!.click();
       flushSync();
       expect(copStage()?.getAttribute("data-inspector-open")).toBe("false");
@@ -2924,14 +3045,40 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
       expect(copStage()?.getAttribute("data-inspector-open")).toBe("false");
 
-      const minDeclutterBtn = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>(
-          '[data-testid="declutter-group"] button.chip',
-        ),
-      ).find((btn) => btn.textContent?.trim() !== "Full");
-      minDeclutterBtn?.click();
+      const minDeclutterBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="declutter-group"] button[data-declutter-level="minimal"]',
+      );
+      expect(minDeclutterBtn?.textContent?.trim()).toBe("Key labels");
+      minDeclutterBtn!.click();
       flushSync();
+      expect(window.location.hash).toContain("declutter=minimal");
       expect(copStage()?.getAttribute("data-inspector-open")).toBe("false");
+
+      // Escape inside Layers & View closes popover and focuses layers-view-toggle WITHOUT clearing camera tether!
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "t", bubbles: true }),
+      );
+      flushSync();
+      expect(window.location.hash).toContain("tether=");
+      minDeclutterBtn!.focus();
+      minDeclutterBtn!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(layersViewBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(
+        hostEl.querySelector('[data-testid="layers-view-drawer"]'),
+      ).toBeNull();
+      expect(document.activeElement).toBe(layersViewBtn);
+      expect(window.location.hash).toContain("tether=");
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "t", bubbles: true }),
+      );
+      flushSync();
 
       // Re-selecting already-selected UXS #1 via digit hotkey "1" auto-opens collapsed Inspector!
       window.dispatchEvent(
@@ -3376,7 +3523,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).toBe(true);
 
       // 2. Switch to Vehicle (PilotWorkspace): ONE control group in .pilot-toolbar, full-surface <video> in .viewport-surface,
-      // Show Map preserves Pilot map access without pausing the stream, and Pause/Resume invoke store actions.
+      // VIDEO-PRIMARY / VIDEO SPLIT heading, suppressed map controls & pointer drag while Optics stays available,
+      // Show Map restores map controls & MAP-PRIMARY heading without pausing the stream, and Pause/Resume invoke store actions.
       viewportStore.setWorkspace("pilot");
       flushSync();
       expect(
@@ -3388,6 +3536,62 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(
         hostEl.querySelector('[data-testid="pilot-video-element"]'),
       ).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
+      ).toContain("VIDEO-PRIMARY + ATTITUDE PIP");
+      expect(
+        hostEl.querySelector('[data-testid="layers-view-toggle"]'),
+      ).toBeNull();
+      expect(hostEl.querySelector('[data-testid="show-fleet-btn"]')).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="optics-drawer-toggle"]'),
+      ).not.toBeNull();
+
+      // Swap to 50/50 Split while video leads -> heading states VIDEO SPLIT.
+      viewportStore.setPilotLayout("split");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
+      ).toContain("50/50 PFD + VIDEO SPLIT");
+      viewportStore.setPilotLayout("map");
+      flushSync();
+
+      // Pointer drag over full-surface live video is a no-op on cameraPose and tether.
+      viewportStore.tetherEntity(quad1.id);
+      flushSync();
+      const videoOverlayCanvas =
+        hostEl.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      videoOverlayCanvas.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: 120,
+          clientY: 120,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      videoOverlayCanvas.dispatchEvent(
+        new PointerEvent("pointermove", {
+          clientX: 220,
+          clientY: 180,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      videoOverlayCanvas.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          clientX: 220,
+          clientY: 180,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(viewportStore.tetheredEntityId).toBe(quad1.id);
+      expect(viewportStore.cameraPose).toBeNull();
+      viewportStore.tetherEntity(null);
+      flushSync();
 
       const mapToggle = hostEl.querySelector<HTMLButtonElement>(
         '[data-testid="pilot-surface-toggle"]',
@@ -3399,12 +3603,34 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(
         hostEl.querySelector('[data-testid="pilot-video-element"]'),
       ).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
+      ).toContain("MAP-PRIMARY + ATTITUDE PIP");
+      const restoredLayersBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="layers-view-toggle"]',
+      )!;
+      expect(restoredLayersBtn).not.toBeNull();
+      restoredLayersBtn.click();
+      flushSync();
+      const tiltBtnInMap = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="oblique-pitch-btn"]',
+      )!;
+      tiltBtnInMap.focus();
+      expect(document.activeElement).toBe(tiltBtnInMap);
+
       expect(mapToggle.textContent?.trim()).toBe("Show Video");
       mapToggle.click();
       flushSync();
       expect(
         hostEl.querySelector('[data-testid="pilot-video-element"]'),
       ).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="layers-view-drawer"]'),
+      ).toBeNull();
+      // Focus inside unmounted map-only drawer recovers safely to optics-drawer-toggle (never document.body).
+      expect(document.activeElement).toBe(
+        hostEl.querySelector('[data-testid="optics-drawer-toggle"]'),
+      );
 
       const pauseBtn = hostEl.querySelector<HTMLButtonElement>(
         '[data-testid="pilot-video-pause-btn"]',
@@ -10498,4 +10724,535 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       vi.useRealTimers();
     }
   }, 30_000);
+
+  // spec: cop-ui / Compact desktop viewport layout, persistent safety header, and non-modal Fleet panel controls
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  // spec: cop-ui / Primary attitude HUD, 4-state ControlAuthority banner, and external contact UI isolation
+  it("bounds collapsed-Inspector Show fleet URLs to fresh-load Inspector-open width without overriding explicit camera hashes and keeps PilotWorkspace toolbar mounted across standby, ownship, poisoned, and contact", () => {
+    const originLla: [number, number, number] = [37.7749, -122.4194, 15];
+    const westNed: [number, number, number] = [0, 0, -15];
+    const eastNed: [number, number, number] = [0, 25_000, 0];
+    const nowMs = Date.now();
+    const isoNow = new Date(nowMs).toISOString();
+
+    // Test both #cam= (anchored LLA) and #ned= (local-only without global LLA) Show fleet URL reload from collapsed Inspector (1002 px) into fresh-load open Inspector (698 px).
+    for (const anchored of [true, false] as const) {
+      const ws1 = new MockWebSocketRig();
+      const ws2 = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        url: "ws://127.0.0.1:8081/ws",
+        createSocket: ws1.createSocket,
+      });
+      const skgStore = createSkgStore({
+        url: "ws://127.0.0.1:8082/ws",
+        createSocket: ws2.createSocket,
+      });
+      const viewportStore = createViewportStore({ skgStore });
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1.latest.serverOpen();
+      ws2.latest.serverOpen();
+
+      const westLla = anchored ? localNedToLla(westNed, originLla)! : null;
+      const eastLla = anchored ? localNedToLla(eastNed, originLla)! : null;
+      const vehWest = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "geo.location.latitude": westLla ? westLla[0] : 0,
+          "geo.location.longitude": westLla ? westLla[1] : 0,
+          "geo.location.altitude": westLla ? westLla[2] : 0,
+          "uxs.kinematics.ned": westNed,
+        },
+        { observedAt: isoNow, updatedAt: isoNow },
+      );
+      const vehEast = !anchored
+        ? buildVehicleStoredPayload(
+            2,
+            {
+              "uxs.domain.kind": "rover",
+              "geo.location.latitude": 0,
+              "geo.location.longitude": 0,
+              "geo.location.altitude": 0,
+              "uxs.kinematics.ned": eastNed,
+            },
+            { observedAt: isoNow, updatedAt: isoNow },
+          )
+        : null;
+      const poisonedId = "boxbotix.local.robotics.uxs.vehicle.3";
+      const contactId = "boxbotix.local.tak.cop.vessel.delta";
+
+      const prevW = window.innerWidth;
+      const prevH = window.innerHeight;
+      Object.defineProperty(window, "innerWidth", {
+        value: 1024,
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: 768,
+        configurable: true,
+      });
+
+      let mockCanvasWidth = 1002;
+      const clientWidthSpy = vi
+        .spyOn(HTMLElement.prototype, "clientWidth", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.getAttribute("data-testid") === "tactical-viewport") {
+            return mockCanvasWidth;
+          }
+          return 0;
+        });
+      const clientHeightSpy = vi
+        .spyOn(HTMLElement.prototype, "clientHeight", "get")
+        .mockImplementation(function (this: HTMLElement) {
+          if (this.getAttribute("data-testid") === "tactical-viewport") {
+            return 650;
+          }
+          return 0;
+        });
+
+      let latestHash = "";
+      const hostEl = document.createElement("div");
+      document.body.appendChild(hostEl);
+      const app = mount(WorkspaceShell, {
+        target: hostEl,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          now: () => nowMs,
+          onSyncHash: (h) => {
+            latestHash = h;
+          },
+        },
+      });
+      flushSync();
+
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: vehWest.id,
+          revision: 1,
+          payload: vehWest,
+        }),
+      );
+      if (vehEast) {
+        ws2.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: vehEast.id,
+            revision: 2,
+            payload: vehEast,
+          }),
+        );
+      }
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: poisonedId,
+          revision: 3,
+          error: "corrupt frame",
+        }),
+      );
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: contactId,
+          revision: 4,
+          payload: {
+            id: contactId,
+            triples: [
+              {
+                subject: contactId,
+                predicate: "dc.terms.title",
+                object: "Delta Vessel",
+                source: "ais",
+                timestamp: isoNow,
+                confidence: 1,
+              },
+              {
+                subject: contactId,
+                predicate: "cop.contact.source",
+                object: "ais",
+                source: "ais",
+                timestamp: isoNow,
+                confidence: 1,
+              },
+              ...(eastLla
+                ? [
+                    {
+                      subject: contactId,
+                      predicate: "geo.location.latitude",
+                      object: eastLla[0],
+                      source: "ais",
+                      timestamp: isoNow,
+                      confidence: 1,
+                    },
+                    {
+                      subject: contactId,
+                      predicate: "geo.location.longitude",
+                      object: eastLla[1],
+                      source: "ais",
+                      timestamp: isoNow,
+                      confidence: 1,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        }),
+      );
+      ws2.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 4,
+        }),
+      );
+      flushSync();
+
+      // Collapse Inspector (canvas expands to 1002 px) while Roster stays closed, then click Show fleet!
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="cop-inspector-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="cop-workspace"]')
+          ?.getAttribute("data-inspector-open"),
+      ).toBe("false");
+
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="show-fleet-btn"]')!
+        .click();
+      flushSync();
+      expect(latestHash).toContain(anchored ? "cam=" : "ned=");
+
+      // Fresh same-window reload restores Inspector open (698 px canvas) WITHOUT overriding explicit camera hash!
+      const restoredViewport = createViewportStore({
+        skgStore,
+        initialHash: latestHash,
+      });
+      expect(restoredViewport.hasExplicitCamera).toBe(true);
+      const pose = restoredViewport.cameraPose!;
+      expect(pose).not.toBeNull();
+      const restoredCenterNed: [number, number] =
+        anchored && pose.latDeg !== null && pose.lonDeg !== null
+          ? (() => {
+              const n = llaToLocalNed(
+                [pose.latDeg, pose.lonDeg, originLla[2]],
+                originLla,
+              )!;
+              return [n[0], n[1]];
+            })()
+          : [pose.northM, pose.eastM];
+
+      const reloadAdapter = new NedGridAdapter({
+        widthPx: 698,
+        heightPx: 650,
+        originLla: anchored ? originLla : null,
+        centerNed: restoredCenterNed,
+        zoomPxPerM: pose.zoomPxPerM,
+      });
+      for (const pt of [
+        { ned: westNed, clampToGround: false },
+        { ned: eastNed, clampToGround: true },
+      ]) {
+        const px = reloadAdapter.project(pt);
+        expect(px.visible).toBe(true);
+        expect(px.x).toBeGreaterThanOrEqual(48);
+        expect(px.x).toBeLessThanOrEqual(698 - 48);
+      }
+
+      // Switch to Vehicle workspace and verify pilot-toolbar stays mounted across standby, ownship (map & split), poisoned, and contact with contact isolation!
+      viewportStore.setWorkspace("pilot");
+      for (const selId of [null, vehWest.id, poisonedId, contactId]) {
+        viewportStore.selectEntity(selId);
+        for (const layout of ["map", "split"] as const) {
+          viewportStore.setPilotLayout(layout);
+          flushSync();
+          expect(
+            hostEl.querySelector('[data-testid="pilot-toolbar"]'),
+          ).not.toBeNull();
+          if (selId === contactId) {
+            expect(
+              hostEl.querySelector('[data-testid="pilot-contact-isolation"]'),
+            ).not.toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="pilot-video-controls"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="pilot-layout-toggle"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="authority-badge"]'),
+            ).toBeNull();
+            expect(
+              hostEl.querySelector('[data-testid="armed-badge"]'),
+            ).toBeNull();
+          }
+        }
+      }
+
+      clientWidthSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      Object.defineProperty(window, "innerWidth", {
+        value: prevW,
+        configurable: true,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        value: prevH,
+        configurable: true,
+      });
+    }
+  });
+
+  // spec: cop-ui / Task-modal 4-workspace shell, invariant safety topbar, and Fleet Filmstrip
+  it("renders whole telemetry and fleet-data stream stateLabel strings with zero .stream-sub-detail split across all-stale, partial, and reconnecting telemetry paired with synced, reconnecting, and offline fleet data", () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_766_000_000_000;
+      vi.setSystemTime(nowMs);
+      const ws1Rig = new MockWebSocketRig();
+      const ws2Rig = new MockWebSocketRig();
+      const telemetryStore = createTelemetryStore({
+        now: () => nowMs,
+        createSocket: ws1Rig.createSocket,
+      });
+      const skgStore = createSkgStore({
+        now: () => nowMs,
+        createSocket: ws2Rig.createSocket,
+      });
+      const viewportStore = createViewportStore({ skgStore });
+      telemetryStore.connect();
+      skgStore.connect();
+      ws1Rig.latest.serverOpen();
+      ws2Rig.latest.serverOpen();
+
+      const hostEl = document.createElement("div");
+      document.body.appendChild(hostEl);
+      const app = mount(WorkspaceShell, {
+        target: hostEl,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          now: () => nowMs,
+        },
+      });
+
+      const staleIso = new Date(nowMs - 754_000).toISOString(); // 12m 34s old
+      const freshIso = new Date(nowMs).toISOString();
+      for (let sysid = 6; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 12,
+        }),
+      );
+      for (let sysid = 1; sysid <= 5; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: freshIso, updatedAt: freshIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 12 + sysid,
+            payload: veh,
+          }),
+        );
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "data",
+            subject: `bbops.telemetry.${sysid}`,
+            timestamp: nowMs,
+            payload: {
+              sysid,
+              domain: "quadcopter",
+              seq: 1,
+              msg_id: 31,
+              quat_wxyz: [1, 0, 0, 0],
+              body_rates: [0, 0, 0],
+              ned_xyz: [0, 0, -10],
+              ned_vel: [0, 0, 0],
+              lat_lon_alt: [37.7749, -122.4194, 25],
+              has_global_pos: true,
+              hdg_deg: 0,
+              timestamp: nowMs,
+            },
+          }),
+        );
+      }
+      flushSync();
+
+      const telPill = () =>
+        hostEl.querySelector<HTMLElement>(
+          '[data-testid="stream-pill-telemetry"]',
+        )!;
+      const fleetPill = () =>
+        hostEl.querySelector<HTMLElement>('[data-testid="stream-pill-fleet"]')!;
+
+      const assertWholePills = (expectedTel: string, expectedFleet: string) => {
+        expect(hostEl.querySelector(".stream-sub-detail")).toBeNull();
+        expect(telPill().textContent?.replace(/\s+/g, " ").trim()).toBe(
+          expectedTel,
+        );
+        expect(fleetPill().textContent?.replace(/\s+/g, " ").trim()).toBe(
+          expectedFleet,
+        );
+        expect(telPill().getAttribute("title")).toContain(expectedTel);
+        expect(fleetPill().getAttribute("title")).toContain(expectedFleet);
+      };
+
+      // 1. Partial telemetry (5/12 live) against synced, reconnecting, and offline Fleet data.
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Partial (5/12 live)",
+        "Fleet data: Offline · last known",
+      );
+
+      // 2. All-stale telemetry (0/12 live, 12m 34s old) against synced, reconnecting, and offline Fleet data.
+      ws1Rig.latest.serverDrop(1006);
+      telemetryStore.connect();
+      ws1Rig.latest.serverOpen();
+      skgStore.connect();
+      ws2Rig.latest.serverOpen();
+      for (let sysid = 1; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 20 + sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 32,
+        }),
+      );
+      flushSync();
+
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Vehicle data 12m 34s old (0/12 live)",
+        "Fleet data: Offline · last known",
+      );
+
+      // 3. Reconnecting telemetry against synced, reconnecting, and offline Fleet data.
+      ws1Rig.latest.serverDrop(1006);
+      skgStore.connect();
+      ws2Rig.latest.serverOpen();
+      for (let sysid = 1; sysid <= 12; sysid += 1) {
+        const veh = buildVehicleStoredPayload(
+          sysid,
+          { "uxs.domain.kind": "quadcopter" },
+          { observedAt: staleIso, updatedAt: staleIso },
+        );
+        ws2Rig.latest.serverMessage(
+          JSON.stringify({
+            type: "put",
+            bucket: "ENTITY_STATES",
+            key: veh.id,
+            revision: 40 + sysid,
+            payload: veh,
+          }),
+        );
+      }
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 52,
+        }),
+      );
+      flushSync();
+
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Live · synced (12)",
+      );
+      ws2Rig.latest.serverDrop(1006);
+      flushSync();
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Reconnecting · last known",
+      );
+      skgStore.disconnect();
+      flushSync();
+      assertWholePills(
+        "Telemetry: Reconnecting…",
+        "Fleet data: Offline · last known",
+      );
+
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

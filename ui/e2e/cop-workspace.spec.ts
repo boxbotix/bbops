@@ -407,14 +407,20 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(toolbarClearance.glyphPixelsUnderToolbar).toBe(0);
     expect(toolbarClearance.eastAxisLabelPixels).toBeGreaterThan(20);
 
-    // 3. Hit-test Quadcopter #1 directly on COP TacticalCanvas (NED [24, -14] at default 4 px/m zoom).
+    // 3. Initial auto-fit keeps empty URL hash "" clean while centering the 3-vehicle + 1-contact fleet (NED [-1, 4] at 4 px/m); hit-test Quadcopter #1 (NED [24, -14]).
+    expect(new URL(page.url()).hash).toBe("");
+    await expect(page.getByTestId("workspace-title")).toHaveText("bbops");
+    await expect(page.getByTestId("workspace-title")).toHaveAttribute(
+      "title",
+      /bbops COP\/GCS/,
+    );
     const initialCanvasSize = await page
       .locator(".safety-hud-canvas")
       .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
     await page.locator(".safety-hud-canvas").click({
       position: {
-        x: initialCanvasSize.w * 0.5 + -14 * 4,
-        y: initialCanvasSize.h * 0.5 - 24 * 4,
+        x: initialCanvasSize.w * 0.5 + (-14 - 4) * 4,
+        y: initialCanvasSize.h * 0.5 - (24 - -1) * 4,
       },
     });
     await expect
@@ -451,7 +457,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         .getByRole("button", { name: "Analysis [K]" }),
     ).toBeVisible();
 
-    // Exercise COP canvas double-click tether plus keyboard hotkeys T (Tether), C (Chase), H (Declutter), and Escape (Clear).
+    // Exercise COP canvas double-click tether plus keyboard hotkeys T (Tether), C (Chase), H (Declutter inside Layers & View), and scoped Escape.
     const tetherBtn = page.getByRole("button", { name: "Tether [T]" });
     const chaseBtn = page.getByRole("button", { name: "Chase [C]" });
     const liveCanvasSize = await page
@@ -459,8 +465,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
     await page.locator(".safety-hud-canvas").dblclick({
       position: {
-        x: liveCanvasSize.w * 0.5 + 28 * 4,
-        y: liveCanvasSize.h * 0.5 - -18 * 4,
+        x: liveCanvasSize.w * 0.5 + (28 - 4) * 4,
+        y: liveCanvasSize.h * 0.5 - (-18 - -1) * 4,
       },
     });
     await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
@@ -476,18 +482,30 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.keyboard.press("c");
     await expect(chaseBtn).toHaveAttribute("aria-pressed", "true");
 
+    const layersViewToggle = page.getByTestId("layers-view-toggle");
+    await layersViewToggle.click();
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "true");
     await page.keyboard.press("h");
     await expect(
-      page.getByRole("button", { name: "minimal", exact: true }),
+      page.getByRole("button", { name: "Key labels", exact: true }),
     ).toHaveAttribute("aria-pressed", "true");
     await page.keyboard.press("h");
     await expect(
-      page.getByRole("button", { name: "tactical", exact: true }),
+      page.getByRole("button", { name: "Minimal labels", exact: true }),
     ).toHaveAttribute("aria-pressed", "true");
     await page.keyboard.press("h");
-    await expect(
-      page.getByRole("button", { name: "none", exact: true }),
-    ).toHaveAttribute("aria-pressed", "true");
+    const allLabelsBtn = page.getByRole("button", {
+      name: "All labels",
+      exact: true,
+    });
+    await expect(allLabelsBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 1st Escape inside Layers & View closes the popover and returns focus to layers-view-toggle without clearing tether; 2nd Escape untethers!
+    await allLabelsBtn.focus();
+    await page.keyboard.press("Escape");
+    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+    await expect(layersViewToggle).toBeFocused();
+    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
 
     await page.keyboard.press("Escape");
     await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
@@ -1096,7 +1114,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       };
     });
     expect(postCanvasTab).toEqual({
-      text: "quadcopter",
+      text: "Show fleet",
       inToolbar: true,
       focusVisible: true,
       unobstructed: true,
@@ -1294,6 +1312,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       .getByRole("button", { name: /^Tether\b/ });
     await expect(tetherRegularBtn).toHaveAttribute("aria-pressed", "true");
 
+    await page.getByTestId("layers-view-toggle").click();
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Accessibility.enable");
     const readDeclutterAx = async () => {
@@ -1301,19 +1320,24 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       const groupNode = nodes.find(
         (n) => n.role?.value === "group" && n.name?.value === "HUD declutter",
       );
-      const levelButtons = ["none", "minimal", "tactical"].map((lvl) => {
-        const btn = nodes.find(
-          (n) => n.role?.value === "button" && n.name?.value === lvl,
-        );
-        const keyshortcuts =
-          btn?.properties?.find((p) => p.name === "keyshortcuts")?.value
-            ?.value ?? null;
-        return {
-          name: lvl,
-          description: btn?.description?.value ?? "",
-          keyshortcuts,
-        };
-      });
+      const levelButtons = ["All labels", "Key labels", "Minimal labels"].map(
+        (lvl) => {
+          const btn = nodes.find(
+            (n) => n.role?.value === "button" && n.name?.value === lvl,
+          );
+          const keyshortcuts =
+            btn?.properties?.find((p) => p.name === "keyshortcuts")?.value
+              ?.value ?? null;
+          return {
+            name: lvl,
+            hasCycleHint: (btn?.description?.value ?? "").includes(
+              "(H cycles density)",
+            ),
+            hasPlainTooltip: (btn?.description?.value ?? "").length > 15,
+            keyshortcuts,
+          };
+        },
+      );
       return {
         groupDescription: groupNode?.description?.value ?? "",
         levelButtons,
@@ -1324,18 +1348,21 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       groupDescription: "Press H to cycle HUD declutter levels",
       levelButtons: [
         {
-          name: "none",
-          description: "HUD declutter: none",
+          name: "All labels",
+          hasCycleHint: true,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
         {
-          name: "minimal",
-          description: "HUD declutter: minimal",
+          name: "Key labels",
+          hasCycleHint: true,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
         {
-          name: "tactical",
-          description: "HUD declutter: tactical",
+          name: "Minimal labels",
+          hasCycleHint: true,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
       ],
@@ -1362,23 +1389,27 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       groupDescription: "",
       levelButtons: [
         {
-          name: "none",
-          description: "HUD declutter: none",
+          name: "All labels",
+          hasCycleHint: false,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
         {
-          name: "minimal",
-          description: "HUD declutter: minimal",
+          name: "Key labels",
+          hasCycleHint: false,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
         {
-          name: "tactical",
-          description: "HUD declutter: tactical",
+          name: "Minimal labels",
+          hasCycleHint: false,
+          hasPlainTooltip: true,
           keyshortcuts: null,
         },
       ],
     });
     await cdp.detach();
+    await page.getByTestId("layers-view-close").click();
 
     // Character keys are ignored when off; Escape still clears camera tether.
     for (const key of ["d", "b", "k", "l", "2", "c", "h"]) {
@@ -1963,8 +1994,58 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       { timeout: 15_000 },
     );
 
-    // At 1024x768: Roster body is hidden (deduplicating FleetFilmstrip), while TacticalCanvas + Inspector + FleetFilmstrip all fit in [0, 768].
+    // At 1024x768, 1280x720, and 1440x900: topbar height and TacticalCanvas y-offset shift by 0 px across standby -> UXS vehicle -> external contact selection!
     await expect(page.locator("#cop-roster-body")).toBeHidden();
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1280, height: 720 },
+      { width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize(vp);
+      await page.evaluate(() => {
+        window.location.hash = "";
+      });
+      await expect(page.getByTestId("authority-banner-standby")).toBeVisible();
+      const standbyTopbar = (await page
+        .getByTestId("invariant-safety-topbar")
+        .boundingBox())!;
+      const standbyCanvas = (await page
+        .locator(".safety-hud-canvas")
+        .boundingBox())!;
+
+      await page
+        .locator(
+          `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+        )
+        .click();
+      await expect(page.getByTestId("vehicle-authority-banner")).toBeVisible();
+      const vehTopbar = (await page
+        .getByTestId("invariant-safety-topbar")
+        .boundingBox())!;
+      const vehCanvas = (await page
+        .locator(".safety-hud-canvas")
+        .boundingBox())!;
+      expect(vehTopbar.height).toBe(standbyTopbar.height);
+      expect(vehCanvas.y).toBe(standbyCanvas.y);
+
+      await page
+        .locator(
+          `[data-testid="filmstrip-item"][data-entity-id="${info.externalContactId}"]`,
+        )
+        .click();
+      await expect(page.getByTestId("external-contact-banner")).toBeVisible();
+      const ctTopbar = (await page
+        .getByTestId("invariant-safety-topbar")
+        .boundingBox())!;
+      const ctCanvas = (await page
+        .locator(".safety-hud-canvas")
+        .boundingBox())!;
+      expect(ctTopbar.height).toBe(standbyTopbar.height);
+      expect(ctCanvas.y).toBe(standbyCanvas.y);
+      await assertZeroHorizontalPageOverflow();
+    }
+
+    await page.setViewportSize({ width: 1024, height: 768 });
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
@@ -1981,7 +2062,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "title",
       "P2 CompanionTeleop · companion-teleop",
     );
-    await expect(page.getByTestId("cop-summary-propulsion")).toHaveText(
+    await expect(page.getByTestId("cop-summary-propulsion")).toHaveCount(0);
+    await expect(page.getByTestId("armed-badge")).toHaveText(
       /^(ARMED|DISARMED)$/,
     );
     await expect(page.getByTestId("cop-summary-freshness")).toContainText(
@@ -2013,11 +2095,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       1024,
       768,
     );
-    await assertInViewport(
-      page.getByTestId("cop-summary-propulsion"),
-      1024,
-      768,
-    );
+    await assertInViewport(page.getByTestId("armed-badge"), 1024, 768);
     await assertInViewport(
       page.getByTestId("cop-summary-freshness"),
       1024,
@@ -2028,7 +2106,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(boxesOverlap(canvas1024, inspector1024)).toBe(false);
     expect(topbar1024.y).toBeGreaterThanOrEqual(0);
 
-    // Resize to 1440x900: both Roster and Inspector default open side-by-side with TacticalCanvas and zero page scroll.
+    // Resize to 1440x900: Roster defaults collapsed so FleetFilmstrip leads as the single visible switcher; opening Roster hides FleetFilmstrip and renders unclipped ARMED labels.
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(page.getByTestId("cop-workspace")).toHaveAttribute(
       "data-layout-tier",
@@ -2036,9 +2114,31 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
     await expect(page.getByTestId("cop-roster-toggle")).toHaveAttribute(
       "aria-expanded",
-      "true",
+      "false",
     );
+    await expect(page.locator("#cop-roster-body")).toBeHidden();
+    await expect(page.getByTestId("fleet-filmstrip")).toBeVisible();
+
+    await page.getByTestId("cop-roster-toggle").click();
     await expect(page.locator("#cop-roster-body")).toBeVisible();
+    await expect(page.getByTestId("fleet-filmstrip")).toHaveCount(0);
+    const rosterArmedCheck = await page
+      .locator('[data-testid="cop-roster-vehicle"] .roster-sub')
+      .evaluateAll((els) =>
+        els.map((el) => ({
+          text: el.textContent?.trim() ?? "",
+          unclipped: el.scrollWidth <= el.clientWidth + 1,
+        })),
+      );
+    expect(rosterArmedCheck.length).toBeGreaterThanOrEqual(3);
+    expect(
+      rosterArmedCheck.every(
+        (item) =>
+          /\bARMED\b/.test(item.text) &&
+          !item.text.includes("…") &&
+          item.unclipped,
+      ),
+    ).toBe(true);
     expect(await page.evaluate(() => window.scrollY)).toBe(0);
     await assertZeroHorizontalPageOverflow();
 
@@ -2063,11 +2163,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       1440,
       900,
     );
-    await assertInViewport(
-      page.getByTestId("cop-summary-propulsion"),
-      1440,
-      900,
-    );
+    await assertInViewport(page.getByTestId("armed-badge"), 1440, 900);
     await assertInViewport(
       page.getByTestId("cop-summary-freshness"),
       1440,
@@ -2075,6 +2171,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
     expect(boxesOverlap(roster1440, canvas1440)).toBe(false);
     expect(boxesOverlap(canvas1440, inspector1440)).toBe(false);
+    await page.getByTestId("cop-roster-toggle").click();
+    await expect(page.getByTestId("fleet-filmstrip")).toBeVisible();
 
     // Phase C: Stage #40 Diagnostics draft + Analysis query, then verify keyboard open/close, focus return, scoped Escape vs camera tether, and Focus Map at 1024x768.
     await page.getByTestId("workspace-tab-bench").click();
@@ -2132,13 +2230,21 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "tether=",
     );
 
-    // Changing tactical layers, domain filters, declutter, or camera controls preserves manually collapsed Inspector, whereas picking UXS #1 on TacticalCanvas (even when already selected) reopens it!
+    // Changing tactical layers, domain filters, declutter, or camera controls inside non-modal Layers & View preserves manually collapsed Inspector, whereas picking UXS #1 on TacticalCanvas (even when already selected) reopens it!
     await expect
       .poll(() => new URL(page.url()).hash)
       .toContain(`sel=${info.vehicles.quadcopter}`);
+    const layersViewBtn = page.getByTestId("layers-view-toggle");
+    await layersViewBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(layersViewBtn).toHaveAttribute("aria-expanded", "true");
+    // Natural Tab order moves directly from layers-view-toggle into layers-view-close inside the open popover!
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("layers-view-close")).toBeFocused();
+
     const trailsBtn = page
       .getByRole("group", { name: "Tactical layers" })
-      .getByRole("button", { name: "trails" });
+      .getByRole("button", { name: "Trails" });
     await trailsBtn.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
     await trailsBtn.click();
@@ -2146,11 +2252,14 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     const roverDomainBtn = page
       .getByRole("group", { name: "UXS domain filter" })
-      .getByRole("button", { name: "rover" });
+      .getByRole("button", { name: "Rover" });
     await roverDomainBtn.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
     await roverDomainBtn.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
+    await page.keyboard.press("Escape");
+    await expect(layersViewBtn).toHaveAttribute("aria-expanded", "false");
+    await expect(layersViewBtn).toBeFocused();
 
     const tetherToolbarBtn = page
       .getByRole("group", { name: "Camera tracking" })
@@ -2175,10 +2284,122 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       },
     });
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
-    await tetherToolbarBtn.click();
-    await expect(tetherToolbarBtn).toHaveAttribute("aria-pressed", "false");
 
-    // Collapse again, verify digit hotkey "1" also reopens collapsed Inspector, and Focus Map moves focus directly to TacticalCanvas!
+    // Wide 25 km spread at 1024x768 + Show fleet + settled #cam= URL restore + #ned=0,0,4,0 explicit camera precedence:
+    // Move AIS Vessel Harbor-7 to ~25.0 km NE (15 km N, 20 km E from [37.7749, -122.4194]), click Show fleet while tethered,
+    // and verify both ownship (#22c55e) and 25 km contact (#22d3ee) render inside usable padded bounds before and after URL restore!
+    await copStack.upsertExternalContact({
+      id: info.externalContactId,
+      title: "AIS Vessel Harbor-7",
+      contact_type: "surface-vessel",
+      source: "ais-receiver-1",
+      feed_status: "live",
+      latitude: 37.9098,
+      longitude: -122.1917,
+    });
+    const measureEndpointPixelCentroids = async (targetPage = page) =>
+      targetPage.evaluate(() => {
+        const hud = document.querySelector(
+          ".safety-hud-canvas",
+        ) as HTMLCanvasElement | null;
+        const tb = document.querySelector(
+          '[data-testid="viewport-toolbar"]',
+        ) as HTMLElement | null;
+        const ctx = hud?.getContext("2d");
+        if (!hud || !ctx || hud.width === 0 || hud.height === 0) return null;
+        const dprX = hud.width / hud.clientWidth;
+        const dprY = hud.height / hud.clientHeight;
+        const hudRect = hud.getBoundingClientRect();
+        const tbBottom = tb
+          ? tb.getBoundingClientRect().bottom - hudRect.top
+          : 44;
+        const { data, width, height } = ctx.getImageData(
+          0,
+          0,
+          hud.width,
+          hud.height,
+        );
+        let greenN = 0;
+        let greenX = 0;
+        let greenY = 0;
+        let cyanN = 0;
+        let cyanX = 0;
+        let cyanY = 0;
+        for (let py = 0; py < height; py += 1) {
+          for (let px = 0; px < width; px += 1) {
+            const idx = (py * width + px) * 4;
+            const r = data[idx]!;
+            const g = data[idx + 1]!;
+            const b = data[idx + 2]!;
+            const a = data[idx + 3]!;
+            if (a < 120) continue;
+            if (g > 165 && r < 95 && b < 130) {
+              greenN += 1;
+              greenX += px / dprX;
+              greenY += py / dprY;
+            } else if (b > 190 && g > 170 && r < 95) {
+              cyanN += 1;
+              cyanX += px / dprX;
+              cyanY += py / dprY;
+            }
+          }
+        }
+        return {
+          clientW: hud.clientWidth,
+          clientH: hud.clientHeight,
+          tbBottom,
+          greenN,
+          greenCx: greenN > 0 ? greenX / greenN : -1,
+          greenCy: greenN > 0 ? greenY / greenN : -1,
+          cyanN,
+          cyanCx: cyanN > 0 ? cyanX / cyanN : -1,
+          cyanCy: cyanN > 0 ? cyanY / cyanN : -1,
+        };
+      });
+
+    // Collapse Inspector first (with Roster closed, widening live canvas to ~1002 px) before clicking Show fleet on the 25 km spread,
+    // so the settled #cam= URL must still fit both 25 km endpoints when reloaded in the same 1024x768 window with Inspector defaulted open (~698 px)!
+    await inspectorToggle.click();
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
+
+    await page.getByTestId("show-fleet-btn").click();
+    await expect(tetherToolbarBtn).toHaveAttribute("aria-pressed", "false");
+    await expect.poll(() => new URL(page.url()).hash).toContain("cam=");
+    expect(new URL(page.url()).hash).toContain(
+      `sel=${info.vehicles.quadcopter}`,
+    );
+    const settledShowFleetUrl = page.url();
+
+    const assertBoth25KmEndpointsInUsableBounds = async (targetPage = page) => {
+      await expect
+        .poll(
+          async () => {
+            const m = await measureEndpointPixelCentroids(targetPage);
+            return Boolean(
+              m &&
+              m.greenN > 10 &&
+              m.cyanN > 8 &&
+              m.cyanCx > m.greenCx + 150 &&
+              m.cyanCy < m.greenCy - 100 &&
+              m.greenCx >= 32 &&
+              m.greenCx <= m.clientW - 32 &&
+              m.greenCy >= m.tbBottom + 8 &&
+              m.greenCy <= m.clientH - 32 &&
+              m.cyanCx >= 32 &&
+              m.cyanCx <= m.clientW - 32 &&
+              m.cyanCy >= m.tbBottom + 8 &&
+              m.cyanCy <= m.clientH - 32,
+            );
+          },
+          { timeout: 10_000 },
+        )
+        .toBe(true);
+    };
+    await assertBoth25KmEndpointsInUsableBounds(page);
+
+    // Reopen Inspector, then collapse again, verify digit hotkey "1" also reopens collapsed Inspector, and Focus Map moves focus directly to TacticalCanvas!
+    await inspectorToggle.click();
+    await expect(inspectorToggle).toHaveAttribute("aria-expanded", "true");
     await inspectorToggle.click();
     await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");
     await page.keyboard.press("1");
@@ -2204,7 +2425,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "UXS-LONG-CALLSIGN-" + "AUTONOMOUS-MARITIME-PATROL-".repeat(5);
     const nowIso = new Date().toISOString();
     expect(activeGraphSocket).not.toBeNull();
-    for (let sysid = 4; sysid <= 15; sysid += 1) {
+    for (let sysid = 4; sysid <= 22; sysid += 1) {
       const entityId = `${info.org}.${info.platform}.robotics.uxs.vehicle.${sysid}`;
       const domain =
         sysid % 3 === 0
@@ -2274,7 +2495,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       );
     }
 
-    await expect(rosterToggle).toContainText("Roster (17)", {
+    await expect(rosterToggle).toContainText("Roster (24)", {
       timeout: 10_000,
     });
     await expect(page.getByTestId("fleet-fault-badge")).toBeVisible();
@@ -2346,6 +2567,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await assertZeroHorizontalPageOverflow();
+    await rosterToggle.click();
+    await expect(rosterToggle).toHaveAttribute("aria-expanded", "false");
 
     // Phase E: 200% zoom equivalents (720x450 and 512x384 CSS px) — vertical scroll reaches all controls without clipping or horizontal overflow, and sticky topbar preserves focus clearance!
     for (const [zoomW, zoomH] of [
@@ -2484,6 +2707,71 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(afterFocusMap.withinBottom).toBe(true);
       expect(afterFocusMap.visibleHeight).toBeGreaterThanOrEqual(180);
       expect(afterFocusMap.unobscuredCanvasHit).toBe(true);
+
+      // At 200% zoom (including 512x384 stacked ~240px canvas), .viewport-toolbar-row stays on one horizontal row,
+      // and opening Layers & View bounds the drawer inside .tactical-viewport with internal scroll so Tab and pointer hit-testing reach 35° Tilt!
+      const toolbarSingleRow = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLButtonElement>(
+            ".viewport-toolbar-row .chip-group > button.chip",
+          ),
+        );
+        const ys = btns.map((b) => b.getBoundingClientRect().top);
+        return ys.length >= 8 && Math.max(...ys) - Math.min(...ys) <= 1.5;
+      });
+      expect(toolbarSingleRow).toBe(true);
+
+      const lvToggleZoom = page.getByTestId("layers-view-toggle");
+      await lvToggleZoom.scrollIntoViewIfNeeded();
+      await lvToggleZoom.click();
+      await expect(lvToggleZoom).toHaveAttribute("aria-expanded", "true");
+      for (let tabStep = 0; tabStep < 24; tabStep += 1) {
+        if (
+          await page
+            .getByTestId("oblique-pitch-btn")
+            .evaluate((el) => document.activeElement === el)
+        ) {
+          break;
+        }
+        await page.keyboard.press("Tab");
+      }
+      await expect(page.getByTestId("oblique-pitch-btn")).toBeFocused();
+      const drawerBoundsZoom = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>(
+          '[data-testid="tactical-viewport"]',
+        )!;
+        const dr = document.querySelector<HTMLElement>(
+          '[data-testid="layers-view-drawer"]',
+        )!;
+        const tilt = document.querySelector<HTMLElement>(
+          '[data-testid="oblique-pitch-btn"]',
+        )!;
+        const vpR = vp.getBoundingClientRect();
+        const drR = dr.getBoundingClientRect();
+        const tiltR = tilt.getBoundingClientRect();
+        return {
+          drawerInsideViewport:
+            drR.top >= vpR.top - 1 && drR.bottom <= vpR.bottom + 1,
+          tiltVisibleInDrawer:
+            tiltR.top >= drR.top - 1 && tiltR.bottom <= drR.bottom + 1,
+        };
+      });
+      expect(drawerBoundsZoom).toEqual({
+        drawerInsideViewport: true,
+        tiltVisibleInDrawer: true,
+      });
+      await page.getByTestId("oblique-pitch-btn").click();
+      await expect(page.getByTestId("oblique-pitch-btn")).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await page.getByTestId("oblique-pitch-btn").click();
+      await expect(page.getByTestId("oblique-pitch-btn")).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+      await page.keyboard.press("Escape");
+      await expect(lvToggleZoom).toHaveAttribute("aria-expanded", "false");
     }
 
     // Verify #40 Diagnostics draft on UXS #1 and Analysis session survived all panel toggles and 1024x768 <-> 1440x900 <-> 200% zoom resizes!
@@ -2507,6 +2795,49 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "data-status",
       "completed",
     );
+
+    // After #40 in-memory drafts are verified, verify settled Show fleet #cam= URL restore and #ned=0,0,4,0 precedence on primary page sequentially (zero concurrent WebGL2 SwiftShader contexts).
+    await copStack.upsertExternalContact({
+      id: `${info.org}.${info.platform}.tak.cop.vessel.longtrack`,
+      title: longContactTitle,
+      contact_type: "surface-vessel",
+      source: "ais-coastal-gateway-long-source-identifier",
+      feed_status: "live",
+      latitude: 37.7755,
+      longitude: -122.4185,
+      uncertainty_meters: 25,
+    });
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await page.goto("about:blank");
+    await page.goto(settledShowFleetUrl);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("cop-inspector-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    await assertBoth25KmEndpointsInUsableBounds(page);
+
+    await page.goto("about:blank");
+    await page.goto(`${info.baseURL}#ned=0,0,4,0`);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    const explicitSize = await page
+      .locator(".safety-hud-canvas")
+      .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+    await page.locator(".safety-hud-canvas").click({
+      position: {
+        x: explicitSize.w * 0.5 + -14 * 4,
+        y: explicitSize.h * 0.5 - 24 * 4,
+      },
+    });
+    await expect
+      .poll(() => new URL(page.url()).hash)
+      .toContain(`sel=${info.vehicles.quadcopter}`);
 
     expect(copStack.pageErrors).toEqual([]);
     expect(copStack.consoleErrors).toEqual([]);
@@ -3303,6 +3634,59 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED");
 
+    // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
+    const cmdsBeforeRoverRearm = commandPosts.length;
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await roverArmBtn.focus();
+    await page.keyboard.down(" ");
+    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
+    const reducedMotionAnimName = await page
+      .getByTestId("cmd-arm-progress")
+      .evaluate((el) => window.getComputedStyle(el).animationName);
+    expect(reducedMotionAnimName).not.toBe("none");
+    await page.waitForTimeout(680);
+    await page.keyboard.up(" ");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 2,
+      vehicle_id: roverVehicleKey,
+      action: "arm",
+    });
+
+    // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(80);
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+    }
+
+    // Disarm Rover #2 and navigate primary page to about:blank before opening coarseCtx so two WebGL2 SwiftShader clients never contend concurrently on 2-vCPU CI runners.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await roverDisarmBtn.click();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    await page.goto("about:blank");
+
     // Real coarse-pointer browser context (@media (pointer: coarse)) verifies >= 44x44 px Disarm hazard target,
     // >= 12 px clearance, and touch hold + slide-outside cancellation under implicit touch capture!
     const coarseCtx = await page
@@ -3423,48 +3807,6 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       );
     } finally {
       await coarseCtx.close();
-    }
-
-    // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
-    const cmdsBeforeRoverRearm = commandPosts.length;
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await roverArmBtn.focus();
-    await page.keyboard.down(" ");
-    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
-    const reducedMotionAnimName = await page
-      .getByTestId("cmd-arm-progress")
-      .evaluate((el) => window.getComputedStyle(el).animationName);
-    expect(reducedMotionAnimName).not.toBe("none");
-    await page.waitForTimeout(680);
-    await page.keyboard.up(" ");
-    await page.emulateMedia({ reducedMotion: "no-preference" });
-
-    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
-      timeout: 5_000,
-    });
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
-    expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
-    expect(commandPosts.at(-1)).toMatchObject({
-      sysid: 2,
-      vehicle_id: roverVehicleKey,
-      action: "arm",
-    });
-
-    // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).
-    for (const vp of [
-      { width: 1024, height: 768 },
-      { width: 1440, height: 900 },
-      { width: 720, height: 450 },
-      { width: 512, height: 384 },
-    ]) {
-      await page.setViewportSize(vp);
-      await page.waitForTimeout(80);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
     }
 
     expect(copStack.pageErrors).toEqual([]);

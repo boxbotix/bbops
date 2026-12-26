@@ -12,14 +12,18 @@ import { createTelemetryStore } from "../stores/telemetry.svelte";
 import { createViewportStore } from "../stores/viewport.svelte";
 import { handleViewportHotkey, isEditableHotkeyTarget } from "./hotkeys";
 import {
+  DEFAULT_ZOOM_PX_PER_M,
   MAX_ZOOM_PX_PER_M,
   MIN_ZOOM_PX_PER_M,
   NedGridAdapter,
   USV_CRAB_SPEED_DEADBAND_MPS,
+  WGS84_SEMI_MAJOR_M,
   WakeTrailBook,
   anchorSharedFrameOrigin,
   computeCrabAngleVectors,
+  computeFleetFitCamera,
   deriveNedOriginLla,
+  doesFleetCameraFit,
   llaToLocalNed,
   localNedToLla,
   resetSharedFrameOrigin,
@@ -29,6 +33,7 @@ import {
   resolveVehicleSafetyTone,
   wrapAngleSignedRad,
 } from "./ned-grid";
+import { MapLibreAdapter, type MapLibreMapLike } from "./maplibre-adapter";
 
 function createXorShift32(seed: number): () => number {
   let state = seed >>> 0 || 1;
@@ -3331,5 +3336,759 @@ describe("NedGridAdapter, tactical kinematics, and viewport hotkeys", () => {
       toolbarBottomPx,
     );
     expect(cornerOnly).toBeNull();
+  });
+
+  // spec: cop-ui / Terrain-clamped geodesy, chase and cockpit camera choreography, and shareable URL view-state handoff
+  it("fits wide 25 km+ and pitched multi-domain spreads inside padded bounds at <= 4 px/m and preserves bounds across settled #cam= and #ned= URL restore", () => {
+    const originLla: [number, number, number] = [37.7749, -122.4194, 15];
+    const insets = { topPx: 84, rightPx: 48, bottomPx: 48, leftPx: 48 };
+
+    // Empty points, non-positive viewport dimensions, or unanchored LLA-only contacts return null cleanly.
+    expect(
+      computeFleetFitCamera({ points: [], widthPx: 1024, heightPx: 724 }),
+    ).toBeNull();
+    expect(
+      computeFleetFitCamera({
+        points: [{ ned: [0, 0, 0] }],
+        widthPx: 0,
+        heightPx: 724,
+      }),
+    ).toBeNull();
+    expect(
+      computeFleetFitCamera({
+        points: [{ lla: [37.8, -122.4, 0] }],
+        originLla: null,
+        widthPx: 1024,
+        heightPx: 724,
+      }),
+    ).toBeNull();
+
+    // Single vehicle at mocksitl baseN = -70 m caps zoom at DEFAULT_ZOOM_PX_PER_M = 4 and centers inside padded usable box.
+    const singleFit = computeFleetFitCamera({
+      points: [{ ned: [-70, 0, 0], clampToGround: true }],
+      widthPx: 1024,
+      heightPx: 724,
+      insets,
+    });
+    expect(singleFit).not.toBeNull();
+    expect(singleFit!.zoomPxPerM).toBe(DEFAULT_ZOOM_PX_PER_M);
+    const singleAdapter = new NedGridAdapter({
+      widthPx: 1024,
+      heightPx: 724,
+      centerNed: singleFit!.centerNed,
+      zoomPxPerM: singleFit!.zoomPxPerM,
+    });
+    const singleProj = singleAdapter.project({
+      ned: [-70, 0, 0],
+      clampToGround: true,
+    });
+    expect(singleProj.x).toBeCloseTo(
+      (singleFit!.usableBounds.leftPx + singleFit!.usableBounds.rightPx) * 0.5,
+      6,
+    );
+    expect(singleProj.y).toBeCloseTo(
+      (singleFit!.usableBounds.topPx + singleFit!.usableBounds.bottomPx) * 0.5,
+      6,
+    );
+
+    // Independent Web Mercator + perspective MapLibre double for 25 km ownship + external contact spread in a 1024px window.
+    const createMercatorMapDouble = (
+      widthPx: number,
+      heightPx: number,
+    ): MapLibreMapLike => {
+      let centerLng = originLla[1];
+      let centerLat = originLla[0];
+      let zoomLevel = 15;
+      let bearingDeg = 0;
+      let pitchDeg = 0;
+      const mercatorX = (lng: number): number => (lng + 180) / 360;
+      const mercatorY = (lat: number): number => {
+        const sinLat = Math.sin((lat * Math.PI) / 180);
+        return 0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI);
+      };
+      return {
+        jumpTo(opts) {
+          if (opts.center) {
+            centerLng = opts.center[0];
+            centerLat = opts.center[1];
+          }
+          if (opts.zoom !== undefined) zoomLevel = opts.zoom;
+          if (opts.bearing !== undefined) bearingDeg = opts.bearing;
+          if (opts.pitch !== undefined) pitchDeg = opts.pitch;
+        },
+        project([lng, lat]) {
+          const worldSize = 512 * Math.pow(2, zoomLevel);
+          let dMercX = mercatorX(lng) - mercatorX(centerLng);
+          dMercX -= Math.round(dMercX);
+          const dx = dMercX * worldSize;
+          const dy = (mercatorY(lat) - mercatorY(centerLat)) * worldSize;
+          const bRad = (bearingDeg * Math.PI) / 180;
+          const cosB = Math.cos(bRad);
+          const sinB = Math.sin(bRad);
+          const rx = dx * cosB + dy * sinB;
+          const ry = -dx * sinB + dy * cosB;
+          const pRad = (pitchDeg * Math.PI) / 180;
+          const camDist = 1.5 * heightPx;
+          const zDepth = ry * Math.sin(pRad);
+          const persp = camDist / Math.max(64, camDist - zDepth);
+          return {
+            x: widthPx * 0.5 + rx * persp,
+            y: heightPx * 0.5 + ry * Math.cos(pRad) * persp,
+          };
+        },
+        unproject([x, y]) {
+          void x;
+          void y;
+          return { lng: centerLng, lat: centerLat };
+        },
+        resize() {},
+        setStyle() {},
+        remove() {},
+      };
+    };
+
+    const contact25KmNed: [number, number, number] = [15_000, 20_000, 0]; // hypot(15km, 20km) = 25,000 m exact!
+    const contact25KmLla = localNedToLla(contact25KmNed, originLla)!;
+    expect(contact25KmLla).not.toBeNull();
+    expect(Math.hypot(contact25KmNed[0], contact25KmNed[1])).toBeCloseTo(
+      25_000,
+      6,
+    );
+
+    for (const canvasWidthPx of [1024, 700]) {
+      const canvasHeightPx = 724;
+      const fit25Km = computeFleetFitCamera({
+        points: [
+          { ned: [0, 0, -25], clampToGround: false },
+          { lla: contact25KmLla, clampToGround: true },
+        ],
+        originLla,
+        widthPx: canvasWidthPx,
+        heightPx: canvasHeightPx,
+        insets,
+      });
+      expect(fit25Km).not.toBeNull();
+      // 25 km inside <= 1024 px MUST zoom below the old 0.05 px/m floor!
+      expect(fit25Km!.zoomPxPerM).toBeLessThan(0.05);
+      expect(fit25Km!.zoomPxPerM).toBeGreaterThanOrEqual(MIN_ZOOM_PX_PER_M);
+
+      const assertEndpointsInsideUsableBounds = (
+        centerNed: [number, number],
+        zoomPxPerM: number,
+      ): void => {
+        const nedAdapter = new NedGridAdapter({
+          widthPx: canvasWidthPx,
+          heightPx: canvasHeightPx,
+          originLla,
+          centerNed,
+          zoomPxPerM,
+        });
+        const mlAdapter = new MapLibreAdapter({
+          widthPx: canvasWidthPx,
+          heightPx: canvasHeightPx,
+          originLla,
+          centerNed,
+          zoomPxPerM,
+          map: createMercatorMapDouble(canvasWidthPx, canvasHeightPx),
+        });
+        for (const activeAdapter of [nedAdapter, mlAdapter]) {
+          const ownshipPx = activeAdapter.project({
+            ned: [0, 0, -25],
+            clampToGround: false,
+          });
+          const contactPx = activeAdapter.project({
+            lla: contact25KmLla,
+            clampToGround: true,
+          });
+          for (const px of [ownshipPx, contactPx]) {
+            expect(px.visible).toBe(true);
+            expect(px.x).toBeGreaterThanOrEqual(fit25Km!.usableBounds.leftPx);
+            expect(px.x).toBeLessThanOrEqual(fit25Km!.usableBounds.rightPx);
+            expect(px.y).toBeGreaterThanOrEqual(fit25Km!.usableBounds.topPx);
+            expect(px.y).toBeLessThanOrEqual(fit25Km!.usableBounds.bottomPx);
+          }
+        }
+      };
+
+      // 1. Immediate Show fleet / initial auto-fit camera placement keeps both 25 km endpoints inside usable bounds.
+      assertEndpointsInsideUsableBounds(
+        fit25Km!.centerNed,
+        fit25Km!.zoomPxPerM,
+      );
+
+      // 2. Settled #cam= geographic URL round-trip preserves usable bounds across both adapters.
+      const centerLla = localNedToLla(
+        [fit25Km!.centerNed[0], fit25Km!.centerNed[1], 0],
+        originLla,
+      )!;
+      const geoStore = createViewportStore();
+      geoStore.setCameraPose({
+        latDeg: centerLla[0],
+        lonDeg: centerLla[1],
+        zoomPxPerM: fit25Km!.zoomPxPerM,
+        bearingDeg: 0,
+      });
+      const camHash = geoStore.toUrlHash();
+      expect(camHash).toContain("cam=");
+      const restoredGeo = createViewportStore({ initialHash: camHash });
+      expect(restoredGeo.hasExplicitCamera).toBe(true);
+      const restoredGeoNed = llaToLocalNed(
+        [
+          restoredGeo.cameraPose!.latDeg!,
+          restoredGeo.cameraPose!.lonDeg!,
+          originLla[2],
+        ],
+        originLla,
+      )!;
+      assertEndpointsInsideUsableBounds(
+        [restoredGeoNed[0], restoredGeoNed[1]],
+        restoredGeo.cameraPose!.zoomPxPerM,
+      );
+
+      // 3. Settled #ned= local URL round-trip preserves usable bounds across both adapters.
+      const nedStore = createViewportStore();
+      nedStore.setCameraPose({
+        northM: fit25Km!.centerNed[0],
+        eastM: fit25Km!.centerNed[1],
+        zoomPxPerM: fit25Km!.zoomPxPerM,
+        bearingDeg: 0,
+      });
+      const nedHash = nedStore.toUrlHash();
+      expect(nedHash).toContain("ned=");
+      const restoredNed = createViewportStore({ initialHash: nedHash });
+      expect(restoredNed.hasExplicitCamera).toBe(true);
+      assertEndpointsInsideUsableBounds(
+        [restoredNed.cameraPose!.northM, restoredNed.cameraPose!.eastM],
+        restoredNed.cameraPose!.zoomPxPerM,
+      );
+    }
+
+    // 4. Generated PRNG property check across 120 rotated, pitched, and wide-extent fleets.
+    const rng = createXorShift32(0x139_f170);
+    let sawSingleDefaultCap = false;
+    let sawSub005WideExtent = false;
+    let sawObliqueElevated = false;
+    for (let i = 0; i < 120; i += 1) {
+      const widthPx = 360 + Math.floor(rng() * 1100);
+      const heightPx = 320 + Math.floor(rng() * 700);
+      const bearingRad = (rng() * 2 - 1) * Math.PI;
+      const pitchDeg = i % 3 === 0 ? 0 : i % 3 === 1 ? 35 : 60;
+      const count = i % 9 === 0 ? 1 : 2 + Math.floor(rng() * 6);
+      const spanScaleM = i % 4 === 0 ? 60_000 : 300 + rng() * 4_000;
+      const pts = Array.from({ length: count }, (_, idx) => {
+        const clampToGround = idx % 2 === 0;
+        const altM = clampToGround ? 0 : 15 + rng() * 180;
+        if (pitchDeg > 0 && !clampToGround) {
+          sawObliqueElevated = true;
+        }
+        return {
+          ned: [
+            (rng() - 0.5) * spanScaleM,
+            (rng() - 0.5) * spanScaleM,
+            -altM,
+          ] as [number, number, number],
+          clampToGround,
+        };
+      });
+      const res = computeFleetFitCamera({
+        points: pts,
+        widthPx,
+        heightPx,
+        bearingRad,
+        pitchDeg,
+        insets: {
+          topPx: 64 + Math.floor(rng() * 44),
+          rightPx: 32 + Math.floor(rng() * 32),
+          bottomPx: 36 + Math.floor(rng() * 36),
+          leftPx: 32 + Math.floor(rng() * 32),
+        },
+      });
+      expect(res).not.toBeNull();
+      expect(res!.zoomPxPerM).toBeGreaterThanOrEqual(MIN_ZOOM_PX_PER_M);
+      expect(res!.zoomPxPerM).toBeLessThanOrEqual(DEFAULT_ZOOM_PX_PER_M);
+      if (count === 1 && res!.zoomPxPerM === DEFAULT_ZOOM_PX_PER_M) {
+        sawSingleDefaultCap = true;
+      }
+      if (res!.zoomPxPerM < 0.05) {
+        sawSub005WideExtent = true;
+      }
+      const checkOrigin: [number, number, number] = [37.7749, -122.4194, 15];
+      const checkAdapter = new NedGridAdapter({
+        widthPx,
+        heightPx,
+        originLla: checkOrigin,
+        centerNed: res!.centerNed,
+        zoomPxPerM: res!.zoomPxPerM,
+        bearingRad,
+        pitchDeg,
+      });
+      const checkMlAdapter = new MapLibreAdapter({
+        widthPx,
+        heightPx,
+        originLla: checkOrigin,
+        centerNed: res!.centerNed,
+        zoomPxPerM: res!.zoomPxPerM,
+        bearingRad,
+        pitchDeg,
+        map: createMercatorMapDouble(widthPx, heightPx),
+      });
+      for (const activeAdapter of [checkAdapter, checkMlAdapter]) {
+        for (const p of pts) {
+          const proj = activeAdapter.project(p);
+          expect(proj.visible).toBe(true);
+          expect(proj.x).toBeGreaterThanOrEqual(
+            res!.usableBounds.leftPx - 1e-6,
+          );
+          expect(proj.x).toBeLessThanOrEqual(res!.usableBounds.rightPx + 1e-6);
+          expect(proj.y).toBeGreaterThanOrEqual(res!.usableBounds.topPx - 1e-6);
+          expect(proj.y).toBeLessThanOrEqual(res!.usableBounds.bottomPx + 1e-6);
+        }
+      }
+    }
+    expect(sawSingleDefaultCap).toBe(true);
+    expect(sawSub005WideExtent).toBe(true);
+    expect(sawObliqueElevated).toBe(true);
+
+    // 5. Tilted (35 deg and 60 deg) elevated single aircraft [0, 0, -250] and mixed 3D spreads fit inside usable bounds
+    // in both NedGridAdapter and perspective MapLibreAdapter immediately and after #cam=/#ned= URL restore.
+    for (const pitchDeg of [35, 60] as const) {
+      const tiltedCases: ReadonlyArray<
+        ReadonlyArray<{
+          readonly ned?: [number, number, number];
+          readonly lla?: [number, number, number];
+          readonly clampToGround: boolean;
+        }>
+      > = [
+        [{ ned: [0, 0, -250], clampToGround: false }],
+        [
+          { ned: [0, 0, 0], clampToGround: true },
+          { ned: [-400, 300, -350], clampToGround: false },
+          {
+            lla: localNedToLla([1_200, -800, -600], originLla)!,
+            clampToGround: false,
+          },
+        ],
+      ];
+      for (const casePoints of tiltedCases) {
+        const fitTilted = computeFleetFitCamera({
+          points: casePoints,
+          originLla,
+          widthPx: 700,
+          heightPx: 540,
+          pitchDeg,
+          insets,
+        });
+        expect(fitTilted).not.toBeNull();
+
+        const assertTiltedBounds = (
+          centerNed: [number, number],
+          zoomPxPerM: number,
+        ): void => {
+          const grid = new NedGridAdapter({
+            widthPx: 700,
+            heightPx: 540,
+            originLla,
+            centerNed,
+            zoomPxPerM,
+            pitchDeg,
+          });
+          const ml = new MapLibreAdapter({
+            widthPx: 700,
+            heightPx: 540,
+            originLla,
+            centerNed,
+            zoomPxPerM,
+            pitchDeg,
+            map: createMercatorMapDouble(700, 540),
+          });
+          for (const active of [grid, ml]) {
+            for (const pt of casePoints) {
+              const px = active.project(pt);
+              expect(px.visible).toBe(true);
+              expect(px.x).toBeGreaterThanOrEqual(
+                fitTilted!.usableBounds.leftPx,
+              );
+              expect(px.x).toBeLessThanOrEqual(fitTilted!.usableBounds.rightPx);
+              expect(px.y).toBeGreaterThanOrEqual(
+                fitTilted!.usableBounds.topPx,
+              );
+              expect(px.y).toBeLessThanOrEqual(
+                fitTilted!.usableBounds.bottomPx,
+              );
+            }
+          }
+        };
+
+        assertTiltedBounds(fitTilted!.centerNed, fitTilted!.zoomPxPerM);
+
+        // #cam= and #ned= URL round-trip at 35/60 deg pitch.
+        const tiltedCenterLla = localNedToLla(
+          [fitTilted!.centerNed[0], fitTilted!.centerNed[1], 0],
+          originLla,
+        )!;
+        const camStore = createViewportStore();
+        camStore.setPitchDeg(pitchDeg);
+        camStore.setCameraPose({
+          latDeg: tiltedCenterLla[0],
+          lonDeg: tiltedCenterLla[1],
+          zoomPxPerM: fitTilted!.zoomPxPerM,
+          bearingDeg: 0,
+        });
+        const restoredCam = createViewportStore({
+          initialHash: camStore.toUrlHash(),
+        });
+        const restoredCamNed = llaToLocalNed(
+          [
+            restoredCam.cameraPose!.latDeg!,
+            restoredCam.cameraPose!.lonDeg!,
+            originLla[2],
+          ],
+          originLla,
+        )!;
+        assertTiltedBounds(
+          [restoredCamNed[0], restoredCamNed[1]],
+          restoredCam.cameraPose!.zoomPxPerM,
+        );
+
+        const nedOnlyStore = createViewportStore();
+        nedOnlyStore.setPitchDeg(pitchDeg);
+        nedOnlyStore.setCameraPose({
+          northM: fitTilted!.centerNed[0],
+          eastM: fitTilted!.centerNed[1],
+          zoomPxPerM: fitTilted!.zoomPxPerM,
+          bearingDeg: 0,
+        });
+        const restoredLocal = createViewportStore({
+          initialHash: nedOnlyStore.toUrlHash(),
+        });
+        assertTiltedBounds(
+          [restoredLocal.cameraPose!.northM, restoredLocal.cameraPose!.eastM],
+          restoredLocal.cameraPose!.zoomPxPerM,
+        );
+      }
+    }
+
+    // 6. Collapsed-Inspector width bound (1002 px live canvas bounded by 698 px fresh-load width on a 25 km east-west spread)
+    // keeps both endpoints inside usable bounds on both the wide current canvas and the narrower 698 px reload canvas.
+    const ewPts: ReadonlyArray<{
+      readonly ned: [number, number, number];
+      readonly clampToGround: boolean;
+    }> = [
+      { ned: [0, -12_500, -20], clampToGround: false },
+      { ned: [0, 12_500, 0], clampToGround: true },
+    ];
+    const fitBounded = computeFleetFitCamera({
+      points: ewPts,
+      originLla,
+      widthPx: 698,
+      heightPx: 650,
+      insets,
+    });
+    expect(fitBounded).not.toBeNull();
+    for (const checkW of [1002, 698]) {
+      const ml = new MapLibreAdapter({
+        widthPx: checkW,
+        heightPx: 650,
+        originLla,
+        centerNed: fitBounded!.centerNed,
+        zoomPxPerM: fitBounded!.zoomPxPerM,
+        map: createMercatorMapDouble(checkW, 650),
+      });
+      for (const pt of ewPts) {
+        const px = ml.project(pt);
+        expect(px.visible).toBe(true);
+        expect(px.x).toBeGreaterThanOrEqual(48);
+        expect(px.x).toBeLessThanOrEqual(checkW - 48);
+      }
+    }
+
+    // 7. Anti-meridian (±180 deg) date-line crossings on both [0, +179.999, 5] (+500 m east) and [0, -179.999, 5] (-500 m west)
+    // across 0°, 35°, and 60° pitch with both NedGridAdapter fallback and MapLibreAdapter perspective evaluators,
+    // plus final projection pass guard when an evaluator rejects all candidates.
+    for (const dlCase of [
+      {
+        dlOrigin: [0, 179.999, 5] as [number, number, number],
+        pts: [
+          { ned: [0, 0, 0] as const, clampToGround: true },
+          { ned: [0, 500, 0] as const, clampToGround: true },
+        ],
+        expectedCenterEastM: 250,
+      },
+      {
+        dlOrigin: [0, -179.999, 5] as [number, number, number],
+        pts: [
+          { ned: [0, 0, 0] as const, clampToGround: true },
+          { ned: [0, -500, 0] as const, clampToGround: true },
+        ],
+        expectedCenterEastM: -250,
+      },
+    ]) {
+      for (const pitchDeg of [0, 35, 60] as const) {
+        const dlW = 480;
+        const dlH = 520;
+        const nedEval = new NedGridAdapter({
+          widthPx: dlW,
+          heightPx: dlH,
+          originLla: dlCase.dlOrigin,
+          pitchDeg,
+        });
+        const mlEval = new MapLibreAdapter({
+          widthPx: dlW,
+          heightPx: dlH,
+          originLla: dlCase.dlOrigin,
+          pitchDeg,
+          map: createMercatorMapDouble(dlW, dlH),
+        });
+
+        for (const evalAdapter of [nedEval, mlEval]) {
+          const dlFit = computeFleetFitCamera({
+            points: dlCase.pts,
+            originLla: dlCase.dlOrigin,
+            widthPx: dlW,
+            heightPx: dlH,
+            pitchDeg,
+            insets,
+            adapterEvaluator: {
+              adapterWidthPx: dlW,
+              adapterHeightPx: dlH,
+              project: (cand, wp) => {
+                evalAdapter.setCamera({
+                  centerNed: cand.centerNed,
+                  zoomPxPerM: cand.zoomPxPerM,
+                  pitchDeg,
+                });
+                return evalAdapter.project(wp);
+              },
+            },
+          });
+          expect(dlFit).not.toBeNull();
+          expect(
+            Math.abs(dlFit!.centerNed[1] - dlCase.expectedCenterEastM),
+          ).toBeLessThan(15);
+          expect(dlFit!.zoomPxPerM).toBeGreaterThan(0.5);
+
+          // Verify immediate projection AND settled #cam= and #ned= URL round-trip across both adapters!
+          const dlCenterLla = localNedToLla(
+            [dlFit!.centerNed[0], dlFit!.centerNed[1], 0],
+            dlCase.dlOrigin,
+          )!;
+          const camStore = createViewportStore();
+          camStore.setPitchDeg(pitchDeg);
+          camStore.setCameraPose({
+            latDeg: dlCenterLla[0],
+            lonDeg: dlCenterLla[1],
+            zoomPxPerM: dlFit!.zoomPxPerM,
+            bearingDeg: 0,
+          });
+          const restoredCam = createViewportStore({
+            initialHash: camStore.toUrlHash(),
+          });
+          const restoredCamNed = llaToLocalNed(
+            [
+              restoredCam.cameraPose!.latDeg!,
+              restoredCam.cameraPose!.lonDeg!,
+              dlCase.dlOrigin[2],
+            ],
+            dlCase.dlOrigin,
+          )!;
+
+          const nedStore = createViewportStore();
+          nedStore.setPitchDeg(pitchDeg);
+          nedStore.setCameraPose({
+            northM: dlFit!.centerNed[0],
+            eastM: dlFit!.centerNed[1],
+            zoomPxPerM: dlFit!.zoomPxPerM,
+            bearingDeg: 0,
+          });
+          const restoredNed = createViewportStore({
+            initialHash: nedStore.toUrlHash(),
+          });
+
+          for (const [cNed, cZoom] of [
+            [dlFit!.centerNed, dlFit!.zoomPxPerM],
+            [
+              [restoredCamNed[0], restoredCamNed[1]] as [number, number],
+              restoredCam.cameraPose!.zoomPxPerM,
+            ],
+            [
+              [
+                restoredNed.cameraPose!.northM,
+                restoredNed.cameraPose!.eastM,
+              ] as [number, number],
+              restoredNed.cameraPose!.zoomPxPerM,
+            ],
+          ] as const) {
+            for (const checkAd of [nedEval, mlEval]) {
+              checkAd.setCamera({
+                centerNed: cNed,
+                zoomPxPerM: cZoom,
+                pitchDeg,
+              });
+              for (const pt of dlCase.pts) {
+                const px = checkAd.project(pt);
+                expect(px.visible).toBe(true);
+                expect(px.x).toBeGreaterThanOrEqual(48 - 0.5);
+                expect(px.x).toBeLessThanOrEqual(dlW - 48 + 0.5);
+                expect(px.y).toBeGreaterThanOrEqual(84 - 0.5);
+                expect(px.y).toBeLessThanOrEqual(dlH - 48 + 0.5);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Final projection guard: returns null rather than an out-of-bounds candidate if adapterEvaluator fails bounds at every zoom.
+    expect(
+      computeFleetFitCamera({
+        points: [{ ned: [0, 0, 0], clampToGround: true }],
+        originLla,
+        widthPx: 480,
+        heightPx: 520,
+        insets,
+        adapterEvaluator: {
+          adapterWidthPx: 480,
+          adapterHeightPx: 520,
+          project: () => ({ x: 10, y: 10, visible: true, rangeM: 0 }),
+        },
+      }),
+    ).toBeNull();
+
+    // Mixed-height tilted DEM fit (502x678 current canvas with +196/-114 fresh-load deltas -> 502x564 fit viewport,
+    // origin [37.7749, -122.4194, 515], DEM 400 m, Quadcopter [5000, 0, -150] and ground-clamped Rover [5225, 0, 115]):
+    // analytic checks run at fitHeightPx (564) using lla[2] - terrainElevationM alongside the live 678px evaluator so
+    // reload at 698x575 (and 564/585/595/605) keeps BOTH points inside usable bounds, while doesFleetCameraFit rejects
+    // the pre-cut 2.579635 zoom that lost the aircraft off-canvas on reload.
+    const mixedDemOrigin: [number, number, number] = [37.7749, -122.4194, 515];
+    const mixedQuadNed: [number, number, number] = [5000, 0, -150];
+    const mixedRoverNed: [number, number, number] = [5225, 0, 115];
+    const createDemMercatorDouble = (
+      widthPx: number,
+      heightPx: number,
+      demElevM: number,
+    ): MapLibreMapLike => {
+      const base = createMercatorMapDouble(widthPx, heightPx);
+      return {
+        ...base,
+        queryTerrainSample: () => ({
+          elevation: demElevM,
+          demState: "loaded" as const,
+        }),
+      };
+    };
+    const live678Adapter = new MapLibreAdapter({
+      widthPx: 502,
+      heightPx: 678,
+      originLla: mixedDemOrigin,
+      pitchDeg: 60,
+      map: createDemMercatorDouble(502, 678, 400),
+    });
+    (live678Adapter as unknown as { hasDemTerrain: boolean }).hasDemTerrain =
+      true;
+    const mixedFitOptions = {
+      points: [
+        {
+          ned: mixedQuadNed,
+          clampToGround: false,
+          terrainElevationM: 400,
+        },
+        {
+          ned: mixedRoverNed,
+          clampToGround: true,
+        },
+      ],
+      originLla: mixedDemOrigin,
+      widthPx: 502,
+      heightPx: 564,
+      pitchDeg: 60,
+      bearingRad: 0,
+      insets: { topPx: 76, rightPx: 48, bottomPx: 48, leftPx: 48 },
+      adapterEvaluator: {
+        adapterWidthPx: 502,
+        adapterHeightPx: 678,
+        project: (
+          cand: { centerNed: [number, number]; zoomPxPerM: number },
+          wp: {
+            ned?: readonly [number, number, number];
+            lla?: readonly [number, number, number | null];
+            clampToGround?: boolean;
+          },
+        ) => {
+          live678Adapter.setCamera({
+            centerNed: cand.centerNed,
+            zoomPxPerM: cand.zoomPxPerM,
+            pitchDeg: 60,
+          });
+          return live678Adapter.project(wp);
+        },
+      },
+    };
+    const mixedFit = computeFleetFitCamera(mixedFitOptions);
+    expect(mixedFit).not.toBeNull();
+    expect(mixedFit!.zoomPxPerM).toBeGreaterThan(1.0);
+    expect(mixedFit!.zoomPxPerM).toBeLessThan(1.5);
+
+    const pureMixedFit = computeFleetFitCamera({
+      ...mixedFitOptions,
+      adapterEvaluator: undefined,
+    });
+    expect(pureMixedFit).not.toBeNull();
+    expect(pureMixedFit!.zoomPxPerM).toBeCloseTo(mixedFit!.zoomPxPerM, 1);
+
+    expect(
+      doesFleetCameraFit(mixedFitOptions, {
+        centerNed: mixedFit!.centerNed,
+        zoomPxPerM: mixedFit!.zoomPxPerM,
+      }),
+    ).toBe(true);
+    const brokenReloadNed = llaToLocalNed(
+      [37.822264, -122.4194, 515],
+      mixedDemOrigin,
+    )!;
+    expect(
+      doesFleetCameraFit(mixedFitOptions, {
+        centerNed: [brokenReloadNed[0], brokenReloadNed[1]],
+        zoomPxPerM: 2.579635,
+      }),
+    ).toBe(false);
+
+    for (const [rw, rh] of [
+      [502, 678],
+      [502, 564],
+      [698, 575],
+      [698, 585],
+      [698, 595],
+      [698, 605],
+    ] as const) {
+      const checkDemAdapter = new MapLibreAdapter({
+        widthPx: rw,
+        heightPx: rh,
+        originLla: mixedDemOrigin,
+        pitchDeg: 60,
+        map: createDemMercatorDouble(rw, rh, 400),
+      });
+      (checkDemAdapter as unknown as { hasDemTerrain: boolean }).hasDemTerrain =
+        true;
+      for (const candidateFit of [mixedFit!, pureMixedFit!]) {
+        checkDemAdapter.setCamera({
+          centerNed: candidateFit.centerNed,
+          zoomPxPerM: candidateFit.zoomPxPerM,
+          pitchDeg: 60,
+        });
+        for (const wp of [
+          { ned: mixedQuadNed, clampToGround: false },
+          { ned: mixedRoverNed, clampToGround: true },
+        ]) {
+          const px = checkDemAdapter.project(wp);
+          expect(px.visible).toBe(true);
+          expect(px.x).toBeGreaterThanOrEqual(48 - 0.5);
+          expect(px.x).toBeLessThanOrEqual(rw - 48 + 0.5);
+          expect(px.y).toBeGreaterThanOrEqual(76 - 0.5);
+          expect(px.y).toBeLessThanOrEqual(rh - 48 + 0.5);
+        }
+      }
+    }
+
+    expect(WGS84_SEMI_MAJOR_M).toBe(6_378_137);
   });
 });

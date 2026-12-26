@@ -26,6 +26,7 @@ import {
   DECLUTTER_LEVELS,
   type DeclutterLevel,
   defaultViewportSnapshot,
+  hasExplicitCameraInHash,
   parseViewportHash,
   PILOT_LAYOUTS,
   type PilotLayout,
@@ -609,7 +610,7 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
             );
       const rawZ = input.zoomPxPerM ?? 4;
       if (!Number.isFinite(rawZ) || rawZ <= 0) return null;
-      const zoomPxPerM = refRound(Math.max(0.05, Math.min(50, rawZ)), 3);
+      const zoomPxPerM = refRound(Math.max(0.00001, Math.min(80, rawZ)), 6);
       const bearingDeg = refWrapBearing(input.bearingDeg ?? 0);
       if (
         latDeg === null &&
@@ -639,6 +640,7 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     let sawPitchClampedHigh = false;
     let sawGeoCam = false;
     let sawNedCam = false;
+    let sawWideSub005Zoom = false;
     let sawEmptyMapLayers = false;
     let sawCollapsedFullMapLayers = false;
 
@@ -720,16 +722,21 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
           store.setCameraPose(null);
           ref = { ...ref, cameraPose: null };
         } else if (sub < 0.6) {
+          const zRoll = rng();
           const input = {
             latDeg: (rng() - 0.5) * 140,
             lonDeg: (rng() - 0.5) * 340,
-            zoomPxPerM: 0.2 + rng() * 25,
+            zoomPxPerM:
+              zRoll < 0.25 ? 0.0005 + (zRoll / 0.25) * 0.04 : 0.2 + zRoll * 25,
             bearingDeg: (rng() * 2 - 1) * 200,
           };
           store.setCameraPose(input);
           ref = { ...ref, cameraPose: refModelPose(input) };
           if (ref.cameraPose !== null && ref.cameraPose.latDeg !== null) {
             sawGeoCam = true;
+            if (ref.cameraPose.zoomPxPerM < 0.05) {
+              sawWideSub005Zoom = true;
+            }
           }
         } else {
           const input = {
@@ -796,8 +803,58 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     expect(sawPitchClampedHigh).toBe(true);
     expect(sawGeoCam).toBe(true);
     expect(sawNedCam).toBe(true);
+    expect(sawWideSub005Zoom).toBe(true);
     expect(sawEmptyMapLayers).toBe(true);
     expect(sawCollapsedFullMapLayers).toBe(true);
+
+    // Explicit camera intent distinguishes absent/non-camera hashes from #ned=0,0,4,0, #cam=, #tether=, and store mutations.
+    expect(hasExplicitCameraInHash("")).toBe(false);
+    expect(
+      hasExplicitCameraInHash(`#mode=pilot&sel=${vehicleId}&declutter=minimal`),
+    ).toBe(false);
+    expect(hasExplicitCameraInHash("#ned=10,20,0,0")).toBe(false);
+    expect(hasExplicitCameraInHash("#cam=999,-122,4,0")).toBe(false);
+    expect(hasExplicitCameraInHash("#ned=0,0,4,0")).toBe(true);
+    expect(
+      hasExplicitCameraInHash("#cam=37.774912,-122.419401,0.02288,0"),
+    ).toBe(true);
+    expect(hasExplicitCameraInHash(`#tether=${vehicleId}`)).toBe(true);
+
+    const intentStore = createViewportStore();
+    expect(intentStore.hasExplicitCamera).toBe(false);
+    intentStore.applyUrlHash(`#mode=pilot&sel=${vehicleId}`);
+    expect(intentStore.hasExplicitCamera).toBe(false);
+
+    // #ned=0,0,4,0 normalizes cameraPose to null yet records explicit camera intent so initial auto-fit is suppressed.
+    intentStore.applyUrlHash("#ned=0,0,4,0");
+    expect(intentStore.cameraPose).toBeNull();
+    expect(intentStore.hasExplicitCamera).toBe(true);
+
+    intentStore.reset();
+    expect(intentStore.hasExplicitCamera).toBe(false);
+
+    intentStore.setCameraPose({
+      northM: 0,
+      eastM: 0,
+      zoomPxPerM: 4,
+      bearingDeg: 0,
+    });
+    expect(intentStore.cameraPose).toBeNull();
+    expect(intentStore.hasExplicitCamera).toBe(true);
+
+    intentStore.setCameraPose(null);
+    expect(intentStore.hasExplicitCamera).toBe(false);
+
+    // Tethering (or Chase/Cockpit auto-tether) sets hasExplicitCamera and untethering retains prior camera intent.
+    intentStore.selectEntity(vehicleId);
+    intentStore.setChaseLock(true);
+    expect(intentStore.tetheredEntityId).toBe(vehicleId);
+    expect(intentStore.hasExplicitCamera).toBe(true);
+    intentStore.tetherEntity(null);
+    expect(intentStore.hasExplicitCamera).toBe(true);
+
+    intentStore.applyUrlHash("");
+    expect(intentStore.hasExplicitCamera).toBe(false);
   });
 
   // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance

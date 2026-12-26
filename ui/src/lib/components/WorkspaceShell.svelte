@@ -42,6 +42,7 @@
     type VehicleCollisionIndex,
     buildVehicleCollisionIndex,
     measureDistinctTelemetryFreshness,
+    resolveCopPanelLayout,
     revealCopInspectorOnSelect,
     selectFilmstripItems,
     summarizeFleetHealth,
@@ -303,6 +304,9 @@
   }
 
   const banner = $derived(formatShellBanner("v0.1.0-dev"));
+  const copPanelLayout = $derived(
+    resolveCopPanelLayout(viewportWidth, viewportHeight, copPanelOverrides),
+  );
   let activeControlState = $state<ActiveVehicleControlPanelState | null>(null);
   const getTelemetryKeysForSysId = (sysid: number): ReadonlySet<string> =>
     telemetryStore.getVehicleKeysForSysId?.(sysid) ??
@@ -527,7 +531,9 @@
     aria-label="Invariant safety and workspace header"
   >
     <div class="topbar-brand-cluster">
-      <h1 class="workspace-title">{banner}</h1>
+      <h1 class="workspace-title" data-testid="workspace-title" title={banner}>
+        bbops
+      </h1>
 
       <div class="stream-pills" aria-label="Stream connection status">
         <span
@@ -536,7 +542,7 @@
           data-stream="ws1"
           data-status={streamPills.telemetry.status}
           data-tone={streamPills.telemetry.tone}
-          title={streamPills.telemetry.detailLabel}
+          title={`${streamPills.telemetry.label}: ${streamPills.telemetry.stateLabel} · ${streamPills.telemetry.detailLabel}`}
         >
           {streamPills.telemetry.label}:
           <strong>{streamPills.telemetry.stateLabel}</strong>
@@ -547,7 +553,7 @@
           data-stream="ws2"
           data-status={streamPills.fleetData.status}
           data-tone={streamPills.fleetData.tone}
-          title={streamPills.fleetData.detailLabel}
+          title={`${streamPills.fleetData.label}: ${streamPills.fleetData.stateLabel} · ${streamPills.fleetData.detailLabel}`}
         >
           {streamPills.fleetData.label}:
           <strong>{streamPills.fleetData.stateLabel}</strong>
@@ -563,6 +569,7 @@
           data-testid="fleet-fault-badge"
           data-fleet-state="fault"
           data-stale-fault={fleetHealth.hasStaleFaultContext ? "true" : "false"}
+          title={fleetHealth.badgeLabel}
           onclick={jumpToFirstFault}
         >
           {fleetHealth.badgeLabel}
@@ -572,6 +579,7 @@
           class="fleet-nominal-pill"
           data-testid="fleet-nominal-badge"
           data-fleet-state="nominal"
+          title={fleetHealth.badgeLabel}
         >
           {fleetHealth.badgeLabel}
         </span>
@@ -580,6 +588,7 @@
           class="fleet-status-pill state-{fleetHealth.state}"
           data-testid="fleet-health-badge"
           data-fleet-state={fleetHealth.state}
+          title={fleetHealth.badgeLabel}
         >
           {fleetHealth.badgeLabel}
         </span>
@@ -713,7 +722,7 @@
     {/if}
   </div>
 
-  {#if !viewportStore.lightsOut}
+  {#if !viewportStore.lightsOut && !(viewportStore.workspace === "cop" && copPanelLayout.rosterOpen)}
     <FleetFilmstrip
       items={resolvedFilmstripItems}
       {viewportStore}
@@ -801,6 +810,7 @@
   .stream-pill,
   .fleet-nominal-pill,
   .fleet-status-pill {
+    position: relative;
     padding: 2px 8px;
     border-radius: 999px;
     max-width: 100%;
@@ -906,6 +916,85 @@
     color: var(--ui-text-primary, #e2e8f0);
   }
 
+  @media (min-width: 900px) and (min-height: 540px) {
+    .invariant-topbar {
+      height: 60px;
+      min-height: 60px;
+      max-height: 60px;
+      box-sizing: border-box;
+      flex-wrap: nowrap;
+      justify-content: flex-start;
+      gap: 5px;
+      padding: 3px 6px;
+      overflow: hidden;
+    }
+
+    .topbar-brand-cluster {
+      flex: 0 0 auto;
+      max-width: 380px;
+      flex-wrap: wrap;
+      align-content: center;
+      row-gap: 2px;
+      column-gap: 5px;
+      max-height: 52px;
+      overflow: hidden;
+    }
+
+    .workspace-title {
+      order: 0;
+      flex-shrink: 0;
+      font-size: 12px;
+      line-height: 1.15;
+    }
+
+    .fleet-nominal-pill,
+    .fleet-status-pill,
+    .fleet-fault-btn {
+      order: 1;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 240px;
+      padding: 1px 6px;
+      font-size: 10px;
+      line-height: 1.15;
+    }
+
+    .stream-pills {
+      order: 2;
+      flex: 0 0 100%;
+      min-width: 0;
+      flex-wrap: wrap;
+      gap: 2px;
+      overflow: hidden;
+    }
+
+    .stream-pill {
+      flex: 0 1 auto;
+      min-width: 0;
+      padding: 1px 6px;
+      font-size: 10px;
+      line-height: 1.15;
+    }
+
+    .topbar-authority-slot {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .workspace-switcher {
+      flex: 0 0 auto;
+      flex-wrap: nowrap;
+      gap: 3px;
+      font-size: 10.5px;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 3px 5px;
+      gap: 3px;
+    }
+  }
+
   .mode-btn kbd,
   .chrome-btn kbd {
     padding: 0 4px;
@@ -938,19 +1027,102 @@
     .invariant-topbar {
       position: relative;
       top: auto;
-      gap: 8px;
-      padding: 6px 10px;
+      gap: 6px;
+      padding: 3px 10px;
       box-shadow: none;
     }
 
     .topbar-brand-cluster {
-      gap: 8px;
+      row-gap: 2px;
+      column-gap: 5px;
     }
 
     .workspace-stage-host {
       flex: 1 1 0;
       overflow-y: auto;
       overflow-x: hidden;
+    }
+  }
+
+  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
+    .invariant-topbar {
+      gap: 4px;
+      padding: 3px 6px;
+    }
+
+    .topbar-brand-cluster {
+      max-width: 292px;
+      row-gap: 2px;
+      column-gap: 4px;
+    }
+
+    .workspace-title {
+      font-size: 11px;
+    }
+
+    .stream-pill {
+      padding: 1px 4px;
+      font-size: 9px;
+      letter-spacing: -0.01em;
+    }
+
+    .fleet-nominal-pill,
+    .fleet-status-pill,
+    .fleet-fault-btn {
+      max-width: 215px;
+      padding: 1px 5px;
+      font-size: 9.5px;
+    }
+
+    .workspace-switcher {
+      max-width: 272px;
+      max-height: 52px;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: flex-end;
+      row-gap: 2px;
+      column-gap: 3px;
+      overflow: hidden;
+      font-size: 9.5px;
+      letter-spacing: -0.01em;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 2px 4px;
+      gap: 2px;
+      line-height: 1.15;
+    }
+
+    .mode-btn kbd,
+    .chrome-btn kbd {
+      padding: 0 2px;
+      font-size: 8.5px;
+      line-height: 1.1;
+    }
+  }
+
+  @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) {
+    .workspace-switcher {
+      max-width: 315px;
+      max-height: 52px;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: flex-end;
+      row-gap: 2px;
+      column-gap: 4px;
+      overflow: hidden;
+    }
+
+    .mode-btn,
+    .chrome-btn {
+      padding: 2px 5px;
+      line-height: 1.15;
+    }
+
+    .mode-btn kbd,
+    .chrome-btn kbd {
+      line-height: 1.1;
     }
   }
 </style>
