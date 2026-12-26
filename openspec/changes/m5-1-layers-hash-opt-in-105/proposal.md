@@ -10,6 +10,7 @@ Track: quick (codifies and verifies existing strict opt-in `#layers=` URL hash h
 Issue: #105
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:52a3c8598b5e
 
 ## Why
 

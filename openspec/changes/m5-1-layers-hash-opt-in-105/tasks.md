@@ -1,6 +1,6 @@
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval
+- [x] 1.1 Obtain proposal approval recorded in `proposal.md`.
 
 ## 2. Store Invariant Documentation, Subset Reference-Model Tests & Store Mutation Check
 
