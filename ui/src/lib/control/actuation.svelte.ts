@@ -1179,6 +1179,10 @@ export function resolveLiveActuationSafety(
       ? vehicle.poseObservedAt
       : vehicle.observedAt;
   const skgPoseRefMs = rawSkgPoseIso ? Date.parse(rawSkgPoseIso) : Number.NaN;
+  const skgPoseReceiptMs =
+    vehicle.poseIngestedAtMs !== undefined
+      ? vehicle.poseIngestedAtMs
+      : (vehicle.ingestedAtMs ?? null);
   const disarmGuard = resolveDisarmGuardState(
     vehicle.domain,
     linkTier,
@@ -1190,6 +1194,14 @@ export function resolveLiveActuationSafety(
           : Number.isFinite(skgPoseRefMs)
             ? skgPoseRefMs
             : null,
+      poseReceiptMs:
+        pose.source === "ws1"
+          ? (fastKin?.receivedAtMs ?? null)
+          : (skgPoseReceiptMs ?? null),
+      localPosReceiptMs:
+        pose.source === "ws1"
+          ? (fastKin?.local_pos_received_at_ms ?? null)
+          : (vehicle.localPosIngestedAtMs ?? null),
       skgIngestedLive: vehicle.poseIngestedLive === true,
       nowMs: effectiveNowMs,
     },

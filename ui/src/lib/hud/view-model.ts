@@ -123,6 +123,8 @@ export interface DisarmGuardState {
 
 export interface ResolveDisarmGuardOptions {
   readonly poseObservationRefMs?: number | null;
+  readonly poseReceiptMs?: number | null;
+  readonly localPosReceiptMs?: number | null;
   readonly skgIngestedLive?: boolean;
   readonly nowMs?: number;
 }
@@ -703,21 +705,49 @@ export function resolveDisarmGuardState(
   if (isFiniteNumber(pose.localPosObservedAtMs)) {
     const thresholdMs =
       pose.source === "ws1" ? WS1_KINEMATICS_FRESH_MS : SKG_VEHICLE_FRESH_MS;
+    let producerLagMs: number | null = null;
     if (isFiniteNumber(options.poseObservationRefMs)) {
-      const lagMs = options.poseObservationRefMs - pose.localPosObservedAtMs;
-      if (lagMs > thresholdMs || lagMs < -thresholdMs) {
+      producerLagMs = options.poseObservationRefMs - pose.localPosObservedAtMs;
+      if (producerLagMs > thresholdMs || producerLagMs < -thresholdMs) {
         return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
       }
     }
+    const hasNow = options.nowMs !== undefined && isFiniteNumber(options.nowMs);
+    const isLiveSource =
+      pose.source === "ws1" || options.skgIngestedLive === true;
+    const hasLocalReceipt = isFiniteNumber(options.localPosReceiptMs);
+    const hasPoseReceipt = isFiniteNumber(options.poseReceiptMs);
+    if (hasNow && isLiveSource && hasLocalReceipt) {
+      const localReceiptAgeMs =
+        (options.nowMs as number) - (options.localPosReceiptMs as number);
+      if (localReceiptAgeMs > thresholdMs || localReceiptAgeMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+    }
+    if (hasNow && hasPoseReceipt) {
+      const receiptElapsedMs =
+        (options.nowMs as number) - (options.poseReceiptMs as number);
+      if (receiptElapsedMs > thresholdMs || receiptElapsedMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+      if (producerLagMs !== null) {
+        const combinedAgeMs =
+          Math.max(0, producerLagMs) + Math.max(0, receiptElapsedMs);
+        if (combinedAgeMs > thresholdMs) {
+          return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+        }
+      }
+    }
     const shouldCheckWallClock =
-      options.nowMs !== undefined &&
-      isFiniteNumber(options.nowMs) &&
+      hasNow &&
       (pose.source === "skg"
         ? options.skgIngestedLive !== true
-        : options.nowMs >= MIN_COMPARABLE_EPOCH_MS &&
+        : !hasLocalReceipt &&
+          !hasPoseReceipt &&
+          (options.nowMs as number) >= MIN_COMPARABLE_EPOCH_MS &&
           pose.localPosObservedAtMs >= MIN_COMPARABLE_EPOCH_MS);
-    if (shouldCheckWallClock && isFiniteNumber(options.nowMs)) {
-      const wallLagMs = options.nowMs - pose.localPosObservedAtMs;
+    if (shouldCheckWallClock) {
+      const wallLagMs = (options.nowMs as number) - pose.localPosObservedAtMs;
       if (wallLagMs > thresholdMs || wallLagMs < -thresholdMs) {
         return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
       }

@@ -10,6 +10,7 @@
     type ControlClient,
     type DiscreteCommandAction,
     type DiscreteCommandPhase,
+    type LiveActuationSafety,
     type TeleopFrame,
     createActuationController,
     resolveCommandRecordEndpoint,
@@ -30,11 +31,17 @@
     formatVehicleTargetTag,
     resolveVehicleEndpoint,
   } from "$lib/hud/view-model";
-  import type { SkgStore, VehicleEntityState } from "$lib/stores/skg.svelte";
+  import {
+    isVehicleEntity,
+    type SkgStore,
+    type VehicleEntityState,
+  } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import {
+    type ControlAuthority,
     formatVehicleKey,
     isEndpointVehicleKey,
+    parseVehicleEntityId,
     resolveVehicleKey,
   } from "$lib/uxs";
 
@@ -132,8 +139,9 @@
 
   let panelSectionEl: HTMLElement | undefined = $state();
   let armBtnEl: HTMLButtonElement | undefined = $state();
-  let holdBtnEl: HTMLButtonElement | undefined = $state();
   let disarmBtnEl: HTMLButtonElement | undefined = $state();
+  let teleopSectionEl: HTMLDivElement | undefined = $state();
+  let sitlSectionEl: HTMLDivElement | undefined = $state();
   let padEl: HTMLDivElement | undefined = $state();
   let engageBtnEl: HTMLButtonElement | undefined = $state();
   let frameSelectEl: HTMLSelectElement | undefined = $state();
@@ -167,6 +175,8 @@
     readonly source: "pointer" | "keyboard";
     readonly pointerId: number | null;
     readonly key: "Enter" | "Space" | null;
+    lastSeenAuthority: ControlAuthority;
+    lastSeenLinkLost: boolean;
     settled: "active" | "cancelled" | "completed";
     released: boolean;
     deadlineTimer: ReturnType<typeof setTimeout> | null;
@@ -193,6 +203,37 @@
     }
   }
 
+  function retireBoundPress(press = activePress): void {
+    if (!press) {
+      return;
+    }
+    cancelBoundPress(press);
+    press.released = true;
+    if (activePress === press) {
+      activePress = null;
+    }
+  }
+
+  function isPointerOutsideActionButton(
+    action: GuardedAction,
+    ev: Pick<MouseEvent, "clientX" | "clientY">,
+  ): boolean {
+    const targetBtn = action === "arm" ? armBtnEl : disarmBtnEl;
+    if (!targetBtn) {
+      return true;
+    }
+    const rect = targetBtn.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    return (
+      ev.clientX < rect.left ||
+      ev.clientX > rect.right ||
+      ev.clientY < rect.top ||
+      ev.clientY > rect.bottom
+    );
+  }
+
   function normalizeActionHoldKey(key: string): "Enter" | "Space" | null {
     if (key === "Enter") {
       return "Enter";
@@ -203,17 +244,37 @@
     return null;
   }
 
-  function evaluateFreshActionEligibility(action: GuardedAction): {
+  function resolveLatestTargetVehicle(): VehicleEntityState | null {
+    const rawFromStore = skgStore.getEntity?.(vehicle.id);
+    if (rawFromStore !== undefined && rawFromStore !== null) {
+      return isVehicleEntity(rawFromStore) && !rawFromStore.poisoned
+        ? rawFromStore
+        : null;
+    }
+    return vehicle.poisoned ? null : vehicle;
+  }
+
+  function evaluateFreshActionEligibility(
+    action: GuardedAction,
+    liveSafetyOverride?: LiveActuationSafety,
+  ): {
     readonly eligible: boolean;
     readonly mode: DisarmGuardMode;
+    readonly liveSafety: LiveActuationSafety | null;
   } {
-    const liveSafety = resolveLiveActuationSafety(
-      vehicle,
-      telemetryStore,
-      skgStore,
-      freshnessContext,
-      now?.(),
-    );
+    const latestVehicle = resolveLatestTargetVehicle();
+    if (!latestVehicle) {
+      return { eligible: false, mode: "hold", liveSafety: null };
+    }
+    const liveSafety =
+      liveSafetyOverride ??
+      resolveLiveActuationSafety(
+        latestVehicle,
+        telemetryStore,
+        skgStore,
+        freshnessContext,
+        now?.(),
+      );
     const livePending =
       controller.submittingAction !== null ||
       controller.latestCommand?.phase === "pending";
@@ -230,12 +291,56 @@
       return {
         eligible: liveButtons.arm && !liveSafety.isHardwarePreempted,
         mode: "hold",
+        liveSafety,
       };
     }
     return {
       eligible: liveButtons.disarm,
       mode: liveSafety.disarmGuard.mode,
+      liveSafety,
     };
+  }
+
+  function observeTargetSafetyForActivePress(
+    liveSafetyOverride?: LiveActuationSafety,
+  ): void {
+    const press = activePress;
+    if (!press || press.settled !== "active") {
+      return;
+    }
+    const latestVehicle = resolveLatestTargetVehicle();
+    if (
+      !latestVehicle ||
+      resolveVehicleKey(latestVehicle) !== press.vehicleKey
+    ) {
+      cancelBoundPress(press);
+      return;
+    }
+    const live = evaluateFreshActionEligibility(
+      press.action,
+      liveSafetyOverride,
+    );
+    if (!live.liveSafety) {
+      cancelBoundPress(press);
+      return;
+    }
+    const enteredHardwarePreempt =
+      (live.liveSafety.authority === "direct-crsf-override" ||
+        live.liveSafety.authority === "mcu-failsafe") &&
+      live.liveSafety.authority !== press.lastSeenAuthority;
+    const enteredLinkLost = live.liveSafety.linkLost && !press.lastSeenLinkLost;
+    press.lastSeenAuthority = live.liveSafety.authority;
+    press.lastSeenLinkLost = live.liveSafety.linkLost;
+    if (
+      enteredHardwarePreempt ||
+      enteredLinkLost ||
+      !live.eligible ||
+      (press.action === "disarm" &&
+        press.initialMode === "instant" &&
+        live.mode === "hold")
+    ) {
+      cancelBoundPress(press);
+    }
   }
 
   function completeGuardedHold(pressId: number): void {
@@ -249,6 +354,10 @@
       return;
     }
     activePress.deadlineTimer = null;
+    observeTargetSafetyForActivePress();
+    if (activePress === null || activePress.settled !== "active") {
+      return;
+    }
     const currentKey = resolveVehicleKey(vehicle);
     const live = evaluateFreshActionEligibility(activePress.action);
     if (activePress.vehicleKey !== currentKey || !live.eligible) {
@@ -268,7 +377,7 @@
     }
     clearPressDeadline(activePress);
     const live = evaluateFreshActionEligibility(action);
-    if (!live.eligible) {
+    if (!live.eligible || !live.liveSafety) {
       activePress = null;
       return;
     }
@@ -288,6 +397,8 @@
       source: "pointer",
       pointerId: ev.pointerId,
       key: null,
+      lastSeenAuthority: live.liveSafety.authority,
+      lastSeenLinkLost: live.liveSafety.linkLost,
       settled: "active",
       released: false,
       deadlineTimer,
@@ -322,7 +433,7 @@
       return;
     }
     clearPressDeadline(activePress);
-    if (!live.eligible) {
+    if (!live.eligible || !live.liveSafety) {
       activePress = null;
       return;
     }
@@ -337,6 +448,8 @@
         source: "keyboard",
         pointerId: null,
         key: "Enter",
+        lastSeenAuthority: live.liveSafety.authority,
+        lastSeenLinkLost: live.liveSafety.linkLost,
         settled: "completed",
         released: false,
         deadlineTimer: null,
@@ -359,6 +472,8 @@
       source: "keyboard",
       pointerId: null,
       key: normKey,
+      lastSeenAuthority: live.liveSafety.authority,
+      lastSeenLinkLost: live.liveSafety.linkLost,
       settled: "active",
       released: false,
       deadlineTimer,
@@ -378,7 +493,11 @@
       return;
     }
     ev.preventDefault();
+    observeTargetSafetyForActivePress();
     const press = activePress;
+    if (!press) {
+      return;
+    }
     clearPressDeadline(press);
     press.released = true;
     activePress = null;
@@ -396,16 +515,8 @@
   }
 
   function onActionBlur(action: GuardedAction): void {
-    if (
-      activePress !== null &&
-      !activePress.released &&
-      activePress.action === action
-    ) {
-      cancelBoundPress(activePress);
-      if (activePress.source === "keyboard") {
-        activePress.released = true;
-        activePress = null;
-      }
+    if (activePress !== null && activePress.action === action) {
+      retireBoundPress(activePress);
     }
   }
 
@@ -428,13 +539,20 @@
       }
       return;
     }
+    if (
+      activePress === null ||
+      activePress.source !== "pointer" ||
+      !activePress.released
+    ) {
+      return;
+    }
+    observeTargetSafetyForActivePress();
     const bound = activePress;
     clearPressDeadline(bound);
     activePress = null;
     if (
       bound === null ||
       bound.action !== action ||
-      bound.initialMode !== "instant" ||
       bound.settled !== "active" ||
       bound.vehicleKey !== vehicleKey
     ) {
@@ -475,30 +593,57 @@
   });
 
   let armHadFocusBeforePreemptHide = false;
+  let teleopHadFocusBeforeSupervisoryCollapse = false;
+  let sitlHadFocusBeforeTierHide = false;
   $effect.pre(() => {
     if (
+      typeof document === "undefined" ||
+      !(document.activeElement instanceof Node)
+    ) {
+      return;
+    }
+    const activeNode = document.activeElement;
+    if (
       safety.isHardwarePreempted &&
-      typeof document !== "undefined" &&
       armBtnEl &&
-      document.activeElement instanceof Node &&
-      armBtnEl.contains(document.activeElement)
+      armBtnEl.contains(activeNode)
     ) {
       armHadFocusBeforePreemptHide = true;
+    }
+    if (
+      safety.isSupervisoryOnly &&
+      teleopSectionEl &&
+      teleopSectionEl.contains(activeNode)
+    ) {
+      teleopHadFocusBeforeSupervisoryCollapse = true;
+    }
+    if (
+      !safety.isSitlLocal &&
+      sitlSectionEl &&
+      sitlSectionEl.contains(activeNode)
+    ) {
+      sitlHadFocusBeforeTierHide = true;
     }
   });
 
   $effect(() => {
     if (safety.isHardwarePreempted && armHadFocusBeforePreemptHide) {
       armHadFocusBeforePreemptHide = false;
-      const fallbackFocus =
-        holdBtnEl && !holdBtnEl.disabled
-          ? holdBtnEl
-          : frameSelectEl && !frameSelectEl.disabled
-            ? frameSelectEl
-            : panelSectionEl;
-      fallbackFocus?.focus({ preventScroll: true });
+      panelSectionEl?.focus({ preventScroll: true });
     } else if (!safety.isHardwarePreempted) {
       armHadFocusBeforePreemptHide = false;
+    }
+    if (safety.isSupervisoryOnly && teleopHadFocusBeforeSupervisoryCollapse) {
+      teleopHadFocusBeforeSupervisoryCollapse = false;
+      panelSectionEl?.focus({ preventScroll: true });
+    } else if (!safety.isSupervisoryOnly) {
+      teleopHadFocusBeforeSupervisoryCollapse = false;
+    }
+    if (!safety.isSitlLocal && sitlHadFocusBeforeTierHide) {
+      sitlHadFocusBeforeTierHide = false;
+      panelSectionEl?.focus({ preventScroll: true });
+    } else if (safety.isSitlLocal) {
+      sitlHadFocusBeforeTierHide = false;
     }
   });
 
@@ -540,14 +685,21 @@
       cancelPendingToggleIntent();
       void controller.disengageTeleop({ sendZero: true });
     };
-    const onWindowBlur = (): void => {
-      cancelBoundPress(activePress);
-      if (activePress?.source === "keyboard") {
-        activePress.released = true;
-        activePress = null;
-      }
+    const clearAllTransientInputStateOnFocusLoss = (): void => {
+      retireBoundPress(activePress);
       cancelPendingToggleIntent();
+      engagePointerId = null;
+      pointerIntentConsumed = false;
+      activeButtonKey = null;
+      buttonKeyConsumed = false;
+      buttonKeyReleased = false;
+      pendingToggleIntent = null;
+      suppressPadBlur = false;
+      activePointerId = null;
       controller.handleFocusLoss();
+    };
+    const onWindowBlur = (): void => {
+      clearAllTransientInputStateOnFocusLoss();
     };
     const onWindowKeyUp = (ev: KeyboardEvent): void => {
       handleActionKeyUp(ev);
@@ -570,21 +722,8 @@
       ) {
         return;
       }
-      const targetBtn = activePress.action === "arm" ? armBtnEl : disarmBtnEl;
-      if (!targetBtn) {
+      if (isPointerOutsideActionButton(activePress.action, ev)) {
         cancelBoundPress(activePress);
-        return;
-      }
-      const rect = targetBtn.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const outside =
-          ev.clientX < rect.left ||
-          ev.clientX > rect.right ||
-          ev.clientY < rect.top ||
-          ev.clientY > rect.bottom;
-        if (outside) {
-          cancelBoundPress(activePress);
-        }
       }
     };
     const onWindowPointerEnd = (ev: PointerEvent): void => {
@@ -594,17 +733,17 @@
         activePress.source === "pointer" &&
         ev.pointerId === activePress.pointerId
       ) {
-        if (ev.type === "pointercancel") {
+        if (
+          ev.type === "pointercancel" ||
+          activePress.initialMode === "hold" ||
+          activePress.settled !== "active" ||
+          ((ev.clientX !== 0 || ev.clientY !== 0) &&
+            isPointerOutsideActionButton(activePress.action, ev))
+        ) {
           cancelBoundPress(activePress);
           activePress.released = true;
           activePress = null;
         } else {
-          if (
-            activePress.initialMode === "hold" &&
-            activePress.settled === "active"
-          ) {
-            cancelBoundPress(activePress);
-          }
           activePress.released = true;
         }
       }
@@ -627,15 +766,54 @@
         typeof document !== "undefined" &&
         document.visibilityState === "hidden"
       ) {
-        cancelBoundPress(activePress);
-        if (activePress?.source === "keyboard") {
-          activePress.released = true;
-          activePress = null;
-        }
-        cancelPendingToggleIntent();
-        controller.handleFocusLoss();
+        clearAllTransientInputStateOnFocusLoss();
       }
     };
+    const unsubscribeTransitions =
+      telemetryStore.onTransitionEvent?.((ev) => {
+        if (!activePress || activePress.settled !== "active") {
+          return;
+        }
+        const evKey =
+          (typeof ev.vehicle_key === "string" && ev.vehicle_key.length > 0
+            ? ev.vehicle_key
+            : undefined) ??
+          parseVehicleEntityId(ev.entity_id)?.vehicleKey ??
+          (typeof ev.endpoint === "string" && ev.endpoint.length > 0
+            ? (formatVehicleKey(ev.endpoint, ev.sysid) ?? undefined)
+            : undefined) ??
+          String(ev.sysid);
+        if (
+          isEndpointVehicleKey(evKey) &&
+          isEndpointVehicleKey(activePress.vehicleKey)
+        ) {
+          if (evKey !== activePress.vehicleKey) {
+            return;
+          }
+        } else if (ev.sysid !== activePress.sysid) {
+          return;
+        }
+        observeTargetSafetyForActivePress();
+      }) ?? null;
+    const unsubscribeSkgUpdates =
+      skgStore.onEntityUpdated?.((ent, entityId) => {
+        if (!activePress || activePress.settled !== "active") {
+          return;
+        }
+        if (
+          entityId !== vehicle.id &&
+          (!ent ||
+            !isVehicleEntity(ent) ||
+            resolveVehicleKey(ent) !== activePress.vehicleKey)
+        ) {
+          return;
+        }
+        if (!ent || !isVehicleEntity(ent) || ent.poisoned) {
+          cancelBoundPress(activePress);
+          return;
+        }
+        observeTargetSafetyForActivePress();
+      }) ?? null;
     const unsubscribeKinematics =
       telemetryStore.onKinematicsAccepted?.((kin) => {
         if (vehicle.domain !== "quadcopter" || kin.sysid !== vehicle.sysid) {
@@ -675,6 +853,8 @@
     return () => {
       clearPressDeadline(activePress);
       activePress = null;
+      unsubscribeTransitions?.();
+      unsubscribeSkgUpdates?.();
       unsubscribeKinematics?.();
       window.removeEventListener("keydown", onWindowEscapeCapture, true);
       window.removeEventListener("blur", onWindowBlur);
@@ -738,30 +918,9 @@
   );
 
   $effect(() => {
-    const curKey = vehicleKey;
-    const armEligible = buttonStates.arm && !safety.isHardwarePreempted;
-    const disarmEligible = buttonStates.disarm;
-    const disarmMode = safety.disarmGuard.mode;
-    if (!activePress || activePress.settled !== "active") {
-      return;
-    }
-    if (activePress.vehicleKey !== curKey) {
-      cancelBoundPress(activePress);
-      return;
-    }
-    if (activePress.action === "arm" && !armEligible) {
-      cancelBoundPress(activePress);
-      return;
-    }
-    if (activePress.action === "disarm") {
-      if (!disarmEligible) {
-        cancelBoundPress(activePress);
-        return;
-      }
-      if (activePress.initialMode === "instant" && disarmMode === "hold") {
-        cancelBoundPress(activePress);
-      }
-    }
+    void vehicleKey;
+    void buttonStates;
+    observeTargetSafetyForActivePress(safety);
   });
 
   const p2Readiness = $derived.by<P2ReadinessState>(() => {
@@ -1453,7 +1612,6 @@
     aria-label="Supervisory stop and arm commands"
   >
     <button
-      bind:this={holdBtnEl}
       type="button"
       class="cmd-btn hold-pos-btn"
       data-testid="cmd-hold-position"
@@ -1571,7 +1729,11 @@
       </span>
     </div>
   {:else}
-    <div class="teleop-section" data-testid="control-teleop-section">
+    <div
+      bind:this={teleopSectionEl}
+      class="teleop-section"
+      data-testid="control-teleop-section"
+    >
       <span class="zone-eyebrow">MANUAL VELOCITY TELEOP · ESC TO RELEASE</span>
       <div class="teleop-bar">
         <label class="frame-label">
@@ -1721,7 +1883,11 @@
   </div>
 
   {#if safety.isSitlLocal}
-    <div class="sitl-section" data-testid="sitl-lab-section">
+    <div
+      bind:this={sitlSectionEl}
+      class="sitl-section"
+      data-testid="sitl-lab-section"
+    >
       <button
         bind:this={sitlToggleEl}
         type="button"

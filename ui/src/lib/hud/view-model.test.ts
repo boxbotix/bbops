@@ -6920,6 +6920,96 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
           },
         ),
       ).toEqual(HOLD);
+
+      // Combined producer lag + elapsed receipt age on live SKG (2000 ms lag + 500 ms elapsed = 2500 ms -> INSTANT; +501 ms = 2501 ms -> HOLD),
+      // including skewed hardware clocks (+1h / -1h producer offset relative to browser nowMs).
+      for (const clockSkewMs of [0, 3_600_000, -3_600_000]) {
+        const prodT0 = t0 + clockSkewMs;
+        const receiptAt2s = t0 + 2_000;
+        expect(
+          resolveDisarmGuardState(
+            "quadcopter",
+            tier,
+            mkPose({ source: "skg", localPosObservedAtMs: prodT0 }),
+            {
+              poseObservationRefMs: prodT0 + 2_000,
+              poseReceiptMs: receiptAt2s,
+              skgIngestedLive: true,
+              nowMs: receiptAt2s + 500,
+            },
+          ),
+        ).toEqual(INSTANT);
+        expect(
+          resolveDisarmGuardState(
+            "quadcopter",
+            tier,
+            mkPose({ source: "skg", localPosObservedAtMs: prodT0 }),
+            {
+              poseObservationRefMs: prodT0 + 2_000,
+              poseReceiptMs: receiptAt2s,
+              skgIngestedLive: true,
+              nowMs: receiptAt2s + 501,
+            },
+          ),
+        ).toEqual(HOLD);
+
+        // Analogous WS1 combined producer lag (700 ms) + elapsed receipt (300 ms = 1000 ms vs 301 ms = 1001 ms) under skewed producer clocks.
+        const ws1ReceiptAt700 = t0 + 700;
+        expect(
+          resolveDisarmGuardState(
+            "quadcopter",
+            tier,
+            mkPose({ source: "ws1", localPosObservedAtMs: prodT0 }),
+            {
+              poseObservationRefMs: prodT0 + 700,
+              poseReceiptMs: ws1ReceiptAt700,
+              nowMs: ws1ReceiptAt700 + 300,
+            },
+          ),
+        ).toEqual(INSTANT);
+        expect(
+          resolveDisarmGuardState(
+            "quadcopter",
+            tier,
+            mkPose({ source: "ws1", localPosObservedAtMs: prodT0 }),
+            {
+              poseObservationRefMs: prodT0 + 700,
+              poseReceiptMs: ws1ReceiptAt700,
+              nowMs: ws1ReceiptAt700 + 301,
+            },
+          ),
+        ).toEqual(HOLD);
+      }
+
+      // Direct localPosReceiptMs age boundary on live SKG (2500 vs 2501 ms) and live WS1 (1000 vs 1001 ms).
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "skg", localPosObservedAtMs: t0 }),
+          {
+            poseObservationRefMs: t0,
+            poseReceiptMs: t0 + 2_400,
+            localPosReceiptMs: t0,
+            skgIngestedLive: true,
+            nowMs: t0 + 2_500,
+          },
+        ),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          tier,
+          mkPose({ source: "skg", localPosObservedAtMs: t0 }),
+          {
+            poseObservationRefMs: t0,
+            poseReceiptMs: t0 + 2_400,
+            localPosReceiptMs: t0,
+            skgIngestedLive: true,
+            nowMs: t0 + 2_501,
+          },
+        ),
+      ).toEqual(HOLD);
     }
   });
 });

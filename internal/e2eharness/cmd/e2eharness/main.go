@@ -26,6 +26,8 @@ type commandRequest struct {
 	Count    int                             `json:"count,omitempty"`
 	Paused   bool                            `json:"paused,omitempty"`
 	Locked   bool                            `json:"locked,omitempty"`
+	NED      *[3]float64                     `json:"ned,omitempty"`
+	Vel      *[3]float64                     `json:"vel,omitempty"`
 	Contact  *e2eharness.ExternalContactSeed `json:"contact,omitempty"`
 }
 
@@ -167,6 +169,14 @@ func main() {
 				}
 			case "setPeriodicPaused":
 				if actErr := stack.SetPeriodicTelemetryPaused(req.SysID, req.Paused); actErr != nil {
+					reply.OK = false
+					reply.Error = actErr.Error()
+				}
+			case "setLocalKinematics":
+				if req.NED == nil || req.Vel == nil {
+					reply.OK = false
+					reply.Error = "ned and vel payloads required"
+				} else if actErr := stack.SetVehicleLocalKinematics(req.SysID, *req.NED, *req.Vel); actErr != nil {
 					reply.OK = false
 					reply.Error = actErr.Error()
 				}

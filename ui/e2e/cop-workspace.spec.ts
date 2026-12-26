@@ -3019,17 +3019,25 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       timeout: 5_000,
     });
 
-    // 6b. #138 state-aware Disarm & 600 ms Hold to Arm on airborne Quadcopter (#1 at 30 m on sitl-local):
-    // single click on "Hold to Disarm (Cuts Motors)" sends 0 commands, while 600 ms hold disarms and 600 ms Hold to Arm re-arms.
+    // 6b. #138 state-aware Disarm & 600 ms Hold to Arm on Quadcopter (#1 on sitl-local & direct-bench):
+    // verifies single-click 0-request guard, BOTH hold -> instant and instant -> hold live #32 transitions,
+    // mid-hold P4 preemption ending the existing hold while keeping fresh P4 emergency Disarm working,
+    // direct-bench precedence over airborne flight state, and exact badge text + request counts/destinations.
+    const quadVehicleKey = info.vehicles.quadcopter.split(".").at(-1)!;
+    const roverVehicleKey = info.vehicles.rover.split(".").at(-1)!;
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
       )
       .click();
     await expect(panel).toHaveAttribute("data-sysid", "1");
+    await copStack.setLocalKinematics(1, [24, -14, -30], [2, 0, 0]);
     const quadDisarmBtn = page.getByTestId("cmd-disarm");
-    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "hold");
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "hold", {
+      timeout: 5_000,
+    });
     await expect(quadDisarmBtn).toContainText("Hold to Disarm (Cuts Motors)");
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
 
     const highRateSeparation = await page.evaluate(() => {
       const disarmRect = document
@@ -3063,29 +3071,153 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await quadDisarmBtn.click();
     await page.waitForTimeout(100);
     expect(commandPosts.length).toBe(cmdsBeforeQuadSingleClick);
-    await expect(page.getByTestId("armed-badge")).toContainText("ARMED");
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
+
+    // Transition 1 (hold -> instant, early release < 600 ms): guarded press owns its release click -> 0 commands!
+    await quadDisarmBtn.hover();
+    await page.mouse.down();
+    await expect(quadDisarmBtn).toHaveAttribute("data-holding", "true");
+    await copStack.setLocalKinematics(1, [24, -14, -0.1], [0, 0, 0]);
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "instant", {
+      timeout: 3_000,
+    });
+    await page.mouse.up();
+    await page.waitForTimeout(500);
+    expect(commandPosts.length).toBe(cmdsBeforeQuadSingleClick);
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
+
+    // Transition 2 (instant -> hold, liftoff before release): instant press cancels and requires a fresh hold -> 0 commands!
+    await quadDisarmBtn.hover();
+    await page.mouse.down();
+    await copStack.setLocalKinematics(1, [24, -14, -30], [2, 0, 0]);
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "hold", {
+      timeout: 3_000,
+    });
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    expect(commandPosts.length).toBe(cmdsBeforeQuadSingleClick);
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
+
+    // Transition 3 (hold -> instant held >= 600 ms and released): dispatches strictly ONE Disarm to Quadcopter #1!
+    await quadDisarmBtn.hover();
+    await page.mouse.down();
+    await expect(quadDisarmBtn).toHaveAttribute("data-holding", "true");
+    await copStack.setLocalKinematics(1, [24, -14, -0.1], [0, 0, 0]);
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "instant", {
+      timeout: 3_000,
+    });
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeQuadSingleClick + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "disarm",
+    });
+
+    // Re-arm Quadcopter #1 via 600 ms Hold to Arm UXS #1 and verify exact +1 count, destination, and exact ARMED badge.
+    const quadArmBtn = page.getByTestId("cmd-arm");
+    await expect(quadArmBtn).toContainText("Hold to Arm UXS #1");
+    const cmdsBeforeQuadRearm1 = commandPosts.length;
+    await quadArmBtn.hover();
+    await page.mouse.down();
+    await expect(quadArmBtn).toHaveAttribute("data-holding", "true");
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeQuadRearm1 + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "arm",
+    });
+
+    // Lift off Quadcopter #1 and trigger armed P4 preemption MID-HOLD on Disarm:
+    // existing hold cancels immediately (0 requests through expiry & release) even though emergency Disarm stays enabled,
+    // and a subsequent fresh P4 emergency Disarm hold dispatches strictly 1 Disarm to Quadcopter #1!
+    await copStack.setLocalKinematics(1, [24, -14, -30], [2, 0, 0]);
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "hold", {
+      timeout: 3_000,
+    });
+    const cmdsBeforeP4PreemptHold = commandPosts.length;
+    await quadDisarmBtn.hover();
+    await page.mouse.down();
+    await expect(quadDisarmBtn).toHaveAttribute("data-holding", "true");
+    await copStack.triggerTrunkPull(1);
+    await expect(quadDisarmBtn).toHaveAttribute("data-holding", "false", {
+      timeout: 3_000,
+    });
+    await expect(quadDisarmBtn).toBeEnabled();
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+    expect(commandPosts.length).toBe(cmdsBeforeP4PreemptHold);
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
 
     await quadDisarmBtn.hover();
     await page.mouse.down();
+    await expect(quadDisarmBtn).toHaveAttribute("data-holding", "true");
     await page.waitForTimeout(680);
     await page.mouse.up();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
-    await expect(page.getByTestId("armed-badge")).toContainText("DISARMED", {
-      timeout: 5_000,
+    expect(commandPosts.length).toBe(cmdsBeforeP4PreemptHold + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "disarm",
     });
 
-    const quadArmBtn = page.getByTestId("cmd-arm");
-    await expect(quadArmBtn).toContainText("Hold to Arm UXS #1");
+    // Restore trunk health, re-arm airborne Quadcopter #1, and verify direct-bench wins over airborne flight state (instant single-click Disarm).
+    await copStack.restoreTrunkHealth(1);
+    await expect(quadArmBtn).toBeVisible({ timeout: 5_000 });
+    const cmdsBeforeQuadRearm2 = commandPosts.length;
     await quadArmBtn.hover();
     await page.mouse.down();
+    await expect(quadArmBtn).toHaveAttribute("data-holding", "true");
     await page.waitForTimeout(680);
     await page.mouse.up();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
       timeout: 5_000,
     });
-    await expect(page.getByTestId("armed-badge")).toContainText("ARMED", {
+    expect(commandPosts.length).toBe(cmdsBeforeQuadRearm2 + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "arm",
+    });
+
+    await copStack.setLinkTier(1, "direct-bench");
+    await expect(panel).toHaveAttribute("data-link-tier", "direct-bench", {
+      timeout: 5_000,
+    });
+    await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
+    const cmdsBeforeBenchDisarm = commandPosts.length;
+    await quadDisarmBtn.click();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeBenchDisarm + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "disarm",
+    });
+    await copStack.setLinkTier(1, "sitl-local");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
       timeout: 5_000,
     });
 
@@ -3140,74 +3272,164 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     const roverDisarmBtn = page.getByTestId("cmd-disarm");
     await expect(roverDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
+    const cmdsBeforeRoverDisarm = commandPosts.length;
     await roverDisarmBtn.click();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
-    await expect(page.getByTestId("armed-badge")).toContainText("DISARMED", {
-      timeout: 5_000,
+    expect(commandPosts.length).toBe(cmdsBeforeRoverDisarm + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 2,
+      vehicle_id: roverVehicleKey,
+      action: "disarm",
     });
 
     const roverArmBtn = page.getByTestId("cmd-arm");
     await expect(roverArmBtn).toContainText("Hold to Arm UXS #2");
 
-    // Early pointer release (250 ms) and touch slide-outside under implicit capture held past 600 ms MUST emit 0 requests!
+    // Early pointer release (< 600 ms) MUST activate hold first and emit 0 requests!
     const cmdsBeforeCancelledHolds = commandPosts.length;
     await roverArmBtn.hover();
     await page.mouse.down();
-    await page.waitForTimeout(250);
+    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
+    await page.waitForTimeout(60);
     await page.mouse.up();
-    await page.waitForTimeout(450);
+    await expect(roverArmBtn).toHaveAttribute("data-holding", "false");
+    await page.waitForTimeout(620);
     expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED");
 
-    await page.evaluate(async () => {
-      const btn = document.querySelector(
-        '[data-testid="cmd-arm"]',
-      ) as HTMLButtonElement;
-      const rect = btn.getBoundingClientRect();
-      btn.dispatchEvent(
-        new PointerEvent("pointerdown", {
-          button: 0,
-          isPrimary: true,
-          pointerId: 77,
-          pointerType: "touch",
-          clientX: rect.left + rect.width / 2,
-          clientY: rect.top + rect.height / 2,
-          bubbles: true,
-        }),
+    // Real coarse-pointer browser context (@media (pointer: coarse)) verifies >= 44x44 px Disarm hazard target,
+    // >= 12 px clearance, and touch hold + slide-outside cancellation under implicit touch capture!
+    const coarseCtx = await page
+      .context()
+      .browser()!
+      .newContext({
+        hasTouch: true,
+        isMobile: true,
+        viewport: { width: 1024, height: 768 },
+      });
+    try {
+      const coarsePage = await coarseCtx.newPage();
+      const coarseCommandPosts: Array<Record<string, unknown>> = [];
+      coarsePage.on("request", (req) => {
+        if (
+          req.method() === "POST" &&
+          new URL(req.url()).pathname === "/control/command"
+        ) {
+          coarseCommandPosts.push(
+            (req.postDataJSON() ?? {}) as Record<string, unknown>,
+          );
+        }
+      });
+      await coarsePage.goto(info.baseURL);
+      await expect(coarsePage.getByTestId("stream-pill-fleet")).toContainText(
+        "synced",
+        { timeout: 15_000 },
       );
-      await new Promise((r) => setTimeout(r, 200));
-      // Slide finger outside button bounds without firing pointerleave (implicit touch capture):
-      window.dispatchEvent(
-        new PointerEvent("pointermove", {
-          isPrimary: true,
-          pointerId: 77,
-          pointerType: "touch",
-          clientX: rect.right + 18,
-          clientY: rect.top + rect.height / 2,
-          bubbles: true,
-        }),
+      await coarsePage
+        .locator(
+          `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+        )
+        .tap();
+      await coarsePage.getByTestId("workspace-tab-pilot").tap();
+      await expect(coarsePage.getByTestId("control-panel")).toHaveAttribute(
+        "data-sysid",
+        "2",
       );
-      await new Promise((r) => setTimeout(r, 520));
-      window.dispatchEvent(
-        new PointerEvent("pointerup", {
-          button: 0,
-          isPrimary: true,
-          pointerId: 77,
-          pointerType: "touch",
-          clientX: rect.right + 18,
-          clientY: rect.top + rect.height / 2,
-          bubbles: true,
-        }),
+      const coarseMetrics = await coarsePage.evaluate(() => {
+        const disarmRect = document
+          .querySelector('[data-testid="cmd-disarm"]')!
+          .getBoundingClientRect();
+        const autoRect = document
+          .querySelector('[data-testid="cmd-mode-autonomous"]')!
+          .getBoundingClientRect();
+        const gap = (a: DOMRect, b: DOMRect) =>
+          Math.max(
+            0,
+            a.top - b.bottom,
+            b.top - a.bottom,
+            a.left - b.right,
+            b.left - a.right,
+          );
+        return {
+          matchesCoarse: window.matchMedia("(pointer: coarse)").matches,
+          disarmWidth: disarmRect.width,
+          disarmHeight: disarmRect.height,
+          gapFromAuto: gap(disarmRect, autoRect),
+        };
+      });
+      expect(coarseMetrics.matchesCoarse).toBe(true);
+      expect(coarseMetrics.disarmHeight).toBeGreaterThanOrEqual(44);
+      expect(coarseMetrics.disarmWidth).toBeGreaterThanOrEqual(44);
+      expect(coarseMetrics.gapFromAuto).toBeGreaterThanOrEqual(12);
+
+      const touchSlideResult = await coarsePage.evaluate(async () => {
+        const btn = document.querySelector(
+          '[data-testid="cmd-arm"]',
+        ) as HTMLButtonElement;
+        const rect = btn.getBoundingClientRect();
+        btn.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            isPrimary: true,
+            pointerId: 77,
+            pointerType: "touch",
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+            bubbles: true,
+          }),
+        );
+        await new Promise<void>((r) => queueMicrotask(r));
+        const holdingBeforeMove = btn.getAttribute("data-holding");
+        await new Promise((r) => setTimeout(r, 120));
+        window.dispatchEvent(
+          new PointerEvent("pointermove", {
+            isPrimary: true,
+            pointerId: 77,
+            pointerType: "touch",
+            clientX: rect.right + 18,
+            clientY: rect.top + rect.height / 2,
+            bubbles: true,
+          }),
+        );
+        await new Promise<void>((r) => queueMicrotask(r));
+        const holdingAfterMove = btn.getAttribute("data-holding");
+        await new Promise((r) => setTimeout(r, 560));
+        window.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            isPrimary: true,
+            pointerId: 77,
+            pointerType: "touch",
+            clientX: rect.right + 18,
+            clientY: rect.top + rect.height / 2,
+            bubbles: true,
+          }),
+        );
+        return { holdingBeforeMove, holdingAfterMove };
+      });
+      expect(touchSlideResult).toEqual({
+        holdingBeforeMove: "true",
+        holdingAfterMove: "false",
+      });
+      expect(coarseCommandPosts).toHaveLength(0);
+      await expect(coarsePage.getByTestId("armed-badge")).toHaveText(
+        "DISARMED",
       );
-    });
-    expect(commandPosts.length).toBe(cmdsBeforeCancelledHolds);
-    await expect(page.getByTestId("armed-badge")).toContainText("DISARMED");
+    } finally {
+      await coarseCtx.close();
+    }
 
     // Keyboard Space 600 ms hold under prefers-reduced-motion: reduce keeps visible fill animation active and arms UXS #2!
+    const cmdsBeforeRoverRearm = commandPosts.length;
     await page.emulateMedia({ reducedMotion: "reduce" });
     await roverArmBtn.focus();
     await page.keyboard.down(" ");
+    await expect(roverArmBtn).toHaveAttribute("data-holding", "true");
     const reducedMotionAnimName = await page
       .getByTestId("cmd-arm-progress")
       .evaluate((el) => window.getComputedStyle(el).animationName);
@@ -3216,11 +3438,17 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.keyboard.up(" ");
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
-    await expect(page.getByTestId("armed-badge")).toContainText("ARMED", {
-      timeout: 5_000,
+    expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 2,
+      vehicle_id: roverVehicleKey,
+      action: "arm",
     });
 
     // Verify 0 horizontal overflow on Vehicle workspace across 1024x768, 1440x900, and 200% zoom (720x450, 512x384).

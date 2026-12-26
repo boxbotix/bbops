@@ -884,6 +884,50 @@ func (s *Stack) SetPeriodicTelemetryPaused(sysid uint8, paused bool) error {
 	return nil
 }
 
+// SetVehicleLocalKinematics updates sysid's simulated local NED position and velocity
+// (clearing active teleop integration so the requested kinematics hold steady) and
+// immediately transmits #32 LOCAL_POSITION_NED + #33 GLOBAL_POSITION_INT datagrams.
+func (s *Stack) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vs, ok := s.vehicles[sysid]
+	if !ok {
+		return fmt.Errorf("e2eharness: unknown vehicle sysid %d", sysid)
+	}
+	if vs.poseLess {
+		return fmt.Errorf("e2eharness: vehicle sysid %d is pose-less", sysid)
+	}
+	vs.teleopControlled = false
+	vs.teleopActive = false
+	vs.cmdVel = [3]float64{}
+	vs.yawRateDegS = 0
+	vs.ned = ned
+	vs.vel = vel
+	if err := s.sendFrameLocked(vs, mavcodec.LocalPositionNED{
+		X:  float32(vs.ned[0]),
+		Y:  float32(vs.ned[1]),
+		Z:  float32(vs.ned[2]),
+		Vx: float32(vs.vel[0]),
+		Vy: float32(vs.vel[1]),
+		Vz: float32(vs.vel[2]),
+	}); err != nil {
+		return err
+	}
+	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
+	lla, err := LocalNEDToLLA(vs.ned, origin)
+	if err != nil {
+		return err
+	}
+	hdgCdeg := uint16(math.Mod(math.Mod(vs.yawDeg, 360.0)+360.0, 360.0) * 100.0)
+	return s.sendFrameLocked(vs, mavcodec.GlobalPositionInt{
+		Lat:         int32(math.Round(lla[0] * 1e7)),
+		Lon:         int32(math.Round(lla[1] * 1e7)),
+		Alt:         int32(math.Round(lla[2] * 1000.0)),
+		RelativeAlt: int32(math.Round(-vs.ned[2] * 1000.0)),
+		Hdg:         hdgCdeg,
+	})
+}
+
 // EmitStatusText transmits a MAVLink #253 STATUSTEXT datagram from sysid's UDP peer socket.
 func (s *Stack) EmitStatusText(sysid uint8, severity uint8, text string) error {
 	trimmed := strings.TrimSpace(text)

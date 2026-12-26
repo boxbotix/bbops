@@ -66,6 +66,7 @@ export interface VehicleKinematics {
   has_explicit_local_pos?: boolean;
   local_pos_confirmed_at_ms?: number | null;
   local_pos_observed_at_ms?: number | null;
+  local_pos_received_at_ms?: number | null;
   ned_vel: [number, number, number];
   lat_lon_alt: [number, number, number];
   has_global_pos: boolean;
@@ -248,6 +249,7 @@ function parseTelemetryPayload(
   priorLegacyAttitudeLatched: boolean,
   priorLegacyLocalPosConfirmedAtMs: number | null,
   priorLocalPosObservedAtMs: number | null,
+  priorLocalPosReceivedAtMs: number | null,
   priorGlobalPosObservedAtMs: number | null,
 ): VehicleKinematics | null {
   if (!isRecord(payload)) {
@@ -325,6 +327,11 @@ function parseTelemetryPayload(
     : payload.msg_id === 32
       ? payload.timestamp
       : priorLocalPosObservedAtMs;
+  const localPosReceivedAtMs = !hasLocalPos
+    ? null
+    : payload.msg_id === 32
+      ? receivedAtMs
+      : priorLocalPosReceivedAtMs;
   const globalPosObservedAtMs = !payload.has_global_pos
     ? null
     : payload.msg_id === 33
@@ -349,6 +356,7 @@ function parseTelemetryPayload(
     has_explicit_local_pos: hasExplicitLocalPos,
     local_pos_confirmed_at_ms: localPosConfirmedAtMs,
     local_pos_observed_at_ms: localPosObservedAtMs,
+    local_pos_received_at_ms: localPosReceivedAtMs,
     ned_vel: vel,
     lat_lon_alt: lla,
     has_global_pos: payload.has_global_pos,
@@ -384,6 +392,7 @@ function overwriteKinematicsInPlace(
   target.has_explicit_local_pos = next.has_explicit_local_pos;
   target.local_pos_confirmed_at_ms = next.local_pos_confirmed_at_ms;
   target.local_pos_observed_at_ms = next.local_pos_observed_at_ms;
+  target.local_pos_received_at_ms = next.local_pos_received_at_ms;
   target.ned_vel[0] = next.ned_vel[0];
   target.ned_vel[1] = next.ned_vel[1];
   target.ned_vel[2] = next.ned_vel[2];
@@ -588,6 +597,8 @@ export function createTelemetryStore(
   const legacyLocalPosLatchedAtByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const localPosObservedAtByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const localPosReceivedAtByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const globalPosObservedAtByKey = new Map<string, number>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
@@ -925,6 +936,7 @@ export function createTelemetryStore(
     legacyAttitudeLatchedByKey.clear();
     legacyLocalPosLatchedAtByKey.clear();
     localPosObservedAtByKey.clear();
+    localPosReceivedAtByKey.clear();
     globalPosObservedAtByKey.clear();
   }
 
@@ -932,6 +944,7 @@ export function createTelemetryStore(
     legacyAttitudeLatchedByKey.delete(vkey);
     legacyLocalPosLatchedAtByKey.delete(vkey);
     localPosObservedAtByKey.delete(vkey);
+    localPosReceivedAtByKey.delete(vkey);
     globalPosObservedAtByKey.delete(vkey);
   }
 
@@ -1001,6 +1014,7 @@ export function createTelemetryStore(
         legacyAttitudeLatchedByKey.has(vkey),
         legacyLocalPosLatchedAtByKey.get(vkey) ?? null,
         localPosObservedAtByKey.get(vkey) ?? null,
+        localPosReceivedAtByKey.get(vkey) ?? null,
         globalPosObservedAtByKey.get(vkey) ?? null,
       );
       if (!frame) {
@@ -1044,6 +1058,15 @@ export function createTelemetryStore(
         localPosObservedAtByKey.set(vkey, frame.local_pos_observed_at_ms);
       } else {
         localPosObservedAtByKey.delete(vkey);
+      }
+      if (
+        frame.has_local_pos &&
+        frame.local_pos_received_at_ms !== null &&
+        frame.local_pos_received_at_ms !== undefined
+      ) {
+        localPosReceivedAtByKey.set(vkey, frame.local_pos_received_at_ms);
+      } else {
+        localPosReceivedAtByKey.delete(vkey);
       }
       if (
         frame.has_global_pos &&

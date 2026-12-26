@@ -175,6 +175,7 @@ export interface VehicleEntityState extends CopEntityBase {
   hasHeading?: boolean;
   poseObservedAt?: string | null;
   localPosObservedAt?: string | null;
+  localPosIngestedAtMs?: number | null;
   globalPosObservedAt?: string | null;
   poseIngestedAtMs?: number | null;
   poseIngestedLive?: boolean;
@@ -259,6 +260,9 @@ export interface SkgStore {
   getCommandableVehicle(
     entityId: string | null | undefined,
   ): VehicleEntityState | null;
+  onEntityUpdated?(
+    listener: (entity: CopEntityState | null, entityId: string) => void,
+  ): () => void;
   ingestRawFrame(rawText: string): void;
   reset(): void;
 }
@@ -1426,6 +1430,8 @@ interface VehiclePoseHighWater {
   pose: VehicleEntityState;
   ingestedAtMs: number | null;
   ingestedLive: boolean;
+  localObservedNs?: bigint;
+  localIngestedAtMs?: number | null;
 }
 
 function applyVehiclePoseReceipt(
@@ -1435,14 +1441,60 @@ function applyVehiclePoseReceipt(
   isLivePostSync: boolean,
 ): VehiclePoseHighWater | undefined {
   const nextPoseObs = next.poseObservedAt;
+  const hasMeasuredLocal =
+    next.hasLocalPos === true &&
+    typeof next.localPosObservedAt === "string" &&
+    next.localPosObservedAt.length > 0;
   if (!nextPoseObs) {
     next.poseIngestedAtMs =
       highWater !== undefined ? EXPIRED_POSE_RECEIPT_MS : null;
     next.poseIngestedLive = false;
+    next.localPosIngestedAtMs =
+      highWater?.localObservedNs !== undefined ? EXPIRED_POSE_RECEIPT_MS : null;
     return highWater;
   }
 
   const nextNs = parseTripleInstantNs(nextPoseObs);
+  let nextLocalObservedNs = highWater?.localObservedNs;
+  let nextLocalIngestedAtMs = highWater?.localIngestedAtMs ?? null;
+  if (!hasMeasuredLocal) {
+    next.localPosIngestedAtMs =
+      highWater?.localObservedNs !== undefined ? EXPIRED_POSE_RECEIPT_MS : null;
+  } else {
+    const localNs = parseTripleInstantNs(next.localPosObservedAt!);
+    const localProducerLagMs =
+      nextNs > localNs ? Math.floor(Number(nextNs - localNs) / 1_000_000) : 0;
+    const projectedLocalReceiptMs = receiptMs - localProducerLagMs;
+    if (
+      highWater?.localObservedNs === undefined ||
+      localNs > highWater.localObservedNs
+    ) {
+      next.localPosIngestedAtMs = projectedLocalReceiptMs;
+      nextLocalObservedNs = localNs;
+      nextLocalIngestedAtMs = projectedLocalReceiptMs;
+    } else if (localNs < highWater.localObservedNs) {
+      next.localPosIngestedAtMs = EXPIRED_POSE_RECEIPT_MS;
+    } else if (
+      highWater !== undefined &&
+      (!tuplesEqual(next.ned, highWater.pose.ned) ||
+        !tuplesEqual(next.velocityNed, highWater.pose.velocityNed))
+    ) {
+      next.localPosIngestedAtMs = projectedLocalReceiptMs;
+      nextLocalObservedNs = localNs;
+      nextLocalIngestedAtMs = projectedLocalReceiptMs;
+    } else {
+      next.localPosIngestedAtMs =
+        isLivePostSync &&
+        highWater?.localIngestedAtMs !== null &&
+        highWater?.localIngestedAtMs !== undefined
+          ? Math.min(highWater.localIngestedAtMs, projectedLocalReceiptMs)
+          : (highWater?.localIngestedAtMs ??
+            (isLivePostSync ? null : EXPIRED_POSE_RECEIPT_MS));
+      nextLocalObservedNs = localNs;
+      nextLocalIngestedAtMs = next.localPosIngestedAtMs;
+    }
+  }
+
   if (highWater === undefined || nextNs > highWater.observedNs) {
     next.poseIngestedAtMs = receiptMs;
     next.poseIngestedLive = isLivePostSync;
@@ -1451,13 +1503,19 @@ function applyVehiclePoseReceipt(
       pose: next,
       ingestedAtMs: next.poseIngestedAtMs,
       ingestedLive: next.poseIngestedLive,
+      localObservedNs: nextLocalObservedNs,
+      localIngestedAtMs: nextLocalIngestedAtMs,
     };
   }
 
   if (nextNs < highWater.observedNs) {
     next.poseIngestedAtMs = EXPIRED_POSE_RECEIPT_MS;
     next.poseIngestedLive = false;
-    return highWater;
+    return {
+      ...highWater,
+      localObservedNs: nextLocalObservedNs,
+      localIngestedAtMs: nextLocalIngestedAtMs,
+    };
   }
 
   if (didVehiclePoseAdvance(highWater.pose, next)) {
@@ -1468,6 +1526,8 @@ function applyVehiclePoseReceipt(
       pose: next,
       ingestedAtMs: next.poseIngestedAtMs,
       ingestedLive: next.poseIngestedLive,
+      localObservedNs: nextLocalObservedNs,
+      localIngestedAtMs: nextLocalIngestedAtMs,
     };
   }
 
@@ -1480,9 +1540,15 @@ function applyVehiclePoseReceipt(
       pose: next,
       ingestedAtMs: next.poseIngestedAtMs,
       ingestedLive: false,
+      localObservedNs: nextLocalObservedNs,
+      localIngestedAtMs: nextLocalIngestedAtMs,
     };
   }
-  return highWater;
+  return {
+    ...highWater,
+    localObservedNs: nextLocalObservedNs,
+    localIngestedAtMs: nextLocalIngestedAtMs,
+  };
 }
 
 const REQUIRED_SAFETY_PREDICATES = [
@@ -1688,7 +1754,20 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
   const maxStateByKey = new Map<string, VehicleStateHighWater>();
   // eslint-disable-next-line svelte/prefer-svelte-reactivity
   const stagedMaxStateByKey = new Map<string, VehicleStateHighWater>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const entityUpdatedListeners = new Set<
+    (entity: CopEntityState | null, entityId: string) => void
+  >();
   let malformedFrames = 0;
+
+  function notifyEntityUpdated(
+    entity: CopEntityState | null,
+    entityId: string,
+  ): void {
+    for (const listener of entityUpdatedListeners) {
+      listener(entity, entityId);
+    }
+  }
 
   let status = $state<WsConnectionStatus>("disconnected");
   let synced = $state(false);
@@ -1749,6 +1828,7 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
         entities.delete(existingKey);
         maxPoseByKey.delete(existingKey);
         maxStateByKey.delete(existingKey);
+        notifyEntityUpdated(null, existingKey);
       }
     }
     for (const trackedKey of Array.from(maxPoseByKey.keys())) {
@@ -1778,6 +1858,7 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
         maxPoseByKey.delete(key);
         maxStateByKey.delete(key);
       }
+      notifyEntityUpdated(entity, key);
     }
     stagedSnapshot.clear();
     stagedMaxPoseByKey.clear();
@@ -1892,6 +1973,7 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
         maxStateByKey.delete(key);
       }
       entities.set(key, entity);
+      notifyEntityUpdated(entity, key);
       return;
     }
 
@@ -1913,6 +1995,7 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
       entities.delete(key);
       maxPoseByKey.delete(key);
       maxStateByKey.delete(key);
+      notifyEntityUpdated(null, key);
       return;
     }
 
@@ -1944,10 +2027,15 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
       if (priorLive && revision > 0 && revision < priorLive.kvRevision) {
         return;
       }
-      entities.set(
+      const poisonedEntity = buildPoisonedEntity(
         key,
-        buildPoisonedEntity(key, priorLive, revision, errorMsg, receiptMs),
+        priorLive,
+        revision,
+        errorMsg,
+        receiptMs,
       );
+      entities.set(key, poisonedEntity);
+      notifyEntityUpdated(poisonedEntity, key);
       return;
     }
 
@@ -2042,6 +2130,14 @@ export function createSkgStore(options: SkgStoreOptions = {}): SkgStore {
     getCommandableVehicle(entityId: string | null | undefined) {
       const entity = entityId ? entities.get(entityId) : undefined;
       return isCommandableVehicle(entity) ? entity : null;
+    },
+    onEntityUpdated(
+      listener: (entity: CopEntityState | null, entityId: string) => void,
+    ) {
+      entityUpdatedListeners.add(listener);
+      return () => {
+        entityUpdatedListeners.delete(listener);
+      };
     },
     ingestRawFrame,
     reset() {
