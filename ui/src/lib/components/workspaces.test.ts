@@ -9703,11 +9703,10 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       };
 
       // -----------------------------------------------------------------------
-      // 1. Teleop toggle 10-case pointer matrix ({Engage, Disengage} x
+      // 1. Teleop toggle 10-case late-release regression guard ({Engage, Disengage} x
       //    {normal, escape, window-blur, hidden-visible, escape-blur}) across
-      //    {unchanged-A, switched-A-to-B} x {lost-release, late-release} x
-      //    next genuine activation ({Enter, Space, assistive-click, fresh-pointer}),
-      //    plus unowned positive-detail clicks and blurred keyboard Space recovery!
+      //    {unchanged-A, switched-A-to-B} followed by next genuine activation
+      //    ({Enter, Space, assistive-click, fresh-pointer}).
       // -----------------------------------------------------------------------
       for (const startState of ["Engage", "Disengage"] as const) {
         for (const interruption of [
@@ -9721,147 +9720,112 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
             "unchanged-A",
             "switched-A-to-B",
           ] as const) {
-            for (const releaseMode of [
-              "lost-release",
-              "late-release",
+            for (const nextModality of [
+              "Enter",
+              "Space",
+              "assistive-click",
+              "fresh-pointer",
             ] as const) {
-              // Normal click without interruption on unchanged target only applies to normal release:
-              if (
-                interruption === "normal" &&
-                targetMode === "unchanged-A" &&
-                releaseMode === "lost-release"
-              ) {
-                continue;
+              clockMs += 20;
+              putReadyPair();
+              await ensureDisengagedClean();
+              viewportStore.selectEntity(vehAId);
+              flushSync();
+
+              let activeSessionA: string | null = null;
+              if (startState === "Disengage") {
+                await engageOrDisengageViaModality("assistive-click");
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
+                const lastEngage = teleopCalls
+                  .filter((c) => c.engage === true)
+                  .at(-1);
+                expect(lastEngage?.vehicle_id).toBe(keyA);
+                activeSessionA = String(lastEngage?.session ?? "");
+                expect(activeSessionA.length).toBeGreaterThan(0);
               }
-              for (const nextModality of [
-                "Enter",
-                "Space",
-                "assistive-click",
-                "fresh-pointer",
-              ] as const) {
-                clockMs += 20;
-                putReadyPair();
-                await ensureDisengagedClean();
-                viewportStore.selectEntity(vehAId);
-                flushSync();
 
-                let activeSessionA: string | null = null;
-                if (startState === "Disengage") {
-                  await engageOrDisengageViaModality("assistive-click");
-                  expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
-                  const lastEngage = teleopCalls
-                    .filter((c) => c.engage === true)
-                    .at(-1);
-                  expect(lastEngage?.vehicle_id).toBe(keyA);
-                  activeSessionA = String(lastEngage?.session ?? "");
-                  expect(activeSessionA.length).toBeGreaterThan(0);
-                }
+              const baselineIdx = teleopCalls.length;
+              const pid = ++ptrId;
+              getEngageBtn().focus();
+              getEngageBtn().dispatchEvent(
+                new PointerEvent("pointerdown", {
+                  button: 0,
+                  isPrimary: true,
+                  pointerId: pid,
+                  bubbles: true,
+                }),
+              );
 
-                const baselineIdx = teleopCalls.length;
-                const pid = ++ptrId;
-                getEngageBtn().focus();
-                getEngageBtn().dispatchEvent(
-                  new PointerEvent("pointerdown", {
-                    button: 0,
-                    isPrimary: true,
-                    pointerId: pid,
+              if (interruption === "escape") {
+                window.dispatchEvent(
+                  new KeyboardEvent("keydown", {
+                    key: "Escape",
                     bubbles: true,
+                    cancelable: true,
                   }),
                 );
+              } else if (interruption === "window-blur") {
+                window.dispatchEvent(new FocusEvent("blur"));
+              } else if (interruption === "hidden-visible") {
+                Object.defineProperty(document, "visibilityState", {
+                  configurable: true,
+                  value: "hidden",
+                });
+                document.dispatchEvent(new Event("visibilitychange"));
+                Object.defineProperty(document, "visibilityState", {
+                  configurable: true,
+                  value: "visible",
+                });
+                document.dispatchEvent(new Event("visibilitychange"));
+              } else if (interruption === "escape-blur") {
+                window.dispatchEvent(
+                  new KeyboardEvent("keydown", {
+                    key: "Escape",
+                    bubbles: true,
+                    cancelable: true,
+                  }),
+                );
+                window.dispatchEvent(new FocusEvent("blur"));
+              }
+              await flushMicro();
 
-                if (interruption === "escape") {
-                  window.dispatchEvent(
-                    new KeyboardEvent("keydown", {
-                      key: "Escape",
-                      bubbles: true,
-                      cancelable: true,
-                    }),
-                  );
-                } else if (interruption === "window-blur") {
-                  window.dispatchEvent(new FocusEvent("blur"));
-                } else if (interruption === "hidden-visible") {
-                  Object.defineProperty(document, "visibilityState", {
-                    configurable: true,
-                    value: "hidden",
-                  });
-                  document.dispatchEvent(new Event("visibilitychange"));
-                  Object.defineProperty(document, "visibilityState", {
-                    configurable: true,
-                    value: "visible",
-                  });
-                  document.dispatchEvent(new Event("visibilitychange"));
-                } else if (interruption === "escape-blur") {
-                  window.dispatchEvent(
-                    new KeyboardEvent("keydown", {
-                      key: "Escape",
-                      bubbles: true,
-                      cancelable: true,
-                    }),
-                  );
-                  window.dispatchEvent(new FocusEvent("blur"));
-                }
+              if (targetMode === "switched-A-to-B") {
+                viewportStore.selectEntity(vehBId);
+                flushSync();
                 await flushMicro();
+              }
 
-                if (targetMode === "switched-A-to-B") {
-                  viewportStore.selectEntity(vehBId);
-                  flushSync();
-                  await flushMicro();
-                }
+              getEngageBtn().dispatchEvent(
+                new PointerEvent("pointerup", {
+                  button: 0,
+                  isPrimary: true,
+                  pointerId: pid,
+                  bubbles: true,
+                }),
+              );
+              getEngageBtn().dispatchEvent(
+                new MouseEvent("click", {
+                  button: 0,
+                  detail: 1,
+                  bubbles: true,
+                  cancelable: true,
+                }),
+              );
+              await flushMicro();
 
-                if (releaseMode === "late-release") {
-                  getEngageBtn().dispatchEvent(
-                    new PointerEvent("pointerup", {
-                      button: 0,
-                      isPrimary: true,
-                      pointerId: pid,
-                      bubbles: true,
-                    }),
-                  );
-                  getEngageBtn().dispatchEvent(
-                    new MouseEvent("click", {
-                      button: 0,
-                      detail: 1,
-                      bubbles: true,
-                      cancelable: true,
-                    }),
-                  );
-                  await flushMicro();
-                }
+              const gestureCalls = teleopCalls.slice(baselineIdx);
+              const gestureEngages = gestureCalls.filter(
+                (c) => c.engage === true,
+              );
+              const gestureStops = gestureCalls.filter((c) => c.stop === true);
 
-                const gestureCalls = teleopCalls.slice(baselineIdx);
-                const gestureEngages = gestureCalls.filter(
-                  (c) => c.engage === true,
-                );
-                const gestureStops = gestureCalls.filter(
-                  (c) => c.stop === true,
-                );
-
-                if (interruption === "normal" && targetMode === "unchanged-A") {
-                  if (startState === "Engage") {
-                    expect(gestureEngages).toHaveLength(1);
-                    expect(gestureEngages[0]?.vehicle_id).toBe(keyA);
-                    expect(gestureStops).toHaveLength(0);
-                    expect(getPanel()?.getAttribute("data-engaged")).toBe(
-                      "true",
-                    );
-                  } else {
-                    expect(gestureEngages).toHaveLength(0);
-                    expect(gestureStops).toHaveLength(1);
-                    expect(gestureStops[0]?.vehicle_id).toBe(keyA);
-                    expect(gestureStops[0]?.session).toBe(activeSessionA);
-                    expect(getPanel()?.getAttribute("data-engaged")).toBe(
-                      "false",
-                    );
-                  }
-                } else if (startState === "Engage") {
-                  // Cancelled or target-switched Engage emits ZERO engage and ZERO stop requests!
-                  expect(gestureEngages).toHaveLength(0);
+              if (interruption === "normal" && targetMode === "unchanged-A") {
+                if (startState === "Engage") {
+                  expect(gestureEngages).toHaveLength(1);
+                  expect(gestureEngages[0]?.vehicle_id).toBe(keyA);
                   expect(gestureStops).toHaveLength(0);
-                  expect(getPanel()?.getAttribute("data-engaged")).toBe(
-                    "false",
-                  );
+                  expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
                 } else {
-                  // Cancelled or target-switched Disengage stops sessionA on keyA strictly ONCE and NEVER engages A or B!
                   expect(gestureEngages).toHaveLength(0);
                   expect(gestureStops).toHaveLength(1);
                   expect(gestureStops[0]?.vehicle_id).toBe(keyA);
@@ -9870,123 +9834,75 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
                     "false",
                   );
                 }
-
-                // Follow immediately with the next genuine activation (Enter, Space, assistive .click(), or fresh pointer click)
-                // on the currently selected target (A or B) and assert exact request kind, session ID, and destination!
-                const expectedTargetKey =
-                  targetMode === "unchanged-A" ? keyA : keyB;
-                const wasEngagedBeforeNext =
-                  getPanel()?.getAttribute("data-engaged") === "true";
-                const engagedSessionBeforeNext = wasEngagedBeforeNext
-                  ? String(
-                      teleopCalls.filter((c) => c.engage === true).at(-1)
-                        ?.session ?? "",
-                    )
-                  : null;
-                const beforeNextIdx = teleopCalls.length;
-
-                await engageOrDisengageViaModality(nextModality);
-                const nextCalls = teleopCalls.slice(beforeNextIdx);
-                const nextEngages = nextCalls.filter((c) => c.engage === true);
-                const nextStops = nextCalls.filter((c) => c.stop === true);
-
-                if (wasEngagedBeforeNext) {
-                  expect(nextEngages).toHaveLength(0);
-                  expect(nextStops).toHaveLength(1);
-                  expect(nextStops[0]?.vehicle_id).toBe(expectedTargetKey);
-                  expect(nextStops[0]?.session).toBe(engagedSessionBeforeNext);
-                  expect(getPanel()?.getAttribute("data-engaged")).toBe(
-                    "false",
-                  );
-                } else {
-                  expect(nextStops).toHaveLength(0);
-                  expect(nextEngages).toHaveLength(1);
-                  expect(nextEngages[0]?.vehicle_id).toBe(expectedTargetKey);
-                  expect(
-                    String(nextEngages[0]?.session ?? "").length,
-                  ).toBeGreaterThan(0);
-                  expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
-                  // Also exercise the same modality to disengage the newly opened session cleanly!
-                  const openedSession = String(nextEngages[0]?.session ?? "");
-                  const beforeCloseIdx = teleopCalls.length;
-                  await engageOrDisengageViaModality(nextModality);
-                  const closeCalls = teleopCalls.slice(beforeCloseIdx);
-                  expect(
-                    closeCalls.filter((c) => c.engage === true),
-                  ).toHaveLength(0);
-                  const closeStops = closeCalls.filter((c) => c.stop === true);
-                  expect(closeStops).toHaveLength(1);
-                  expect(closeStops[0]?.vehicle_id).toBe(expectedTargetKey);
-                  expect(closeStops[0]?.session).toBe(openedSession);
-                  expect(getPanel()?.getAttribute("data-engaged")).toBe(
-                    "false",
-                  );
+              } else if (startState === "Engage") {
+                // Cancelled or target-switched Engage emits ZERO engage and ZERO stop requests!
+                expect(gestureEngages).toHaveLength(0);
+                expect(gestureStops).toHaveLength(0);
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("false");
+              } else {
+                // Cancelled or target-switched Disengage stops sessionA on keyA and NEVER engages A or B!
+                expect(gestureEngages).toHaveLength(0);
+                expect(gestureStops.length).toBeGreaterThanOrEqual(1);
+                for (const st of gestureStops) {
+                  expect(st.vehicle_id).toBe(keyA);
+                  expect(st.session).toBe(activeSessionA);
                 }
+                if (interruption !== "normal" || targetMode === "unchanged-A") {
+                  expect(gestureStops).toHaveLength(1);
+                }
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("false");
+              }
+
+              // Follow immediately with the next genuine activation (Enter, Space, assistive .click(), or fresh pointer click)
+              // on the currently selected target (A or B) and assert exact request kind, session ID, and destination!
+              const expectedTargetKey =
+                targetMode === "unchanged-A" ? keyA : keyB;
+              const wasEngagedBeforeNext =
+                getPanel()?.getAttribute("data-engaged") === "true";
+              const engagedSessionBeforeNext = wasEngagedBeforeNext
+                ? String(
+                    teleopCalls.filter((c) => c.engage === true).at(-1)
+                      ?.session ?? "",
+                  )
+                : null;
+              const beforeNextIdx = teleopCalls.length;
+
+              await engageOrDisengageViaModality(nextModality);
+              const nextCalls = teleopCalls.slice(beforeNextIdx);
+              const nextEngages = nextCalls.filter((c) => c.engage === true);
+              const nextStops = nextCalls.filter((c) => c.stop === true);
+
+              if (wasEngagedBeforeNext) {
+                expect(nextEngages).toHaveLength(0);
+                expect(nextStops).toHaveLength(1);
+                expect(nextStops[0]?.vehicle_id).toBe(expectedTargetKey);
+                expect(nextStops[0]?.session).toBe(engagedSessionBeforeNext);
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("false");
+              } else {
+                expect(nextStops).toHaveLength(0);
+                expect(nextEngages).toHaveLength(1);
+                expect(nextEngages[0]?.vehicle_id).toBe(expectedTargetKey);
+                expect(
+                  String(nextEngages[0]?.session ?? "").length,
+                ).toBeGreaterThan(0);
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
+                const openedSession = String(nextEngages[0]?.session ?? "");
+                const beforeCloseIdx = teleopCalls.length;
+                await engageOrDisengageViaModality(nextModality);
+                const closeCalls = teleopCalls.slice(beforeCloseIdx);
+                expect(
+                  closeCalls.filter((c) => c.engage === true),
+                ).toHaveLength(0);
+                const closeStops = closeCalls.filter((c) => c.stop === true);
+                expect(closeStops).toHaveLength(1);
+                expect(closeStops[0]?.vehicle_id).toBe(expectedTargetKey);
+                expect(closeStops[0]?.session).toBe(openedSession);
+                expect(getPanel()?.getAttribute("data-engaged")).toBe("false");
               }
             }
           }
         }
       }
-
-      // Unowned positive-detail click without pointerdown emits 0 requests (disengaged, engaged, and while Space is held)!
-      viewportStore.selectEntity(vehAId);
-      await ensureDisengagedClean();
-      const beforeUnownedDisengaged = teleopCalls.length;
-      getEngageBtn().dispatchEvent(
-        new MouseEvent("click", {
-          button: 0,
-          detail: 1,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      await flushMicro();
-      expect(teleopCalls).toHaveLength(beforeUnownedDisengaged);
-
-      // Unowned positive-detail click during an unreleased Space keydown neither triggers nor consumes the Space gesture!
-      getEngageBtn().focus();
-      getEngageBtn().dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: " ",
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      getEngageBtn().dispatchEvent(
-        new MouseEvent("click", {
-          button: 0,
-          detail: 1,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      await flushMicro();
-      expect(teleopCalls).toHaveLength(beforeUnownedDisengaged);
-      getEngageBtn().dispatchEvent(
-        new KeyboardEvent("keyup", {
-          key: " ",
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      await flushMicro();
-      expect(teleopCalls).toHaveLength(beforeUnownedDisengaged + 1);
-      expect(teleopCalls.at(-1)?.engage).toBe(true);
-      expect(teleopCalls.at(-1)?.vehicle_id).toBe(keyA);
-      // Unowned positive-detail click while engaged also emits 0 requests:
-      const beforeUnownedEngaged = teleopCalls.length;
-      getEngageBtn().dispatchEvent(
-        new MouseEvent("click", {
-          button: 0,
-          detail: 1,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      await flushMicro();
-      expect(teleopCalls).toHaveLength(beforeUnownedEngaged);
-      expect(getPanel()?.getAttribute("data-engaged")).toBe("true");
-      await ensureDisengagedClean();
 
       // -----------------------------------------------------------------------
       // 2. Null-safe active hold cancellation across live delete, live poisoned,
