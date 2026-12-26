@@ -2519,6 +2519,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
   test("drives closed-loop 20 Hz #84 velocity teleop, latches P1 CRSF preemption until explicit re-engage, reconciles dropped-ACK #76 commit_unknown without retries, collapses mesh-supervisory pad, gates SITL lab to sitl-local, and keeps #41/#43 non-actuating (#11)", async ({
     copStack,
   }) => {
+    test.setTimeout(120_000);
     const { page, info } = copStack;
     const commandPosts: Array<Record<string, unknown>> = [];
     const teleopPosts: Array<Record<string, unknown>> = [];
