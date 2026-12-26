@@ -914,13 +914,15 @@
       whiteboardDrawerOpen = false;
       copilotDrawerOpen = false;
       const { widthPx, heightPx } = adapter.getViewportSize();
+      const dpr =
+        typeof window !== "undefined"
+          ? Math.max(1, window.devicePixelRatio || 1)
+          : 1;
       if (surfaceCanvasEl) {
-        get2dContext(surfaceCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
-        surfaceCanvasEl.width = surfaceCanvasEl.width;
+        resetAndClearCanvas(surfaceCanvasEl, widthPx, heightPx, dpr);
       }
       if (overlayCanvasEl) {
-        get2dContext(overlayCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
-        overlayCanvasEl.width = overlayCanvasEl.width;
+        resetAndClearCanvas(overlayCanvasEl, widthPx, heightPx, dpr);
       }
       if (
         hadMapOnlyToolbarFocus ||
@@ -1990,6 +1992,27 @@
     }
   }
 
+  function resetAndClearCanvas(
+    canvas: HTMLCanvasElement,
+    widthPx: number,
+    heightPx: number,
+    dpr: number,
+  ): void {
+    const targetW = Math.max(1, Math.floor(widthPx * dpr));
+    const targetH = Math.max(1, Math.floor(heightPx * dpr));
+    // Bounce dimensions through 0x0 so headless Linux SwiftShader OOP-R tears down
+    // any cached GPU CanvasResourceProvider snapshot instead of short-circuiting
+    // same-size width assignment.
+    canvas.width = 0;
+    canvas.height = 0;
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = get2dContext(canvas);
+    ctx?.setTransform?.(1, 0, 0, 1, 0, 0);
+    ctx?.clearRect?.(0, 0, targetW, targetH);
+    ctx?.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+  }
+
   function resizeCanvases(): void {
     if (!containerEl || !surfaceCanvasEl || !overlayCanvasEl) {
       return;
@@ -2036,6 +2059,9 @@
   }
 
   function resolveBackdropCanvas(): HTMLCanvasElement | null {
+    if (videoPrimary) {
+      return null;
+    }
     if (showGeographicMap && adapter instanceof MapLibreAdapter) {
       const mapCanvas = adapter.getCanvas();
       if (mapCanvas && mapCanvas.width > 0 && mapCanvas.height > 0) {
@@ -2202,10 +2228,7 @@
           }
         } else if (surfaceDirty || enteringVideoPrimary) {
           surfaceDirty = false;
-          get2dContext(surfaceCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
-          // Reset HTMLCanvasElement backing store once on transition to empty so
-          // headless Linux SwiftShader discards cached CanvasResourceProvider snapshots.
-          surfaceCanvasEl.width = surfaceCanvasEl.width;
+          resetAndClearCanvas(surfaceCanvasEl, widthPx, heightPx, dpr);
         }
 
         const liveSlotVideo = measureSlotVideoState();
@@ -2285,8 +2308,7 @@
           hitTargets = [];
           if (overlayDirty || enteringVideoPrimary) {
             overlayDirty = false;
-            get2dContext(overlayCanvasEl)?.clearRect(0, 0, widthPx, heightPx);
-            overlayCanvasEl.width = overlayCanvasEl.width;
+            resetAndClearCanvas(overlayCanvasEl, widthPx, heightPx, dpr);
           }
         }
       }

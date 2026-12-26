@@ -737,8 +737,37 @@ describe("M4.4 tactical geo-whiteboard, SSE director, and Copilot UI", () => {
       "Unsent follow-up draft",
     );
 
-    // Async live video arrives while Copilot is open -> hides map-only drawers without destroying state!
+    // Async live video arrives while Copilot is open -> hides map-only drawers without destroying state,
+    // and bounces both map canvases through 0x0 so GPU/SwiftShader CanvasResourceProvider snapshots discard cleanly!
+    const surfaceCanvas = host.querySelector<HTMLCanvasElement>(
+      ".surface-grid-canvas",
+    )!;
+    const widthWrites: Array<{ tag: string; w: number }> = [];
+    const origWidthDesc = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      "width",
+    )!;
+    const surfaceSpy = vi
+      .spyOn(surfaceCanvas, "width", "set")
+      .mockImplementation(function (this: HTMLCanvasElement, v: number) {
+        widthWrites.push({ tag: "surface", w: v });
+        origWidthDesc.set?.call(this, v);
+      });
+    const overlaySpy = vi
+      .spyOn(overlayCanvas, "width", "set")
+      .mockImplementation(function (this: HTMLCanvasElement, v: number) {
+        widthWrites.push({ tag: "overlay", w: v });
+        origWidthDesc.set?.call(this, v);
+      });
     setVideoPrimary(true);
+    surfaceSpy.mockRestore();
+    overlaySpy.mockRestore();
+    expect(
+      widthWrites.filter((e) => e.tag === "surface").map((e) => e.w),
+    ).toEqual(expect.arrayContaining([0, 640]));
+    expect(
+      widthWrites.filter((e) => e.tag === "overlay").map((e) => e.w),
+    ).toEqual(expect.arrayContaining([0, 640]));
     expect(host.querySelector('[data-testid="copilot-drawer"]')).toBeNull();
     expect(host.querySelector('[data-testid="whiteboard-drawer"]')).toBeNull();
 
