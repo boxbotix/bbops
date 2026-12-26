@@ -12,6 +12,7 @@ Track: design (modifies three requirements in `openspec/specs/cop-ui/spec.md` go
 Issue: #138
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:4c90ac7b684b
 
 ## Why
 
