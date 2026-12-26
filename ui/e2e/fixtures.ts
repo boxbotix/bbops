@@ -73,6 +73,11 @@ export interface CopStackFixture {
   triggerTrunkPull(sysid: number): Promise<void>;
   restoreTrunkHealth(sysid: number): Promise<void>;
   setPeriodicPaused(sysid: number, paused: boolean): Promise<void>;
+  setLocalKinematics(
+    sysid: number,
+    ned: readonly [number, number, number],
+    vel: readonly [number, number, number],
+  ): Promise<void>;
   injectForgedAndReplay(sysid: number): Promise<void>;
   setClockSyncLocked(sysid: number, locked: boolean): Promise<void>;
   getPeerStats(sysid: number): Promise<PeerStatsFixture>;
@@ -329,6 +334,14 @@ async function runWithStackFixture(
           action: "setPeriodicPaused",
           sysid,
           paused,
+        });
+      },
+      setLocalKinematics: async (sysid, ned, vel) => {
+        await harness.sendCommand({
+          action: "setLocalKinematics",
+          sysid,
+          ned,
+          vel,
         });
       },
       injectForgedAndReplay: async (sysid) => {

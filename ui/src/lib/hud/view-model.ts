@@ -5,6 +5,7 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  type UxsDomainKind,
   formatVehicleKey,
   isEndpointVehicleKey,
   isFiniteNumber,
@@ -109,9 +110,29 @@ export interface ActiveVehicleControlPanelState {
   readonly enabledActionLabels: readonly string[];
 }
 
+export const HOLD_CONFIRM_DURATION_MS = 600;
+export const QUADCOPTER_GROUNDED_MAX_ALT_M = 0.5;
+export const QUADCOPTER_GROUNDED_MAX_SPEED_MPS = 0.2;
+
+export type DisarmGuardMode = "instant" | "hold";
+
+export interface DisarmGuardState {
+  readonly mode: DisarmGuardMode;
+  readonly label: "Disarm" | "Hold to Disarm (Cuts Motors)";
+}
+
+export interface ResolveDisarmGuardOptions {
+  readonly poseObservationRefMs?: number | null;
+  readonly poseReceiptMs?: number | null;
+  readonly localPosReceiptMs?: number | null;
+  readonly skgIngestedLive?: boolean;
+  readonly nowMs?: number;
+}
+
 export interface ControlButtonEnablementInput {
   readonly canIssueStandardCommand: boolean;
   readonly canEmergencyDisarm: boolean;
+  readonly authorityPreempted: boolean;
   readonly armed: boolean;
   readonly isCommandPending: boolean;
   readonly submittingAction: string | null;
@@ -629,6 +650,7 @@ export function deriveControlButtonEnablement(
 ): ControlButtonEnablement {
   const arm =
     input.canIssueStandardCommand &&
+    !input.authorityPreempted &&
     !input.armed &&
     !input.isCommandPending &&
     !input.signingMotionBlocked;
@@ -659,6 +681,95 @@ export function deriveControlButtonEnablement(
     disarm,
     enabledLabels,
   };
+}
+
+export function resolveDisarmGuardState(
+  domain: UxsDomainKind,
+  linkTier: LinkTier,
+  pose: ResolvedVehiclePose | null | undefined,
+  options: ResolveDisarmGuardOptions = {},
+): DisarmGuardState {
+  if (
+    linkTier === "direct-bench" ||
+    domain === "rover" ||
+    domain === "surface-boat"
+  ) {
+    return { mode: "instant", label: "Disarm" };
+  }
+  if (!pose || pose.stale || !pose.hasLocalPos) {
+    return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+  }
+  if (pose.localPosObservedAtMs === null) {
+    return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+  }
+  if (isFiniteNumber(pose.localPosObservedAtMs)) {
+    const thresholdMs =
+      pose.source === "ws1" ? WS1_KINEMATICS_FRESH_MS : SKG_VEHICLE_FRESH_MS;
+    let producerLagMs: number | null = null;
+    if (isFiniteNumber(options.poseObservationRefMs)) {
+      producerLagMs = options.poseObservationRefMs - pose.localPosObservedAtMs;
+      if (producerLagMs > thresholdMs || producerLagMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+    }
+    const hasNow = options.nowMs !== undefined && isFiniteNumber(options.nowMs);
+    const isLiveSource =
+      pose.source === "ws1" || options.skgIngestedLive === true;
+    const hasLocalReceipt = isFiniteNumber(options.localPosReceiptMs);
+    const hasPoseReceipt = isFiniteNumber(options.poseReceiptMs);
+    if (hasNow && isLiveSource && hasLocalReceipt) {
+      const localReceiptAgeMs =
+        (options.nowMs as number) - (options.localPosReceiptMs as number);
+      if (localReceiptAgeMs > thresholdMs || localReceiptAgeMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+    }
+    if (hasNow && hasPoseReceipt) {
+      const receiptElapsedMs =
+        (options.nowMs as number) - (options.poseReceiptMs as number);
+      if (receiptElapsedMs > thresholdMs || receiptElapsedMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+      if (producerLagMs !== null) {
+        const combinedAgeMs =
+          Math.max(0, producerLagMs) + Math.max(0, receiptElapsedMs);
+        if (combinedAgeMs > thresholdMs) {
+          return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+        }
+      }
+    }
+    const shouldCheckWallClock =
+      hasNow &&
+      (pose.source === "skg"
+        ? options.skgIngestedLive !== true
+        : !hasLocalReceipt &&
+          !hasPoseReceipt &&
+          (options.nowMs as number) >= MIN_COMPARABLE_EPOCH_MS &&
+          pose.localPosObservedAtMs >= MIN_COMPARABLE_EPOCH_MS);
+    if (shouldCheckWallClock) {
+      const wallLagMs = (options.nowMs as number) - pose.localPosObservedAtMs;
+      if (wallLagMs > thresholdMs || wallLagMs < -thresholdMs) {
+        return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+      }
+    }
+  }
+  if (
+    !isFiniteNumber(pose.ned[2]) ||
+    !isFiniteNumber(pose.vel[0]) ||
+    !isFiniteNumber(pose.vel[1]) ||
+    !isFiniteNumber(pose.vel[2])
+  ) {
+    return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
+  }
+  const altitudeRelM = cleanZero(-pose.ned[2]);
+  const speed3dMps = Math.hypot(pose.vel[0], pose.vel[1], pose.vel[2]);
+  if (
+    altitudeRelM <= QUADCOPTER_GROUNDED_MAX_ALT_M &&
+    speed3dMps <= QUADCOPTER_GROUNDED_MAX_SPEED_MPS
+  ) {
+    return { mode: "instant", label: "Disarm" };
+  }
+  return { mode: "hold", label: "Hold to Disarm (Cuts Motors)" };
 }
 
 export function formatCompactObservationAge(

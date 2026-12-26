@@ -4,6 +4,7 @@
 import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import type {
+  DisarmGuardState,
   FleetFreshnessContext,
   VehicleCollisionIndex,
 } from "../hud/view-model";
@@ -13,6 +14,7 @@ import {
   evaluateVehicleFreshness,
   formatAuthorityBadge,
   formatVehicleTargetTag,
+  resolveDisarmGuardState,
   resolveLiveVehiclePose,
   resolveVehicleEndpoint,
 } from "../hud/view-model";
@@ -232,6 +234,7 @@ export interface LiveActuationSafety {
   readonly canEngageTeleop: boolean;
   readonly canIssueStandardCommand: boolean;
   readonly canEmergencyDisarm: boolean;
+  readonly disarmGuard: DisarmGuardState;
 }
 
 export interface PreemptionLatch {
@@ -1051,8 +1054,10 @@ export function resolveLiveActuationSafety(
     skgSynced: freshnessContext?.skgSynced ?? skgStore.synced,
     nowMs: freshnessContext?.nowMs ?? fallbackNowMs,
   });
+  const fastKin = telemetryStore.getKinematics(lookupKey);
+  const effectiveNowMs = fallbackNowMs ?? freshnessContext?.nowMs;
   const pose = resolveLiveVehiclePose(vehicle, {
-    fast: telemetryStore.getKinematics(lookupKey),
+    fast: fastKin,
     telemetryLink: linkState,
     telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
     telemetryLastDisconnectedAt:
@@ -1067,7 +1072,7 @@ export function resolveLiveActuationSafety(
             ? freshnessContext.hasCurrentTelemetrySessionSample(lookupKey)
             : telemetryStore.hasCurrentSessionSample?.(lookupKey),
     skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
-    nowMs: fallbackNowMs ?? freshnessContext?.nowMs,
+    nowMs: effectiveNowMs,
   });
   const hasAttitude = pose.hasAttitude;
 
@@ -1169,6 +1174,39 @@ export function resolveLiveActuationSafety(
     armed &&
     authority !== "direct-crsf-override";
 
+  const rawSkgPoseIso =
+    vehicle.poseObservedAt !== undefined
+      ? vehicle.poseObservedAt
+      : vehicle.observedAt;
+  const skgPoseRefMs = rawSkgPoseIso ? Date.parse(rawSkgPoseIso) : Number.NaN;
+  const skgPoseReceiptMs =
+    vehicle.poseIngestedAtMs !== undefined
+      ? vehicle.poseIngestedAtMs
+      : (vehicle.ingestedAtMs ?? null);
+  const disarmGuard = resolveDisarmGuardState(
+    vehicle.domain,
+    linkTier,
+    linkLost ? null : pose,
+    {
+      poseObservationRefMs:
+        pose.source === "ws1"
+          ? (fastKin?.timestamp ?? null)
+          : Number.isFinite(skgPoseRefMs)
+            ? skgPoseRefMs
+            : null,
+      poseReceiptMs:
+        pose.source === "ws1"
+          ? (fastKin?.receivedAtMs ?? null)
+          : (skgPoseReceiptMs ?? null),
+      localPosReceiptMs:
+        pose.source === "ws1"
+          ? (fastKin?.local_pos_received_at_ms ?? null)
+          : (vehicle.localPosIngestedAtMs ?? null),
+      skgIngestedLive: vehicle.poseIngestedLive === true,
+      nowMs: effectiveNowMs,
+    },
+  );
+
   return {
     sysid: vehicle.sysid,
     armed,
@@ -1191,6 +1229,7 @@ export function resolveLiveActuationSafety(
     canEngageTeleop,
     canIssueStandardCommand,
     canEmergencyDisarm,
+    disarmGuard,
   };
 }
 
@@ -2530,6 +2569,7 @@ export function createActuationController(
       ? deriveControlButtonEnablement({
           canIssueStandardCommand: liveSafety.canIssueStandardCommand,
           canEmergencyDisarm: liveSafety.canEmergencyDisarm,
+          authorityPreempted: liveSafety.isHardwarePreempted,
           armed: liveSafety.armed,
           isCommandPending:
             submittingAction !== null || latestCommand?.phase === "pending",
@@ -3535,7 +3575,22 @@ export function createActuationController(
     }
 
     const vkey = resolveVehicleKey(vehicle);
-    reconcileVehicle(vehicle, freshnessContext);
+    const liveSafety = reconcileVehicle(vehicle, freshnessContext);
+
+    if (action === "arm" && liveSafety?.isHardwarePreempted) {
+      const targetTag = formatControllerTargetTag(vehicle.sysid, vkey, vehicle);
+      const authView = formatAuthorityBadge(liveSafety.authority);
+      const message = `${targetTag} arming is blocked while authority is preempted (${authView.protocolLabel})`;
+      lastError = message;
+      return {
+        ok: false,
+        error: {
+          code: "authority_preempted",
+          message,
+          status: 409,
+        },
+      };
+    }
 
     if (
       action === "arm" ||

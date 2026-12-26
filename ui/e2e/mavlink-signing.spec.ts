@@ -132,6 +132,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     "data-gate-reason",
     "warmup_holdoff",
   );
+  await expect(disarmBtn).toHaveAttribute("data-hold-mode", "instant");
   await disarmBtn.click();
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
     timeout: 10_000,
@@ -145,10 +146,18 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     postHoldStats.verified_disarm_count + 1,
   );
 
-  // Wait for 5-second post-restoration warmup to clear so Arm and mode controls enable.
+  // Wait for 5-second post-restoration warmup to clear so Arm (600 ms hold) and mode controls enable.
   await expect(gateBanner).toHaveCount(0, { timeout: 10_000 });
   await expect(armBtn).toBeEnabled({ timeout: 10_000 });
+  await expect(armBtn).toContainText("Hold to Arm UXS #1");
+  // Single click on Hold to Arm MUST NOT fire an arm command.
   await armBtn.click();
+  await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED");
+  // Continuous 600 ms pointer hold dispatches signed Arm once.
+  await armBtn.hover();
+  await page.mouse.down();
+  await page.waitForTimeout(680);
+  await page.mouse.up();
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
     timeout: 10_000,
   });

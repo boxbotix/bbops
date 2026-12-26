@@ -621,6 +621,13 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await expect(controlPanel).toContainText(
       `UXS #1 · ${peer2Endpoint} · quadcopter`,
     );
+    await expect(controlPanel.getByTestId("cmd-arm")).toContainText(
+      `Hold to Arm UXS #1 · ${peer2Endpoint}`,
+    );
+    await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
+      "data-hold-mode",
+      "instant",
+    );
 
     await controlPanel.getByTestId("cmd-hold-position").click();
     const cmdStatus = controlPanel.getByTestId("control-command-status");

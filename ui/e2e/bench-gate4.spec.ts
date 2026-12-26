@@ -8,6 +8,22 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   benchGate4Stack,
 }) => {
   const { page, info, pageErrors, consoleErrors } = benchGate4Stack;
+  const controlPosts: Array<{
+    readonly pathname: string;
+    readonly body: Record<string, unknown>;
+  }> = [];
+  page.on("request", (req) => {
+    if (req.method() !== "POST") {
+      return;
+    }
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.startsWith("/control/")) {
+      controlPosts.push({
+        pathname,
+        body: (req.postDataJSON() ?? {}) as Record<string, unknown>,
+      });
+    }
+  });
 
   await page.goto(info.baseURL, { waitUntil: "domcontentloaded" });
 
@@ -72,6 +88,13 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "direct-bench",
   );
   await expect(controlPanel.getByTestId("sitl-lab-section")).toHaveCount(0);
+  await expect(controlPanel.getByTestId("cmd-arm")).toContainText(
+    "Hold to Arm UXS #1",
+  );
+  await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
+    "data-hold-mode",
+    "instant",
+  );
 
   const frameSelect = controlPanel.getByTestId("teleop-frame-select");
   await expect(frameSelect).toHaveValue("local-ned");
@@ -95,6 +118,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(
     controlPanel.getByTestId("control-preemption-banner"),
   ).toBeVisible();
+  await expect(controlPanel.getByTestId("cmd-arm")).toHaveCount(0);
   await expect(controlPanel.getByTestId("cmd-hold-position")).toBeDisabled();
 
   await benchGate4Stack.restoreCompanionTeleop(1);
@@ -102,6 +126,18 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "Manual mode selected · disarmed",
     { timeout: 2_000 },
   );
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeVisible();
+
+  // Start a live Enter hold on Hold to Arm before trunk-pull so P4 preemption verifies:
+  // (a) active hold cancellation, (b) cmd-arm unmounting, (c) focus recovering to the non-actuating
+  // control-panel container (never cmd-hold-position or document.body), and (d) continued Enter repeats
+  // past 600 ms emitting ZERO /control/* POSTs (never firing Hold Position).
+  const armBtnBeforeP4 = controlPanel.getByTestId("cmd-arm");
+  await armBtnBeforeP4.focus();
+  await expect(armBtnBeforeP4).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(armBtnBeforeP4).toHaveAttribute("data-holding", "true");
+  expect(controlPosts).toHaveLength(0);
 
   // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe while Telemetry stays Live.
   await benchGate4Stack.triggerTrunkPull(1);
@@ -109,6 +145,15 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     "Vehicle failsafe active · manual control unavailable",
     { timeout: 2_000 },
   );
+  await expect(controlPanel.getByTestId("cmd-arm")).toHaveCount(0);
+  await expect(controlPanel.getByTestId("cmd-hold-position")).toBeEnabled();
+  await expect(controlPanel).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.down("Enter");
+  await page.waitForTimeout(680);
+  await page.keyboard.up("Enter");
+  await page.waitForTimeout(80);
+  expect(controlPosts).toHaveLength(0);
   await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
     "title",
     "P4 McuFailsafe · mcu-failsafe",
@@ -155,7 +200,13 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await page.getByTestId("workspace-tab-pilot").click();
   const holdBtn = controlPanel.getByTestId("cmd-hold-position");
   await expect(holdBtn).toBeEnabled({ timeout: 5_000 });
+  expect(controlPosts).toHaveLength(0);
   await holdBtn.click();
+  expect(controlPosts).toHaveLength(1);
+  expect(controlPosts[0]).toMatchObject({
+    pathname: "/control/command",
+    body: { sysid: 1, action: "hold-position" },
+  });
 
   const cmdStatus = controlPanel.getByTestId("control-command-status");
   await expect(cmdStatus).toBeVisible({ timeout: 5_000 });

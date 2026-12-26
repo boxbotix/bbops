@@ -4673,6 +4673,10 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         "uxs.mode.companion": "teleop-velocity",
         "uxs.link.tier": "sitl-local",
         "uxs.health.armed": true,
+        "uxs.kinematics.ned": [1.0, 0.0, -0.2],
+        "uxs.kinematics.vx": 0,
+        "uxs.kinematics.vy": 0,
+        "uxs.kinematics.vz": 0,
       },
       { observedAt: new Date(clockMs - 10).toISOString() },
     );
@@ -11888,6 +11892,197 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("locally refuses Arm with 409 authority_preempted across disarmed P4 and P1 while keeping disarmed P4 Hold Position eligible and syncing overlaid LinkTier into disarmGuard (#138)", async () => {
+    const baseMs = Date.parse("2026-12-25T19:00:00.000Z");
+    let clockMs = baseMs;
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const submittedActions: string[] = [];
+    let signingWarmupMs = 0;
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+      perfNow: () => clockMs - baseMs,
+      client: {
+        async submitCommand(req) {
+          submittedActions.push(req.action);
+          return {
+            ok: true,
+            result: {
+              command_id: `boxbotix.local.robotics.uxs.command.s${req.sysid}t100nbootc${submittedActions.length}`,
+              sysid: req.sysid,
+              cmd_id: 17,
+              action: req.action,
+              phase: "confirmed",
+              ack_result: 0,
+              detail: "Accepted",
+              issued_ms: clockMs,
+            },
+          };
+        },
+        async submitTeleop() {
+          throw new Error("unused");
+        },
+        async getStatus(sysid) {
+          return {
+            ok: true,
+            result: {
+              signing_active: signingWarmupMs > 0,
+              holdoff_ms: 5000,
+              server_now_ms: clockMs,
+              vehicles:
+                sysid !== undefined
+                  ? [
+                      {
+                        sysid,
+                        signing_active: signingWarmupMs > 0,
+                        clock_sync_locked: true,
+                        link_lost: false,
+                        holdoff_remaining_ms: signingWarmupMs,
+                      },
+                    ]
+                  : [],
+            },
+          };
+        },
+      },
+    });
+
+    try {
+      const disarmedP4 = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "mcu-failsafe",
+          "uxs.mode.companion": "disarmed",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": false,
+          "uxs.kinematics.ned": [0, 0, -30],
+        },
+        { observedAt: new Date(clockMs).toISOString() },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: disarmedP4.id,
+          revision: 1,
+          payload: disarmedP4,
+        }),
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "synced",
+          bucket: "ENTITY_STATES",
+          revision: 1,
+        }),
+      );
+
+      const vehP4 = skgStore.getVehicle(disarmedP4.id)!;
+      const safetyAirborneSitl = resolveLiveActuationSafety(
+        vehP4,
+        telemetryStore,
+        skgStore,
+        undefined,
+        clockMs,
+      );
+      expect(safetyAirborneSitl.isHardwarePreempted).toBe(true);
+      expect(safetyAirborneSitl.canIssueStandardCommand).toBe(true);
+      expect(safetyAirborneSitl.disarmGuard).toEqual({
+        mode: "hold",
+        label: "Hold to Disarm (Cuts Motors)",
+      });
+
+      // Clear initial signing status_pending before testing Arm on disarmed P4 so authority_preempted is the sole active gate!
+      await controller.refreshSigningStatus(1);
+
+      // Arm is locally refused with 409 authority_preempted and 0 outbound HTTP calls!
+      const armOnP4 = await controller.sendDiscreteCommand(vehP4, "arm");
+      expect(armOnP4.ok).toBe(false);
+      if (!armOnP4.ok) {
+        expect(armOnP4.error.code).toBe("authority_preempted");
+        expect(armOnP4.error.status).toBe(409);
+      }
+      expect(submittedActions).toEqual([]);
+
+      // Hold Position on disarmed P4 still transmits for Bench Gate 4 wire-DENIED qualification!
+      const holdOnP4 = await controller.sendDiscreteCommand(
+        vehP4,
+        "hold-position",
+      );
+      expect(holdOnP4.ok).toBe(true);
+      expect(submittedActions).toEqual(["hold-position"]);
+
+      // Signing warmup error copy on disarmed P4 omits "Arm" (since Arm is preempted) and names only "Hold Position"!
+      signingWarmupMs = 3_000;
+      await controller.refreshSigningStatus(1);
+      const modeWarmupBlocked = await controller.sendDiscreteCommand(
+        vehP4,
+        "mode-teleop",
+      );
+      expect(modeWarmupBlocked.ok).toBe(false);
+      if (!modeWarmupBlocked.ok) {
+        expect(modeWarmupBlocked.error.message).toContain(
+          "Hold Position remains available",
+        );
+        expect(modeWarmupBlocked.error.message).not.toContain("Arm");
+      }
+
+      // Causal WS #1 transition event changing link_tier to direct-bench wins over 30m airborne pose in disarmGuard!
+      clockMs += 20;
+      telemetryStore.ingestRawFrame(
+        buildTransitionFrame(1, {
+          seq: 2,
+          kind: "heartbeat_edge",
+          armed: true,
+          authority: "direct-crsf-override",
+          companionMode: "teleop-velocity",
+          linkTier: "direct-bench",
+          timestamp: clockMs,
+        }),
+      );
+      const safetyBenchP1 = resolveLiveActuationSafety(
+        vehP4,
+        telemetryStore,
+        skgStore,
+        undefined,
+        clockMs,
+      );
+      expect(safetyBenchP1.linkTier).toBe("direct-bench");
+      expect(safetyBenchP1.disarmGuard).toEqual({
+        mode: "instant",
+        label: "Disarm",
+      });
+      const armOnP1 = await controller.sendDiscreteCommand(vehP4, "arm");
+      expect(armOnP1.ok).toBe(false);
+      if (!armOnP1.ok) {
+        expect(armOnP1.error.code).toBe("authority_preempted");
+      }
+      expect(submittedActions).toEqual(["hold-position"]);
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
     }
   });
 });
