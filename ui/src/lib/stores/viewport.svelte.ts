@@ -709,6 +709,9 @@ export function parseViewportHash(hash: string): ViewportSnapshot {
     }
   }
 
+  // Empty/omitted `layers` (and all-unknown values) default all COP_LAYERS on;
+  // explicit `#layers=` lists are strict opt-in with zero implicit migration for
+  // omitted or newly introduced layers such as `"annotations"` (#105).
   let visibleLayers: CopLayer[] = [...COP_LAYERS];
   const rawLayers = params.get("layers");
   if (rawLayers !== null) {
