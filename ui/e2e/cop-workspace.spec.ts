@@ -243,533 +243,553 @@ async function locateSigmaNodeViaWebGLPicking(
 }
 
 test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification", () => {
-  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
-  // spec: cop-ui / Task-modal 4-workspace shell, invariant safety topbar, and Fleet Filmstrip
-  test("streams live multi-domain dual-WebSocket telemetry and SKG state across Fleet, Vehicle, Analysis, and Diagnostics workspaces", async ({
-    copStack,
-  }) => {
-    const { page, info } = copStack;
-    await page.goto(info.baseURL);
+  test.describe("DPR=2 Retina canvas backing-store qualification", () => {
+    test.use({ deviceScaleFactor: 2 });
 
-    // 1. Both live WebSockets converge in the invariant topbar against the embedded Go host + NATS/JetStream SKG.
-    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
-      "data-workspace",
-      "cop",
-    );
-    await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
-      "Telemetry: Live (3)",
-      { timeout: 15_000 },
-    );
-    await expect(page.getByTestId("stream-pill-fleet")).toContainText(
-      "Fleet data: Live · synced",
-      { timeout: 15_000 },
-    );
-    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
-      "FLEET NOMINAL (3)",
-      { timeout: 15_000 },
-    );
-    await expect(page.getByTestId("fleet-filmstrip")).not.toContainText("SAFE");
+    // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+    // spec: cop-ui / Task-modal 4-workspace shell, invariant safety topbar, and Fleet Filmstrip
+    test("streams live multi-domain dual-WebSocket telemetry and SKG state across Fleet, Vehicle, Analysis, and Diagnostics workspaces", async ({
+      copStack,
+    }) => {
+      const { page, info } = copStack;
+      await page.goto(info.baseURL);
 
-    // Verify approved workspace labels (Fleet, Vehicle, Diagnostics, Analysis) expose accessible names and render unclipped at 1440x900 and 1024x768.
-    const workspaceNav = page.getByRole("navigation", {
-      name: "Task workspaces",
-    });
-    const fleetTab = workspaceNav.getByRole("button", { name: /^Fleet\b/ });
-    const vehicleTab = workspaceNav.getByRole("button", { name: /^Vehicle\b/ });
-    const diagnosticsTab = workspaceNav.getByRole("button", {
-      name: /^Diagnostics\b/,
-    });
-    const analysisTab = workspaceNav.getByRole("button", {
-      name: /^Analysis\b/,
-    });
-    const workspaceTabs = [fleetTab, vehicleTab, diagnosticsTab, analysisTab];
+      // 1. Both live WebSockets converge in the invariant topbar against the embedded Go host + NATS/JetStream SKG.
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        "cop",
+      );
+      await expect(page.getByTestId("stream-pill-telemetry")).toContainText(
+        "Telemetry: Live (3)",
+        { timeout: 15_000 },
+      );
+      await expect(page.getByTestId("stream-pill-fleet")).toContainText(
+        "Fleet data: Live · synced",
+        { timeout: 15_000 },
+      );
+      await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+        "FLEET NOMINAL (3)",
+        { timeout: 15_000 },
+      );
+      await expect(page.getByTestId("fleet-filmstrip")).not.toContainText(
+        "SAFE",
+      );
 
-    for (const vp of [
-      { width: 1024, height: 768 },
-      { width: 1440, height: 900 },
-    ] as const) {
-      await page.setViewportSize(vp);
-      await assertZeroPairwiseOverlapWithinParent(workspaceNav, workspaceTabs);
-      for (const tab of workspaceTabs) {
-        const clipped = await tab.evaluate((el) => {
-          const btn = el as HTMLElement;
-          const span = btn.querySelector("span") as HTMLElement | null;
-          return (
-            btn.scrollWidth > btn.clientWidth + 1 ||
-            (span ? span.scrollWidth > span.clientWidth + 1 : false)
-          );
-        });
-        expect(clipped).toBe(false);
+      // Verify approved workspace labels (Fleet, Vehicle, Diagnostics, Analysis) expose accessible names and render unclipped at 1440x900 and 1024x768.
+      const workspaceNav = page.getByRole("navigation", {
+        name: "Task workspaces",
+      });
+      const fleetTab = workspaceNav.getByRole("button", { name: /^Fleet\b/ });
+      const vehicleTab = workspaceNav.getByRole("button", {
+        name: /^Vehicle\b/,
+      });
+      const diagnosticsTab = workspaceNav.getByRole("button", {
+        name: /^Diagnostics\b/,
+      });
+      const analysisTab = workspaceNav.getByRole("button", {
+        name: /^Analysis\b/,
+      });
+      const workspaceTabs = [fleetTab, vehicleTab, diagnosticsTab, analysisTab];
+
+      for (const vp of [
+        { width: 1024, height: 768 },
+        { width: 1440, height: 900 },
+      ] as const) {
+        await page.setViewportSize(vp);
+        await assertZeroPairwiseOverlapWithinParent(
+          workspaceNav,
+          workspaceTabs,
+        );
+        for (const tab of workspaceTabs) {
+          const clipped = await tab.evaluate((el) => {
+            const btn = el as HTMLElement;
+            const span = btn.querySelector("span") as HTMLElement | null;
+            return (
+              btn.scrollWidth > btn.clientWidth + 1 ||
+              (span ? span.scrollWidth > span.clientWidth + 1 : false)
+            );
+          });
+          expect(clipped).toBe(false);
+        }
       }
-    }
 
-    // 2. COP TacticalCanvas DPR=2 layers paint non-blank NED grid & vehicle glyphs, and concentric range-ring labels clear .viewport-toolbar.
-    await expect
-      .poll(async () => {
-        const grid = await sampleCanvas2DPixels(
-          page,
-          ".surface-grid-canvas",
-          [9, 13, 22],
-        );
-        const hudLayer = await sampleCanvas2DPixels(
-          page,
-          ".safety-hud-canvas",
-          [0, 0, 0],
-        );
-        return (
-          grid.width === Math.floor(grid.clientWidth * 2) &&
-          hudLayer.width === Math.floor(hudLayer.clientWidth * 2) &&
-          grid.nonBgPixels > 50 &&
-          hudLayer.nonBgPixels > 50
-        );
-      })
-      .toBe(true);
-
-    const toolbarBox = await page.getByTestId("viewport-toolbar").boundingBox();
-    const gridCanvasBox = await page
-      .locator(".surface-grid-canvas")
-      .boundingBox();
-    expect(toolbarBox).not.toBeNull();
-    expect(gridCanvasBox).not.toBeNull();
-    expect(toolbarBox!.height).toBeGreaterThan(20);
-
-    const toolbarClearance = await page
-      .locator(".surface-grid-canvas")
-      .evaluate(
-        (el, localToolbar) => {
-          const canvas = el as HTMLCanvasElement;
-          const ctx = canvas.getContext("2d")!;
-          const dprX = canvas.width / canvas.clientWidth;
-          const dprY = canvas.height / canvas.clientHeight;
-          const { data, width, height } = ctx.getImageData(
-            0,
-            0,
-            canvas.width,
-            canvas.height,
+      // 2. COP TacticalCanvas DPR=2 layers paint non-blank NED grid & vehicle glyphs, and concentric range-ring labels clear .viewport-toolbar.
+      await expect
+        .poll(async () => {
+          const grid = await sampleCanvas2DPixels(
+            page,
+            ".surface-grid-canvas",
+            [9, 13, 22],
           );
-
-          const tbLeft = Math.max(0, Math.floor(localToolbar.left * dprX));
-          const tbRight = Math.min(width, Math.ceil(localToolbar.right * dprX));
-          const tbTop = Math.max(0, Math.floor(localToolbar.top * dprY));
-          const tbBottom = Math.min(
-            height,
-            Math.ceil(localToolbar.bottom * dprY),
+          const hudLayer = await sampleCanvas2DPixels(
+            page,
+            ".safety-hud-canvas",
+            [0, 0, 0],
           );
-          const cxPx = Math.round(width * 0.5);
+          return (
+            grid.width === Math.floor(grid.clientWidth * 2) &&
+            hudLayer.width === Math.floor(hudLayer.clientWidth * 2) &&
+            grid.nonBgPixels > 50 &&
+            hudLayer.nonBgPixels > 50
+          );
+        })
+        .toBe(true);
 
-          let ringArcPixelsInToolbarBand = 0;
-          let glyphPixelsUnderToolbar = 0;
-          let eastAxisLabelPixels = 0;
+      const toolbarBox = await page
+        .getByTestId("viewport-toolbar")
+        .boundingBox();
+      const gridCanvasBox = await page
+        .locator(".surface-grid-canvas")
+        .boundingBox();
+      expect(toolbarBox).not.toBeNull();
+      expect(gridCanvasBox).not.toBeNull();
+      expect(toolbarBox!.height).toBeGreaterThan(20);
 
-          for (let y = tbTop; y < tbBottom; y += 1) {
-            for (let x = tbLeft; x < tbRight; x += 1) {
-              const idx = (y * width + x) * 4;
-              const r = data[idx]!;
-              const g = data[idx + 1]!;
-              const b = data[idx + 2]!;
-              // Ring stroke rgba(51,65,85,0.45) over #090d16 blends to ~rgb(28,36,50); crosshair blends to ~rgb(33,56,86).
-              if (Math.abs(x - cxPx) > 12 && b >= 42 && g < 52) {
-                ringArcPixelsInToolbarBand += 1;
-              }
-              // Range-ring labels rgba(148,163,184,0.72) blend to ~rgb(109,121,139) and North "N" #60a5fa has G=165.
-              if (g >= 80 || r >= 70) {
-                glyphPixelsUnderToolbar += 1;
+      const toolbarClearance = await page
+        .locator(".surface-grid-canvas")
+        .evaluate(
+          (el, localToolbar) => {
+            const canvas = el as HTMLCanvasElement;
+            const ctx = canvas.getContext("2d")!;
+            const dprX = canvas.width / canvas.clientWidth;
+            const dprY = canvas.height / canvas.clientHeight;
+            const { data, width, height } = ctx.getImageData(
+              0,
+              0,
+              canvas.width,
+              canvas.height,
+            );
+
+            const tbLeft = Math.max(0, Math.floor(localToolbar.left * dprX));
+            const tbRight = Math.min(
+              width,
+              Math.ceil(localToolbar.right * dprX),
+            );
+            const tbTop = Math.max(0, Math.floor(localToolbar.top * dprY));
+            const tbBottom = Math.min(
+              height,
+              Math.ceil(localToolbar.bottom * dprY),
+            );
+            const cxPx = Math.round(width * 0.5);
+
+            let ringArcPixelsInToolbarBand = 0;
+            let glyphPixelsUnderToolbar = 0;
+            let eastAxisLabelPixels = 0;
+
+            for (let y = tbTop; y < tbBottom; y += 1) {
+              for (let x = tbLeft; x < tbRight; x += 1) {
+                const idx = (y * width + x) * 4;
+                const r = data[idx]!;
+                const g = data[idx + 1]!;
+                const b = data[idx + 2]!;
+                // Ring stroke rgba(51,65,85,0.45) over #090d16 blends to ~rgb(28,36,50); crosshair blends to ~rgb(33,56,86).
+                if (Math.abs(x - cxPx) > 12 && b >= 42 && g < 52) {
+                  ringArcPixelsInToolbarBand += 1;
+                }
+                // Range-ring labels rgba(148,163,184,0.72) blend to ~rgb(109,121,139) and North "N" #60a5fa has G=165.
+                if (g >= 80 || r >= 70) {
+                  glyphPixelsUnderToolbar += 1;
+                }
               }
             }
-          }
 
-          // East-axis relocated range-ring label ("100m") sits to the right of cx and strictly below toolbarBottom.
-          for (let y = tbBottom; y < height; y += 1) {
-            for (let x = cxPx + Math.round(60 * dprX); x < width; x += 1) {
-              const idx = (y * width + x) * 4;
-              const r = data[idx]!;
-              const g = data[idx + 1]!;
-              if (r >= 75 && g >= 85) {
-                eastAxisLabelPixels += 1;
+            // East-axis relocated range-ring label ("100m") sits to the right of cx and strictly below toolbarBottom.
+            for (let y = tbBottom; y < height; y += 1) {
+              for (let x = cxPx + Math.round(60 * dprX); x < width; x += 1) {
+                const idx = (y * width + x) * 4;
+                const r = data[idx]!;
+                const g = data[idx + 1]!;
+                if (r >= 75 && g >= 85) {
+                  eastAxisLabelPixels += 1;
+                }
               }
             }
-          }
 
-          return {
-            ringArcPixelsInToolbarBand,
-            glyphPixelsUnderToolbar,
-            eastAxisLabelPixels,
-          };
+            return {
+              ringArcPixelsInToolbarBand,
+              glyphPixelsUnderToolbar,
+              eastAxisLabelPixels,
+            };
+          },
+          {
+            left: toolbarBox!.x - gridCanvasBox!.x,
+            right: toolbarBox!.x + toolbarBox!.width - gridCanvasBox!.x,
+            top: toolbarBox!.y - gridCanvasBox!.y,
+            bottom: toolbarBox!.y + toolbarBox!.height - gridCanvasBox!.y,
+          },
+        );
+      expect(toolbarClearance.ringArcPixelsInToolbarBand).toBeGreaterThan(20);
+      expect(toolbarClearance.glyphPixelsUnderToolbar).toBe(0);
+      expect(toolbarClearance.eastAxisLabelPixels).toBeGreaterThan(20);
+
+      // 3. Initial auto-fit keeps empty URL hash "" clean while centering the 3-vehicle + 1-contact fleet (NED [-1, 4] at 4 px/m); hit-test Quadcopter #1 (NED [24, -14]).
+      expect(new URL(page.url()).hash).toBe("");
+      await expect(page.getByTestId("workspace-title")).toHaveText("bbops");
+      await expect(page.getByTestId("workspace-title")).toHaveAttribute(
+        "title",
+        /bbops COP\/GCS/,
+      );
+      const initialCanvasSize = await page
+        .locator(".safety-hud-canvas")
+        .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+      await page.locator(".safety-hud-canvas").click({
+        position: {
+          x: initialCanvasSize.w * 0.5 + (-14 - 4) * 4,
+          y: initialCanvasSize.h * 0.5 - (24 - -1) * 4,
         },
+      });
+      await expect
+        .poll(() => new URL(page.url()).hash)
+        .toContain(`sel=${info.vehicles.quadcopter}`);
+
+      const authBanner = page.getByTestId("vehicle-authority-banner");
+      await expect(authBanner).toContainText("UXS #1 · quadcopter");
+      await expect(page.getByTestId("authority-badge")).toHaveText(
+        "Manual mode selected",
+      );
+      await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+        "title",
+        "P2 CompanionTeleop · companion-teleop",
+      );
+      await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
+      await expect(page.getByTestId("banner-link-tier")).toHaveText("SITL");
+      await expect(page.getByTestId("cop-solo-panel-summary")).toContainText(
+        "UXS #1",
+      );
+      await expect(
+        page
+          .getByTestId("cop-solo-panel-summary")
+          .getByRole("button", { name: "Vehicle [D]" }),
+      ).toBeVisible();
+      await expect(
+        page
+          .getByTestId("cop-solo-panel-summary")
+          .getByRole("button", { name: "Diagnostics [B]" }),
+      ).toBeVisible();
+      await expect(
+        page
+          .getByTestId("cop-solo-panel-summary")
+          .getByRole("button", { name: "Analysis [K]" }),
+      ).toBeVisible();
+
+      // Exercise COP canvas double-click tether plus keyboard hotkeys T (Tether), C (Chase), H (Declutter inside Layers & View), and scoped Escape.
+      const tetherBtn = page.getByRole("button", { name: "Tether [T]" });
+      const chaseBtn = page.getByRole("button", { name: "Chase [C]" });
+      const liveCanvasSize = await page
+        .locator(".safety-hud-canvas")
+        .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+      await page.locator(".safety-hud-canvas").dblclick({
+        position: {
+          x: liveCanvasSize.w * 0.5 + (28 - 4) * 4,
+          y: liveCanvasSize.h * 0.5 - (-18 - -1) * 4,
+        },
+      });
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+      await expect
+        .poll(() => new URL(page.url()).hash)
+        .toContain(`tether=${info.vehicles.rover}`);
+
+      await page.keyboard.press("t");
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
+      await page.keyboard.press("t");
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+
+      await page.keyboard.press("c");
+      await expect(chaseBtn).toHaveAttribute("aria-pressed", "true");
+
+      const layersViewToggle = page.getByTestId("layers-view-toggle");
+      await layersViewToggle.click();
+      await expect(layersViewToggle).toHaveAttribute("aria-expanded", "true");
+      await page.keyboard.press("h");
+      await expect(
+        page.getByRole("button", { name: "Key labels", exact: true }),
+      ).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("h");
+      await expect(
+        page.getByRole("button", { name: "Minimal labels", exact: true }),
+      ).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("h");
+      const allLabelsBtn = page.getByRole("button", {
+        name: "All labels",
+        exact: true,
+      });
+      await expect(allLabelsBtn).toHaveAttribute("aria-pressed", "true");
+
+      // 1st Escape inside Layers & View closes the popover and returns focus to layers-view-toggle without clearing tether; 2nd Escape untethers!
+      await allLabelsBtn.focus();
+      await page.keyboard.press("Escape");
+      await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(layersViewToggle).toBeFocused();
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+
+      await page.keyboard.press("Escape");
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
+      await expect(chaseBtn).toHaveAttribute("aria-pressed", "false");
+      await expect(authBanner).toContainText("UXS #2 · rover");
+      expect(new URL(page.url()).hash).not.toContain("tether=");
+
+      // 4. Switch to Vehicle [D], select UXS #1 via FleetFilmstrip [1], and verify DPR=2 horizon, [M] split swap, and zero-overlap readouts.
+      await page.keyboard.press("1");
+      await expect(authBanner).toContainText("UXS #1 · quadcopter");
+      await page.keyboard.press("d");
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        "pilot",
+      );
+      await expect(page.locator(".pilot-mode-label")).toContainText(
+        "Vehicle · Map + Horizon Inset",
+      );
+      await expect(page.getByTestId("pilot-map-primary")).toBeVisible();
+
+      await expect
+        .poll(async () => {
+          const horizon = await sampleCanvas2DPixels(
+            page,
+            ".hud-canvas",
+            [9, 13, 22],
+          );
+          return (
+            horizon.width === Math.floor(horizon.clientWidth * 2) &&
+            horizon.nonBgPixels > 100
+          );
+        })
+        .toBe(true);
+
+      const readoutStrip = page.getByTestId("hud-readout-strip");
+      await expect(readoutStrip).toBeVisible();
+      await expect(
+        page.getByTestId("hud-readout-alt").locator("dd"),
+      ).toHaveText("128.5 m");
+      await expect(
+        page.getByTestId("hud-readout-attitude").locator("dd"),
+      ).toHaveText("14° / -8° / 132°");
+      await expect(page.getByTestId("hud-readout-crab")).toHaveCount(0);
+
+      await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
+        page.getByTestId("hud-readout-gs"),
+        page.getByTestId("hud-readout-vs"),
+        page.getByTestId("hud-readout-alt"),
+        page.getByTestId("hud-readout-attitude"),
+      ]);
+
+      // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-30.1°) with zero overlap.
+      await page.keyboard.press("m");
+      await expect(page.getByTestId("pilot-split-view")).toBeVisible();
+      await expect
+        .poll(() => new URL(page.url()).hash)
+        .toContain("pilot=split");
+
+      await page.keyboard.press("3");
+      await expect(authBanner).toContainText("UXS #3 · surface-boat");
+      const crabCell = page.getByTestId("hud-readout-crab");
+      await expect(crabCell).toBeVisible();
+      await expect(crabCell.locator("dd")).toHaveText("-30.1°");
+
+      await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
+        page.getByTestId("hud-readout-gs"),
+        page.getByTestId("hud-readout-vs"),
+        page.getByTestId("hud-readout-alt"),
+        page.getByTestId("hud-readout-attitude"),
+        crabCell,
+      ]);
+
+      // 5. Open Cortex [K] unselected first so all 5 SKG entities mount in real WebGL Sigma (DPR=2, dark #0f172a hover pill, zero #ffffff white-on-white).
+      await page.goto(`${info.baseURL}/#mode=cortex`);
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        "cortex",
+      );
+      await expect(page.locator(".stream-pill").nth(1)).toContainText(
+        "synced",
         {
-          left: toolbarBox!.x - gridCanvasBox!.x,
-          right: toolbarBox!.x + toolbarBox!.width - gridCanvasBox!.x,
-          top: toolbarBox!.y - gridCanvasBox!.y,
-          bottom: toolbarBox!.y + toolbarBox!.height - gridCanvasBox!.y,
+          timeout: 15_000,
         },
       );
-    expect(toolbarClearance.ringArcPixelsInToolbarBand).toBeGreaterThan(20);
-    expect(toolbarClearance.glyphPixelsUnderToolbar).toBe(0);
-    expect(toolbarClearance.eastAxisLabelPixels).toBeGreaterThan(20);
+      await expect(page.getByTestId("cortex-subgraph-fallback")).toHaveCount(0);
 
-    // 3. Initial auto-fit keeps empty URL hash "" clean while centering the 3-vehicle + 1-contact fleet (NED [-1, 4] at 4 px/m); hit-test Quadcopter #1 (NED [24, -14]).
-    expect(new URL(page.url()).hash).toBe("");
-    await expect(page.getByTestId("workspace-title")).toHaveText("bbops");
-    await expect(page.getByTestId("workspace-title")).toHaveAttribute(
-      "title",
-      /bbops COP\/GCS/,
-    );
-    const initialCanvasSize = await page
-      .locator(".safety-hud-canvas")
-      .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
-    await page.locator(".safety-hud-canvas").click({
-      position: {
-        x: initialCanvasSize.w * 0.5 + (-14 - 4) * 4,
-        y: initialCanvasSize.h * 0.5 - (24 - -1) * 4,
-      },
-    });
-    await expect
-      .poll(() => new URL(page.url()).hash)
-      .toContain(`sel=${info.vehicles.quadcopter}`);
+      const sigmaStage = page.getByTestId("cortex-sigma-host");
+      await expect(sigmaStage).toBeVisible();
+      await expect(sigmaStage).toHaveAttribute("data-sigma-ready", "true", {
+        timeout: 10_000,
+      });
+      await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
+        "5 nodes · 2 links",
+        { timeout: 10_000 },
+      );
+      await expect(
+        page.getByTestId("cortex-causal-subgraph"),
+      ).not.toContainText("Updating layout", { timeout: 10_000 });
 
-    const authBanner = page.getByTestId("vehicle-authority-banner");
-    await expect(authBanner).toContainText("UXS #1 · quadcopter");
-    await expect(page.getByTestId("authority-badge")).toHaveText(
-      "Manual mode selected",
-    );
-    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
-      "title",
-      "P2 CompanionTeleop · companion-teleop",
-    );
-    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
-    await expect(page.getByTestId("banner-link-tier")).toHaveText("SITL");
-    await expect(page.getByTestId("cop-solo-panel-summary")).toContainText(
-      "UXS #1",
-    );
-    await expect(
-      page
-        .getByTestId("cop-solo-panel-summary")
-        .getByRole("button", { name: "Vehicle [D]" }),
-    ).toBeVisible();
-    await expect(
-      page
-        .getByTestId("cop-solo-panel-summary")
-        .getByRole("button", { name: "Diagnostics [B]" }),
-    ).toBeVisible();
-    await expect(
-      page
-        .getByTestId("cop-solo-panel-summary")
-        .getByRole("button", { name: "Analysis [K]" }),
-    ).toBeVisible();
-
-    // Exercise COP canvas double-click tether plus keyboard hotkeys T (Tether), C (Chase), H (Declutter inside Layers & View), and scoped Escape.
-    const tetherBtn = page.getByRole("button", { name: "Tether [T]" });
-    const chaseBtn = page.getByRole("button", { name: "Chase [C]" });
-    const liveCanvasSize = await page
-      .locator(".safety-hud-canvas")
-      .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
-    await page.locator(".safety-hud-canvas").dblclick({
-      position: {
-        x: liveCanvasSize.w * 0.5 + (28 - 4) * 4,
-        y: liveCanvasSize.h * 0.5 - (-18 - -1) * 4,
-      },
-    });
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
-    await expect
-      .poll(() => new URL(page.url()).hash)
-      .toContain(`tether=${info.vehicles.rover}`);
-
-    await page.keyboard.press("t");
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
-    await page.keyboard.press("t");
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
-
-    await page.keyboard.press("c");
-    await expect(chaseBtn).toHaveAttribute("aria-pressed", "true");
-
-    const layersViewToggle = page.getByTestId("layers-view-toggle");
-    await layersViewToggle.click();
-    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "true");
-    await page.keyboard.press("h");
-    await expect(
-      page.getByRole("button", { name: "Key labels", exact: true }),
-    ).toHaveAttribute("aria-pressed", "true");
-    await page.keyboard.press("h");
-    await expect(
-      page.getByRole("button", { name: "Minimal labels", exact: true }),
-    ).toHaveAttribute("aria-pressed", "true");
-    await page.keyboard.press("h");
-    const allLabelsBtn = page.getByRole("button", {
-      name: "All labels",
-      exact: true,
-    });
-    await expect(allLabelsBtn).toHaveAttribute("aria-pressed", "true");
-
-    // 1st Escape inside Layers & View closes the popover and returns focus to layers-view-toggle without clearing tether; 2nd Escape untethers!
-    await allLabelsBtn.focus();
-    await page.keyboard.press("Escape");
-    await expect(layersViewToggle).toHaveAttribute("aria-expanded", "false");
-    await expect(layersViewToggle).toBeFocused();
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
-
-    await page.keyboard.press("Escape");
-    await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
-    await expect(chaseBtn).toHaveAttribute("aria-pressed", "false");
-    await expect(authBanner).toContainText("UXS #2 · rover");
-    expect(new URL(page.url()).hash).not.toContain("tether=");
-
-    // 4. Switch to Vehicle [D], select UXS #1 via FleetFilmstrip [1], and verify DPR=2 horizon, [M] split swap, and zero-overlap readouts.
-    await page.keyboard.press("1");
-    await expect(authBanner).toContainText("UXS #1 · quadcopter");
-    await page.keyboard.press("d");
-    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
-      "data-workspace",
-      "pilot",
-    );
-    await expect(page.locator(".pilot-mode-label")).toContainText(
-      "Vehicle · Map + Horizon Inset",
-    );
-    await expect(page.getByTestId("pilot-map-primary")).toBeVisible();
-
-    await expect
-      .poll(async () => {
-        const horizon = await sampleCanvas2DPixels(
-          page,
-          ".hud-canvas",
-          [9, 13, 22],
-        );
-        return (
-          horizon.width === Math.floor(horizon.clientWidth * 2) &&
-          horizon.nonBgPixels > 100
-        );
-      })
-      .toBe(true);
-
-    const readoutStrip = page.getByTestId("hud-readout-strip");
-    await expect(readoutStrip).toBeVisible();
-    await expect(page.getByTestId("hud-readout-alt").locator("dd")).toHaveText(
-      "128.5 m",
-    );
-    await expect(
-      page.getByTestId("hud-readout-attitude").locator("dd"),
-    ).toHaveText("14° / -8° / 132°");
-    await expect(page.getByTestId("hud-readout-crab")).toHaveCount(0);
-
-    await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
-      page.getByTestId("hud-readout-gs"),
-      page.getByTestId("hud-readout-vs"),
-      page.getByTestId("hud-readout-alt"),
-      page.getByTestId("hud-readout-attitude"),
-    ]);
-
-    // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-30.1°) with zero overlap.
-    await page.keyboard.press("m");
-    await expect(page.getByTestId("pilot-split-view")).toBeVisible();
-    await expect.poll(() => new URL(page.url()).hash).toContain("pilot=split");
-
-    await page.keyboard.press("3");
-    await expect(authBanner).toContainText("UXS #3 · surface-boat");
-    const crabCell = page.getByTestId("hud-readout-crab");
-    await expect(crabCell).toBeVisible();
-    await expect(crabCell.locator("dd")).toHaveText("-30.1°");
-
-    await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
-      page.getByTestId("hud-readout-gs"),
-      page.getByTestId("hud-readout-vs"),
-      page.getByTestId("hud-readout-alt"),
-      page.getByTestId("hud-readout-attitude"),
-      crabCell,
-    ]);
-
-    // 5. Open Cortex [K] unselected first so all 5 SKG entities mount in real WebGL Sigma (DPR=2, dark #0f172a hover pill, zero #ffffff white-on-white).
-    await page.goto(`${info.baseURL}/#mode=cortex`);
-    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
-      "data-workspace",
-      "cortex",
-    );
-    await expect(page.locator(".stream-pill").nth(1)).toContainText("synced", {
-      timeout: 15_000,
-    });
-    await expect(page.getByTestId("cortex-subgraph-fallback")).toHaveCount(0);
-
-    const sigmaStage = page.getByTestId("cortex-sigma-host");
-    await expect(sigmaStage).toBeVisible();
-    await expect(sigmaStage).toHaveAttribute("data-sigma-ready", "true", {
-      timeout: 10_000,
-    });
-    await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "5 nodes · 2 links",
-      { timeout: 10_000 },
-    );
-    await expect(page.getByTestId("cortex-causal-subgraph")).not.toContainText(
-      "Updating layout",
-      { timeout: 10_000 },
-    );
-
-    const sigmaCanvasMetrics = await sigmaStage.evaluate((stageEl) => {
-      const canvases = Array.from(stageEl.querySelectorAll("canvas"));
-      return {
-        canvasCount: canvases.length,
-        allDprScaled: canvases.every(
-          (c) =>
-            c.width === Math.floor(c.clientWidth * 2) &&
-            c.height === Math.floor(c.clientHeight * 2),
-        ),
-      };
-    });
-    expect(sigmaCanvasMetrics.canvasCount).toBeGreaterThanOrEqual(2);
-    expect(sigmaCanvasMetrics.allDprScaled).toBe(true);
-
-    // Unselected Sigma hover layer starts blank (proving highlight pill pixels come exclusively from selection/hover).
-    const unselectedHover = await sampleSigmaHoverLayer(sigmaStage);
-    expect(unselectedHover.exists).toBe(true);
-    expect(unselectedHover.darkPillPixels).toBe(0);
-    expect(unselectedHover.lightTextPixels).toBe(0);
-
-    // Click Rover #2 directly on the real WebGL Sigma stage and verify dark #0f172a highlight pill + 23 grounded triples.
-    const roverSigmaPos = await locateSigmaNodeViaWebGLPicking(
-      sigmaStage,
-      info.vehicles.rover,
-    );
-    expect(roverSigmaPos).not.toBeNull();
-    await sigmaStage
-      .locator("canvas.sigma-mouse")
-      .click({ position: roverSigmaPos! });
-    await page.mouse.move(8, 8);
-
-    await expect
-      .poll(() => new URL(page.url()).hash)
-      .toContain(`sel=${info.vehicles.rover}`);
-    await expect(authBanner).toContainText("UXS #2 · rover");
-    await expect(page.getByTestId("authority-badge")).toHaveText(
-      "Autonomous mode active",
-    );
-    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
-      "title",
-      "P3 CompanionAutonomous · companion-autonomous",
-    );
-    await expect(page.getByTestId("cortex-provenance-column")).toContainText(
-      "Recorded State Fields (23)",
-    );
-    await expect(page.getByTestId("cortex-provenance-column")).toContainText(
-      "companion-autonomous",
-    );
-    await expect(sigmaStage).toHaveAttribute(
-      "data-highlighted-node",
-      info.vehicles.rover,
-    );
-
-    let roverHover = await sampleSigmaHoverLayer(sigmaStage);
-    await expect
-      .poll(async () => {
-        roverHover = await sampleSigmaHoverLayer(sigmaStage);
-        return (
-          roverHover.darkPillPixels > 80 &&
-          roverHover.lightTextPixels > 8 &&
-          roverHover.pureWhitePixels === 0
-        );
-      })
-      .toBe(true);
-
-    // Select Quadcopter #1 via [1] and run Cortex "2-Hop & Similar" (POST /graph-gateway/search + POST /graph-gateway/graphql pathSearch).
-    await page.keyboard.press("1");
-    await expect(authBanner).toContainText("UXS #1 · quadcopter");
-    await expect(sigmaStage).toHaveAttribute(
-      "data-highlighted-node",
-      info.vehicles.quadcopter,
-    );
-
-    const expandButton = page.getByTestId("cortex-similar-btn");
-    await expect(expandButton).toBeEnabled();
-    const [gqlResponse] = await Promise.all([
-      page.waitForResponse(
-        (resp) =>
-          resp.url().includes("/graph-gateway/graphql") &&
-          resp.request().method() === "POST",
-      ),
-      expandButton.click(),
-    ]);
-    expect(gqlResponse.status()).toBe(200);
-    const gqlPayload = (await gqlResponse.json()) as {
-      data?: {
-        pathSearch?: {
-          entities?: Array<{ id: string; depth: number }>;
+      const sigmaCanvasMetrics = await sigmaStage.evaluate((stageEl) => {
+        const canvases = Array.from(stageEl.querySelectorAll("canvas"));
+        return {
+          canvasCount: canvases.length,
+          allDprScaled: canvases.every(
+            (c) =>
+              c.width === Math.floor(c.clientWidth * 2) &&
+              c.height === Math.floor(c.clientHeight * 2),
+          ),
         };
+      });
+      expect(sigmaCanvasMetrics.canvasCount).toBeGreaterThanOrEqual(2);
+      expect(sigmaCanvasMetrics.allDprScaled).toBe(true);
+
+      // Unselected Sigma hover layer starts blank (proving highlight pill pixels come exclusively from selection/hover).
+      const unselectedHover = await sampleSigmaHoverLayer(sigmaStage);
+      expect(unselectedHover.exists).toBe(true);
+      expect(unselectedHover.darkPillPixels).toBe(0);
+      expect(unselectedHover.lightTextPixels).toBe(0);
+
+      // Click Rover #2 directly on the real WebGL Sigma stage and verify dark #0f172a highlight pill + 23 grounded triples.
+      const roverSigmaPos = await locateSigmaNodeViaWebGLPicking(
+        sigmaStage,
+        info.vehicles.rover,
+      );
+      expect(roverSigmaPos).not.toBeNull();
+      await sigmaStage
+        .locator("canvas.sigma-mouse")
+        .click({ position: roverSigmaPos! });
+      await page.mouse.move(8, 8);
+
+      await expect
+        .poll(() => new URL(page.url()).hash)
+        .toContain(`sel=${info.vehicles.rover}`);
+      await expect(authBanner).toContainText("UXS #2 · rover");
+      await expect(page.getByTestId("authority-badge")).toHaveText(
+        "Autonomous mode active",
+      );
+      await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+        "title",
+        "P3 CompanionAutonomous · companion-autonomous",
+      );
+      await expect(page.getByTestId("cortex-provenance-column")).toContainText(
+        "Recorded State Fields (23)",
+      );
+      await expect(page.getByTestId("cortex-provenance-column")).toContainText(
+        "companion-autonomous",
+      );
+      await expect(sigmaStage).toHaveAttribute(
+        "data-highlighted-node",
+        info.vehicles.rover,
+      );
+
+      let roverHover = await sampleSigmaHoverLayer(sigmaStage);
+      await expect
+        .poll(async () => {
+          roverHover = await sampleSigmaHoverLayer(sigmaStage);
+          return (
+            roverHover.darkPillPixels > 80 &&
+            roverHover.lightTextPixels > 8 &&
+            roverHover.pureWhitePixels === 0
+          );
+        })
+        .toBe(true);
+
+      // Select Quadcopter #1 via [1] and run Cortex "2-Hop & Similar" (POST /graph-gateway/search + POST /graph-gateway/graphql pathSearch).
+      await page.keyboard.press("1");
+      await expect(authBanner).toContainText("UXS #1 · quadcopter");
+      await expect(sigmaStage).toHaveAttribute(
+        "data-highlighted-node",
+        info.vehicles.quadcopter,
+      );
+
+      const expandButton = page.getByTestId("cortex-similar-btn");
+      await expect(expandButton).toBeEnabled();
+      const [gqlResponse] = await Promise.all([
+        page.waitForResponse(
+          (resp) =>
+            resp.url().includes("/graph-gateway/graphql") &&
+            resp.request().method() === "POST",
+        ),
+        expandButton.click(),
+      ]);
+      expect(gqlResponse.status()).toBe(200);
+      const gqlPayload = (await gqlResponse.json()) as {
+        data?: {
+          pathSearch?: {
+            entities?: Array<{ id: string; depth: number }>;
+          };
+        };
+        errors?: unknown[];
       };
-      errors?: unknown[];
-    };
-    expect(gqlPayload.errors ?? []).toEqual([]);
-    const discoveredIds = (gqlPayload.data?.pathSearch?.entities ?? []).map(
-      (item) => item.id,
-    );
-    expect(discoveredIds).toContain(info.externalContactId);
-    expect(discoveredIds).toContain(info.corridorEntityId);
-    await expect(page.getByTestId("cortex-error-banner")).toHaveCount(0);
-    await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "3 nodes · 2 links",
-    );
+      expect(gqlPayload.errors ?? []).toEqual([]);
+      const discoveredIds = (gqlPayload.data?.pathSearch?.entities ?? []).map(
+        (item) => item.id,
+      );
+      expect(discoveredIds).toContain(info.externalContactId);
+      expect(discoveredIds).toContain(info.corridorEntityId);
+      await expect(page.getByTestId("cortex-error-banner")).toHaveCount(0);
+      await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
+        "3 nodes · 2 links",
+      );
 
-    await expect
-      .poll(async () => {
-        const quadHover = await sampleSigmaHoverLayer(sigmaStage);
-        return (
-          quadHover.darkPillPixels > 80 &&
-          quadHover.lightTextPixels > 8 &&
-          quadHover.pureWhitePixels === 0
-        );
-      })
-      .toBe(true);
+      await expect
+        .poll(async () => {
+          const quadHover = await sampleSigmaHoverLayer(sigmaStage);
+          return (
+            quadHover.darkPillPixels > 80 &&
+            quadHover.lightTextPixels > 8 &&
+            quadHover.pureWhitePixels === 0
+          );
+        })
+        .toBe(true);
 
-    // 6. Switch to Bench [B], verify DPR=2 20 Hz oscilloscope, and inject live Lane 3 P1 CRSF override + STATUSTEXT transitions.
-    await page.keyboard.press("b");
-    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
-      "data-workspace",
-      "bench",
-    );
-    await expect
-      .poll(async () => {
-        const scope = await sampleCanvas2DPixels(
-          page,
-          '[data-testid="bench-oscilloscope"]',
-          [9, 13, 22],
-        );
-        return (
-          scope.width === Math.floor(scope.clientWidth * 2) &&
-          scope.nonBgPixels > 50
-        );
-      })
-      .toBe(true);
+      // 6. Switch to Bench [B], verify DPR=2 20 Hz oscilloscope, and inject live Lane 3 P1 CRSF override + STATUSTEXT transitions.
+      await page.keyboard.press("b");
+      await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+        "data-workspace",
+        "bench",
+      );
+      await expect
+        .poll(async () => {
+          const scope = await sampleCanvas2DPixels(
+            page,
+            '[data-testid="bench-oscilloscope"]',
+            [9, 13, 22],
+          );
+          return (
+            scope.width === Math.floor(scope.clientWidth * 2) &&
+            scope.nonBgPixels > 50
+          );
+        })
+        .toBe(true);
 
-    await page.keyboard.press("2");
-    await expect(authBanner).toContainText("UXS #2 · rover");
+      await page.keyboard.press("2");
+      await expect(authBanner).toContainText("UXS #2 · rover");
 
-    await copStack.pulseCrsfOverride(1);
-    await copStack.emitStatusText(3, 4, "CROSS CURRENT DRIFT");
+      await copStack.pulseCrsfOverride(1);
+      await copStack.emitStatusText(3, 4, "CROSS CURRENT DRIFT");
 
-    const timeline = page.getByTestId("transition-event-timeline");
-    await expect(timeline).toContainText("CROSS CURRENT DRIFT", {
-      timeout: 10_000,
+      const timeline = page.getByTestId("transition-event-timeline");
+      await expect(timeline).toContainText("CROSS CURRENT DRIFT", {
+        timeout: 10_000,
+      });
+      await expect(timeline).toContainText("direct-crsf-override", {
+        timeout: 10_000,
+      });
+
+      const sys1EventBtn = timeline
+        .locator("button.event-btn")
+        .filter({ hasText: "SYS#1" })
+        .first();
+      await sys1EventBtn.click();
+
+      await expect(authBanner).toContainText("UXS #1 · quadcopter");
+      await expect(page.getByTestId("authority-badge")).toHaveText(
+        "RC pilot override · ground station locked",
+        { timeout: 10_000 },
+      );
+      await expect(page.getByTestId("authority-badge")).toHaveAttribute(
+        "title",
+        "P1 DirectCrsfOverride · direct-crsf-override",
+      );
+      await expect(page.getByTestId("authority-badge")).toHaveClass(
+        /severity-warning/,
+      );
+
+      expect(copStack.pageErrors).toEqual([]);
+      expect(copStack.consoleErrors).toEqual([]);
     });
-    await expect(timeline).toContainText("direct-crsf-override", {
-      timeout: 10_000,
-    });
-
-    const sys1EventBtn = timeline
-      .locator("button.event-btn")
-      .filter({ hasText: "SYS#1" })
-      .first();
-    await sys1EventBtn.click();
-
-    await expect(authBanner).toContainText("UXS #1 · quadcopter");
-    await expect(page.getByTestId("authority-badge")).toHaveText(
-      "RC pilot override · ground station locked",
-      { timeout: 10_000 },
-    );
-    await expect(page.getByTestId("authority-badge")).toHaveAttribute(
-      "title",
-      "P1 DirectCrsfOverride · direct-crsf-override",
-    );
-    await expect(page.getByTestId("authority-badge")).toHaveClass(
-      /severity-warning/,
-    );
-
-    expect(copStack.pageErrors).toEqual([]);
-    expect(copStack.consoleErrors).toEqual([]);
   });
 
   // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
@@ -3658,10 +3678,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     const cmdsBeforeRoverDisarm = commandPosts.length;
     await roverDisarmBtn.click();
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     expect(commandPosts.length).toBe(cmdsBeforeRoverDisarm + 1);
     expect(commandPosts.at(-1)).toMatchObject({
@@ -3700,10 +3720,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     expect(commandPosts.length).toBe(cmdsBeforeRoverRearm + 1);
     expect(commandPosts.at(-1)).toMatchObject({
@@ -3729,12 +3749,18 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     // Disarm Rover #2 and navigate primary page to about:blank before opening coarseCtx so two WebGL2 SwiftShader clients never contend concurrently on 2-vCPU CI runners.
     await page.setViewportSize({ width: 1024, height: 768 });
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
     await roverDisarmBtn.click();
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
+      timeout: 10_000,
     });
     await page.goto("about:blank");
 

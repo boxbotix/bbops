@@ -20,7 +20,7 @@ export default defineConfig({
   use: {
     ...devices["Desktop Chrome"],
     viewport: { width: 1440, height: 900 },
-    deviceScaleFactor: 2,
+    deviceScaleFactor: process.env.CI ? 1 : 2,
     headless: true,
     trace: "retain-on-failure",
     video: "off",

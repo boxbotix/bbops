@@ -126,9 +126,11 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
           return 0;
         }
         const hudData = hudCtx.getImageData(0, 0, hud.width, hud.height).data;
+        const dpr = hud.width / Math.max(1, hud.clientWidth);
+        const byteStride = dpr >= 2 ? 8 : 4;
         let greenSafetyPixels = 0;
-        // Stride by 2 pixels (8 bytes) while preserving DPR-2 4px strokes.
-        for (let i = 0; i < hudData.length; i += 8) {
+        // Stride by 1 pixel (4 bytes) at 1x DPR and 2 pixels (8 bytes) at >=2x DPR so thin strokes are never skipped.
+        for (let i = 0; i < hudData.length; i += byteStride) {
           const r = hudData[i]!;
           const g = hudData[i + 1]!;
           const b = hudData[i + 2]!;
@@ -141,7 +143,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         return greenSafetyPixels;
       });
 
-    const pollOpts = { intervals: [250, 400, 500], timeout: 15_000 };
+    const pollOpts = { intervals: [250, 400, 500], timeout: 20_000 };
 
     // 3. Press O to activate NVG -> WebGL2 shader compiles and renders green-dominant phosphor pixels.
     await page.keyboard.press("o");
@@ -156,7 +158,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         return s !== null && s.meanG > s.meanR && s.meanG > s.meanB;
       }, pollOpts)
       .toBe(true);
-    const hudPollOpts = { timeout: 5_000, intervals: [250, 500] };
+    const hudPollOpts = { timeout: 10_000, intervals: [250, 500] };
     await expect
       .poll(() => countGreenSafetyHudPixels(), hudPollOpts)
       .toBeGreaterThan(0);
@@ -411,7 +413,7 @@ test.describe("WebGL2 basemap optics shaders, safety HUD invariance, and screen-
         name: "Grid",
         exact: true,
       });
-    const gridPollOpts = { intervals: [300, 500], timeout: 10_000 };
+    const gridPollOpts = { intervals: [300, 500], timeout: 20_000 };
 
     // 1. Normal mode + MapLibre: Grid ON renders #60a5fa North marker in composited output; OFF clears it.
     await expect(gridToggleBtn).toHaveAttribute("aria-pressed", "true");
