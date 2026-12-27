@@ -188,7 +188,7 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   });
   await page.getByTestId("workspace-tab-cortex").click();
   const provenance = page.getByRole("region", {
-    name: "Grounded SKG triple citations",
+    name: "Recorded state fields",
   });
   await expect(provenance).toContainText("uxs.mode.companion");
   await expect(provenance).toContainText("disarmed");

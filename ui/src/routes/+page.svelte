@@ -31,11 +31,31 @@
     }
   }
 
+  function resolveMediaQueryMatch(query: string): boolean {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return false;
+    }
+    try {
+      return window.matchMedia(query).matches;
+    } catch {
+      return false;
+    }
+  }
+
   const telemetryStore = createTelemetryStore();
   const skgStore = createSkgStore();
   const viewportStore = createViewportStore({
     skgStore,
     storage: resolveBrowserShortcutStorage(),
+    initialSystemPrefersHighContrast: resolveMediaQueryMatch(
+      "(prefers-contrast: more)",
+    ),
+    initialPrefersReducedMotion: resolveMediaQueryMatch(
+      "(prefers-reduced-motion: reduce)",
+    ),
   });
   const graphqlClient = createGraphQLClient();
   const searchClient = createGraphSearchClient();

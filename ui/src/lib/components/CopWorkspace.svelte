@@ -114,9 +114,19 @@
     INITIAL_COP_PANEL_OVERRIDES,
   );
   let localSoloSection = $state<CopSoloSection>("summary");
+  type CopNarrowTask = "map" | "inspector" | "roster";
+  const COP_NARROW_TASKS: readonly CopNarrowTask[] = [
+    "map",
+    "inspector",
+    "roster",
+  ];
+  let narrowTask = $state<CopNarrowTask>("map");
 
   const resolvedWidth = $derived(viewportWidth ?? localViewportWidth);
   const resolvedHeight = $derived(viewportHeight ?? localViewportHeight);
+  const isNarrowMobile = $derived(
+    resolvedWidth <= 480 && !viewportStore.lightsOut,
+  );
   const resolvedOverrides = $derived(panelOverrides ?? localPanelOverrides);
   const activeSection = $derived(soloSection ?? localSoloSection);
   const panelLayout = $derived(
@@ -177,6 +187,9 @@
   let summaryTabEl: HTMLButtonElement | undefined = $state();
   let alertsTabEl: HTMLButtonElement | undefined = $state();
   let skgTabEl: HTMLButtonElement | undefined = $state();
+  let narrowMapTabEl: HTMLButtonElement | undefined = $state();
+  let narrowInspectorTabEl: HTMLButtonElement | undefined = $state();
+  let narrowRosterTabEl: HTMLButtonElement | undefined = $state();
   let panelHostEl: HTMLDivElement | undefined = $state();
   let hadPanelFocusBeforeUpdate = false;
   let hadRosterBodyFocusBeforeUpdate = false;
@@ -590,6 +603,9 @@
   }
 
   function focusTacticalCanvas(): void {
+    if (isNarrowMobile && narrowTask !== "map") {
+      narrowTask = "map";
+    }
     const canvasEl = stageEl?.querySelector<HTMLElement>(".safety-hud-canvas");
     if (!canvasEl) {
       return;
@@ -659,6 +675,36 @@
     } else {
       localSoloSection = next;
     }
+  }
+
+  function getNarrowTabElement(
+    task: CopNarrowTask,
+  ): HTMLButtonElement | undefined {
+    if (task === "map") return narrowMapTabEl;
+    if (task === "inspector") return narrowInspectorTabEl;
+    return narrowRosterTabEl;
+  }
+
+  function handleNarrowTaskKeydown(
+    task: CopNarrowTask,
+    ev: KeyboardEvent,
+  ): void {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+    const currentIdx = COP_NARROW_TASKS.indexOf(task);
+    const nextIdx = stepTablistIndex(
+      currentIdx,
+      ev.key,
+      COP_NARROW_TASKS.length,
+    );
+    if (nextIdx === null) {
+      return;
+    }
+    ev.preventDefault();
+    const nextTask = COP_NARROW_TASKS[nextIdx] ?? "map";
+    narrowTask = nextTask;
+    getNarrowTabElement(nextTask)?.focus({ preventScroll: true });
   }
 
   function handleSoloTabKeydown(
@@ -770,50 +816,113 @@
   bind:this={stageEl}
   class="cop-stage"
   class:lights-out={viewportStore.lightsOut}
+  class:narrow-single-task={isNarrowMobile}
   data-testid="cop-workspace"
   data-workspace-stage="cop"
   data-layout-tier={panelLayout.tier}
+  data-narrow-task={isNarrowMobile ? narrowTask : undefined}
   data-roster-open={panelLayout.rosterOpen ? "true" : "false"}
   data-inspector-open={panelLayout.inspectorOpen ? "true" : "false"}
   role="region"
   aria-label="Fleet workspace"
   tabindex="-1"
 >
+  {#if isNarrowMobile}
+    <div
+      class="cop-narrow-tabs"
+      data-testid="cop-narrow-task-tabs"
+      role="tablist"
+      aria-label="Fleet task pane"
+    >
+      <button
+        bind:this={narrowMapTabEl}
+        type="button"
+        role="tab"
+        class="solo-tab"
+        class:active={narrowTask === "map"}
+        aria-selected={narrowTask === "map"}
+        tabindex={narrowTask === "map" ? 0 : -1}
+        data-testid="cop-narrow-tab-map"
+        onclick={() => {
+          narrowTask = "map";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("map", ev)}
+      >
+        Map
+      </button>
+      <button
+        bind:this={narrowInspectorTabEl}
+        type="button"
+        role="tab"
+        class="solo-tab"
+        class:active={narrowTask === "inspector"}
+        aria-selected={narrowTask === "inspector"}
+        tabindex={narrowTask === "inspector" ? 0 : -1}
+        data-testid="cop-narrow-tab-inspector"
+        onclick={() => {
+          narrowTask = "inspector";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("inspector", ev)}
+      >
+        Inspector
+      </button>
+      <button
+        bind:this={narrowRosterTabEl}
+        type="button"
+        role="tab"
+        class="solo-tab"
+        class:active={narrowTask === "roster"}
+        aria-selected={narrowTask === "roster"}
+        tabindex={narrowTask === "roster" ? 0 : -1}
+        data-testid="cop-narrow-tab-roster"
+        onclick={() => {
+          narrowTask = "roster";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("roster", ev)}
+      >
+        Fleet ({totalRosterCount})
+      </button>
+    </div>
+  {/if}
+
   {#if !viewportStore.lightsOut}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <aside
       class="cop-roster"
-      class:collapsed={!panelLayout.rosterOpen}
+      class:collapsed={!isNarrowMobile && !panelLayout.rosterOpen}
+      hidden={isNarrowMobile && narrowTask !== "roster"}
       data-testid="cop-roster"
       aria-label="Fleet and external contact roster"
       onkeydown={(ev) => handlePanelEscape("roster", ev)}
     >
-      <div class="rail-toolbar">
-        <button
-          bind:this={rosterToggleEl}
-          type="button"
-          class="panel-toggle-btn"
-          data-testid="cop-roster-toggle"
-          aria-expanded={panelLayout.rosterOpen}
-          aria-controls="cop-roster-body"
-          onclick={() => handleTogglePanel("roster")}
-        >
-          <span class="panel-toggle-label">Roster ({totalRosterCount})</span>
-          <span class="panel-toggle-state">
-            {panelLayout.rosterOpen ? "Hide" : "Show"}
-          </span>
-        </button>
-      </div>
+      {#if !isNarrowMobile}
+        <div class="rail-toolbar">
+          <button
+            bind:this={rosterToggleEl}
+            type="button"
+            class="panel-toggle-btn"
+            data-testid="cop-roster-toggle"
+            aria-expanded={panelLayout.rosterOpen}
+            aria-controls="cop-roster-body"
+            onclick={() => handleTogglePanel("roster")}
+          >
+            <span class="panel-toggle-label">Roster ({totalRosterCount})</span>
+            <span class="panel-toggle-state">
+              {panelLayout.rosterOpen ? "Hide" : "Show"}
+            </span>
+          </button>
+        </div>
+      {/if}
 
       <div
         id="cop-roster-body"
         bind:this={rosterBodyEl}
         class="roster-body"
-        hidden={!panelLayout.rosterOpen}
+        hidden={!isNarrowMobile && !panelLayout.rosterOpen}
       >
         <div class="roster-group">
           <h2 class="rail-heading">
-            OWNSHIP UXS ({ownshipRosterEntries.length})
+            Fleet Vehicles ({ownshipRosterEntries.length})
           </h2>
           {#if ownshipRosterEntries.length === 0}
             <p class="rail-empty">
@@ -985,10 +1094,10 @@
 
         <div class="roster-group">
           <h2 class="rail-heading">
-            EXTERNAL CONTACTS ({orderedRosterContacts.length})
+            External Contacts ({orderedRosterContacts.length})
           </h2>
           {#if orderedRosterContacts.length === 0}
-            <p class="rail-empty">No external contacts ingested.</p>
+            <p class="rail-empty">No external contacts reported.</p>
           {:else}
             <ul class="roster-list">
               {#each orderedRosterContacts as contact (contact.id)}
@@ -1030,7 +1139,7 @@
     </aside>
   {/if}
 
-  <div class="cop-canvas-wrap">
+  <div class="cop-canvas-wrap" hidden={isNarrowMobile && narrowTask !== "map"}>
     <TacticalCanvas
       {telemetryStore}
       {skgStore}
@@ -1068,26 +1177,29 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <aside
       class="cop-solo-rail"
-      class:collapsed={!panelLayout.inspectorOpen}
+      class:collapsed={!isNarrowMobile && !panelLayout.inspectorOpen}
+      hidden={isNarrowMobile && narrowTask !== "inspector"}
       data-testid="cop-solo-rail"
       aria-label="Fleet Solo-Mode inspector"
       onkeydown={(ev) => handlePanelEscape("inspector", ev)}
     >
       <div class="rail-toolbar">
-        <button
-          bind:this={inspectorToggleEl}
-          type="button"
-          class="panel-toggle-btn"
-          data-testid="cop-inspector-toggle"
-          aria-expanded={panelLayout.inspectorOpen}
-          aria-controls="cop-inspector-body"
-          onclick={() => handleTogglePanel("inspector")}
-        >
-          <span class="panel-toggle-label">Inspector</span>
-          <span class="panel-toggle-state">
-            {panelLayout.inspectorOpen ? "Hide" : "Show"}
-          </span>
-        </button>
+        {#if !isNarrowMobile}
+          <button
+            bind:this={inspectorToggleEl}
+            type="button"
+            class="panel-toggle-btn"
+            data-testid="cop-inspector-toggle"
+            aria-expanded={panelLayout.inspectorOpen}
+            aria-controls="cop-inspector-body"
+            onclick={() => handleTogglePanel("inspector")}
+          >
+            <span class="panel-toggle-label">Inspector</span>
+            <span class="panel-toggle-state">
+              {panelLayout.inspectorOpen ? "Hide" : "Show"}
+            </span>
+          </button>
+        {/if}
         <button
           type="button"
           class="focus-map-btn"
@@ -1102,7 +1214,7 @@
         id="cop-inspector-body"
         bind:this={inspectorBodyEl}
         class="inspector-body"
-        hidden={!panelLayout.inspectorOpen}
+        hidden={!isNarrowMobile && !panelLayout.inspectorOpen}
       >
         <div
           class="solo-tabs"
@@ -1155,7 +1267,7 @@
             onclick={() => setSoloSection("skg")}
             onkeydown={(ev) => handleSoloTabKeydown("skg", ev)}
           >
-            SKG ({tripleRows.length})
+            Details ({tripleRows.length})
           </button>
         </div>
 
@@ -1401,8 +1513,8 @@
                 </div>
               {:else}
                 <p class="rail-empty">
-                  Select a UXS vehicle or external contact on the canvas,
-                  roster, or filmstrip.
+                  Select a vehicle or external contact on the map, roster, or
+                  filmstrip.
                 </p>
               {/if}
             {/if}
@@ -1467,9 +1579,9 @@
                 </ul>
               {/if}
 
-              <h3 class="sub-heading">Recent Lane 3 Transitions</h3>
+              <h3 class="sub-heading">Recent Vehicle Events</h3>
               {#if recentEvents.length === 0}
-                <p class="rail-empty">No transition events recorded.</p>
+                <p class="rail-empty">No vehicle events recorded.</p>
               {:else}
                 <ul class="event-list">
                   {#each recentEvents as row (row.key)}
@@ -1497,11 +1609,11 @@
             {#if activeSection === "skg"}
               {#if !selectedEntity}
                 <p class="rail-empty">
-                  Select an entity to inspect SKG triples.
+                  Select a vehicle or contact to inspect recorded state fields.
                 </p>
               {:else}
                 <div class="skg-meta">
-                  <span>rev #{selectedEntity.kvRevision}</span>
+                  <span class="mono-id">rev #{selectedEntity.kvRevision}</span>
                   <button
                     type="button"
                     class="jump-btn"
@@ -1602,6 +1714,33 @@
     cursor: pointer;
   }
 
+  .cop-stage.narrow-single-task {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+  }
+
+  .cop-narrow-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .cop-roster[hidden],
+  .cop-solo-rail[hidden],
+  .cop-canvas-wrap[hidden] {
+    display: none;
+  }
+
+  .cop-stage.narrow-single-task .cop-canvas-wrap:not([hidden]) {
+    flex: 1 1 auto;
+    min-height: 220px;
+  }
+
   .cop-roster,
   .cop-solo-rail {
     display: flex;
@@ -1609,10 +1748,10 @@
     gap: 8px;
     padding: 8px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
     min-width: 0;
     max-width: 100%;
   }
@@ -1640,12 +1779,12 @@
     justify-content: space-between;
     gap: 6px;
     padding: 4px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
     min-width: 0;
@@ -1659,22 +1798,22 @@
   }
 
   .panel-toggle-state {
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(59, 130, 246, 0.16);
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 9px;
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
     flex-shrink: 0;
   }
 
   .focus-map-btn {
     padding: 4px 8px;
-    border-radius: 4px;
+    border-radius: 5px;
     border: 1px solid var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.14);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     white-space: nowrap;
     cursor: pointer;
@@ -1697,7 +1836,7 @@
   .cop-canvas-wrap {
     display: flex;
     flex-direction: column;
-    min-height: 240px;
+    min-height: 220px;
     min-width: 0;
     max-width: 100%;
   }
@@ -1705,16 +1844,15 @@
   .rail-heading,
   .sub-heading {
     margin: 0 0 6px;
-    font-size: 10px;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    letter-spacing: 0.05em;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .rail-empty,
   .muted {
     margin: 0;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
     overflow-wrap: anywhere;
   }
 
@@ -1740,10 +1878,10 @@
     align-items: stretch;
     gap: 2px;
     padding: 5px 7px;
-    border-radius: 4px;
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-subtle, #243248);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
     cursor: pointer;
     text-align: left;
@@ -1754,7 +1892,7 @@
   }
 
   .roster-btn.poisoned-row {
-    border-color: rgba(239, 68, 68, 0.45);
+    border-color: var(--status-error, #ef4444);
   }
 
   .roster-primary-row {
@@ -1768,10 +1906,11 @@
   .roster-endpoint {
     display: block;
     padding-left: 13px;
-    font-size: 10px;
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.25;
     font-weight: 600;
-    color: var(--skg-node-contact, #38bdf8);
+    color: var(--skg-node-contact, #22d3ee);
     white-space: normal;
     overflow-wrap: anywhere;
     word-break: break-all;
@@ -1790,11 +1929,11 @@
   .roster-kbd {
     padding: 0 4px;
     border-radius: 3px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: rgba(15, 23, 42, 0.7);
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 9px;
-    font-family: inherit;
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: 11px;
+    font-family: var(--ui-font-mono);
     line-height: 1.4;
     flex-shrink: 0;
   }
@@ -1802,9 +1941,9 @@
   .roster-sub {
     display: block;
     padding-left: 13px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.25;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
     max-width: 100%;
     white-space: normal;
     overflow-wrap: break-word;
@@ -1836,7 +1975,7 @@
   }
 
   .vehicle-dot.severity-nominal {
-    background: var(--ui-text-muted, #64748b);
+    background: var(--ui-text-muted, #94a3b8);
   }
 
   .contact-dot {
@@ -1846,19 +1985,23 @@
   .solo-tabs {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
     flex-shrink: 0;
     min-width: 0;
   }
 
   .solo-tab {
-    padding: 5px 6px;
+    padding: 4px 6px;
     border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ui-text-secondary, #cbd5e1);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
     min-width: 0;
@@ -1868,8 +2011,9 @@
   }
 
   .solo-tab.active {
-    border-color: var(--ui-border-interactive, #3b82f6);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
   }
 
   .solo-panel-host {
@@ -1963,6 +2107,8 @@
 
   .kv-grid dd {
     margin: 0;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
     font-weight: 600;
     text-align: right;
     min-width: 0;
@@ -1978,12 +2124,13 @@
 
   .jump-btn {
     padding: 4px 8px;
-    border-radius: 4px;
+    border-radius: 5px;
     border: 1px solid var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.14);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
     max-width: 100%;
     white-space: nowrap;
@@ -2006,9 +2153,9 @@
     justify-content: space-between;
     gap: 6px;
     border: none;
-    padding: 0;
+    padding: 2px 0;
     background: transparent;
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
     cursor: pointer;
     min-width: 0;
@@ -2029,20 +2176,22 @@
   }
 
   .chip-error {
-    padding: 1px 5px;
-    border-radius: 3px;
-    font-size: 10px;
-    color: var(--status-error, #ef4444);
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--status-error-text, #fca5a5);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
     border: 1px solid var(--status-error, #ef4444);
     max-width: 100%;
     overflow-wrap: anywhere;
   }
 
   .chip-warning {
-    padding: 1px 5px;
-    border-radius: 3px;
-    font-size: 10px;
-    color: var(--status-warning, #f59e0b);
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--status-warning-text, #fbbf24);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border: 1px solid var(--status-warning, #f59e0b);
     max-width: 100%;
     overflow-wrap: anywhere;
@@ -2062,13 +2211,20 @@
     min-width: 0;
   }
 
+  .mono-id {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
   .triple-pred {
-    color: var(--ui-text-muted, #64748b);
-    font-size: 10px;
+    font-family: var(--ui-font-mono);
+    color: var(--ui-text-muted, #94a3b8);
+    font-size: var(--ui-type-meta, 12px);
     overflow-wrap: anywhere;
   }
 
   .triple-obj {
+    font-family: var(--ui-font-mono);
     word-break: break-all;
   }
 

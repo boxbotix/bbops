@@ -20,6 +20,10 @@
   import type { VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import { telemetryLookupKey } from "$lib/uxs";
+  import {
+    type UiTheme,
+    resolveCanvasThemePalette,
+  } from "$lib/viewport/theme-palette";
   import type { WsConnectionStatus } from "$lib/stores/ws-client";
 
   interface Props {
@@ -27,6 +31,7 @@
     vehicle: VehicleEntityState | null;
     collisionIndex?: VehicleCollisionIndex | null;
     skgStatus?: WsConnectionStatus;
+    theme?: UiTheme;
     now?: () => number;
   }
 
@@ -35,6 +40,7 @@
     vehicle,
     collisionIndex = null,
     skgStatus,
+    theme = "dark",
     now = () => Date.now(),
   }: Props = $props();
 
@@ -181,7 +187,9 @@
     widthPx: number,
     heightPx: number,
     pose: ResolvedVehiclePose,
+    activeTheme: UiTheme,
   ): void {
+    const palette = resolveCanvasThemePalette(activeTheme);
     const euler = pose.hasAttitude ? quaternionToEulerDeg(pose.quat) : null;
 
     ctx.clearRect(0, 0, widthPx, heightPx);
@@ -216,7 +224,7 @@
       ctx.fillRect(-widthPx, pitchOffsetPx, widthPx * 2, heightPx * 2);
 
       // Horizon line.
-      ctx.strokeStyle = "#e2e8f0";
+      ctx.strokeStyle = "#f1f5f9";
       ctx.lineWidth = 1.8;
       ctx.beginPath();
       ctx.moveTo(-widthPx, pitchOffsetPx);
@@ -224,10 +232,10 @@
       ctx.stroke();
 
       // Pitch ladder (+/-10, +/-20, +/-30 deg).
-      ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
-      ctx.fillStyle = "rgba(226, 232, 240, 0.82)";
+      ctx.strokeStyle = "rgba(241, 245, 249, 0.8)";
+      ctx.fillStyle = "#f1f5f9";
       ctx.lineWidth = 1.2;
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
       for (const deg of [-30, -20, -10, 10, 20, 30]) {
         const y = pitchOffsetPx - deg * pxPerPitchDeg;
         const halfSpan = Math.abs(deg) === 10 ? 18 : 26;
@@ -238,9 +246,9 @@
         ctx.fillText(String(deg), halfSpan + 4, y + 3);
       }
     } else {
-      ctx.fillStyle = "#131c2e";
+      ctx.fillStyle = palette.pfdUnavailableBg;
       ctx.fillRect(8, horizonTop, widthPx - 16, horizonHeight);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.4)";
+      ctx.strokeStyle = palette.borderStrong;
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -248,8 +256,8 @@
       ctx.lineTo(widthPx - 16, cy);
       ctx.stroke();
       ctx.setLineDash([]);
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "bold 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = palette.pfdUnavailableText;
+      ctx.font = "bold 12px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("ATTITUDE UNAVAILABLE", cx, cy - 10);
     }
@@ -257,7 +265,7 @@
 
     // Fixed reference wings at center of horizon box.
     ctx.save();
-    ctx.strokeStyle = euler !== null ? "#38bdf8" : "#64748b";
+    ctx.strokeStyle = euler !== null ? "#38bdf8" : palette.borderStrong;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     ctx.moveTo(cx - 34, cy);
@@ -268,8 +276,10 @@
     ctx.lineTo(cx + 12, cy + 5);
     ctx.stroke();
     if (pose.stale) {
-      ctx.fillStyle = "#f59e0b";
-      ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = palette.pfdStalePillBg;
+      ctx.fillRect(cx - 58, horizonTop + 3, 116, 15);
+      ctx.fillStyle = palette.pfdStaleText;
+      ctx.font = "bold 11px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("STALE TELEMETRY", cx, horizonTop + 14);
     }
@@ -277,9 +287,9 @@
 
     // 2. Top scrolling heading tape (0..360 deg) when heading is measured; neutral unavailable banner otherwise.
     ctx.save();
-    ctx.fillStyle = "#101726";
+    ctx.fillStyle = palette.pfdTapeBg;
     ctx.fillRect(8, 4, widthPx - 16, tapeHeight - 4);
-    ctx.strokeStyle = "#1e293b";
+    ctx.strokeStyle = palette.pfdTapeBorder;
     ctx.strokeRect(8, 4, widthPx - 16, tapeHeight - 4);
 
     ctx.beginPath();
@@ -290,9 +300,9 @@
     if (pose.hasHeading) {
       const pxPerYawDeg = 2.2;
       const baseTick = Math.floor(headingDeg / 15) * 15;
-      ctx.fillStyle = "#cbd5e1";
-      ctx.strokeStyle = "#64748b";
-      ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = palette.pfdTapeText;
+      ctx.strokeStyle = palette.pfdTapeTickStroke;
+      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
 
       for (let offset = -90; offset <= 90; offset += 15) {
@@ -320,14 +330,14 @@
         ctx.fillText(label, tx, 16);
       }
       // Center lubber bug.
-      ctx.strokeStyle = "#38bdf8";
+      ctx.strokeStyle = palette.pfdLubberStroke;
       ctx.beginPath();
       ctx.moveTo(cx, 4);
       ctx.lineTo(cx, 28);
       ctx.stroke();
     } else {
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "bold 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillStyle = palette.pfdUnavailableText;
+      ctx.font = "bold 11px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("HDG UNAVAILABLE", cx, 19);
     }
@@ -354,7 +364,7 @@
           const ctx = get2dContext(canvasEl);
           if (ctx) {
             ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            drawHorizonAndTape(ctx, widthPx, heightPx, pose);
+            drawHorizonAndTape(ctx, widthPx, heightPx, pose, theme);
           }
         }
       }
@@ -455,8 +465,7 @@
     {/if}
   {:else}
     <div class="hud-empty" data-testid="vehicle-hud-standby">
-      Select a controllable UXS vehicle to view live attitude horizon &amp; link
-      tier.
+      Select a commandable vehicle to view live attitude horizon and link tier.
     </div>
   {/if}
 </section>
@@ -466,10 +475,11 @@
     display: flex;
     flex-direction: column;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
     padding: 8px;
     min-height: 244px;
+    font-family: var(--ui-font-sans);
   }
 
   .hud-header {
@@ -478,13 +488,14 @@
     justify-content: space-between;
     gap: 6px;
     margin-bottom: 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
+    font-size: var(--ui-type-body, 13px);
   }
 
   .hud-title {
-    font-weight: 600;
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .hud-badges {
@@ -496,29 +507,32 @@
   .stale-badge {
     padding: 2px 6px;
     border-radius: 999px;
-    background: rgba(245, 158, 11, 0.18);
-    color: var(--status-warning, #f59e0b);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    font-size: 10px;
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
+    border: 1px solid var(--status-warning, #f59e0b);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
+    cursor: default;
   }
 
   .no-att-badge {
     padding: 2px 6px;
     border-radius: 999px;
-    background: rgba(148, 163, 184, 0.16);
-    color: var(--ui-text-secondary, #94a3b8);
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    font-size: 10px;
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-size: var(--ui-type-meta, 12px);
+    cursor: default;
   }
 
   .link-badge {
     padding: 2px 8px;
     border-radius: 999px;
     background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
-    color: var(--status-info, #38bdf8);
-    border: 1px solid rgba(56, 189, 248, 0.4);
-    font-size: 11px;
+    color: var(--status-info-text, #7dd3fc);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-size: var(--ui-type-meta, 12px);
+    cursor: default;
   }
 
   .hud-canvas {
@@ -534,7 +548,6 @@
     gap: 4px;
     margin: 6px 0 0;
     padding: 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
   .readout-cell {
@@ -544,8 +557,8 @@
     min-width: 0;
     padding: 3px 6px;
     border-radius: 4px;
-    background: var(--ui-surface-primary, #090d16);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
     overflow: hidden;
   }
 
@@ -559,29 +572,32 @@
 
   .readout-cell-crab {
     grid-column: span 1;
-    border-color: rgba(56, 189, 248, 0.35);
+    border-color: var(--status-info, #38bdf8);
   }
 
   .readout-cell dt {
-    font-size: 9px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.1;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
     white-space: nowrap;
   }
 
   .readout-cell dd {
     margin: 0;
-    font-size: 11px;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.25;
     font-weight: 600;
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .readout-cell-crab dd {
-    color: var(--status-info, #38bdf8);
+    color: var(--status-info-text, #7dd3fc);
   }
 
   .hud-empty {
@@ -590,8 +606,8 @@
     align-items: center;
     justify-content: center;
     text-align: center;
-    color: var(--ui-text-muted, #64748b);
-    font-size: 12px;
+    color: var(--ui-text-muted, #94a3b8);
+    font-size: var(--ui-type-body, 13px);
     padding: 16px;
   }
 </style>

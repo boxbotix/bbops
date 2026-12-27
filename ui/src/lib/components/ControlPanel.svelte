@@ -52,6 +52,7 @@
     freshnessContext?: FleetFreshnessContext;
     collisionIndex?: VehicleCollisionIndex | null;
     videoLive?: boolean;
+    compactSafetyOnly?: boolean;
     onControlStateChange?: (
       next: ActiveVehicleControlPanelState | null,
     ) => void;
@@ -67,6 +68,7 @@
     freshnessContext,
     collisionIndex = null,
     videoLive = false,
+    compactSafetyOnly = false,
     onControlStateChange,
     client,
     controller: externalController,
@@ -1589,35 +1591,40 @@
 <section
   bind:this={panelSectionEl}
   class="control-panel"
+  class:compact-safety={compactSafetyOnly}
   data-testid="control-panel"
+  data-compact-safety={compactSafetyOnly ? "true" : "false"}
   data-sysid={vehicle.sysid}
   data-vehicle-key={vehicleKey}
   data-link-tier={safety.linkTier}
   data-authority={safety.authority}
   data-engaged={controller.engaged ? "true" : "false"}
   tabindex="-1"
-  aria-label="Vehicle guarded actuation panel"
+  aria-label="Vehicle commands panel"
 >
-  <header class="panel-header">
-    <div class="header-title">
-      <span class="eyebrow">GUARDED ACTUATION</span>
-      <strong
-        title={vehicleEndpoint && !targetTag.includes(vehicleEndpoint)
-          ? `${targetTag} · ${vehicle.domain} (${vehicleEndpoint})`
-          : undefined}
+  {#if !compactSafetyOnly}
+    <header class="panel-header">
+      <div class="header-title">
+        <span class="eyebrow">Vehicle Commands</span>
+        <strong
+          class="target-id"
+          title={vehicleEndpoint && !targetTag.includes(vehicleEndpoint)
+            ? `${targetTag} · ${vehicle.domain} (${vehicleEndpoint})`
+            : undefined}
+        >
+          {targetTag} · {vehicle.domain}
+        </strong>
+      </div>
+      <span
+        class="tier-pill"
+        class:supervisory={safety.isSupervisoryOnly}
+        class:sitl={safety.isSitlLocal}
+        data-testid="control-link-tier"
       >
-        {targetTag} · {vehicle.domain}
-      </strong>
-    </div>
-    <span
-      class="tier-pill"
-      class:supervisory={safety.isSupervisoryOnly}
-      class:sitl={safety.isSitlLocal}
-      data-testid="control-link-tier"
-    >
-      {safety.linkTier}
-    </span>
-  </header>
+        {safety.linkTier}
+      </span>
+    </header>
+  {/if}
 
   {#if controller.preemptionLatch || safety.isHardwarePreempted}
     {@const preemptSource =
@@ -1771,166 +1778,174 @@
     </div>
   {/if}
 
-  <div
-    class="mode-section"
-    data-testid="control-mode-group"
-    role="group"
-    aria-label="Flight mode selection"
-  >
-    <span class="zone-eyebrow">FLIGHT MODE</span>
-    <div class="mode-buttons-row">
-      <button
-        type="button"
-        class="cmd-btn mode-btn"
-        class:mode-active={safety.companionMode === "teleop-velocity"}
-        data-testid="cmd-mode-teleop"
-        disabled={!buttonStates.teleopMode}
-        onclick={() => sendAction("mode-teleop")}
-      >
-        Teleop Mode
-      </button>
-      <button
-        type="button"
-        class="cmd-btn mode-btn"
-        class:mode-active={safety.companionMode === "autonomous-velocity"}
-        data-testid="cmd-mode-autonomous"
-        disabled={!buttonStates.autoMode}
-        onclick={() => sendAction("mode-autonomous")}
-      >
-        Auto Mode
-      </button>
-    </div>
-  </div>
-
-  {#if safety.isSupervisoryOnly}
+  {#if !compactSafetyOnly}
     <div
-      class="supervisory-notice"
-      data-testid="control-supervisory-only"
-      role="status"
+      class="mode-section"
+      data-testid="control-mode-group"
+      role="group"
+      aria-label="Flight mode selection"
     >
-      <strong>SUPERVISORY LINK TIER (1 Hz)</strong>
-      <span>
-        Continuous 10–30 Hz #84 velocity pad collapsed on mesh-supervisory;
-        issue discrete Hold Position, Mode, or Disarm commands.
-      </span>
-    </div>
-  {:else}
-    <div
-      bind:this={teleopSectionEl}
-      class="teleop-section"
-      data-testid="control-teleop-section"
-    >
-      <span class="zone-eyebrow">MANUAL VELOCITY TELEOP · ESC TO RELEASE</span>
-      <div class="teleop-bar">
-        <label class="frame-label">
-          <span>Frame</span>
-          <select
-            bind:this={frameSelectEl}
-            class="frame-select"
-            data-testid="teleop-frame-select"
-            data-has-attitude={canUseBodyNed ? "true" : "false"}
-            value={controller.frame}
-            onchange={handleFrameChange}
-          >
-            <option value="local-ned">Local NED</option>
-            <option value="body-ned" disabled={!canUseBodyNed}>
-              {canUseBodyNed ? "Body NED" : "Body NED (requires attitude)"}
-            </option>
-          </select>
-        </label>
-
+      <span class="zone-eyebrow">Flight Mode</span>
+      <div class="mode-buttons-row">
         <button
-          bind:this={engageBtnEl}
           type="button"
-          class="engage-btn"
-          class:active={controller.engaged}
-          data-testid="teleop-engage-btn"
-          aria-pressed={controller.engaged}
-          disabled={!controller.engaged &&
-            (!safety.canEngageTeleop || signingMotionBlocked)}
-          onpointerdown={(ev) => {
-            if (ev.button !== 0 || !ev.isPrimary) {
-              return;
-            }
-            engagePointerId = ev.pointerId;
-            if (activeButtonKey !== null && buttonKeyConsumed) {
-              pointerIntentConsumed = true;
-              return;
-            }
-            pointerIntentConsumed = false;
-            if (activeButtonKey === null || pendingToggleIntent === null) {
-              captureEngageToggleIntent();
-            } else if (controller.engaged || controller.leaseRenewalPending) {
-              suppressPadBlur = true;
-            }
-          }}
-          onkeydown={onEngageButtonKeyDown}
-          onkeyup={onEngageButtonKeyUp}
-          onblur={onEngageButtonBlur}
-          onclick={(ev) => void toggleTeleopEngagement(ev)}
+          class="cmd-btn mode-btn"
+          class:mode-active={safety.companionMode === "teleop-velocity"}
+          data-testid="cmd-mode-teleop"
+          disabled={!buttonStates.teleopMode}
+          onclick={() => sendAction("mode-teleop")}
         >
-          {controller.engaged ? "Disengage Teleop" : "Engage Teleop"}
+          Teleop Mode
+        </button>
+        <button
+          type="button"
+          class="cmd-btn mode-btn"
+          class:mode-active={safety.companionMode === "autonomous-velocity"}
+          data-testid="cmd-mode-autonomous"
+          disabled={!buttonStates.autoMode}
+          onclick={() => sendAction("mode-autonomous")}
+        >
+          Auto Mode
         </button>
       </div>
-
-      {#if controller.engaged}
-        <div
-          class="engagement-banner"
-          data-testid="control-engagement-banner"
-          title="P2 CompanionTeleop · companion-teleop"
-          role="status"
-          aria-live="polite"
-        >
-          Manual control active · Esc to release
-        </div>
-      {/if}
-
-      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-      <div
-        bind:this={padEl}
-        class="velocity-pad"
-        class:engaged={controller.engaged}
-        data-testid="teleop-velocity-pad"
-        data-actuation-pad="true"
-        tabindex={controller.engaged || controller.leaseRenewalPending ? 0 : -1}
-        role="application"
-        aria-label="Spring-return 2D velocity teleop pad. Drag pointer or hold WASD/Arrows while engaged; Space or Escape disengages."
-        onpointerdown={onPadPointerDown}
-        onpointermove={onPadPointerMove}
-        onpointerup={finishPadPointer}
-        onpointercancel={finishPadPointer}
-        onkeydown={onPadKeyDown}
-        onkeyup={onPadKeyUp}
-        onblur={onPadBlur}
-      >
-        <div class="pad-crosshair-h" aria-hidden="true"></div>
-        <div class="pad-crosshair-v" aria-hidden="true"></div>
-        <div
-          class="pad-puck"
-          style:transform="translate(calc(-50% + {controller.padNormX * 42}px),
-          calc(-50% + {-controller.padNormY * 42}px))"
-          aria-hidden="true"
-        ></div>
-        {#if !controller.engaged}
-          <span
-            class="pad-overlay-hint"
-            data-testid="teleop-pad-hint"
-            title={formatAuthorityBadge(safety.authority).protocolLabel}
-          >
-            {padOverlayCopy}
-          </span>
-        {/if}
-      </div>
-
-      <div class="axes-readout" data-testid="teleop-axes-readout">
-        <span>vx: <strong>{controller.axes.vx.toFixed(1)}</strong> m/s</span>
-        <span>vy: <strong>{controller.axes.vy.toFixed(1)}</strong> m/s</span>
-        <span>vz: <strong>{controller.axes.vz.toFixed(1)}</strong> m/s</span>
-        <span
-          >yaw: <strong>{controller.axes.yawRate.toFixed(2)}</strong> rad/s</span
-        >
-      </div>
     </div>
+
+    {#if safety.isSupervisoryOnly}
+      <div
+        class="supervisory-notice"
+        data-testid="control-supervisory-only"
+        role="status"
+      >
+        <strong>Supervisory Link (1 Hz)</strong>
+        <span>
+          Continuous velocity pad is unavailable on supervisory links; use Hold
+          Position, Flight Mode, or Disarm commands.
+        </span>
+      </div>
+    {:else}
+      <div
+        bind:this={teleopSectionEl}
+        class="teleop-section"
+        data-testid="control-teleop-section"
+      >
+        <span class="zone-eyebrow">
+          Manual Velocity Control · Esc to Release
+        </span>
+        <div class="teleop-bar">
+          <label class="frame-label">
+            <span>Frame</span>
+            <select
+              bind:this={frameSelectEl}
+              class="frame-select"
+              data-testid="teleop-frame-select"
+              data-has-attitude={canUseBodyNed ? "true" : "false"}
+              value={controller.frame}
+              onchange={handleFrameChange}
+            >
+              <option value="local-ned">Map (North-East)</option>
+              <option value="body-ned" disabled={!canUseBodyNed}>
+                {canUseBodyNed
+                  ? "Vehicle-Relative (Body)"
+                  : "Vehicle-Relative (requires attitude)"}
+              </option>
+            </select>
+          </label>
+
+          <button
+            bind:this={engageBtnEl}
+            type="button"
+            class="engage-btn"
+            class:active={controller.engaged}
+            data-testid="teleop-engage-btn"
+            aria-pressed={controller.engaged}
+            disabled={!controller.engaged &&
+              (!safety.canEngageTeleop || signingMotionBlocked)}
+            onpointerdown={(ev) => {
+              if (ev.button !== 0 || !ev.isPrimary) {
+                return;
+              }
+              engagePointerId = ev.pointerId;
+              if (activeButtonKey !== null && buttonKeyConsumed) {
+                pointerIntentConsumed = true;
+                return;
+              }
+              pointerIntentConsumed = false;
+              if (activeButtonKey === null || pendingToggleIntent === null) {
+                captureEngageToggleIntent();
+              } else if (controller.engaged || controller.leaseRenewalPending) {
+                suppressPadBlur = true;
+              }
+            }}
+            onkeydown={onEngageButtonKeyDown}
+            onkeyup={onEngageButtonKeyUp}
+            onblur={onEngageButtonBlur}
+            onclick={(ev) => void toggleTeleopEngagement(ev)}
+          >
+            {controller.engaged ? "Disengage Teleop" : "Engage Teleop"}
+          </button>
+        </div>
+
+        {#if controller.engaged}
+          <div
+            class="engagement-banner"
+            data-testid="control-engagement-banner"
+            title="P2 CompanionTeleop · companion-teleop"
+            role="status"
+            aria-live="polite"
+          >
+            Manual control active · Esc to release
+          </div>
+        {/if}
+
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div
+          bind:this={padEl}
+          class="velocity-pad"
+          class:engaged={controller.engaged}
+          data-testid="teleop-velocity-pad"
+          data-actuation-pad="true"
+          tabindex={controller.engaged || controller.leaseRenewalPending
+            ? 0
+            : -1}
+          role="application"
+          aria-label="Spring-return 2D velocity teleop pad. Drag pointer or hold WASD/Arrows while engaged; Space or Escape disengages."
+          onpointerdown={onPadPointerDown}
+          onpointermove={onPadPointerMove}
+          onpointerup={finishPadPointer}
+          onpointercancel={finishPadPointer}
+          onkeydown={onPadKeyDown}
+          onkeyup={onPadKeyUp}
+          onblur={onPadBlur}
+        >
+          <div class="pad-crosshair-h" aria-hidden="true"></div>
+          <div class="pad-crosshair-v" aria-hidden="true"></div>
+          <div
+            class="pad-puck"
+            style:transform="translate(calc(-50% + {controller.padNormX *
+              42}px), calc(-50% + {-controller.padNormY * 42}px))"
+            aria-hidden="true"
+          ></div>
+          {#if !controller.engaged}
+            <span
+              class="pad-overlay-hint"
+              data-testid="teleop-pad-hint"
+              title={formatAuthorityBadge(safety.authority).protocolLabel}
+            >
+              {padOverlayCopy}
+            </span>
+          {/if}
+        </div>
+
+        <div class="axes-readout" data-testid="teleop-axes-readout">
+          <span>vx: <strong>{controller.axes.vx.toFixed(1)}</strong> m/s</span>
+          <span>vy: <strong>{controller.axes.vy.toFixed(1)}</strong> m/s</span>
+          <span>vz: <strong>{controller.axes.vz.toFixed(1)}</strong> m/s</span>
+          <span
+            >yaw: <strong>{controller.axes.yawRate.toFixed(2)}</strong> rad/s</span
+          >
+        </div>
+      </div>
+    {/if}
   {/if}
 
   <div
@@ -1968,7 +1983,7 @@
     </button>
   </div>
 
-  {#if safety.isSitlLocal}
+  {#if safety.isSitlLocal && !compactSafetyOnly}
     <div
       bind:this={sitlSectionEl}
       class="sitl-section"
@@ -2062,8 +2077,18 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    color: #f8fafc;
-    font-size: 0.76rem;
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
+  }
+
+  .control-panel.compact-safety {
+    gap: 6px;
+  }
+
+  .control-panel.compact-safety .hazard-slot {
+    margin-top: 2px;
+    padding-top: 6px;
   }
 
   .panel-header {
@@ -2080,33 +2105,37 @@
   }
 
   .eyebrow {
-    font-size: 0.64rem;
-    font-weight: 800;
-    letter-spacing: 0.07em;
-    color: #94a3b8;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 700;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .target-id {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .tier-pill {
     padding: 2px 7px;
     border-radius: 999px;
-    border: 1px solid #38bdf8;
-    background: rgba(14, 116, 144, 0.35);
-    color: #e0f2fe;
-    font-size: 0.68rem;
+    border: 1px solid var(--status-info, #38bdf8);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    color: var(--status-info-text, #7dd3fc);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--ui-font-mono);
   }
 
   .tier-pill.supervisory {
-    border-color: #f59e0b;
-    background: rgba(120, 53, 15, 0.55);
-    color: #fef3c7;
+    border-color: var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
   }
 
   .tier-pill.sitl {
-    border-color: #a78bfa;
-    background: rgba(76, 29, 149, 0.45);
-    color: #ede9fe;
+    border-color: var(--skg-node-generic, #c4b5fd);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--skg-node-generic, #c4b5fd);
   }
 
   .preemption-banner {
@@ -2115,10 +2144,10 @@
     gap: 3px;
     padding: 6px 8px;
     border-radius: 5px;
-    border: 1px solid #f87171;
-    background: rgba(127, 29, 29, 0.85);
-    color: #fee2e2;
-    font-size: 0.72rem;
+    border: 1px solid var(--status-error, #ef4444);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
+    color: var(--status-error-text, #fca5a5);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .preempt-head {
@@ -2129,9 +2158,10 @@
   }
 
   .latency-tag {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.66rem;
-    color: #fecaca;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--status-error-text, #fca5a5);
   }
 
   .signing-gate-banner {
@@ -2140,10 +2170,10 @@
     gap: 3px;
     padding: 6px 8px;
     border-radius: 5px;
-    border: 1px solid #f59e0b;
-    background: rgba(120, 53, 15, 0.72);
-    color: #fef3c7;
-    font-size: 0.72rem;
+    border: 1px solid var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .error-banner {
@@ -2153,19 +2183,21 @@
     gap: 8px;
     padding: 5px 8px;
     border-radius: 5px;
-    border: 1px solid #fbbf24;
-    background: rgba(120, 53, 15, 0.78);
-    color: #fef3c7;
-    font-size: 0.71rem;
+    border: 1px solid var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .dismiss-btn {
-    padding: 2px 6px;
-    border-radius: 4px;
-    border: 1px solid rgba(254, 243, 199, 0.5);
-    background: transparent;
-    color: #fef3c7;
-    font-size: 0.66rem;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--status-warning, #f59e0b);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--status-warning-text, #fbbf24);
+    font-family: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
   }
 
@@ -2176,10 +2208,9 @@
   }
 
   .zone-eyebrow {
-    font-size: 0.61rem;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    color: #94a3b8;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 700;
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .mode-section {
@@ -2188,8 +2219,8 @@
     gap: 5px;
     padding: 6px 8px;
     border-radius: 5px;
-    border: 1px solid #334155;
-    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .mode-buttons-row {
@@ -2204,17 +2235,19 @@
   }
 
   .mode-btn.mode-active {
-    border-color: #38bdf8;
-    background: rgba(14, 116, 144, 0.28);
+    border-color: var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .cmd-btn {
     padding: 4px 8px;
-    border-radius: 4px;
-    border: 1px solid #475569;
-    background: #1e293b;
-    color: #f8fafc;
-    font-size: 0.72rem;
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: inherit;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
   }
@@ -2222,9 +2255,9 @@
   .hold-pos-btn {
     flex: 1 1 112px;
     min-height: 32px;
-    border-color: #38bdf8;
-    background: #0c4a6e;
-    color: #f8fafc;
+    border-color: var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font-weight: 800;
   }
 
@@ -2237,16 +2270,16 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-color: #f59e0b;
-    background: rgba(120, 53, 15, 0.45);
-    color: #fef3c7;
+    border-color: var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
     touch-action: none;
     user-select: none;
   }
 
   .arm-hold-btn.holding,
   .disarm-hazard-btn.holding {
-    border-color: #fbbf24;
+    border-color: var(--status-warning, #f59e0b);
   }
 
   .hold-btn-label {
@@ -2267,11 +2300,11 @@
   }
 
   .hold-progress-fill.arm-fill {
-    background: rgba(245, 158, 11, 0.52);
+    background: rgba(245, 158, 11, 0.42);
   }
 
   .hold-progress-fill.danger-fill {
-    background: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.42);
   }
 
   .hold-progress-fill.active {
@@ -2294,8 +2327,7 @@
   }
 
   .cmd-btn:hover:not(:disabled) {
-    border-color: #38bdf8;
-    background: #0f172a;
+    border-color: var(--ui-border-interactive, #3b82f6);
   }
 
   .cmd-btn:disabled {
@@ -2304,14 +2336,13 @@
   }
 
   .cmd-btn.danger {
-    border-color: #ef4444;
-    background: rgba(127, 29, 29, 0.72);
-    color: #fee2e2;
+    border-color: var(--status-error, #ef4444);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
+    color: var(--status-error-text, #fca5a5);
   }
 
   .cmd-btn.danger:hover:not(:disabled) {
-    border-color: #f87171;
-    background: rgba(153, 27, 27, 0.88);
+    border-color: var(--status-error, #ef4444);
   }
 
   .hazard-slot {
@@ -2331,14 +2362,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    font-size: 0.74rem;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 800;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
     touch-action: none;
     user-select: none;
   }
 
-  @media (pointer: coarse) {
+  @media (pointer: coarse), (max-width: 480px) {
     .disarm-hazard-btn {
       min-height: 44px;
       min-width: 44px;
@@ -2353,9 +2384,9 @@
   }
 
   .cmd-btn.warning {
-    border-color: #f59e0b;
-    background: rgba(120, 53, 15, 0.65);
-    color: #fef3c7;
+    border-color: var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
   }
 
   .command-status {
@@ -2364,27 +2395,29 @@
     gap: 2px;
     padding: 5px 8px;
     border-radius: 5px;
-    border: 1px solid #475569;
-    background: rgba(15, 23, 42, 0.9);
-    font-size: 0.7rem;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .command-status.phase-confirmed {
-    border-color: #10b981;
-    color: #d1fae5;
+    border-color: var(--status-success, #22c55e);
+    background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
+    color: var(--status-success-text, #4ade80);
   }
 
   .command-status.phase-commit_unknown {
-    border-color: #f59e0b;
-    background: rgba(120, 53, 15, 0.72);
-    color: #fef3c7;
+    border-color: var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
   }
 
   .command-status.phase-rejected,
   .command-status.phase-preempted {
-    border-color: #ef4444;
-    background: rgba(127, 29, 29, 0.72);
-    color: #fee2e2;
+    border-color: var(--status-error, #ef4444);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
+    color: var(--status-error-text, #fca5a5);
   }
 
   .cmd-status-head {
@@ -2404,24 +2437,24 @@
   }
 
   .cmd-target {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--ui-font-mono);
     font-weight: 700;
-    color: #f8fafc;
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .cmd-sep {
-    color: #94a3b8;
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .cmd-action {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--ui-font-mono);
     text-transform: uppercase;
-    color: #cbd5e1;
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .cmd-detail {
-    color: #cbd5e1;
-    font-size: 0.67rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .supervisory-notice {
@@ -2430,10 +2463,10 @@
     gap: 3px;
     padding: 7px 9px;
     border-radius: 5px;
-    border: 1px solid #f59e0b;
-    background: rgba(120, 53, 15, 0.65);
-    color: #fef3c7;
-    font-size: 0.72rem;
+    border: 1px solid var(--status-warning, #f59e0b);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    color: var(--status-warning-text, #fbbf24);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .teleop-section {
@@ -2442,12 +2475,13 @@
     gap: 6px;
     padding: 7px 8px;
     border-radius: 5px;
-    border: 1px solid #334155;
-    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .teleop-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -2457,34 +2491,36 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    color: #cbd5e1;
-    font-size: 0.7rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .frame-select {
     padding: 3px 6px;
     border-radius: 4px;
-    border: 1px solid #475569;
-    background: #0f172a;
-    color: #f8fafc;
-    font-size: 0.7rem;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-secondary, #101726);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: inherit;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .engage-btn {
     padding: 4px 10px;
-    border-radius: 4px;
-    border: 1px solid #38bdf8;
-    background: #0c4a6e;
-    color: #e0f2fe;
-    font-size: 0.72rem;
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: inherit;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 800;
     cursor: pointer;
   }
 
   .engage-btn.active {
-    border-color: #10b981;
-    background: #065f46;
-    color: #ecfdf5;
+    border-color: var(--status-success, #22c55e);
+    background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
+    color: var(--status-success-text, #4ade80);
   }
 
   .engage-btn:disabled {
@@ -2497,8 +2533,8 @@
     border-radius: 4px;
     border: 1px solid var(--status-success, #22c55e);
     background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
-    color: var(--status-success, #22c55e);
-    font-size: 0.71rem;
+    color: var(--status-success-text, #4ade80);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     text-align: center;
   }
@@ -2507,8 +2543,8 @@
     position: relative;
     height: 104px;
     border-radius: 6px;
-    border: 1px dashed #475569;
-    background: rgba(15, 23, 42, 0.85);
+    border: 1px dashed var(--ui-border-strong, #475569);
+    background: var(--ui-surface-secondary, #101726);
     touch-action: none;
     user-select: none;
     overflow: hidden;
@@ -2516,12 +2552,12 @@
 
   .velocity-pad.engaged {
     border-style: solid;
-    border-color: #10b981;
+    border-color: var(--status-success, #22c55e);
     cursor: crosshair;
   }
 
   .velocity-pad:focus-visible {
-    outline: 2px solid #38bdf8;
+    outline: 2px solid var(--ui-focus-ring, #38bdf8);
     outline-offset: 2px;
   }
 
@@ -2531,7 +2567,7 @@
     right: 0;
     top: 50%;
     height: 1px;
-    background: rgba(148, 163, 184, 0.25);
+    background: var(--ui-border-subtle, #243248);
   }
 
   .pad-crosshair-v {
@@ -2540,7 +2576,7 @@
     bottom: 0;
     left: 50%;
     width: 1px;
-    background: rgba(148, 163, 184, 0.25);
+    background: var(--ui-border-subtle, #243248);
   }
 
   .pad-puck {
@@ -2550,14 +2586,14 @@
     width: 16px;
     height: 16px;
     border-radius: 999px;
-    border: 2px solid #38bdf8;
-    background: rgba(56, 189, 248, 0.35);
+    border: 2px solid var(--ui-interactive-primary, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
     pointer-events: none;
   }
 
   .velocity-pad.engaged .pad-puck {
-    border-color: #34d399;
-    background: rgba(16, 185, 129, 0.45);
+    border-color: var(--status-success, #22c55e);
+    background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
   }
 
   .pad-overlay-hint {
@@ -2568,9 +2604,9 @@
     justify-content: center;
     padding: 6px;
     text-align: center;
-    color: #cbd5e1;
-    background: rgba(2, 6, 23, 0.55);
-    font-size: 0.69rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.9));
+    font-size: var(--ui-type-meta, 12px);
     pointer-events: none;
   }
 
@@ -2579,16 +2615,17 @@
     flex-wrap: wrap;
     justify-content: space-between;
     gap: 6px;
-    color: #cbd5e1;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 0.68rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .sitl-section {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    border-top: 1px solid #334155;
+    border-top: 1px solid var(--ui-border-subtle, #243248);
     padding-top: 6px;
   }
 
@@ -2597,11 +2634,12 @@
     align-items: center;
     justify-content: space-between;
     padding: 4px 8px;
-    border-radius: 4px;
-    border: 1px solid #6d28d9;
-    background: rgba(76, 29, 149, 0.35);
-    color: #ede9fe;
-    font-size: 0.71rem;
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: inherit;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
   }
@@ -2612,8 +2650,8 @@
     gap: 6px;
     padding: 6px;
     border-radius: 5px;
-    border: 1px solid #4c1d95;
-    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .sitl-actions {
@@ -2633,17 +2671,19 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    color: #cbd5e1;
-    font-size: 0.66rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .sitl-current-row input {
-    width: 68px;
+    width: 72px;
     padding: 3px 5px;
     border-radius: 4px;
-    border: 1px solid #475569;
-    background: #0f172a;
-    color: #f8fafc;
-    font-size: 0.7rem;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-secondary, #101726);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
   }
 </style>

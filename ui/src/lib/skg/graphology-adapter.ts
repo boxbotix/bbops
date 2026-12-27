@@ -17,6 +17,10 @@ import {
   isValidEntityIdString,
   parseSixPartEntityId,
 } from "../uxs";
+import {
+  type UiTheme,
+  resolveCanvasThemePalette,
+} from "../viewport/theme-palette";
 
 export type SkgNodeKind =
   | "uxs-vehicle"
@@ -743,14 +747,16 @@ export function drawSkgNodeLabel(
   context: CanvasRenderingContext2D,
   data: SigmaNodeRenderDataLike,
   settings: SigmaLabelSettingsLike,
+  theme: UiTheme = "dark",
 ): void {
+  const palette = resolveCanvasThemePalette(theme);
   const fontSize = settings.labelSize;
   context.font = `${settings.labelWeight} ${fontSize}px ${settings.labelFont}`;
   const fitted = layoutFittedNodeLabel(context, data, fontSize);
   if (!fitted) {
     return;
   }
-  context.fillStyle = settings.labelColor.color ?? "#e2e8f0";
+  context.fillStyle = settings.labelColor.color ?? palette.sigmaLabelText;
   context.fillText(fitted.text, fitted.placement.textX, fitted.placement.textY);
 }
 
@@ -758,16 +764,18 @@ export function drawSkgNodeHover(
   context: CanvasRenderingContext2D,
   data: SigmaNodeRenderDataLike,
   settings: SigmaLabelSettingsLike,
+  theme: UiTheme = "dark",
 ): void {
+  const palette = resolveCanvasThemePalette(theme);
   const fontSize = settings.labelSize;
   context.save();
   context.font = `${settings.labelWeight} ${fontSize}px ${settings.labelFont}`;
   const accentColor = data.color || SKG_EDGE_PALETTE.uxs;
 
-  // Halo ring around highlighted/hovered node disc on dark theme.
+  // Halo ring around highlighted/hovered node disc in Dark and Daylight themes.
   context.beginPath();
   context.arc(data.x, data.y, data.size + 3, 0, Math.PI * 2);
-  context.fillStyle = SKG_HOVER_PILL_FILL;
+  context.fillStyle = palette.sigmaHoverPillFill;
   context.fill();
   context.lineWidth = 1.5;
   context.strokeStyle = accentColor;
@@ -776,7 +784,7 @@ export function drawSkgNodeHover(
   const fitted = layoutFittedNodeLabel(context, data, fontSize);
   if (fitted) {
     const { placement, text } = fitted;
-    context.fillStyle = SKG_HOVER_PILL_FILL;
+    context.fillStyle = palette.sigmaHoverPillFill;
     context.fillRect(
       placement.boxX,
       placement.boxY,
@@ -791,8 +799,8 @@ export function drawSkgNodeHover(
       placement.boxWidth,
       placement.boxHeight,
     );
-    context.fillStyle = SKG_HOVER_TEXT_HEX;
-    context.fillText(text, placement.textX, placement.textY);
+    context.fillStyle = palette.sigmaHoverText;
+    context.fillText(text, placement.textX, fitted.placement.textY);
   }
   context.restore();
 }

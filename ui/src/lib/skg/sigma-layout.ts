@@ -12,6 +12,10 @@ import FA2Layout from "graphology-layout-forceatlas2/worker";
 
 export const DEFAULT_FA2_AUTO_STOP_MS = 3_000;
 
+export interface LayoutStartOptions {
+  readonly reducedMotion?: boolean;
+}
+
 export class LayoutController {
   private supervisor: FA2Layout | null = null;
   private autoStopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -24,8 +28,12 @@ export class LayoutController {
   start(
     graph: MultiDirectedGraph,
     durationMs = DEFAULT_FA2_AUTO_STOP_MS,
+    options?: LayoutStartOptions,
   ): boolean {
     this.stop();
+    if (options?.reducedMotion) {
+      return false;
+    }
     if (graph.order < 2 || graph.size === 0) {
       return false;
     }

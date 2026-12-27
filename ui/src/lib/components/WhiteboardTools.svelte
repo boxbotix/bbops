@@ -133,7 +133,7 @@
         notes: notes.trim() || undefined,
         geometry,
       });
-      feedback = `Saved ${saved.title} to ENTITY_STATES`;
+      feedback = `Saved ${saved.title}`;
       title = "";
       role = "";
       notes = "";
@@ -175,7 +175,7 @@
     onkeydown={handleKeydown}
   >
     <div class="drawer-head">
-      <span class="drawer-title">TACTICAL GEO-WHITEBOARD</span>
+      <span class="drawer-title">Map Annotations &amp; Measure</span>
       <button
         bind:this={closeBtnEl}
         type="button"
@@ -257,7 +257,7 @@
             disabled={!canSave}
             onclick={handleSave}
           >
-            {saving ? "Saving…" : "Save to SKG"}
+            {saving ? "Saving…" : "Save Annotation"}
           </button>
           <button
             type="button"
@@ -339,52 +339,53 @@
     max-height: min(22rem, 58vh);
     overflow-y: auto;
     pointer-events: auto;
-    background: rgba(15, 23, 42, 0.94);
-    border: 1px solid rgba(129, 140, 248, 0.45);
-    border-radius: 0.5rem;
-    padding: 0.65rem 0.75rem;
-    color: #e2e8f0;
-    font-size: 0.78rem;
-    box-shadow: 0 10px 28px rgba(2, 6, 23, 0.55);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 6px;
+    padding: 10px 12px;
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
+    box-shadow: 0 10px 28px rgba(2, 6, 23, 0.35);
   }
 
   .drawer-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
-    margin-bottom: 0.5rem;
+    gap: 8px;
+    margin-bottom: 8px;
   }
 
   .drawer-title {
-    font-size: 0.7rem;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    letter-spacing: 0.08em;
-    color: #c7d2fe;
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .wb-mode-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.3rem;
-    margin-bottom: 0.45rem;
+    gap: 5px;
+    margin-bottom: 8px;
   }
 
   .wb-chip {
-    background: rgba(30, 41, 59, 0.9);
-    color: #e2e8f0;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    border-radius: 0.35rem;
-    padding: 0.22rem 0.5rem;
-    font-size: 0.72rem;
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
   }
 
-  .wb-chip[aria-pressed="true"],
   .wb-primary {
-    border-color: #818cf8;
-    background: rgba(99, 102, 241, 0.28);
-    color: #eef2ff;
+    border-color: var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .wb-chip:disabled {
@@ -397,71 +398,81 @@
   .wb-empty,
   .wb-feedback,
   .wb-error {
-    margin: 0.3rem 0;
-    font-size: 0.73rem;
+    margin: 5px 0;
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.35;
   }
 
+  .wb-status {
+    font-variant-numeric: tabular-nums;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .wb-empty {
+    color: var(--ui-text-muted, #94a3b8);
+  }
+
   .wb-note {
-    color: #bae6fd;
+    color: var(--status-info-text, #7dd3fc);
   }
 
   .wb-feedback {
-    color: #c7d2fe;
+    color: var(--status-info-text, #7dd3fc);
   }
 
   .wb-error {
-    color: #fda4af;
+    color: var(--status-error-text, #fca5a5);
   }
 
   .wb-form {
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
-    margin: 0.4rem 0;
+    gap: 6px;
+    margin: 6px 0;
   }
 
   .wb-field-row {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 0.4rem;
+    gap: 6px;
   }
 
   .wb-field {
     display: flex;
     flex-direction: column;
-    gap: 0.15rem;
-    font-size: 0.7rem;
-    color: #cbd5e1;
+    gap: 3px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .wb-field input {
     width: 100%;
     box-sizing: border-box;
-    background: rgba(15, 23, 42, 0.9);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.4);
-    border-radius: 0.3rem;
-    padding: 0.28rem 0.45rem;
-    font-size: 0.75rem;
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 4px 7px;
+    font: inherit;
+    font-size: var(--ui-type-body, 13px);
   }
 
   .wb-actions {
     display: flex;
-    gap: 0.4rem;
+    gap: 6px;
   }
 
   .wb-list-section {
-    border-top: 1px solid rgba(148, 163, 184, 0.22);
-    margin-top: 0.5rem;
-    padding-top: 0.45rem;
+    border-top: 1px solid var(--ui-border-subtle, #243248);
+    margin-top: 8px;
+    padding-top: 7px;
   }
 
   .wb-list-head {
-    font-size: 0.7rem;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
-    color: #94a3b8;
-    margin-bottom: 0.35rem;
+    color: var(--ui-text-secondary, #cbd5e1);
+    margin-bottom: 5px;
   }
 
   .wb-list {
@@ -470,17 +481,18 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 5px;
   }
 
   .wb-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.4rem;
-    padding: 0.3rem 0.4rem;
-    border-radius: 0.35rem;
-    background: rgba(30, 41, 59, 0.6);
+    gap: 6px;
+    padding: 5px 6px;
+    border-radius: 5px;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-subtle, #243248);
   }
 
   .wb-item-meta {
@@ -491,20 +503,22 @@
 
   .wb-item-title {
     font-weight: 600;
-    color: #f1f5f9;
+    color: var(--ui-text-primary, #f1f5f9);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .wb-item-sub {
-    font-size: 0.68rem;
-    color: #94a3b8;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .wb-item-btns {
     display: flex;
-    gap: 0.25rem;
+    gap: 4px;
     flex-shrink: 0;
   }
 </style>

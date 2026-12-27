@@ -17,6 +17,189 @@ const RAD_TO_DEG = 180 / Math.PI;
 /** 15 seconds at 20 Hz fast-lane WS #1 telemetry. */
 export const DEFAULT_TRACE_CAPACITY = 300;
 
+/** Rolling 15-second (15,000 ms) timestamp window for Diagnostics stripcharts (#140). */
+export const STRIPCHART_WINDOW_MS = 15_000;
+
+export interface StripchartAxisTick {
+  readonly norm: number;
+  readonly value: number;
+  readonly label: string;
+}
+
+export interface StripchartVisibleSample {
+  readonly sample: TelemetrySample;
+  readonly xNorm: number;
+}
+
+export interface StripchartWindowPlan {
+  readonly state: "waiting" | "unmeasured" | "ready";
+  readonly windowStartMs: number;
+  readonly windowEndMs: number;
+  readonly visibleSamples: readonly StripchartVisibleSample[];
+  readonly minVal: number;
+  readonly midVal: number;
+  readonly maxVal: number;
+  readonly yTicks: readonly StripchartAxisTick[];
+  readonly xTicks: readonly StripchartAxisTick[];
+}
+
+function formatStripchartAmplitudeLabel(
+  value: number,
+  unit: string,
+  symmetricZero: boolean,
+): string {
+  const clean = Object.is(value, -0) || Math.abs(value) < 1e-9 ? 0 : value;
+  const absVal = Math.abs(clean);
+  const digits = absVal >= 100 || Number.isInteger(clean) ? 0 : 1;
+  const numText = clean.toFixed(digits);
+  const signed = symmetricZero && clean > 0 ? `+${numText}` : numText;
+  return unit.length > 0 ? `${signed} ${unit}` : signed;
+}
+
+export const STRIPCHART_X_TICKS: readonly StripchartAxisTick[] = [
+  { norm: 0, value: -15, label: "-15s" },
+  { norm: 1 / 3, value: -10, label: "-10s" },
+  { norm: 2 / 3, value: -5, label: "-5s" },
+  { norm: 1, value: 0, label: "0s" },
+] as const;
+
+/**
+ * Computes a single coherent 15-second ([t_max - 15_000, t_max]) timestamp window
+ * governing X-axis time ticks (-15s..-0s), horizontal sample xNorm coordinates, and
+ * visible Y-axis amplitude bounds (min/mid/max), leaving unrecorded history blank.
+ */
+export function computeStripchartWindow(
+  samples: readonly TelemetrySample[],
+  picks: ReadonlyArray<(s: TelemetrySample) => number | null>,
+  options: {
+    readonly symmetricZero: boolean;
+    readonly unit?: string;
+    readonly windowMs?: number;
+  },
+): StripchartWindowPlan {
+  const windowMs =
+    isFiniteNumber(options.windowMs) && options.windowMs > 0
+      ? options.windowMs
+      : STRIPCHART_WINDOW_MS;
+  const unit = options.unit ?? "";
+  const { symmetricZero } = options;
+
+  if (samples.length === 0) {
+    const minVal = symmetricZero ? -1 : 0;
+    const maxVal = 1;
+    const midVal = symmetricZero ? 0 : 0.5;
+    return {
+      state: "waiting",
+      windowStartMs: 0,
+      windowEndMs: 0,
+      visibleSamples: [],
+      minVal,
+      midVal,
+      maxVal,
+      yTicks: [],
+      xTicks: STRIPCHART_X_TICKS,
+    };
+  }
+
+  const windowEndMs = samples[samples.length - 1]!.timestamp;
+  const windowStartMs = windowEndMs - windowMs;
+
+  const visibleSamples: StripchartVisibleSample[] = [];
+  let measuredCount = 0;
+  let rawMin = symmetricZero ? -1 : 0;
+  let rawMax = 1;
+
+  for (const sample of samples) {
+    if (
+      !isFiniteNumber(sample.timestamp) ||
+      sample.timestamp < windowStartMs ||
+      sample.timestamp > windowEndMs
+    ) {
+      continue;
+    }
+    const xNorm = Math.max(
+      0,
+      Math.min(1, (sample.timestamp - windowStartMs) / windowMs),
+    );
+    visibleSamples.push({ sample, xNorm });
+    for (const pick of picks) {
+      const v = pick(sample);
+      if (v === null || !isFiniteNumber(v)) {
+        continue;
+      }
+      if (measuredCount === 0) {
+        rawMin = v;
+        rawMax = v;
+      } else {
+        if (v < rawMin) rawMin = v;
+        if (v > rawMax) rawMax = v;
+      }
+      measuredCount += 1;
+    }
+  }
+
+  if (measuredCount === 0) {
+    const minVal = symmetricZero ? -1 : 0;
+    const maxVal = 1;
+    const midVal = symmetricZero ? 0 : 0.5;
+    return {
+      state: "unmeasured",
+      windowStartMs,
+      windowEndMs,
+      visibleSamples,
+      minVal,
+      midVal,
+      maxVal,
+      yTicks: [],
+      xTicks: STRIPCHART_X_TICKS,
+    };
+  }
+
+  let minVal: number;
+  let maxVal: number;
+  let midVal: number;
+  if (symmetricZero) {
+    const bound = Math.max(Math.abs(rawMin), Math.abs(rawMax), 1);
+    minVal = -bound;
+    midVal = 0;
+    maxVal = bound;
+  } else {
+    minVal = Math.min(0, rawMin);
+    maxVal = rawMax - minVal < 1e-3 ? minVal + 1 : rawMax;
+    midVal = (minVal + maxVal) * 0.5;
+  }
+
+  const yTicks: readonly StripchartAxisTick[] = [
+    {
+      norm: 1,
+      value: maxVal,
+      label: formatStripchartAmplitudeLabel(maxVal, unit, symmetricZero),
+    },
+    {
+      norm: 0.5,
+      value: midVal,
+      label: formatStripchartAmplitudeLabel(midVal, "", symmetricZero),
+    },
+    {
+      norm: 0,
+      value: minVal,
+      label: formatStripchartAmplitudeLabel(minVal, unit, symmetricZero),
+    },
+  ];
+
+  return {
+    state: "ready",
+    windowStartMs,
+    windowEndMs,
+    visibleSamples,
+    minVal,
+    midVal,
+    maxVal,
+    yTicks,
+    xTicks: STRIPCHART_X_TICKS,
+  };
+}
+
 export interface TelemetrySample {
   readonly timestamp: number;
   readonly rollRateDegS: number | null;

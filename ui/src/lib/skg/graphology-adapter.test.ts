@@ -29,6 +29,11 @@ import {
   formatTransitionEvent,
   syncTopologyToGraph,
 } from "./graphology-adapter";
+import { LayoutController } from "./sigma-layout";
+import {
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../viewport/theme-palette";
 
 function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.replace(/^#/, "");
@@ -504,7 +509,7 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
     const headers = Array.from(inspector!.querySelectorAll("thead th")).map(
       (th) => th.textContent?.trim(),
     );
-    expect(headers).toEqual(["Predicate", "Value", "Source", "Timestamp"]);
+    expect(headers).toEqual(["Field", "Value", "Source", "Timestamp"]);
 
     const bodyRows = Array.from(inspector!.querySelectorAll("tbody tr"));
     expect(bodyRows).toHaveLength(4);
@@ -673,6 +678,141 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
       const hoverWidth = Array.from(hoverLabel.text).length * 7;
       expect(hoverLabel.x).toBeGreaterThanOrEqual(pill.x);
       expect(hoverLabel.x + hoverWidth).toBeLessThanOrEqual(pill.x + pill.w);
+    }
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("skips ForceAtlas2 worker startup under reducedMotion while retaining seeded coordinates and paints >= 4.5:1 Sigma labels and hover pills in both Dark and Daylight themes", () => {
+    const sectorId = "boxbotix.local.cop.geo.sector.bravo";
+    const v1 = makeVehicle(1, sectorId);
+    const model = buildSkgTopologyModel([v1], []);
+    const graph = new MultiDirectedGraph();
+    syncTopologyToGraph(graph, model);
+    const seededV1 = {
+      x: graph.getNodeAttribute(v1.id, "x") as number,
+      y: graph.getNodeAttribute(v1.id, "y") as number,
+    };
+    const seededSector = {
+      x: graph.getNodeAttribute(sectorId, "x") as number,
+      y: graph.getNodeAttribute(sectorId, "y") as number,
+    };
+
+    const runningTransitions: boolean[] = [];
+    const controller = new LayoutController((running) => {
+      runningTransitions.push(running);
+    });
+
+    // When Worker + URL.createObjectURL exist, normal motion starts the FA2 worker, whereas reducedMotion stops any active worker and skips worker creation while retaining seeded positions untouched.
+    let workerConstructions = 0;
+    let workerTerminations = 0;
+    class FakeWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(_url: string | URL) {
+        workerConstructions += 1;
+      }
+      postMessage(): void {}
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      terminate(): void {
+        workerTerminations += 1;
+      }
+    }
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:bbops-fa2-test");
+    URL.revokeObjectURL = vi.fn();
+    vi.stubGlobal("Worker", FakeWorker);
+    try {
+      expect(controller.start(graph, 3000, { reducedMotion: false })).toBe(
+        true,
+      );
+      expect(workerConstructions).toBe(1);
+      expect(runningTransitions).toEqual([true]);
+
+      expect(controller.start(graph, 3000, { reducedMotion: true })).toBe(
+        false,
+      );
+      expect(workerConstructions).toBe(1);
+      expect(workerTerminations).toBe(1);
+      expect(runningTransitions).toEqual([true, false]);
+      expect(graph.getNodeAttribute(v1.id, "x")).toBe(seededV1.x);
+      expect(graph.getNodeAttribute(v1.id, "y")).toBe(seededV1.y);
+      expect(graph.getNodeAttribute(sectorId, "x")).toBe(seededSector.x);
+      expect(graph.getNodeAttribute(sectorId, "y")).toBe(seededSector.y);
+    } finally {
+      controller.stop();
+      vi.unstubAllGlobals();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+
+    // Verify actual painted fillStyle pairs for drawSkgNodeLabel and drawSkgNodeHover in Dark and Daylight themes.
+    for (const theme of ["dark", "daylight"] as const) {
+      const palette = resolveCanvasThemePalette(theme);
+      let activeFill = "#000000";
+      const rectFills: string[] = [];
+      const textFills: string[] = [];
+      const ctx = {
+        canvas: { clientWidth: 360, width: 720 },
+        font: "",
+        lineWidth: 1,
+        strokeStyle: "",
+        get fillStyle() {
+          return activeFill;
+        },
+        set fillStyle(val: string) {
+          activeFill = val.toLowerCase();
+        },
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        arc: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        measureText: (txt: string) => ({ width: Array.from(txt).length * 7 }),
+        fillRect: () => {
+          rectFills.push(activeFill);
+        },
+        strokeRect: vi.fn(),
+        fillText: () => {
+          textFills.push(activeFill);
+        },
+      } as unknown as CanvasRenderingContext2D;
+
+      drawSkgNodeLabel(
+        ctx,
+        { x: 120, y: 90, size: 8, label: "quadcopter#1", color: "#3b82f6" },
+        {
+          labelSize: 12,
+          labelFont: "sans-serif",
+          labelWeight: "600",
+          labelColor: { color: palette.sigmaLabelText },
+        },
+        theme,
+      );
+      expect(textFills).toHaveLength(1);
+      expect(
+        computeWcagContrastRatio(textFills[0]!, palette.sigmaStageBg),
+      ).toBeGreaterThanOrEqual(4.5);
+
+      textFills.length = 0;
+      drawSkgNodeHover(
+        ctx,
+        { x: 120, y: 90, size: 8, label: "quadcopter#1", color: "#3b82f6" },
+        {
+          labelSize: 12,
+          labelFont: "sans-serif",
+          labelWeight: "600",
+          labelColor: { color: palette.sigmaLabelText },
+        },
+        theme,
+      );
+      expect(rectFills).toHaveLength(1);
+      expect(textFills).toHaveLength(1);
+      expect(rectFills[0]).not.toBe("#ffffff");
+      expect(
+        computeWcagContrastRatio(textFills[0]!, rectFills[0]!),
+      ).toBeGreaterThanOrEqual(4.5);
     }
   });
 });

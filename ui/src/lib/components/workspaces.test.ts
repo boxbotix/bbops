@@ -29,7 +29,11 @@ import {
   llaToLocalNed,
   localNedToLla,
 } from "../viewport/ned-grid";
-import { createVideoStreamStore } from "../video/whep.svelte";
+import {
+  type VideoStreamStore,
+  createVideoStreamStore,
+} from "../video/whep.svelte";
+import type { ControlClient } from "../control/actuation.svelte";
 import Page from "../../routes/+page.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
 
@@ -195,7 +199,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
     expect(syncedHashes.at(-1)).toContain("mode=pilot");
     expect(
       hostEl.querySelector(".pilot-mode-label")?.textContent?.trim(),
-    ).toContain("VEHICLE WORKSPACE");
+    ).toContain("Vehicle · Map + Horizon Inset");
 
     viewportStore.setWorkspace("cop");
     flushSync();
@@ -3538,7 +3542,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).not.toBeNull();
       expect(
         hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
-      ).toContain("VIDEO-PRIMARY + ATTITUDE PIP");
+      ).toContain("Vehicle · Live Video + Horizon Inset");
       expect(
         hostEl.querySelector('[data-testid="layers-view-toggle"]'),
       ).toBeNull();
@@ -3547,12 +3551,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         hostEl.querySelector('[data-testid="optics-drawer-toggle"]'),
       ).not.toBeNull();
 
-      // Swap to 50/50 Split while video leads -> heading states VIDEO SPLIT.
+      // Swap to Split Horizon while video leads -> heading states Split Horizon + Live Video.
       viewportStore.setPilotLayout("split");
       flushSync();
       expect(
         hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
-      ).toContain("50/50 PFD + VIDEO SPLIT");
+      ).toContain("Vehicle · Split Horizon + Live Video");
       viewportStore.setPilotLayout("map");
       flushSync();
 
@@ -3605,7 +3609,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).toBeNull();
       expect(
         hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
-      ).toContain("MAP-PRIMARY + ATTITUDE PIP");
+      ).toContain("Vehicle · Map + Horizon Inset");
       const restoredLayersBtn = hostEl.querySelector<HTMLButtonElement>(
         '[data-testid="layers-view-toggle"]',
       )!;
@@ -5031,6 +5035,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       // Diagnostics header, provenance, and draft summary carry <host:port> on collision.
       viewportStore.setWorkspace("bench");
       flushSync();
+      (
+        hostEl.querySelector(
+          '[data-testid="bench-tuning-toggle"]',
+        ) as HTMLButtonElement
+      ).click();
+      flushSync();
       expect(
         hostEl.querySelector('[data-testid="bench-workspace"]')?.textContent,
       ).toContain("UXS #1 · 127.0.0.1:14561 · quadcopter");
@@ -5041,7 +5051,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(
         hostEl.querySelector('[data-testid="bench-change-summary"]')
           ?.textContent,
-      ).toContain("TARGET UXS #1 · 127.0.0.1:14561 (quadcopter)");
+      ).toContain("Target UXS #1 · 127.0.0.1:14561 (quadcopter)");
 
       // 3. Switch to Vehicle (PilotWorkspace): check P2 authority vs actual Engage Teleop button across disarmed Bench, supervisory, signing warmup, ready, engaged, Escape inside SITL drawer, and renewal!
       viewportStore.selectEntity(vehB.id); // disarmed direct-bench P2
@@ -8027,11 +8037,11 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).not.toBeNull();
       expect(
         hostEl.querySelector('[data-testid="control-mode-group"]')?.textContent,
-      ).toContain("FLIGHT MODE");
+      ).toContain("Flight Mode");
       expect(
         hostEl.querySelector('[data-testid="control-teleop-section"]')
           ?.textContent,
-      ).toContain("MANUAL VELOCITY TELEOP");
+      ).toContain("Manual Velocity Control");
       expect(
         hostEl.querySelector('[data-testid="control-hazard-slot"]'),
       ).not.toBeNull();
@@ -11253,6 +11263,443 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       skgStore.disconnect();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("syncs Daylight theme toggle and matchMedia listeners, switches single-task <=480px panes across Fleet/Vehicle/Analysis, shows VehicleHud in Controls, releases teleop on leaving Controls, and restores wide pilotLayout and headings above 480px", async () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    const setViewport = (w: number, h: number): void => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: w,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        writable: true,
+        value: h,
+      });
+      window.dispatchEvent(new Event("resize"));
+      flushSync();
+    };
+
+    let contrastMatches = false;
+    let motionMatches = false;
+    const mqListeners = new Map<
+      string,
+      Set<(ev: MediaQueryListEvent) => void>
+    >();
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (query: string) => {
+        if (!mqListeners.has(query)) {
+          mqListeners.set(query, new Set());
+        }
+        return {
+          media: query,
+          get matches() {
+            return query.includes("prefers-contrast")
+              ? contrastMatches
+              : query.includes("prefers-reduced-motion")
+                ? motionMatches
+                : false;
+          },
+          addEventListener: (
+            _type: string,
+            cb: (ev: MediaQueryListEvent) => void,
+          ) => {
+            mqListeners.get(query)!.add(cb);
+          },
+          removeEventListener: (
+            _type: string,
+            cb: (ev: MediaQueryListEvent) => void,
+          ) => {
+            mqListeners.get(query)!.delete(cb);
+          },
+        };
+      },
+    });
+
+    const clockMs = Date.parse("2026-11-24T11:00:01.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    ws1Rig.latest.serverOpen();
+    skgStore.connect();
+    ws2Rig.latest.serverOpen();
+    const quad1 = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "direct-bench",
+        "uxs.health.armed": true,
+      },
+      {
+        observedAt: new Date(clockMs).toISOString(),
+        updatedAt: new Date(clockMs).toISOString(),
+      },
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad1.id,
+        revision: 1,
+        payload: quad1,
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: "bbops.telemetry.1",
+        timestamp: clockMs,
+        payload: {
+          sysid: 1,
+          domain: "quadcopter",
+          seq: 1,
+          msg_id: 30,
+          quat_wxyz: [1, 0, 0, 0],
+          has_attitude: true,
+          body_rates: [0, 0, 0],
+          ned_xyz: [0, 0, 0],
+          has_local_pos: true,
+          ned_vel: [0, 0, 0],
+          lat_lon_alt: [30.2672, -97.7431, 0],
+          has_global_pos: true,
+          hdg_deg: 0,
+          has_heading: true,
+          timestamp: clockMs,
+        },
+      }),
+    );
+
+    const teleopCalls: Array<{
+      vx: number;
+      vy: number;
+      vz: number;
+      release?: boolean;
+    }> = [];
+    const controlClient: ControlClient = {
+      submitCommand: vi.fn().mockResolvedValue({
+        ok: true,
+        result: { command_id: 1, action: "hold-position", accepted: true },
+      }),
+      submitTeleop: vi.fn().mockImplementation(async (req) => {
+        teleopCalls.push({
+          vx: req.vx,
+          vy: req.vy,
+          vz: req.vz,
+          release: req.release,
+        });
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: req.release !== true,
+          },
+        };
+      }),
+    };
+
+    const fakeStream = { id: "stream-1" } as unknown as MediaStream;
+    let fakeVideoStatus: "live" | "unavailable" = "unavailable";
+    const videoStore: VideoStreamStore = {
+      get status() {
+        return fakeVideoStatus;
+      },
+      get hasConfiguredStream() {
+        return fakeVideoStatus === "live";
+      },
+      get mediaStream() {
+        return fakeVideoStatus === "live" ? fakeStream : null;
+      },
+      setSurfaceActive: vi.fn(),
+      reconcileSelection: vi.fn(),
+      pause: vi.fn(),
+      resume: vi.fn(),
+      dispose: vi.fn(),
+    };
+
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.selectEntity(quad1.id);
+    setViewport(1280, 800);
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      // 1. Theme toggle & OS matchMedia listeners sync document.documentElement.dataset.theme without URL hash churn.
+      const shellEl = hostEl.querySelector<HTMLElement>(
+        '[data-testid="workspace-shell"]',
+      )!;
+      const themeToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="theme-toggle"]',
+      )!;
+      expect(shellEl.dataset.theme).toBe("dark");
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(themeToggle.getAttribute("aria-pressed")).toBe("false");
+
+      // OS prefers-contrast: more flips default theme to daylight before any session override.
+      contrastMatches = true;
+      for (const cb of mqListeners.get("(prefers-contrast: more)") ?? []) {
+        cb({ matches: true } as MediaQueryListEvent);
+      }
+      flushSync();
+      expect(viewportStore.uiTheme).toBe("daylight");
+      expect(document.documentElement.dataset.theme).toBe("daylight");
+      expect(themeToggle.getAttribute("aria-pressed")).toBe("true");
+
+      // Operator session toggle overrides OS prefers-contrast; prefers-reduced-motion syncs live.
+      themeToggle.click();
+      flushSync();
+      expect(viewportStore.uiTheme).toBe("dark");
+      expect(viewportStore.uiThemeOverride).toBe("dark");
+      expect(viewportStore.toUrlHash()).toBe(`#sel=${quad1.id}`);
+
+      motionMatches = true;
+      for (const cb of mqListeners.get("(prefers-reduced-motion: reduce)") ??
+        []) {
+        cb({ matches: true } as MediaQueryListEvent);
+      }
+      flushSync();
+      expect(viewportStore.prefersReducedMotion).toBe(true);
+
+      // 2. Narrow <=480px single-task Fleet layout: Map active by default, Inspector & Roster hidden, Filmstrip hidden on Fleet.
+      setViewport(390, 844);
+      expect(
+        hostEl.querySelector('[data-testid="cop-narrow-task-tabs"]'),
+      ).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="fleet-filmstrip"]'),
+      ).toBeNull();
+      expect(
+        hostEl.querySelector<HTMLElement>(".cop-canvas-wrap")!.hidden,
+      ).toBe(false);
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cop-solo-rail"]')!
+          .hidden,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cop-roster"]')!.hidden,
+      ).toBe(true);
+
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="cop-narrow-tab-inspector"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector<HTMLElement>(".cop-canvas-wrap")!.hidden,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cop-solo-rail"]')!
+          .hidden,
+      ).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="cop-solo-tab-skg"]')?.textContent,
+      ).toContain("Details");
+
+      // 3. Wide -> Narrow -> Wide Vehicle transitions: select Split layout at 1280x800, drop to 390x844, verify accurate narrow labels, single ControlPanel, VehicleHud in Controls, teleop release on leaving Controls, and wide Split restoration on return!
+      setViewport(1280, 800);
+      viewportStore.setWorkspace("pilot");
+      viewportStore.setPilotLayout("split");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-mode-label"]')?.textContent,
+      ).toContain("Vehicle · Split Horizon + Map");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-split-view"]'),
+      ).not.toBeNull();
+
+      setViewport(390, 844);
+      expect(viewportStore.pilotLayout).toBe("split");
+      expect(
+        hostEl.querySelector('[data-testid="pilot-layout-toggle"]'),
+      ).toBeNull();
+      expect(
+        hostEl
+          .querySelector('[data-testid="pilot-mode-label"]')
+          ?.textContent?.trim(),
+      ).toBe("Vehicle · Map");
+      expect(hostEl.querySelector('[data-testid="vehicle-hud"]')).toBeNull();
+      expect(
+        hostEl.querySelectorAll('[data-testid="control-panel"]'),
+      ).toHaveLength(1);
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-compact-safety"),
+      ).toBe("true");
+      expect(
+        hostEl.querySelector('[data-testid="cmd-hold-position"]'),
+      ).not.toBeNull();
+      expect(hostEl.querySelector('[data-testid="cmd-disarm"]')).not.toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="control-teleop-section"]'),
+      ).toBeNull();
+
+      // Live video on narrow Map / Video labels "Vehicle · Live Video" (never wide Horizon Inset / Split Horizon).
+      fakeVideoStatus = "live";
+      viewportStore.selectEntity(null);
+      flushSync();
+      viewportStore.selectEntity(quad1.id);
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="pilot-mode-label"]')
+          ?.textContent?.trim(),
+      ).toBe("Vehicle · Live Video");
+
+      // Switch to Controls tab -> VehicleHud mounts, full ControlPanel opens, engage teleop, then switch back to Map / Video -> teleop auto-disengages with zero-velocity frame!
+      const flushMicro = async () => {
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+        flushSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+      };
+
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-narrow-tab-controls"]',
+        )!
+        .click();
+      await flushMicro();
+      expect(
+        hostEl.querySelector('[data-testid="vehicle-hud"]'),
+      ).not.toBeNull();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-compact-safety"),
+      ).toBe("false");
+      const engageBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="teleop-engage-btn"]',
+      )!;
+      expect(engageBtn.disabled).toBe(false);
+      engageBtn.click();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+
+      const callsBeforeLeave = teleopCalls.length;
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-narrow-tab-surface"]',
+        )!
+        .click();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+      expect(teleopCalls.length).toBeGreaterThan(callsBeforeLeave);
+      expect(teleopCalls.at(-1)).toMatchObject({ vx: 0, vy: 0, vz: 0 });
+
+      // Resize back above 480px -> restores wide Split layout and accurate "Vehicle · Split Horizon + Live Video" heading!
+      setViewport(1280, 800);
+      expect(
+        hostEl.querySelector('[data-testid="pilot-narrow-task-tabs"]'),
+      ).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-split-view"]'),
+      ).not.toBeNull();
+      expect(
+        hostEl
+          .querySelector('[data-testid="pilot-mode-label"]')
+          ?.textContent?.trim(),
+      ).toBe("Vehicle · Split Horizon + Live Video");
+
+      // 4. Narrow <=480px Analysis switches Matches / Graph / Fields one column at a time.
+      setViewport(390, 844);
+      viewportStore.setWorkspace("cortex");
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="cortex-narrow-task-tabs"]'),
+      ).not.toBeNull();
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cortex-hits-column"]')!
+          .hidden,
+      ).toBe(false);
+      expect(
+        hostEl.querySelector<HTMLElement>(
+          '[data-testid="cortex-causal-subgraph"]',
+        )!.hidden,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLElement>(
+          '[data-testid="cortex-provenance-column"]',
+        )!.hidden,
+      ).toBe(true);
+
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="cortex-narrow-tab-fields"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cortex-hits-column"]')!
+          .hidden,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLElement>(
+          '[data-testid="cortex-provenance-column"]',
+        )!.hidden,
+      ).toBe(false);
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+      setViewport(prevWidth, prevHeight);
     }
   });
 });

@@ -901,7 +901,7 @@ describe("cortex/search-client.ts, view-model.ts & CortexWorkspace.svelte", () =
 
     expect(
       hostEl.querySelector(".tier-pills")?.getAttribute("aria-label"),
-    ).toBe("Analysis SKG query tier");
+    ).toBe("Analysis search tier");
 
     // 1. Submit Lexical, click Semantic while Lexical is held in flight, then release Lexical reply.
     // Single submission MUST NOT call entitiesByPredicate!
@@ -2445,7 +2445,7 @@ describe("cortex/search-client.ts, view-model.ts & CortexWorkspace.svelte", () =
           hostEl.querySelector('[data-testid="cortex-causal-subgraph"]')
             ?.textContent ?? ""
         ).replace(/\s+/g, " "),
-      ).toContain("2 nodes · 1 edges");
+      ).toContain("2 nodes · 1 links");
       expect(
         hostEl.querySelector('[data-testid="cortex-subgraph-fallback"]')
           ?.textContent ?? "",
@@ -2546,7 +2546,7 @@ describe("cortex/search-client.ts, view-model.ts & CortexWorkspace.svelte", () =
           hostEl.querySelector('[data-testid="cortex-causal-subgraph"]')
             ?.textContent ?? ""
         ).replace(/\s+/g, " "),
-      ).toContain("2 nodes · 1 edges");
+      ).toContain("2 nodes · 1 links");
       expect(
         hostEl.querySelector('[data-testid="cortex-subgraph-fallback"]')
           ?.textContent ?? "",

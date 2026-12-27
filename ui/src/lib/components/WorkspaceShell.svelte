@@ -454,6 +454,42 @@
     );
   }
 
+  function toggleUiTheme(): void {
+    viewportStore.toggleUiTheme();
+  }
+
+  $effect(() => {
+    const activeTheme = viewportStore.uiTheme;
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = activeTheme;
+    }
+  });
+
+  onMount(() => {
+    if (
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const contrastMq = window.matchMedia("(prefers-contrast: more)");
+    const motionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    viewportStore.setSystemPrefersHighContrast(contrastMq.matches);
+    viewportStore.setPrefersReducedMotion(motionMq.matches);
+    const onContrastChange = (ev: MediaQueryListEvent): void => {
+      viewportStore.setSystemPrefersHighContrast(ev.matches);
+    };
+    const onMotionChange = (ev: MediaQueryListEvent): void => {
+      viewportStore.setPrefersReducedMotion(ev.matches);
+    };
+    contrastMq.addEventListener?.("change", onContrastChange);
+    motionMq.addEventListener?.("change", onMotionChange);
+    return () => {
+      contrastMq.removeEventListener?.("change", onContrastChange);
+      motionMq.removeEventListener?.("change", onMotionChange);
+    };
+  });
+
   $effect.pre(() => {
     void viewportStore.workspace;
     void viewportStore.lightsOut;
@@ -522,6 +558,7 @@
   class="workspace-shell"
   data-testid="workspace-shell"
   data-workspace={viewportStore.workspace}
+  data-theme={viewportStore.uiTheme}
 >
   <header
     bind:this={topbarEl}
@@ -604,25 +641,41 @@
     </div>
 
     <nav class="workspace-switcher" aria-label="Task workspaces">
-      {#each WORKSPACE_TABS as tab (tab.mode)}
-        {@const active = viewportStore.workspace === tab.mode}
-        <button
-          type="button"
-          class="mode-btn"
-          class:active
-          data-testid="workspace-tab-{tab.mode}"
-          aria-current={active ? "page" : undefined}
-          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-            ? tab.keycap
-            : undefined}
-          onclick={() => selectWorkspace(tab.mode)}
-        >
-          <span>{tab.label}</span>
-          {#if viewportStore.characterShortcutsEnabled}
-            <kbd>{tab.keycap}</kbd>
-          {/if}
-        </button>
-      {/each}
+      <div class="workspace-tabs-track">
+        {#each WORKSPACE_TABS as tab (tab.mode)}
+          {@const active = viewportStore.workspace === tab.mode}
+          <button
+            type="button"
+            class="mode-btn"
+            class:active
+            data-testid="workspace-tab-{tab.mode}"
+            aria-current={active ? "page" : undefined}
+            aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+              ? tab.keycap
+              : undefined}
+            onclick={() => selectWorkspace(tab.mode)}
+          >
+            <span>{tab.label}</span>
+            {#if viewportStore.characterShortcutsEnabled}
+              <kbd>{tab.keycap}</kbd>
+            {/if}
+          </button>
+        {/each}
+      </div>
+
+      <button
+        type="button"
+        class="chrome-btn"
+        class:active={viewportStore.uiTheme === "daylight"}
+        data-testid="theme-toggle"
+        aria-pressed={viewportStore.uiTheme === "daylight"}
+        title={viewportStore.uiTheme === "daylight"
+          ? "Daylight high-contrast theme active (click for Dark theme)"
+          : "Switch to outdoor Daylight high-contrast theme"}
+        onclick={toggleUiTheme}
+      >
+        <span>Daylight</span>
+      </button>
 
       <button
         bind:this={lightsOutBtnEl}
@@ -694,6 +747,7 @@
         videoStore={resolvedVideoStore}
         {controlClient}
         {freshnessContext}
+        {viewportWidth}
         onActiveControlStateChange={(next) => {
           activeControlState = next;
         }}
@@ -717,12 +771,13 @@
         {graphqlClient}
         {searchClient}
         analysisSession={resolvedAnalysisSession}
+        {viewportWidth}
         {onSyncHash}
       />
     {/if}
   </div>
 
-  {#if !viewportStore.lightsOut && !(viewportStore.workspace === "cop" && copPanelLayout.rosterOpen)}
+  {#if !viewportStore.lightsOut && !(viewportStore.workspace === "cop" && (copPanelLayout.rosterOpen || viewportWidth <= 480))}
     <FleetFilmstrip
       items={resolvedFilmstripItems}
       {viewportStore}
@@ -788,9 +843,9 @@
 
   .workspace-title {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--ui-type-lead, 15px);
     font-weight: 700;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--ui-font-sans);
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -803,8 +858,8 @@
     gap: 6px;
     min-width: 0;
     max-width: 100%;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .stream-pill,
@@ -817,58 +872,67 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    background: var(--ui-surface-elevated, #172033);
-    border: 1px solid var(--ui-border-strong, #334155);
-    color: var(--ui-text-secondary, #94a3b8);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
+    cursor: default;
+  }
+
+  .stream-pill strong,
+  .fleet-nominal-pill,
+  .fleet-status-pill {
+    font-variant-numeric: tabular-nums;
   }
 
   .stream-pill[data-tone="connected"] {
-    border-color: var(--ui-border-interactive, #3b82f6);
-    color: var(--ui-text-primary, #e2e8f0);
+    border-color: var(--ui-border-strong, #475569);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .stream-pill[data-tone="degraded"] {
     border-color: var(--status-warning, #f59e0b);
-    color: var(--status-warning, #f59e0b);
+    color: var(--status-warning-text, #fbbf24);
   }
 
   .fleet-nominal-pill {
-    border-color: rgba(34, 197, 94, 0.45);
-    color: var(--ui-text-primary, #e2e8f0);
+    border-color: var(--status-success, #22c55e);
+    background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
+    color: var(--status-success-text, #4ade80);
+    font-weight: 600;
   }
 
   .fleet-status-pill.state-stale,
   .fleet-status-pill.state-unavailable {
-    color: var(--status-warning, #f59e0b);
-    background: var(--status-warning-bg, rgba(245, 158, 11, 0.14));
+    color: var(--status-warning-text, #fbbf24);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border-color: var(--status-warning, #f59e0b);
     font-weight: 600;
   }
 
   .fleet-fault-btn {
     padding: 3px 9px;
-    border-radius: 999px;
+    border-radius: 5px;
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
   }
 
   .fleet-fault-btn.severity-error {
-    color: var(--status-error, #ef4444);
-    background: var(--status-error-bg, rgba(239, 68, 68, 0.18));
+    color: var(--status-error-text, #fca5a5);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
     border: 1px solid var(--status-error, #ef4444);
   }
 
   .fleet-fault-btn.severity-warning {
-    color: var(--status-warning, #f59e0b);
-    background: var(--status-warning-bg, rgba(245, 158, 11, 0.18));
+    color: var(--status-warning-text, #fbbf24);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border: 1px solid var(--status-warning, #f59e0b);
   }
 
@@ -888,35 +952,60 @@
     gap: 4px;
     min-width: 0;
     max-width: 100%;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
   }
 
-  .mode-btn,
-  .chrome-btn {
+  .workspace-tabs-track {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    max-width: 100%;
+  }
+
+  .mode-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 8px;
-    border-radius: 5px;
+    justify-content: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 4px;
     max-width: 100%;
     white-space: nowrap;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ui-text-secondary, #cbd5e1);
     font: inherit;
     font-weight: 600;
     cursor: pointer;
   }
 
-  .mode-btn.active,
-  .chrome-btn.active {
-    border-color: var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.2);
-    color: var(--ui-text-primary, #e2e8f0);
+  .mode-btn.active {
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
   }
 
-  @media (min-width: 900px) and (min-height: 540px) {
+  .chrome-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    max-width: 100%;
+    white-space: nowrap;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  @media (min-width: 900px) and (min-height: 540px) and (pointer: fine) {
     .invariant-topbar {
       height: 60px;
       min-height: 60px;
@@ -931,7 +1020,7 @@
 
     .topbar-brand-cluster {
       flex: 0 0 auto;
-      max-width: 380px;
+      max-width: 360px;
       flex-wrap: wrap;
       align-content: center;
       row-gap: 2px;
@@ -943,20 +1032,30 @@
     .workspace-title {
       order: 0;
       flex-shrink: 0;
-      font-size: 12px;
+      font-size: 13px;
       line-height: 1.15;
     }
 
     .fleet-nominal-pill,
-    .fleet-status-pill,
-    .fleet-fault-btn {
+    .fleet-status-pill {
       order: 1;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 240px;
       padding: 1px 6px;
-      font-size: 10px;
+      font-size: 11px;
       line-height: 1.15;
+    }
+
+    .fleet-fault-btn {
+      order: 1;
+      flex: 0 1 auto;
+      min-width: 24px;
+      min-height: 24px;
+      max-width: 240px;
+      padding: 1px 6px;
+      font-size: 11px;
+      line-height: 1.1;
     }
 
     .stream-pills {
@@ -972,7 +1071,7 @@
       flex: 0 1 auto;
       min-width: 0;
       padding: 1px 6px;
-      font-size: 10px;
+      font-size: 10.5px;
       line-height: 1.15;
     }
 
@@ -983,15 +1082,47 @@
 
     .workspace-switcher {
       flex: 0 0 auto;
+      max-width: 340px;
+      max-height: 52px;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: flex-end;
+      row-gap: 2px;
+      column-gap: 4px;
+      overflow: hidden;
+      font-size: 12px;
+    }
+
+    .workspace-tabs-track {
+      padding: 0;
+      gap: 2px;
       flex-wrap: nowrap;
-      gap: 3px;
-      font-size: 10.5px;
+      border: none;
+      background: transparent;
     }
 
     .mode-btn,
     .chrome-btn {
-      padding: 3px 5px;
+      min-height: 24px;
+      height: 24px;
+      padding: 1px 6px;
       gap: 3px;
+      line-height: 1.1;
+    }
+
+    .mode-btn {
+      border: 1px solid var(--ui-border-subtle, #243248);
+      background: var(--ui-surface-inset, #0b111e);
+    }
+
+    .mode-btn.active {
+      background: var(--ui-surface-elevated, #172033);
+      border-color: var(--ui-border-interactive, #3b82f6);
+    }
+
+    .chrome-btn::before {
+      width: 5px;
+      height: 5px;
     }
   }
 
@@ -999,10 +1130,11 @@
   .chrome-btn kbd {
     padding: 0 4px;
     border-radius: 3px;
-    background: rgba(9, 13, 22, 0.7);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
-    font-size: 10px;
-    color: var(--ui-text-muted, #64748b);
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-family: var(--ui-font-mono);
+    font-size: 11px;
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .workspace-stage-host {
@@ -1044,25 +1176,25 @@
     }
   }
 
-  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
+  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .invariant-topbar {
       gap: 4px;
       padding: 3px 6px;
     }
 
     .topbar-brand-cluster {
-      max-width: 292px;
+      max-width: 288px;
       row-gap: 2px;
       column-gap: 4px;
     }
 
     .workspace-title {
-      font-size: 11px;
+      font-size: 12px;
     }
 
     .stream-pill {
       padding: 1px 4px;
-      font-size: 9px;
+      font-size: 9.5px;
       letter-spacing: -0.01em;
     }
 
@@ -1071,11 +1203,11 @@
     .fleet-fault-btn {
       max-width: 215px;
       padding: 1px 5px;
-      font-size: 9.5px;
+      font-size: 10px;
     }
 
     .workspace-switcher {
-      max-width: 272px;
+      max-width: 288px;
       max-height: 52px;
       flex-wrap: wrap;
       align-content: center;
@@ -1083,28 +1215,30 @@
       row-gap: 2px;
       column-gap: 3px;
       overflow: hidden;
-      font-size: 9.5px;
+      font-size: 11px;
       letter-spacing: -0.01em;
     }
 
     .mode-btn,
     .chrome-btn {
-      padding: 2px 4px;
+      min-height: 24px;
+      height: 24px;
+      padding: 1px 4px;
       gap: 2px;
-      line-height: 1.15;
+      line-height: 1.1;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
       padding: 0 2px;
-      font-size: 8.5px;
-      line-height: 1.1;
+      font-size: 10px;
+      line-height: 1.05;
     }
   }
 
-  @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) {
+  @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) and (pointer: fine) {
     .workspace-switcher {
-      max-width: 315px;
+      max-width: 325px;
       max-height: 52px;
       flex-wrap: wrap;
       align-content: center;
@@ -1116,13 +1250,15 @@
 
     .mode-btn,
     .chrome-btn {
-      padding: 2px 5px;
-      line-height: 1.15;
+      min-height: 24px;
+      height: 24px;
+      padding: 1px 5px;
+      line-height: 1.1;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
-      line-height: 1.1;
+      line-height: 1.05;
     }
   }
 </style>

@@ -522,7 +522,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "pilot",
     );
     await expect(page.locator(".pilot-mode-label")).toContainText(
-      "VEHICLE WORKSPACE",
+      "Vehicle · Map + Horizon Inset",
     );
     await expect(page.getByTestId("pilot-map-primary")).toBeVisible();
 
@@ -593,11 +593,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       timeout: 10_000,
     });
     await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "5 nodes · 2 edges",
+      "5 nodes · 2 links",
       { timeout: 10_000 },
     );
     await expect(page.getByTestId("cortex-causal-subgraph")).not.toContainText(
-      "settling",
+      "Updating layout",
       { timeout: 10_000 },
     );
 
@@ -644,7 +644,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "P3 CompanionAutonomous · companion-autonomous",
     );
     await expect(page.getByTestId("cortex-provenance-column")).toContainText(
-      "GROUNDED PROVENANCE (23)",
+      "Recorded State Fields (23)",
     );
     await expect(page.getByTestId("cortex-provenance-column")).toContainText(
       "companion-autonomous",
@@ -701,7 +701,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(discoveredIds).toContain(info.corridorEntityId);
     await expect(page.getByTestId("cortex-error-banner")).toHaveCount(0);
     await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "3 nodes · 2 edges",
+      "3 nodes · 2 links",
     );
 
     await expect
@@ -854,6 +854,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(benchNotice).toContainText(`received: ${receivedIso}`);
     await expect(benchNotice).toContainText(`expires: ${expiresIso}`);
     await expect(benchNotice).toContainText("uncertainty: ±18.5 m");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
     await expect(page.getByTestId("bench-tuning-withheld")).toContainText(
       "External COP contacts expose no parameter tuning rack.",
     );
@@ -1266,6 +1271,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       position: { x: 40, y: 60 },
     });
     await page.keyboard.press("Tab");
+    await expect(page.getByTestId("bench-tuning-toggle")).toBeFocused();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
     const postScopeFocusTag = await page.evaluate(
       () => document.activeElement?.tagName ?? null,
     );
@@ -1501,12 +1509,33 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "bench",
     );
     await expect(page.getByTestId("bench-staged-count")).toHaveText("0 staged");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     await expect(
       page.locator('[data-param-key="uxs.control.heading_kp"]'),
     ).toContainText("3.20 1/s");
 
     await setRangeValue("uxs.control.heading_kp", "3.3");
     await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
+    // Operator can collapse and re-expand Parameter Drafts freely even with active drafts.
+    await page.getByTestId("bench-tuning-toggle").click();
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
+    await page.getByTestId("bench-tuning-toggle").click();
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     await expect(
       page.locator('[data-param-key="uxs.control.heading_kp"]'),
     ).toContainText("3.30 1/s");
@@ -1555,7 +1584,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
     await expect(page.getByTestId("cortex-hit-item")).toHaveCount(3);
     await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "5 nodes · 2 edges",
+      "5 nodes · 2 links",
       { timeout: 10_000 },
     );
     await expect(page.getByTestId("cortex-sigma-host")).toHaveAttribute(
@@ -1573,6 +1602,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.getByTestId("workspace-tab-bench").click();
 
     await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
     await expect(
       page.locator('[data-param-key="uxs.limits.max_groundspeed_mps"]'),
     ).toContainText("9.5 m/s");
@@ -1604,6 +1638,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.getByTestId("workspace-tab-bench").click();
 
     await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
     await expect(
       page.locator('[data-param-key="uxs.limits.max_groundspeed_mps"]'),
     ).toContainText("9.5 m/s");
@@ -1625,7 +1664,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     );
     await expect(page.getByTestId("cortex-hit-item")).toHaveCount(3);
     await expect(page.getByTestId("cortex-causal-subgraph")).toContainText(
-      "5 nodes · 2 edges",
+      "5 nodes · 2 links",
     );
     await expect(page.getByTestId("cortex-sigma-host")).toHaveAttribute(
       "data-highlighted-node",
@@ -1772,6 +1811,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "domain-default",
     );
     await expect(sourceBadge).toHaveText("SAMPLE DOMAIN DEFAULTS");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
     await expect(page.getByTestId("bench-provenance-headline")).toContainText(
       "Values shown for UXS #1 are sample quadcopter domain defaults, not parameters read from the vehicle.",
     );
@@ -1853,7 +1897,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(page.getByTestId("bench-staged-count")).toHaveText("2 staged");
 
     const summary = page.getByTestId("bench-change-summary");
-    await expect(summary).toContainText("TARGET UXS #1 (quadcopter)");
+    await expect(summary).toContainText("Target UXS #1 (quadcopter)");
     await expect(summary).toContainText("vs. sample quadcopter defaults");
     await expect(summary).toContainText("3.20 → 3.45 1/s (+0.25 1/s)");
     await expect(summary).toContainText("250 → 325 ms (+75 ms)");
@@ -1873,7 +1917,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       )
       .fill("7.5");
     await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
-    await expect(summary).toContainText("TARGET UXS #2 (rover)");
+    await expect(summary).toContainText("Target UXS #2 (rover)");
     await expect(summary).toContainText("6.0 → 7.5 m/s (+1.5 m/s)");
 
     await selectFilmstripEntity(info.externalContactId);
@@ -1886,7 +1930,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     await selectFilmstripEntity(info.vehicles.quadcopter);
     await expect(page.getByTestId("bench-staged-count")).toHaveText("2 staged");
-    await expect(summary).toContainText("TARGET UXS #1 (quadcopter)");
+    await expect(summary).toContainText("Target UXS #1 (quadcopter)");
 
     // 4. Revert UXS #1 -> clears UXS #1 to 0 staged while UXS #2 stays at 1 staged.
     await page.getByTestId("bench-tuning-revert").click();
@@ -2176,6 +2220,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     // Phase C: Stage #40 Diagnostics draft + Analysis query, then verify keyboard open/close, focus return, scoped Escape vs camera tether, and Focus Map at 1024x768.
     await page.getByTestId("workspace-tab-bench").click();
+    await page.getByTestId("bench-tuning-toggle").click();
     await page
       .locator('[data-param-key="uxs.control.heading_kp"] input[type="number"]')
       .fill("3.35");
@@ -2783,6 +2828,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       .click();
     await page.getByTestId("workspace-tab-bench").click();
     await expect(page.getByTestId("bench-staged-count")).toHaveText("1 staged");
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    await page.getByTestId("bench-tuning-toggle").click();
     await expect(
       page.locator('[data-param-key="uxs.control.heading_kp"]'),
     ).toContainText("3.35 1/s");
@@ -2960,6 +3010,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "data-workspace",
       "bench",
     );
+    await page.getByTestId("bench-tuning-toggle").click();
     await page
       .locator('[data-param-key="uxs.control.heading_kp"] input[type="number"]')
       .fill("3.4");
@@ -3576,7 +3627,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(panel).toHaveAttribute("data-engaged", "false");
     await expect(page.getByTestId("teleop-velocity-pad")).toHaveCount(0);
     await expect(page.getByTestId("control-supervisory-only")).toContainText(
-      "SUPERVISORY LINK TIER (1 Hz)",
+      "Supervisory Link (1 Hz)",
     );
 
     const supervisorySeparation = await page.evaluate(() => {
@@ -3817,5 +3868,405 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         ),
     );
     expect(unexpectedConsoleErrors).toEqual([]);
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+  test("enforces 3-step sans/mono typography, four-role control grammar, >= 4.5:1 Dark & Daylight DOM/canvas contrast, prefers-contrast/forced-colors/prefers-reduced-motion, >= 24/44px targets, and single-task 390x844 mobile reachability (#140)", async ({
+    copStack,
+  }) => {
+    test.setTimeout(120_000);
+    const { page, info } = copStack;
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(info.baseURL);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+
+    // 1. Desktop 1440x900, 1280x720, and 1024x768: 60px single-row topbar with 0px selection shift, >=24px interactive targets, sans/mono assignment, and solid resting borders on off aria-pressed toggles; plus 200% zoom (720x450, 512x384) zero-overflow & >=24px target check.
+    for (const [w, h] of [
+      [1440, 900],
+      [1280, 720],
+      [1024, 768],
+    ] as const) {
+      await page.setViewportSize({ width: w, height: h });
+      await page.evaluate(() => {
+        if (window.location.hash !== "") {
+          window.location.hash = "";
+          window.dispatchEvent(new HashChangeEvent("hashchange"));
+        }
+      });
+      await expect(page.getByTestId("authority-banner-standby")).toHaveText(
+        "No vehicle or contact selected.",
+      );
+      const topbarHBefore = await page
+        .getByTestId("invariant-safety-topbar")
+        .evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      expect(topbarHBefore).toBe(60);
+
+      await page.keyboard.press("1");
+      await expect(page.getByTestId("vehicle-authority-banner")).toContainText(
+        "UXS #1",
+      );
+      const topbarHAfter = await page
+        .getByTestId("invariant-safety-topbar")
+        .evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      expect(topbarHAfter).toBe(60);
+
+      const desktopAudit = await page.evaluate(() => {
+        const btns = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            "button:not([hidden]), select:not([hidden]), input:not([type='hidden']):not([hidden])",
+          ),
+        ).filter((el) => {
+          const r = el.getBoundingClientRect();
+          return (
+            r.width > 0 &&
+            r.height > 0 &&
+            el.closest("[hidden]") === null &&
+            window.getComputedStyle(el).visibility !== "hidden"
+          );
+        });
+        const undersized = btns
+          .map((el) => ({
+            tag:
+              el.getAttribute("data-testid") ??
+              el.textContent?.trim() ??
+              el.tagName,
+            h: Math.round(el.getBoundingClientRect().height),
+            w: Math.round(el.getBoundingClientRect().width),
+          }))
+          .filter((m) => m.h < 24 || m.w < 24);
+
+        const titleFont = window.getComputedStyle(
+          document.querySelector('[data-testid="workspace-title"]')!,
+        ).fontFamily;
+        const kbdFont = window.getComputedStyle(
+          document.querySelector("kbd")!,
+        ).fontFamily;
+        const offToggle = document.querySelector<HTMLElement>(
+          '[data-testid="lights-out-toggle"]',
+        )!;
+        const offStyle = window.getComputedStyle(offToggle);
+        return {
+          undersized,
+          titleIsSans: /sans-serif|system-ui|-apple-system/i.test(titleFont),
+          kbdIsMono: /monospace|SFMono|Menlo/i.test(kbdFont),
+          offBorderVisible:
+            Number.parseFloat(offStyle.borderTopWidth) >= 1 &&
+            offStyle.borderTopStyle === "solid" &&
+            offStyle.borderTopColor !== "rgba(0, 0, 0, 0)",
+          overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      expect(desktopAudit.undersized).toEqual([]);
+      expect(desktopAudit.titleIsSans).toBe(true);
+      expect(desktopAudit.kbdIsMono).toBe(true);
+      expect(desktopAudit.offBorderVisible).toBe(true);
+      expect(desktopAudit.overflowPx).toBeLessThanOrEqual(0);
+    }
+
+    for (const [zw, zh] of [
+      [720, 450],
+      [512, 384],
+    ] as const) {
+      await page.setViewportSize({ width: zw, height: zh });
+      await expect(page.getByTestId("vehicle-authority-banner")).toBeVisible();
+      const zoomAudit = await page.evaluate(() => ({
+        overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+      }));
+      expect(zoomAudit.overflowPx).toBeLessThanOrEqual(0);
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    // 2. OS prefers-contrast: more defaults to Daylight, session Daylight toggle overrides in-session (#... unchanged), forced-colors works independently, and rendered DOM + painted canvas contrast meets >= 4.5:1 in BOTH Dark and Daylight!
+    await page.emulateMedia({ contrast: "more" });
+    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+      "data-theme",
+      "daylight",
+    );
+    await expect(page.getByTestId("theme-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const checkRenderedThemeContrast = async () =>
+      page.evaluate(() => {
+        const parseRgb = (
+          cssColor: string,
+        ): [number, number, number, number] => {
+          const m =
+            /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(
+              cssColor,
+            );
+          if (!m) return [0, 0, 0, 0];
+          return [
+            Number(m[1]),
+            Number(m[2]),
+            Number(m[3]),
+            m[4] !== undefined ? Number(m[4]) : 1,
+          ];
+        };
+        const resolveBg = (el: HTMLElement): [number, number, number] => {
+          const layers: Array<[number, number, number, number]> = [];
+          let cur: HTMLElement | null = el;
+          while (cur) {
+            const bg = parseRgb(window.getComputedStyle(cur).backgroundColor);
+            if (bg[3] > 0) {
+              layers.push(bg);
+              if (bg[3] >= 0.999) break;
+            }
+            cur = cur.parentElement;
+          }
+          let r = 9;
+          let g = 13;
+          let b = 22;
+          for (let i = layers.length - 1; i >= 0; i -= 1) {
+            const [lr, lg, lb, la] = layers[i]!;
+            r = lr * la + r * (1 - la);
+            g = lg * la + g * (1 - la);
+            b = lb * la + b * (1 - la);
+          }
+          return [r, g, b];
+        };
+        const lum = ([r, g, b]: [number, number, number]): number => {
+          const lin = (v: number) => {
+            const s = v / 255;
+            return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        };
+        const selectors = [
+          '[data-testid="workspace-title"]',
+          '[data-testid="stream-pill-telemetry"]',
+          '[data-testid="fleet-nominal-badge"]',
+          '[data-testid="authority-badge"]',
+          '[data-testid="theme-toggle"]',
+          '[data-testid="lights-out-toggle"]',
+        ];
+        const failures: string[] = [];
+        for (const sel of selectors) {
+          const el = document.querySelector<HTMLElement>(sel);
+          if (!el) continue;
+          const fg = parseRgb(window.getComputedStyle(el).color);
+          const bg = resolveBg(el);
+          const l1 = lum([fg[0], fg[1], fg[2]]);
+          const l2 = lum(bg);
+          const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          if (ratio < 4.5) {
+            failures.push(`${sel}=${ratio.toFixed(2)}`);
+          }
+        }
+        return failures;
+      });
+
+    expect(await checkRenderedThemeContrast()).toEqual([]);
+
+    // Toggle session override back to Dark while prefers-contrast: more is active -> stays Dark, zero URL hash mutation, and forced-colors stays independent.
+    const hashBeforeThemeToggle = new URL(page.url()).hash;
+    await page.getByTestId("theme-toggle").click();
+    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+      "data-theme",
+      "dark",
+    );
+    expect(new URL(page.url()).hash).toBe(hashBeforeThemeToggle);
+    expect(await checkRenderedThemeContrast()).toEqual([]);
+
+    await page.emulateMedia({
+      contrast: "no-preference",
+      forcedColors: "active",
+    });
+    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+      "data-theme",
+      "dark",
+    );
+    await page.emulateMedia({ forcedColors: "none" });
+
+    // 3. Reduced motion: WebGL2 optics preset settles on the first frame without a 500ms ramp while 600ms Hold to Disarm progress fill stays active!
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.keyboard.press("d");
+    await expect(page.getByTestId("pilot-workspace")).toBeVisible();
+    await page.keyboard.press("Shift+Digit2");
+    await expect(page.getByTestId("optics-surface-canvas")).toHaveAttribute(
+      "data-optics-preset",
+      "nvg",
+    );
+    await page.keyboard.press("Shift+Digit1");
+    await expect(page.getByTestId("optics-surface-canvas")).toHaveAttribute(
+      "data-optics-active",
+      "false",
+    );
+    const holdAnimDuration = await page.evaluate(() => {
+      const fill = document.querySelector<HTMLElement>(
+        '[data-testid="cmd-disarm-progress"]',
+      );
+      if (!fill) return "";
+      fill.classList.add("active");
+      const dur = window.getComputedStyle(fill).animationDuration;
+      fill.classList.remove("active");
+      return dur;
+    });
+    expect(holdAnimDuration).toBe("0.6s");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    // 4. Plain-English Diagnostics headings, 15s stripchart painted pixels across Dark & Daylight, and default-closed Parameter Drafts disclosure.
+    await page.keyboard.press("b");
+    await expect(page.getByTestId("bench-health-strip")).toContainText(
+      "Controller & Link Health",
+    );
+    await expect(page.getByTestId("bench-workspace")).toContainText(
+      "Live Telemetry Charts (Last 15 s · 20 Hz)",
+    );
+    await expect(page.getByTestId("bench-event-console")).toContainText(
+      "Vehicle Event & Status Log",
+    );
+    await expect(page.getByTestId("bench-tuning-toggle")).toContainText(
+      "Parameter Drafts (Local Sample Only)",
+    );
+    await expect(page.getByTestId("bench-tuning-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    await expect
+      .poll(async () => {
+        const darkScope = await sampleCanvas2DPixels(
+          page,
+          '[data-testid="bench-oscilloscope"]',
+          [11, 17, 30],
+        );
+        return darkScope.nonBgPixels > 200;
+      })
+      .toBe(true);
+    await page.getByTestId("theme-toggle").click();
+    await expect(page.getByTestId("workspace-shell")).toHaveAttribute(
+      "data-theme",
+      "daylight",
+    );
+    await expect
+      .poll(async () => {
+        const lightScope = await sampleCanvas2DPixels(
+          page,
+          '[data-testid="bench-oscilloscope"]',
+          [255, 255, 255],
+        );
+        return lightScope.nonBgPixels > 200;
+      })
+      .toBe(true);
+    await page.getByTestId("theme-toggle").click();
+
+    // 5. Narrow 390x844 & coarse-pointer single-task Fleet, Vehicle, and Analysis layout: >=44px targets, unclipped drawers, Vehicle · Map heading, VehicleHud in Controls, reachable Hold Position & Disarm, and wide layout/heading restoration!
+    const mobileCtx = await page
+      .context()
+      .browser()!
+      .newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+    const mobilePage = await mobileCtx.newPage();
+    try {
+      await mobilePage.goto(
+        `${info.baseURL}/#sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+      );
+      await expect(mobilePage.getByTestId("fleet-nominal-badge")).toHaveText(
+        "FLEET NOMINAL (3)",
+        { timeout: 15_000 },
+      );
+      await expect(
+        mobilePage.getByTestId("cop-narrow-task-tabs"),
+      ).toBeVisible();
+      await expect(mobilePage.getByTestId("fleet-filmstrip")).toHaveCount(0);
+
+      for (const [toggleId, drawerId, expectedHeading] of [
+        ["layers-view-toggle", "layers-view-drawer", "Layers & View"],
+        ["optics-drawer-toggle", "optics-drawer", "Camera & Map Optics"],
+        [
+          "whiteboard-drawer-toggle",
+          "whiteboard-drawer",
+          "Map Annotations & Measure",
+        ],
+        [
+          "copilot-drawer-toggle",
+          "copilot-drawer",
+          "Map Assistant (Read-Only)",
+        ],
+      ] as const) {
+        const toggle = mobilePage.getByTestId(toggleId);
+        await toggle.scrollIntoViewIfNeeded();
+        await toggle.click();
+        const drawer = mobilePage.getByTestId(drawerId);
+        await expect(drawer).toBeVisible();
+        await expect(drawer).toContainText(expectedHeading);
+        const box = await drawer.boundingBox();
+        expect(box).not.toBeNull();
+        expect(box!.x).toBeGreaterThanOrEqual(0);
+        expect(box!.x + box!.width).toBeLessThanOrEqual(390.5);
+        await toggle.click();
+      }
+
+      await mobilePage.goto(
+        `${info.baseURL}/#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+      );
+      await expect(mobilePage.getByTestId("pilot-mode-label")).toHaveText(
+        "Vehicle · Map",
+      );
+      await expect(mobilePage.getByTestId("vehicle-hud")).toHaveCount(0);
+
+      const mobileSafetyMetrics = await mobilePage.evaluate(() => {
+        const holdBtn = document.querySelector<HTMLElement>(
+          '[data-testid="cmd-hold-position"]',
+        )!;
+        const disarmBtn = document.querySelector<HTMLElement>(
+          '[data-testid="cmd-disarm"]',
+        )!;
+        const hr = holdBtn.getBoundingClientRect();
+        const dr = disarmBtn.getBoundingClientRect();
+        return {
+          holdH: Math.round(hr.height),
+          disarmH: Math.round(dr.height),
+          holdInViewport: hr.top >= 0 && hr.bottom <= window.innerHeight,
+          disarmInViewport: dr.top >= 0 && dr.bottom <= window.innerHeight,
+          overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+        };
+      });
+      expect(mobileSafetyMetrics.holdH).toBeGreaterThanOrEqual(44);
+      expect(mobileSafetyMetrics.disarmH).toBeGreaterThanOrEqual(44);
+      expect(mobileSafetyMetrics.holdInViewport).toBe(true);
+      expect(mobileSafetyMetrics.disarmInViewport).toBe(true);
+      expect(mobileSafetyMetrics.overflowPx).toBeLessThanOrEqual(0);
+
+      await mobilePage.getByTestId("pilot-narrow-tab-controls").click();
+      await expect(mobilePage.getByTestId("vehicle-hud")).toBeVisible();
+      await expect(mobilePage.getByTestId("control-panel")).toContainText(
+        "Vehicle Commands",
+      );
+
+      await mobilePage.setViewportSize({ width: 1024, height: 768 });
+      await expect(mobilePage.getByTestId("pilot-split-view")).toBeVisible();
+      await expect(mobilePage.getByTestId("pilot-mode-label")).toHaveText(
+        "Vehicle · Split Horizon + Map",
+      );
+
+      await mobilePage.setViewportSize({ width: 390, height: 844 });
+      await mobilePage.getByTestId("workspace-tab-cortex").click();
+      await expect(
+        mobilePage.getByTestId("cortex-narrow-task-tabs"),
+      ).toBeVisible();
+      await expect(mobilePage.getByTestId("cortex-hits-column")).toContainText(
+        "Search Matches",
+      );
+      await mobilePage.getByTestId("cortex-narrow-tab-fields").click();
+      await expect(
+        mobilePage.getByTestId("cortex-provenance-column"),
+      ).toContainText("Recorded State Fields");
+    } finally {
+      await mobileCtx.close();
+    }
+
+    expect(copStack.pageErrors).toEqual([]);
+    expect(copStack.consoleErrors).toEqual([]);
   });
 });

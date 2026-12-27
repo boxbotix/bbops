@@ -8,6 +8,7 @@
   import {
     type TelemetrySample,
     TelemetryTraceBook,
+    computeStripchartWindow,
     lookupMeasuredSysStatus,
   } from "$lib/bench/ring-buffer";
   import {
@@ -40,6 +41,7 @@
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
   import { parseVehicleEntityId } from "$lib/uxs";
+  import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
 
   interface Props {
     telemetryStore: TelemetryStore;
@@ -60,6 +62,7 @@
   }: Props = $props();
 
   let scopeCanvasEl: HTMLCanvasElement | undefined = $state();
+  let tuningRackOpen = $state(false);
 
   interface NumericDraftEntry {
     readonly rawText: string;
@@ -361,21 +364,30 @@
       pick: (s: TelemetrySample) => number | null;
     }>,
     symmetricZero: boolean,
+    unit: string,
   ): void {
-    ctx.fillStyle = "#0b111e";
+    const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    ctx.fillStyle = palette.scopeBandBg;
     ctx.fillRect(x, y, width, height);
-    ctx.strokeStyle = "#1e293b";
+    ctx.strokeStyle = palette.scopeBandBorder;
     ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
 
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = palette.scopeTitleText;
+    ctx.font = "600 11px ui-sans-serif, system-ui, -apple-system, sans-serif";
     ctx.fillText(title, x + 8, y + 14);
 
-    if (samples.length === 0) {
-      ctx.fillStyle = "#64748b";
+    const plan = computeStripchartWindow(
+      samples,
+      series.map((s) => s.pick),
+      { symmetricZero, unit },
+    );
+
+    if (plan.state === "waiting") {
+      ctx.fillStyle = palette.scopeWaitingText;
+      ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
       ctx.fillText(
-        "Awaiting 20 Hz WS #1 telemetry samples…",
+        "Waiting for 20 Hz live telemetry…",
         x + 8,
         y + height * 0.55,
       );
@@ -383,6 +395,7 @@
     }
 
     let legendX = x + width - 8;
+    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "right";
     for (let idx = series.length - 1; idx >= 0; idx -= 1) {
       const line = series[idx];
@@ -394,55 +407,57 @@
           : `${line.label}:--`;
       ctx.fillStyle = line.color;
       ctx.fillText(tag, legendX, y + 14);
-      legendX -= ctx.measureText(tag).width + 10;
+      legendX -= (ctx.measureText?.(tag)?.width ?? tag.length * 6.5) + 10;
     }
     ctx.textAlign = "left";
 
-    let measuredCount = 0;
-    let minVal = symmetricZero ? -1 : 0;
-    let maxVal = 1;
-    for (const sample of samples) {
-      for (const line of series) {
-        const v = line.pick(sample);
-        if (v === null) continue;
-        if (measuredCount === 0 && !symmetricZero) {
-          minVal = v;
-          maxVal = v;
-        } else {
-          if (v < minVal) minVal = v;
-          if (v > maxVal) maxVal = v;
-        }
-        measuredCount += 1;
-      }
-    }
-
-    if (measuredCount === 0) {
-      ctx.fillStyle = "#64748b";
-      ctx.fillText("No measured samples in window", x + 8, y + height * 0.55);
+    if (plan.state === "unmeasured") {
+      ctx.fillStyle = palette.scopeWaitingText;
+      ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.fillText(
+        "No measured samples in last 15 s",
+        x + 8,
+        y + height * 0.55,
+      );
       return;
     }
 
-    if (symmetricZero) {
-      const bound = Math.max(Math.abs(minVal), Math.abs(maxVal), 1);
-      minVal = -bound;
-      maxVal = bound;
-    } else {
-      minVal = Math.min(0, minVal);
-      if (maxVal - minVal < 1e-3) {
-        maxVal = minVal + 1;
-      }
+    const yGutterW = Math.min(64, Math.max(46, Math.floor(width * 0.12)));
+    const plotLeft = x + yGutterW;
+    const plotRight = x + width - 10;
+    const plotWidth = Math.max(24, plotRight - plotLeft);
+    const plotTop = y + 22;
+    const plotHeight = Math.max(18, height - 38);
+    const plotBottom = plotTop + plotHeight;
+    const span = plan.maxVal - plan.minVal;
+
+    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "right";
+    for (const yTick of plan.yTicks) {
+      const ty = plotTop + (1 - yTick.norm) * plotHeight;
+      ctx.fillStyle = palette.scopeGridHairline;
+      ctx.fillRect(plotLeft, Math.round(ty), plotWidth, 1);
+      ctx.fillStyle = palette.scopeAxisText;
+      ctx.fillText(yTick.label, plotLeft - 5, ty + 3);
     }
 
-    const plotTop = y + 22;
-    const plotHeight = Math.max(16, height - 30);
-    const span = maxVal - minVal;
+    for (const xTick of plan.xTicks) {
+      const tx = plotLeft + xTick.norm * plotWidth;
+      ctx.fillStyle = palette.scopeGridHairline;
+      ctx.fillRect(Math.round(tx), plotBottom, 1, 3);
+      ctx.fillStyle = palette.scopeAxisText;
+      ctx.textAlign =
+        xTick.norm === 0 ? "left" : xTick.norm === 1 ? "right" : "center";
+      ctx.fillText(xTick.label, tx, plotBottom + 12);
+    }
+    ctx.textAlign = "left";
 
     if (symmetricZero) {
       const zeroY = plotTop + plotHeight * 0.5;
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
+      ctx.strokeStyle = palette.scopeGridHairline;
       ctx.beginPath();
-      ctx.moveTo(x + 4, zeroY);
-      ctx.lineTo(x + width - 4, zeroY);
+      ctx.moveTo(plotLeft, zeroY);
+      ctx.lineTo(plotRight, zeroY);
       ctx.stroke();
     }
 
@@ -455,9 +470,8 @@
       let hasLineSegment = false;
       let lastPx = 0;
       let lastPy = 0;
-      for (let i = 0; i < samples.length; i += 1) {
-        const sample = samples[i]!;
-        const v = line.pick(sample);
+      for (const entry of plan.visibleSamples) {
+        const v = line.pick(entry.sample);
         if (v === null) {
           if (runLength === 1) {
             ctx.fillRect(lastPx - 1.5, lastPy - 1.5, 3, 3);
@@ -465,11 +479,8 @@
           runLength = 0;
           continue;
         }
-        const px =
-          samples.length === 1
-            ? x + width * 0.5
-            : x + 6 + (i / (samples.length - 1)) * (width - 12);
-        const norm = (v - minVal) / span;
+        const px = plotLeft + entry.xNorm * plotWidth;
+        const norm = (v - plan.minVal) / span;
         const py = plotTop + (1 - norm) * plotHeight;
         if (runLength === 0) {
           ctx.moveTo(px, py);
@@ -548,7 +559,8 @@
 
           ctx.save();
           ctx.scale(dpr, dpr);
-          ctx.fillStyle = "#090d16";
+          const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+          ctx.fillStyle = palette.scopeOuterBg;
           ctx.fillRect(0, 0, cssWidth, cssHeight);
 
           const traceKey = selectedVehicle
@@ -570,14 +582,27 @@
             0,
             cssWidth,
             bandHeight,
-            "CH1 · BODY ANGULAR RATES (deg/s)",
+            "Roll, Pitch & Yaw Rate (deg/s)",
             samples,
             [
-              { label: "p", color: "#38bdf8", pick: (s) => s.rollRateDegS },
-              { label: "q", color: "#a78bfa", pick: (s) => s.pitchRateDegS },
-              { label: "r", color: "#22d3ee", pick: (s) => s.yawRateDegS },
+              {
+                label: "p",
+                color: palette.scopeSeries.sky,
+                pick: (s) => s.rollRateDegS,
+              },
+              {
+                label: "q",
+                color: palette.scopeSeries.violet,
+                pick: (s) => s.pitchRateDegS,
+              },
+              {
+                label: "r",
+                color: palette.scopeSeries.cyan,
+                pick: (s) => s.yawRateDegS,
+              },
             ],
             true,
+            "deg/s",
           );
 
           drawTraceBand(
@@ -586,13 +611,22 @@
             bandHeight + gap,
             cssWidth,
             bandHeight,
-            "CH2 · GROUNDSPEED & CLIMB (m/s)",
+            "Ground & Climb Speed (m/s)",
             samples,
             [
-              { label: "GS", color: "#60a5fa", pick: (s) => s.groundspeedMps },
-              { label: "VS", color: "#c084fc", pick: (s) => s.climbRateMps },
+              {
+                label: "GS",
+                color: palette.scopeSeries.blue,
+                pick: (s) => s.groundspeedMps,
+              },
+              {
+                label: "VS",
+                color: palette.scopeSeries.purple,
+                pick: (s) => s.climbRateMps,
+              },
             ],
             true,
+            "m/s",
           );
 
           drawTraceBand(
@@ -601,13 +635,22 @@
             (bandHeight + gap) * 2,
             cssWidth,
             cssHeight - (bandHeight + gap) * 2,
-            "CH3 · 0xB1 MCU LOOP & TRUNK RTT (us)",
+            "Controller Loop & Link Latency (µs)",
             samples,
             [
-              { label: "loop_dt", color: "#38bdf8", pick: (s) => s.loopDtUs },
-              { label: "rtt", color: "#818cf8", pick: (s) => s.rttUs },
+              {
+                label: "loop_dt",
+                color: palette.scopeSeries.sky,
+                pick: (s) => s.loopDtUs,
+              },
+              {
+                label: "rtt",
+                color: palette.scopeSeries.indigo,
+                pick: (s) => s.rttUs,
+              },
             ],
             false,
+            "µs",
           );
 
           ctx.restore();
@@ -636,9 +679,14 @@
   <section
     class="bench-health-bar"
     data-testid="bench-health-strip"
-    aria-label="0xB1 MCU and companion trunk timing diagnostics"
+    aria-label="Controller and link health diagnostics"
   >
-    <span class="bar-title">0xB1 MCU &amp; TRUNK DIAGNOSTICS</span>
+    <span
+      class="bar-title"
+      title="0xB1 MCU &amp; companion trunk timing diagnostics"
+    >
+      Controller &amp; Link Health
+    </span>
     {#if selectedVehicle && !selectedVehicle.poisoned}
       <div class="chip-row">
         {#each healthChips as chip (chip.key)}
@@ -660,97 +708,160 @@
           poisonedEndpoint,
         )}
       >
-        {poisonedTargetTag} is POISONED — 0xB1 MCU diagnostics failed to decode.
+        {poisonedTargetTag} is POISONED — controller health telemetry failed to decode.
       </span>
     {:else if contactSummary}
       <span class="bar-muted" data-testid="bench-contact-notice">
-        External COP contact selected ({contactSummary.title}) — source: {contactSummary.source}
+        External contact selected ({contactSummary.title}) — source: {contactSummary.source}
         · observed: {contactSummary.observedAt} · received: {contactSummary.receivedAt}
         · expires: {contactSummary.expiresAt} · uncertainty: {contactSummary.uncertaintyLabel}
-        — 0xB1 MCU diagnostics apply only to ownship UXS vehicles.
+        — controller diagnostics apply only to fleet vehicles.
       </span>
     {:else if selectedEntity && selectedEntity.kind === "generic"}
       <span class="bar-muted" data-testid="bench-nonvehicle-notice">
-        Selected entity ({selectedEntity.title ?? selectedEntity.id}) is not an
-        ownship UXS vehicle — 0xB1 MCU diagnostics are unavailable.
+        Selected entity ({selectedEntity.title ?? selectedEntity.id}) is not a
+        fleet vehicle — controller diagnostics are unavailable.
       </span>
     {:else if viewportStore.selectedEntityId}
       <span class="bar-muted" data-testid="bench-unavailable-notice">
         Entity {viewportStore.selectedEntityId} is unavailable in live Fleet data
-        — 0xB1 MCU diagnostics are withheld.
+        — controller diagnostics are withheld.
       </span>
     {:else}
       <span class="bar-muted">
-        Select an ownship UXS vehicle to inspect 0xB1 MCU loop timing and trunk
-        CRC counters.
+        Select a vehicle to inspect controller loop timing, link latency, and
+        error counters.
       </span>
     {/if}
   </section>
 
-  <div class="bench-main-grid">
-    <section
-      class="scope-panel"
-      aria-label="20 Hz telemetry stripchart oscilloscope"
-    >
-      <div class="panel-head">
-        <strong>20 HZ TELEMETRY OSCILLOSCOPE (15 S RING · 300 SAMPLES)</strong>
-        <span
-          class="muted"
-          data-testid="bench-scope-target"
-          title={selectedVehicle && !selectedVehicle.poisoned
+  <section class="scope-panel" aria-label="Live 20 Hz telemetry charts">
+    <div class="panel-head">
+      <strong>Live Telemetry Charts (Last 15 s · 20 Hz)</strong>
+      <span
+        class="muted scope-target"
+        data-testid="bench-scope-target"
+        title={selectedVehicle && !selectedVehicle.poisoned
+          ? formatBenchEndpointTooltip(
+              `${selectedTargetTag} · ${selectedVehicle.domain}`,
+              selectedVehicleEndpoint,
+            )
+          : poisonedOwnshipId
             ? formatBenchEndpointTooltip(
-                `${selectedTargetTag} · ${selectedVehicle.domain}`,
-                selectedVehicleEndpoint,
+                `${poisonedTargetTag} · POISONED`,
+                poisonedEndpoint,
               )
-            : poisonedOwnshipId
-              ? formatBenchEndpointTooltip(
-                  `${poisonedTargetTag} · POISONED`,
-                  poisonedEndpoint,
-                )
-              : undefined}
-        >
-          {#if selectedVehicle && !selectedVehicle.poisoned}
-            {selectedTargetTag} · {selectedVehicle.domain}
-          {:else if poisonedOwnshipId}
-            {poisonedTargetTag} · POISONED
-          {:else}
-            STANDBY
-          {/if}
-        </span>
-      </div>
-      <canvas
-        bind:this={scopeCanvasEl}
-        class="scope-canvas"
-        data-testid="bench-oscilloscope"
-        aria-label="20 Hz telemetry oscilloscope canvas"
-        tabindex="-1"
-        onpointerdown={() => scopeCanvasEl?.focus?.({ preventScroll: true })}
-      ></canvas>
-    </section>
-
-    <section
-      class="tuning-panel"
-      data-testid="bench-tuning-rack"
-      aria-label="Offline parameter staging rack"
-    >
-      <div class="panel-head">
-        <strong>LOCAL PARAMETER STAGING</strong>
-        {#if commandableVehicle}
-          <div class="panel-head-pills">
-            <span
-              class="provenance-pill source-{baselineSource}"
-              data-testid="bench-baseline-source-badge"
-              data-baseline-source={baselineSource}
-            >
-              {provenanceCopy?.badge}
-            </span>
-            <span class="diff-pill" data-testid="bench-staged-count">
-              {stagedDiffs.length} staged
-            </span>
-          </div>
+            : undefined}
+      >
+        {#if selectedVehicle && !selectedVehicle.poisoned}
+          {selectedTargetTag} · {selectedVehicle.domain}
+        {:else if poisonedOwnshipId}
+          {poisonedTargetTag} · POISONED
+        {:else}
+          Standby
         {/if}
-      </div>
+      </span>
+    </div>
+    <canvas
+      bind:this={scopeCanvasEl}
+      class="scope-canvas"
+      data-testid="bench-oscilloscope"
+      aria-label="20 Hz telemetry oscilloscope canvas"
+      tabindex="-1"
+      onpointerdown={() => scopeCanvasEl?.focus?.({ preventScroll: true })}
+    ></canvas>
+  </section>
 
+  <section
+    class="event-console"
+    data-testid="bench-event-console"
+    aria-label="Vehicle event and status log"
+  >
+    <div class="panel-head">
+      <strong>Vehicle Event &amp; Status Log ({eventRows.length})</strong>
+      {#if eventRows.length > 0}
+        <button
+          type="button"
+          class="secondary-btn"
+          onclick={() => telemetryStore.clearEvents()}
+        >
+          Clear Log
+        </button>
+      {/if}
+    </div>
+    {#if eventRows.length === 0}
+      <p class="muted">No vehicle status or authority events recorded.</p>
+    {:else}
+      <ul class="console-list" data-testid="transition-event-timeline">
+        {#each eventRows as row (row.key)}
+          <li class="console-line">
+            {#if row.entityId}
+              <button
+                type="button"
+                class="event-btn"
+                onclick={() => {
+                  viewportStore.selectEntity(row.entityId);
+                  onSyncHash?.(viewportStore.toUrlHash());
+                }}
+              >
+                <span class="console-tag">{row.headline}</span>
+                <span>{row.detail}</span>
+              </button>
+            {:else}
+              <span class="console-tag">{row.headline}</span>
+              <span>{row.detail}</span>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+
+  <section
+    class="tuning-panel"
+    data-testid="bench-tuning-rack"
+    aria-label="Parameter drafts local sample staging"
+  >
+    <div class="panel-head">
+      <button
+        type="button"
+        class="tuning-disclosure-btn"
+        data-testid="bench-tuning-toggle"
+        aria-expanded={tuningRackOpen}
+        aria-controls="bench-tuning-body"
+        onclick={() => {
+          tuningRackOpen = !tuningRackOpen;
+        }}
+      >
+        <span class="disclosure-title">
+          Parameter Drafts (Local Sample Only)
+        </span>
+        <span class="disclosure-state">
+          {tuningRackOpen ? "Hide ▴" : "Show ▾"}
+        </span>
+      </button>
+      {#if commandableVehicle}
+        <div class="panel-head-pills">
+          <span
+            class="provenance-pill source-{baselineSource}"
+            data-testid="bench-baseline-source-badge"
+            data-baseline-source={baselineSource}
+          >
+            {provenanceCopy?.badge}
+          </span>
+          <span class="diff-pill" data-testid="bench-staged-count">
+            {stagedDiffs.length} staged
+          </span>
+        </div>
+      {/if}
+    </div>
+
+    <div
+      id="bench-tuning-body"
+      class="tuning-body"
+      data-testid="bench-tuning-body"
+      hidden={!tuningRackOpen}
+    >
       {#if commandableVehicle && activeDraft && baseline && provenanceCopy}
         <div
           class="provenance-banner source-{baselineSource}"
@@ -785,14 +896,14 @@
                 <path
                   d="M 10 40 A 24 24 0 1 1 54 40"
                   fill="none"
-                  stroke="#1e293b"
+                  stroke="var(--ui-border-subtle, #243248)"
                   stroke-width="6"
                   stroke-linecap="round"
                 />
                 <path
                   d="M 10 40 A 24 24 0 1 1 54 40"
                   fill="none"
-                  stroke="#38bdf8"
+                  stroke="var(--ui-interactive-primary, #3b82f6)"
                   stroke-width="6"
                   stroke-linecap="round"
                   pathLength="100"
@@ -949,11 +1060,11 @@
           <div class="summary-head">
             <strong
               title={formatBenchEndpointTooltip(
-                `LOCAL DRAFT SUMMARY · TARGET ${commandableTargetTag} (${commandableVehicle.domain})`,
+                `Local Draft Summary · Target ${commandableTargetTag} (${commandableVehicle.domain})`,
                 commandableEndpoint,
               )}
             >
-              LOCAL DRAFT SUMMARY · TARGET {commandableTargetTag} ({commandableVehicle.domain})
+              Local Draft Summary · Target {commandableTargetTag} ({commandableVehicle.domain})
             </strong>
             <span class="muted">
               {baselineSource === "vehicle-reported"
@@ -1062,54 +1173,7 @@
           </div>
         {/if}
       {/if}
-    </section>
-  </div>
-
-  <section
-    class="event-console"
-    data-testid="bench-event-console"
-    aria-label="Lane 3 transition and STATUSTEXT console"
-  >
-    <div class="panel-head">
-      <strong
-        >LANE 3 TRANSITION &amp; STATUSTEXT CONSOLE ({eventRows.length})</strong
-      >
-      {#if eventRows.length > 0}
-        <button
-          type="button"
-          class="secondary-btn"
-          onclick={() => telemetryStore.clearEvents()}
-        >
-          Clear Log
-        </button>
-      {/if}
     </div>
-    {#if eventRows.length === 0}
-      <p class="muted">No Lane 3 transition or STATUSTEXT frames received.</p>
-    {:else}
-      <ul class="console-list" data-testid="transition-event-timeline">
-        {#each eventRows as row (row.key)}
-          <li class="console-line">
-            {#if row.entityId}
-              <button
-                type="button"
-                class="event-btn"
-                onclick={() => {
-                  viewportStore.selectEntity(row.entityId);
-                  onSyncHash?.(viewportStore.toUrlHash());
-                }}
-              >
-                <span class="console-tag">{row.headline}</span>
-                <span>{row.detail}</span>
-              </button>
-            {:else}
-              <span class="console-tag">{row.headline}</span>
-              <span>{row.detail}</span>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {/if}
   </section>
 </div>
 
@@ -1120,8 +1184,8 @@
     flex-direction: column;
     gap: 8px;
     min-height: 480px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .bench-health-bar,
@@ -1130,7 +1194,7 @@
   .event-console {
     padding: 10px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
   }
 
@@ -1142,21 +1206,25 @@
   }
 
   .bar-title {
-    font-size: 10px;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    letter-spacing: 0.05em;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .bar-muted,
   .muted {
     margin: 0;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
+  }
+
+  .scope-target {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .seam-note {
     margin: 0;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
     line-height: 1.4;
   }
 
@@ -1169,33 +1237,31 @@
   .diag-chip {
     display: inline-flex;
     gap: 4px;
-    padding: 2px 7px;
-    border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .diag-chip strong {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .diag-chip.severity-error {
-    color: var(--status-error, #ef4444);
+    color: var(--status-error-text, #fca5a5);
     background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
     border-color: var(--status-error, #ef4444);
   }
 
   .diag-chip.severity-warning {
-    color: var(--status-warning, #f59e0b);
+    color: var(--status-warning-text, #fbbf24);
     background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border-color: var(--status-warning, #f59e0b);
   }
 
   .diag-chip.severity-nominal {
-    color: var(--ui-text-secondary, #94a3b8);
-  }
-
-  .bench-main-grid {
-    flex: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
-    gap: 8px;
-    min-height: 340px;
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .scope-panel,
@@ -1206,12 +1272,49 @@
     min-width: 0;
   }
 
+  .tuning-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .tuning-body[hidden] {
+    display: none;
+  }
+
+  .tuning-disclosure-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    font: inherit;
+    font-size: var(--ui-type-body, 13px);
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .disclosure-state {
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
   .panel-head {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+
+  .panel-head > strong {
+    font-size: var(--ui-type-body, 13px);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .panel-head-pills {
@@ -1226,32 +1329,35 @@
     width: 100%;
     min-height: 300px;
     border-radius: 4px;
-    background: #090d16;
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .provenance-pill,
   .diff-pill {
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .provenance-pill {
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    background: rgba(56, 189, 248, 0.12);
-    color: #e0f2fe;
+    border: 1px solid var(--status-info, #38bdf8);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    color: var(--status-info-text, #7dd3fc);
     font-weight: 700;
   }
 
   .provenance-pill.source-vehicle-reported {
-    border-color: rgba(167, 139, 250, 0.5);
-    background: rgba(167, 139, 250, 0.14);
-    color: #ede9fe;
+    border-color: var(--skg-node-generic, #c4b5fd);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--skg-node-generic, #c4b5fd);
   }
 
   .diff-pill {
-    border: 1px solid var(--ui-border-interactive, #3b82f6);
-    color: var(--ui-text-primary, #e2e8f0);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .provenance-banner {
@@ -1260,30 +1366,30 @@
     gap: 4px;
     padding: 8px 10px;
     border-radius: 5px;
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--status-info, #38bdf8);
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .provenance-banner.source-vehicle-reported {
-    border-color: rgba(167, 139, 250, 0.4);
+    border-color: var(--skg-node-generic, #c4b5fd);
   }
 
   .provenance-headline {
     margin: 0;
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font-weight: 700;
     line-height: 1.35;
   }
 
   .provenance-subline {
     margin: 0;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
     line-height: 1.35;
   }
 
   .dial-row {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 8px;
   }
 
@@ -1305,20 +1411,22 @@
   }
 
   .param-label {
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .param-readout {
-    font-size: 11px;
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-primary, #f1f5f9);
     font-variant-numeric: tabular-nums;
   }
 
   .param-meta {
-    font-size: 9.5px;
-    color: var(--ui-text-muted, #64748b);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-muted, #94a3b8);
     line-height: 1.3;
     font-variant-numeric: tabular-nums;
   }
@@ -1331,33 +1439,34 @@
   }
 
   .numeric-input {
-    width: 72px;
+    width: 78px;
     min-width: 0;
     padding: 3px 5px;
     border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: #0b111e;
-    color: var(--ui-text-primary, #e2e8f0);
-    font: inherit;
-    font-size: 10.5px;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
     font-variant-numeric: tabular-nums;
   }
 
   .numeric-input.invalid {
     border-color: var(--status-warning, #f59e0b);
-    background: rgba(245, 158, 11, 0.1);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
   }
 
   .unit-suffix {
-    font-size: 10px;
-    color: var(--ui-text-secondary, #94a3b8);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
     white-space: nowrap;
   }
 
   .dial-card input[type="range"],
   .slider-row input[type="range"] {
     width: 100%;
-    accent-color: #38bdf8;
+    accent-color: var(--ui-interactive-primary, #3b82f6);
   }
 
   .slider-list {
@@ -1399,16 +1508,17 @@
 
   .param-validation-error {
     margin: 2px 0 0;
-    color: var(--status-warning, #fbbf24);
-    font-size: 10px;
+    color: var(--status-warning-text, #fbbf24);
+    font-size: var(--ui-type-meta, 12px);
     line-height: 1.3;
     text-align: left;
   }
 
   .delta-tag {
     font-style: normal;
-    color: #38bdf8;
-    font-size: 10px;
+    font-family: var(--ui-font-mono);
+    color: var(--status-info-text, #7dd3fc);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .change-summary {
@@ -1417,8 +1527,8 @@
     gap: 6px;
     padding: 8px 10px;
     border-radius: 5px;
-    border: 1px solid var(--ui-border-subtle, #1e293b);
-    background: #0b111e;
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
   }
 
   .summary-head {
@@ -1427,12 +1537,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .summary-empty {
     margin: 0;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .summary-diff-list {
@@ -1457,17 +1567,19 @@
   }
 
   .diff-item-label {
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
     font-weight: 600;
   }
 
   .diff-item-values {
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-mono);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .diff-item-bounds {
-    font-size: 9.5px;
-    color: var(--ui-text-muted, #64748b);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .tuning-footer {
@@ -1480,22 +1592,23 @@
   .secondary-btn,
   .primary-btn {
     padding: 5px 10px;
-    border-radius: 4px;
+    border-radius: 5px;
     font: inherit;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
   }
 
   .secondary-btn {
-    border: 1px solid var(--ui-border-strong, #334155);
+    border: 1px solid var(--ui-border-strong, #475569);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .primary-btn {
     border: 1px solid var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.2);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font-weight: 700;
   }
 
@@ -1510,7 +1623,7 @@
     padding: 10px;
     border-radius: 5px;
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .dormant-draft-box {
@@ -1521,16 +1634,16 @@
     gap: 8px;
     padding: 8px 10px;
     border-radius: 5px;
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    background: rgba(56, 189, 248, 0.08);
-    color: var(--ui-text-primary, #e2e8f0);
+    border: 1px solid var(--status-info, #38bdf8);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .console-list {
     list-style: none;
     margin: 8px 0 0;
     padding: 0;
-    max-height: 140px;
+    max-height: 160px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -1551,7 +1664,7 @@
     flex-wrap: wrap;
     gap: 8px;
     width: 100%;
-    padding: 0;
+    padding: 2px 0;
     border: none;
     background: transparent;
     color: inherit;
@@ -1561,13 +1674,8 @@
   }
 
   .console-tag {
-    color: #38bdf8;
+    font-family: var(--ui-font-mono);
+    color: var(--status-info-text, #7dd3fc);
     font-weight: 600;
-  }
-
-  @media (max-width: 980px) {
-    .bench-main-grid {
-      grid-template-columns: 1fr;
-    }
   }
 </style>

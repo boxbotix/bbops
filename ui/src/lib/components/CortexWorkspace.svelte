@@ -32,20 +32,28 @@
   import {
     type VehicleCollisionIndex,
     buildVehicleCollisionIndex,
+    stepTablistIndex,
   } from "$lib/hud/view-model";
   import {
     SKG_EDGE_PALETTE,
+    type SigmaLabelSettingsLike,
+    type SigmaNodeRenderDataLike,
     drawSkgNodeHover,
     drawSkgNodeLabel,
     syncTopologyToGraph,
   } from "$lib/skg/graphology-adapter";
-  import { LayoutController } from "$lib/skg/sigma-layout";
+  import {
+    DEFAULT_FA2_AUTO_STOP_MS,
+    LayoutController,
+  } from "$lib/skg/sigma-layout";
   import type { SkgStore } from "$lib/stores/skg.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
+  import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
 
   export interface CortexSigmaRenderer {
     refresh(): void;
     kill(): void;
+    setSetting?(key: string, value: unknown): void;
     on(
       event: "clickNode" | "enterNode" | "leaveNode",
       handler: (payload: { node: string }) => void,
@@ -65,6 +73,7 @@
     graphqlClient: GraphQLClient;
     searchClient?: GraphSearchClient;
     analysisSession?: AnalysisSessionStore;
+    viewportWidth?: number;
     probeWebGL?: () => boolean;
     loadSigma?: () => Promise<CortexSigmaConstructor>;
     onSyncHash?: (hash: string) => void;
@@ -99,10 +108,56 @@
     graphqlClient,
     searchClient = createGraphSearchClient(),
     analysisSession,
+    viewportWidth,
     probeWebGL = probeWebGLSupport,
     loadSigma = defaultLoadSigma,
     onSyncHash,
   }: Props = $props();
+
+  let localViewportWidth = $state(
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  const resolvedWidth = $derived(viewportWidth ?? localViewportWidth);
+  const isNarrowMobile = $derived(resolvedWidth <= 480);
+
+  type CortexNarrowTask = "matches" | "graph" | "fields";
+  const CORTEX_NARROW_TASKS: readonly CortexNarrowTask[] = [
+    "matches",
+    "graph",
+    "fields",
+  ];
+  let narrowTask = $state<CortexNarrowTask>("matches");
+  let narrowMatchesTabEl: HTMLButtonElement | undefined = $state();
+  let narrowGraphTabEl: HTMLButtonElement | undefined = $state();
+  let narrowFieldsTabEl: HTMLButtonElement | undefined = $state();
+
+  function handleNarrowTaskKeydown(
+    task: CortexNarrowTask,
+    ev: KeyboardEvent,
+  ): void {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+    const currentIdx = CORTEX_NARROW_TASKS.indexOf(task);
+    const nextIdx = stepTablistIndex(
+      currentIdx,
+      ev.key,
+      CORTEX_NARROW_TASKS.length,
+    );
+    if (nextIdx === null) {
+      return;
+    }
+    ev.preventDefault();
+    const nextTask = CORTEX_NARROW_TASKS[nextIdx] ?? "matches";
+    narrowTask = nextTask;
+    const el =
+      nextTask === "matches"
+        ? narrowMatchesTabEl
+        : nextTask === "graph"
+          ? narrowGraphTabEl
+          : narrowFieldsTabEl;
+    el?.focus({ preventScroll: true });
+  }
 
   let ownedFallbackSession: AnalysisSessionStore | null = null;
   function getFallbackSession(): AnalysisSessionStore {
@@ -275,9 +330,25 @@
     if (sigmaInstance) {
       sigmaInstance.refresh();
       if (structureChanged && graph.order > 1 && graph.size > 0) {
-        layoutController.start(graph);
+        layoutController.start(graph, DEFAULT_FA2_AUTO_STOP_MS, {
+          reducedMotion: viewportStore.prefersReducedMotion,
+        });
       }
     }
+  });
+
+  $effect(() => {
+    if (viewportStore.prefersReducedMotion && layoutRunning) {
+      layoutController.stop();
+    }
+  });
+
+  $effect(() => {
+    const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    sigmaInstance?.setSetting?.("labelColor", {
+      color: palette.sigmaLabelText,
+    });
+    sigmaInstance?.refresh();
   });
 
   $effect(() => {
@@ -300,15 +371,24 @@
           return;
         }
         syncTopologyToGraph(graph, causalSubgraph);
+        const initialPalette = resolveCanvasThemePalette(viewportStore.uiTheme);
         const renderer = new Sigma(graph, container, {
           renderEdgeLabels: false,
           stagePadding: 32,
           defaultNodeColor: "#60a5fa",
           defaultEdgeColor: SKG_EDGE_PALETTE.default,
-          labelColor: { color: "#e2e8f0" },
-          labelSize: 11,
-          defaultDrawNodeLabel: drawSkgNodeLabel,
-          defaultDrawNodeHover: drawSkgNodeHover,
+          labelColor: { color: initialPalette.sigmaLabelText },
+          labelSize: 12,
+          defaultDrawNodeLabel: (
+            context: CanvasRenderingContext2D,
+            data: SigmaNodeRenderDataLike,
+            settings: SigmaLabelSettingsLike,
+          ) => drawSkgNodeLabel(context, data, settings, viewportStore.uiTheme),
+          defaultDrawNodeHover: (
+            context: CanvasRenderingContext2D,
+            data: SigmaNodeRenderDataLike,
+            settings: SigmaLabelSettingsLike,
+          ) => drawSkgNodeHover(context, data, settings, viewportStore.uiTheme),
           nodeReducer: (node: string, data: Record<string, unknown>) => {
             const res = { ...data };
             const focusId = hoveredNodeId ?? session.inspectedEntityId;
@@ -321,7 +401,9 @@
                 !graph.areNeighbors(focusId, node) &&
                 graph.size > 0
               ) {
-                res.color = "#1e293b";
+                res.color = resolveCanvasThemePalette(
+                  viewportStore.uiTheme,
+                ).sigmaDimmedNode;
                 res.label = "";
               }
             }
@@ -344,7 +426,9 @@
         sigmaReady = true;
         renderer.refresh();
         if (graph.order > 1 && graph.size > 0) {
-          layoutController.start(graph);
+          layoutController.start(graph, DEFAULT_FA2_AUTO_STOP_MS, {
+            reducedMotion: viewportStore.prefersReducedMotion,
+          });
         }
       })
       .catch(() => {
@@ -371,8 +455,18 @@
     isUnmounted = false;
     webglAvailable = probeWebGL();
     mounted = true;
+    const syncLocalWidth = (): void => {
+      localViewportWidth = window.innerWidth;
+    };
+    if (viewportWidth === undefined && typeof window !== "undefined") {
+      syncLocalWidth();
+      window.addEventListener("resize", syncLocalWidth);
+    }
 
     return () => {
+      if (viewportWidth === undefined && typeof window !== "undefined") {
+        window.removeEventListener("resize", syncLocalWidth);
+      }
       isUnmounted = true;
       mounted = false;
       sigmaReady = false;
@@ -400,7 +494,7 @@
     data-testid="cortex-query-bar"
     onsubmit={(ev) => session.executeSearch(ev)}
   >
-    <div class="tier-pills" role="group" aria-label="Analysis SKG query tier">
+    <div class="tier-pills" role="group" aria-label="Analysis search tier">
       {#each CORTEX_QUERY_TIERS as tier (tier)}
         <button
           type="button"
@@ -412,7 +506,7 @@
             session.setActiveTier(tier);
           }}
         >
-          {tier.toUpperCase()}
+          {tier.charAt(0).toUpperCase() + tier.slice(1)}
         </button>
       {/each}
     </div>
@@ -422,8 +516,8 @@
       class="query-input"
       data-testid="cortex-query-input"
       placeholder={session.activeTier === "semantic"
-        ? "Predicate pattern (e.g. uxs.authority.state or cop.contact.source)…"
-        : "Search SKG entities, callsigns, descriptions, or causal links…"}
+        ? "Field pattern (for example uxs.authority.state or cop.contact.source)…"
+        : "Search vehicles, contacts, callsigns, or state fields…"}
       bind:value={session.queryText}
     />
 
@@ -433,7 +527,7 @@
       data-testid="cortex-query-submit"
       disabled={session.queryText.trim().length === 0}
     >
-      {session.running ? "Querying…" : "Search SKG"}
+      {session.running ? "Searching…" : "Search"}
     </button>
 
     {#if session.running}
@@ -454,7 +548,7 @@
       disabled={!viewportStore.selectedEntityId && !session.inspectedEntityId}
       onclick={() => session.runFindSimilar()}
     >
-      2-Hop &amp; Similar
+      Related Entities (2-Hop)
     </button>
 
     {#if session.status !== "idle"}
@@ -545,19 +639,78 @@
     </div>
   {/if}
 
-  <div class="cortex-grid">
+  {#if isNarrowMobile}
+    <div
+      class="cortex-narrow-tabs"
+      data-testid="cortex-narrow-task-tabs"
+      role="tablist"
+      aria-label="Analysis task pane"
+    >
+      <button
+        bind:this={narrowMatchesTabEl}
+        type="button"
+        role="tab"
+        class="narrow-tab"
+        class:active={narrowTask === "matches"}
+        aria-selected={narrowTask === "matches"}
+        tabindex={narrowTask === "matches" ? 0 : -1}
+        data-testid="cortex-narrow-tab-matches"
+        onclick={() => {
+          narrowTask = "matches";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("matches", ev)}
+      >
+        Matches ({rankedHits.length})
+      </button>
+      <button
+        bind:this={narrowGraphTabEl}
+        type="button"
+        role="tab"
+        class="narrow-tab"
+        class:active={narrowTask === "graph"}
+        aria-selected={narrowTask === "graph"}
+        tabindex={narrowTask === "graph" ? 0 : -1}
+        data-testid="cortex-narrow-tab-graph"
+        onclick={() => {
+          narrowTask = "graph";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("graph", ev)}
+      >
+        Graph ({causalSubgraph.nodes.length})
+      </button>
+      <button
+        bind:this={narrowFieldsTabEl}
+        type="button"
+        role="tab"
+        class="narrow-tab"
+        class:active={narrowTask === "fields"}
+        aria-selected={narrowTask === "fields"}
+        tabindex={narrowTask === "fields" ? 0 : -1}
+        data-testid="cortex-narrow-tab-fields"
+        onclick={() => {
+          narrowTask = "fields";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("fields", ev)}
+      >
+        Fields ({citations.length})
+      </button>
+    </div>
+  {/if}
+
+  <div class="cortex-grid" class:narrow-single-task={isNarrowMobile}>
     <section
       class="cortex-col"
+      hidden={isNarrowMobile && narrowTask !== "matches"}
       data-testid="cortex-hits-column"
-      aria-label="Ranked SKG retrieval hits"
+      aria-label="Search matches"
     >
       <div class="col-head">
-        <strong>RANKED RETRIEVAL HITS ({rankedHits.length})</strong>
+        <strong>Search Matches ({rankedHits.length})</strong>
       </div>
       {#if rankedHits.length === 0}
         <p class="muted">
-          Run a Hybrid, Lexical, Semantic, or Neural query to rank matching UXS
-          and external COP entities.
+          Run a Hybrid, Lexical, Semantic, or Neural search to list matching
+          vehicles and contacts.
         </p>
       {:else}
         <ul class="hit-list">
@@ -591,23 +744,24 @@
 
     <section
       class="cortex-col subgraph-col"
+      hidden={isNarrowMobile && narrowTask !== "graph"}
       data-testid="cortex-causal-subgraph"
-      aria-label="2-hop causal evidence subgraph"
+      aria-label="2-hop relationship graph"
     >
       <div class="col-head">
         <strong>
-          CAUSAL EVIDENCE SUBGRAPH ({causalSubgraph.nodes.length} nodes ·
-          {causalSubgraph.edges.length} edges)
+          Relationship Graph ({causalSubgraph.nodes.length} nodes ·
+          {causalSubgraph.edges.length} links)
         </strong>
         {#if layoutRunning}
-          <span class="muted">ForceAtlas2 settling…</span>
+          <span class="muted">Updating layout…</span>
         {/if}
       </div>
 
       <div class="legend-row">
-        <span class="legend-chip uxs">UXS Vehicle</span>
+        <span class="legend-chip uxs">Fleet Vehicle</span>
         <span class="legend-chip contact">External Contact</span>
-        <span class="legend-chip neighbor">2-Hop Neighbor</span>
+        <span class="legend-chip neighbor">Related Entity</span>
       </div>
 
       <div
@@ -629,7 +783,7 @@
       {#if !webglAvailable}
         <div class="subgraph-fallback" data-testid="cortex-subgraph-fallback">
           {#if causalSubgraph.nodes.length === 0}
-            <p class="muted">No SKG nodes in causal scope.</p>
+            <p class="muted">No entities in relationship graph.</p>
           {:else}
             <ul class="fallback-nodes">
               {#each causalSubgraph.nodes as node (node.id)}
@@ -656,14 +810,15 @@
 
     <section
       class="cortex-col"
+      hidden={isNarrowMobile && narrowTask !== "fields"}
       data-testid="cortex-provenance-column"
-      aria-label="Grounded SKG triple citations"
+      aria-label="Recorded state fields"
     >
       <div class="col-head">
-        <strong>GROUNDED PROVENANCE ({citations.length})</strong>
+        <strong>Recorded State Fields ({citations.length})</strong>
         {#if activeContextEntityLabel}
           <span
-            class="muted"
+            class="muted mono-id"
             data-testid="cortex-target-context"
             title={activeContextEntityTooltip}
           >
@@ -685,13 +840,12 @@
           title={inspectedEntityTooltip}
         >
           Entity {inspectedEntityLabel} ({session.inspectedEntityId}) is
-          unavailable in live Fleet data — grounded SKG triple citations cannot
-          be resolved.
+          unavailable in live Fleet data — recorded state fields cannot be
+          loaded.
         </p>
       {:else if citations.length === 0}
         <p class="muted">
-          Select an entity hit or subgraph node to inspect kvRevision-grounded
-          SKG triple assertions.
+          Select a match or graph node to inspect recorded state fields.
         </p>
       {:else}
         <ul class="citation-list" data-testid="cortex-citation-list">
@@ -723,9 +877,9 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    min-height: 480px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    min-height: 360px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cortex-query-bar {
@@ -736,41 +890,47 @@
     padding: 8px 10px;
     border-radius: 6px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
   }
 
   .tier-pills {
     display: inline-flex;
-    gap: 4px;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
   }
 
   .tier-btn {
     padding: 4px 8px;
     border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ui-text-secondary, #cbd5e1);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
   }
 
   .tier-btn.active {
-    border-color: #818cf8;
-    color: var(--ui-text-primary, #e2e8f0);
-    background: rgba(129, 140, 248, 0.18);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
   }
 
   .query-input {
     flex: 1;
-    min-width: 220px;
+    min-width: 180px;
     padding: 5px 9px;
     border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: #090d16;
-    color: var(--ui-text-primary, #e2e8f0);
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
+    font-size: var(--ui-type-body, 13px);
   }
 
   .run-btn,
@@ -778,29 +938,26 @@
   .similar-btn,
   .sync-btn {
     padding: 5px 10px;
-    border-radius: 4px;
+    border-radius: 5px;
     font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
   }
 
   .run-btn {
     border: 1px solid var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.2);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font-weight: 700;
   }
 
   .cancel-btn,
-  .sync-btn {
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
-  }
-
+  .sync-btn,
   .similar-btn {
-    border: 1px solid #818cf8;
-    background: rgba(129, 140, 248, 0.14);
-    color: var(--ui-text-primary, #e2e8f0);
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .run-btn:disabled,
@@ -811,21 +968,25 @@
 
   .status-pill,
   .rev-pill {
-    padding: 2px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
+    cursor: default;
   }
 
   .status-pill {
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
     text-transform: uppercase;
   }
 
   .rev-pill {
-    border: 1px solid #818cf8;
-    color: #c7d2fe;
+    border: 1px solid var(--ui-border-subtle, #243248);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--skg-node-neighbor, #a5b4fc);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .provenance-banner,
@@ -838,41 +999,72 @@
     gap: 8px;
     padding: 6px 10px;
     border-radius: 5px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border: 1px solid var(--ui-border-subtle, #243248);
     background: var(--ui-surface-secondary, #101726);
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .provenance-banner.diverged,
   .divergence-banner {
-    border-color: rgba(56, 189, 248, 0.45);
-    background: rgba(56, 189, 248, 0.08);
-    color: var(--ui-text-primary, #e2e8f0);
+    border-color: var(--status-info, #38bdf8);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .neural-banner {
     padding: 6px 10px;
     border-radius: 5px;
-    border: 1px solid rgba(129, 140, 248, 0.45);
-    background: rgba(129, 140, 248, 0.12);
-    color: #c7d2fe;
+    border: 1px solid var(--skg-node-neighbor, #a5b4fc);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--skg-node-neighbor, #a5b4fc);
   }
 
   .error-banner {
     padding: 6px 10px;
     border-radius: 5px;
-    border: 1px solid #64748b;
-    background: rgba(51, 65, 85, 0.35);
-    color: var(--ui-text-primary, #e2e8f0);
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .unavailable-note {
     margin: 0;
     padding: 8px;
     border-radius: 4px;
-    border: 1px solid rgba(129, 140, 248, 0.4);
+    border: 1px solid var(--ui-border-subtle, #243248);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .cortex-narrow-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .narrow-tab {
+    padding: 4px 6px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 700;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .narrow-tab.active {
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
   }
 
   .cortex-grid {
@@ -880,7 +1072,15 @@
     display: grid;
     grid-template-columns: 280px minmax(0, 1fr) 320px;
     gap: 8px;
-    min-height: 400px;
+    min-height: 300px;
+  }
+
+  .cortex-grid.narrow-single-task {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cortex-col[hidden] {
+    display: none;
   }
 
   .cortex-col {
@@ -890,7 +1090,7 @@
     padding: 10px;
     border-radius: 6px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     min-width: 0;
   }
 
@@ -901,9 +1101,19 @@
     gap: 6px;
   }
 
+  .col-head > strong {
+    font-size: var(--ui-type-body, 13px);
+    color: var(--ui-text-primary, #f1f5f9);
+  }
+
+  .mono-id {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
   .muted {
     margin: 0;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .hit-list,
@@ -925,10 +1135,10 @@
     flex-direction: column;
     gap: 3px;
     padding: 6px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
     text-align: left;
     cursor: pointer;
@@ -941,7 +1151,7 @@
   }
 
   .hit-btn.selected {
-    border-color: #818cf8;
+    border-color: var(--ui-border-interactive, #3b82f6);
   }
 
   .hit-top {
@@ -951,50 +1161,51 @@
   }
 
   .verb-badge {
-    font-size: 10px;
-    color: #38bdf8;
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--status-info-text, #7dd3fc);
   }
 
   .hit-sub {
-    font-size: 10px;
-    color: var(--ui-text-secondary, #94a3b8);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .legend-row {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .legend-chip {
-    padding: 2px 6px;
+    padding: 2px 8px;
     border-radius: 999px;
-    border: 1px solid transparent;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
   }
 
   .legend-chip.uxs {
-    color: #60a5fa;
-    border-color: rgba(96, 165, 250, 0.45);
+    color: var(--skg-node-vehicle, #60a5fa);
   }
 
   .legend-chip.contact {
-    color: #22d3ee;
-    border-color: rgba(34, 211, 238, 0.45);
+    color: var(--skg-node-contact, #22d3ee);
   }
 
   .legend-chip.neighbor {
-    color: #818cf8;
-    border-color: rgba(129, 140, 248, 0.45);
+    color: var(--skg-node-neighbor, #a5b4fc);
   }
 
   .sigma-host,
   .subgraph-fallback {
     flex: 1;
-    min-height: 300px;
+    min-height: 240px;
     border-radius: 4px;
-    background: #090d16;
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
     padding: 6px;
   }
 
@@ -1018,9 +1229,9 @@
   .answer-box {
     padding: 7px 8px;
     border-radius: 4px;
-    background: rgba(56, 189, 248, 0.1);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    border: 1px solid var(--status-info, #38bdf8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .citation-card {
@@ -1036,20 +1247,24 @@
     display: flex;
     justify-content: space-between;
     gap: 6px;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cite-pred {
-    color: #38bdf8;
+    font-family: var(--ui-font-mono);
+    color: var(--status-info-text, #7dd3fc);
   }
 
   .cite-rev,
   .cite-meta {
-    color: var(--ui-text-muted, #64748b);
-    font-size: 10px;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ui-text-muted, #94a3b8);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cite-obj {
+    font-family: var(--ui-font-mono);
     word-break: break-all;
   }
 
