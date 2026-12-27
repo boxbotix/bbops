@@ -1,6 +1,6 @@
 # Proposal: Split CI into Parallel Verification Legs Behind Aggregate Required Check (`#156`)
 
-Approved-by:
+Approved-by: cglusky (2026-12-27) sha256:31264a44b961
 
 ## Decisions you are making by approving
 
