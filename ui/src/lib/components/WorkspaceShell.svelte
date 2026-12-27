@@ -1223,16 +1223,16 @@
 
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .workspace-shell {
-      padding: 6px;
+      padding: 4px;
     }
 
     .invariant-topbar {
-      gap: 4px;
-      padding: 1px 5px;
+      gap: 3px;
+      padding: 1px 4px;
     }
 
     .topbar-brand-cluster {
-      max-width: 325px;
+      max-width: 335px;
       gap: 1px;
     }
 
@@ -1242,32 +1242,37 @@
 
     .workspace-title {
       font-size: var(--ui-type-meta, 12px);
+      line-height: 1;
     }
 
     .stream-pills {
-      gap: 1px 2px;
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: flex-start;
+      gap: 1px;
     }
 
     .stream-pill {
       padding: 0 4px;
       font-size: var(--ui-type-meta, 12px);
-      line-height: 1.05;
+      line-height: 1;
       letter-spacing: -0.02em;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      max-width: 220px;
+      max-width: 175px;
       padding: 0 4px;
       font-size: var(--ui-type-meta, 12px);
+      line-height: 1;
       letter-spacing: -0.015em;
     }
 
     .workspace-switcher {
       gap: 2px;
       font-size: var(--ui-type-meta, 12px);
-      letter-spacing: -0.02em;
+      letter-spacing: -0.025em;
     }
 
     .workspace-chrome-row {
@@ -1280,12 +1285,12 @@
       height: 24px;
       padding: 0 3px;
       gap: 2px;
-      line-height: 1.05;
+      line-height: 1;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
-      padding: 0 2px;
+      padding: 0 1px;
       font-size: var(--ui-type-meta, 12px);
       line-height: 1;
     }

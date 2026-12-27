@@ -413,9 +413,10 @@
 
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .banner.compact {
-      padding: 1px 4px;
+      padding: 1px 3px;
       font-size: var(--ui-type-meta, 12px);
-      letter-spacing: -0.02em;
+      line-height: 1;
+      letter-spacing: -0.025em;
     }
 
     .banner.compact .banner-primary {
@@ -424,21 +425,22 @@
     }
 
     .banner.compact .entity-domain {
-      max-width: 68px;
+      max-width: 56px;
     }
 
     .vehicle-banner.compact [data-testid="authority-badge"],
     .vehicle-banner.compact [data-testid="armed-badge"],
     .vehicle-banner.compact [data-testid="vehicle-freshness-badge"],
     .vehicle-banner.compact [data-testid="poisoned-badge"] {
-      padding: 0 4px;
+      padding: 0 3px;
+      font-weight: 600;
     }
 
     .vehicle-banner.compact [data-testid="banner-link-tier"],
     .contact-banner.compact .contact-tag,
     .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
-      padding: 0 4px;
+      padding: 0 3px;
       font-size: var(--ui-type-meta, 12px);
     }
   }
