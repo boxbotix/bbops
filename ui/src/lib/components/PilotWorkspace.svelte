@@ -176,15 +176,6 @@
     };
   });
 
-  $effect(() => {
-    const teleopSurfaceHidden =
-      (viewportStore.pilotLayout === "map" && viewportStore.lightsOut) ||
-      (isNarrowMobile && narrowTask !== "controls");
-    if (teleopSurfaceHidden && actuationController.engaged) {
-      void actuationController.disengageTeleop({ sendZero: true });
-    }
-  });
-
   const selectedEntity = $derived(viewportStore.selectedEntity);
   const selectedVehicle = $derived(
     isVehicleEntity(selectedEntity) ? selectedEntity : null,
@@ -193,6 +184,20 @@
     isExternalContactEntity(selectedEntity) ? selectedEntity : null,
   );
   const commandableVehicle = $derived(viewportStore.selectedCommandableVehicle);
+
+  const teleopControlsVisible = $derived(
+    commandableVehicle !== null &&
+      !selectedContact &&
+      (isNarrowMobile
+        ? narrowTask === "controls"
+        : !(viewportStore.pilotLayout === "map" && viewportStore.lightsOut)),
+  );
+
+  $effect(() => {
+    if (!teleopControlsVisible && actuationController.hasTeleopSession) {
+      void actuationController.disengageTeleop({ sendZero: true });
+    }
+  });
   const collisionIndex = $derived(
     freshnessContext?.collisionIndex ??
       buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
@@ -636,35 +641,33 @@
         />
       {/if}
 
-      {#if !viewportStore.lightsOut || narrowTask === "controls"}
-        {#if commandableVehicle}
-          <div
-            class="pilot-action-seam"
-            class:compact-safety-dock={narrowTask === "surface"}
-            data-testid="pilot-guarded-actions"
-          >
-            {#if guardedActions}
-              {@render guardedActions(commandableVehicle)}
-            {:else}
-              <ControlPanel
-                vehicle={commandableVehicle}
-                {telemetryStore}
-                {skgStore}
-                {freshnessContext}
-                {collisionIndex}
-                videoLive={videoLiveForSelected}
-                compactSafetyOnly={narrowTask === "surface"}
-                onControlStateChange={handlePanelControlStateChange}
-                controller={actuationController}
-                {now}
-              />
-            {/if}
-          </div>
-        {:else if isPoisonedOwnshipSelected}
-          <div class="pilot-poisoned-guard" data-testid="pilot-poisoned-guard">
-            POISONED ENTITY — commandable actuation slot withheld.
-          </div>
-        {/if}
+      {#if commandableVehicle}
+        <div
+          class="pilot-action-seam"
+          class:compact-safety-dock={narrowTask === "surface"}
+          data-testid="pilot-guarded-actions"
+        >
+          {#if guardedActions}
+            {@render guardedActions(commandableVehicle)}
+          {:else}
+            <ControlPanel
+              vehicle={commandableVehicle}
+              {telemetryStore}
+              {skgStore}
+              {freshnessContext}
+              {collisionIndex}
+              videoLive={videoLiveForSelected}
+              compactSafetyOnly={narrowTask === "surface"}
+              onControlStateChange={handlePanelControlStateChange}
+              controller={actuationController}
+              {now}
+            />
+          {/if}
+        </div>
+      {:else if isPoisonedOwnshipSelected}
+        <div class="pilot-poisoned-guard" data-testid="pilot-poisoned-guard">
+          POISONED ENTITY — commandable actuation slot withheld.
+        </div>
       {/if}
     </div>
   {:else if viewportStore.pilotLayout === "map"}

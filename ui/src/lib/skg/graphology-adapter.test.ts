@@ -29,7 +29,14 @@ import {
   formatTransitionEvent,
   syncTopologyToGraph,
 } from "./graphology-adapter";
-import { LayoutController } from "./sigma-layout";
+import {
+  LayoutController,
+  installSigmaCameraMotionPolicy,
+  isSigmaContainerMeasurable,
+  resetSigmaCamera,
+  zoomInSigmaCamera,
+  zoomOutSigmaCamera,
+} from "./sigma-layout";
 import {
   computeWcagContrastRatio,
   resolveCanvasThemePalette,
@@ -682,7 +689,7 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
   });
 
   // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
-  it("skips ForceAtlas2 worker startup under reducedMotion while retaining seeded coordinates and paints >= 4.5:1 Sigma labels and hover pills in both Dark and Daylight themes", () => {
+  it("skips ForceAtlas2 worker startup under reducedMotion while retaining seeded coordinates and paints >= 4.5:1 Sigma labels and hover pills in both Dark and Daylight themes", async () => {
     const sectorId = "boxbotix.local.cop.geo.sector.bravo";
     const v1 = makeVehicle(1, sectorId);
     const model = buildSkgTopologyModel([v1], []);
@@ -813,6 +820,115 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
       expect(
         computeWcagContrastRatio(textFills[0]!, rectFills[0]!),
       ).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // Real installed Sigma Camera under fixed clock: reduced-motion snaps buttons, wheel (250ms), and double-click/tap (200ms) finitely on frame 1 (zero NaN), normal motion animates across rAF, and live reduced-motion flip cancels and snaps mid-animation!
+    const hadWebGL = "WebGLRenderingContext" in globalThis;
+    const hadWebGL2 = "WebGL2RenderingContext" in globalThis;
+    if (!hadWebGL) {
+      vi.stubGlobal("WebGLRenderingContext", class {});
+    }
+    if (!hadWebGL2) {
+      vi.stubGlobal("WebGL2RenderingContext", class {});
+    }
+    const { Camera } = await import("sigma");
+    let fakeNowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNowMs);
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+    const cafSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    try {
+      let reduced = true;
+      const cam = new Camera();
+      const policy = installSigmaCameraMotionPolicy(cam, () => reduced)!;
+      expect(policy).not.toBeNull();
+
+      // 1. Buttons (+, -, Fit) under reduced motion with fixed Date.now -> finite first-frame state, zero rAF, zero NaN!
+      zoomInSigmaCamera(cam, true, 150);
+      expect(cam.isAnimated()).toBe(false);
+      expect(Number.isFinite(cam.ratio)).toBe(true);
+      expect(cam.ratio).toBeCloseTo(1 / 1.5, 6);
+
+      zoomOutSigmaCamera(cam, true, 150);
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.ratio).toBeCloseTo(1, 6);
+
+      // 2. Wheel (250ms) and double-click/double-tap (200ms) gesture calls into cam.animate(...) under reduced motion -> immediate finite snap!
+      void cam.animate(
+        { x: 0.32, y: 0.68, ratio: 0.45 },
+        { duration: 250, easing: "quadraticOut" },
+      );
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.getState()).toMatchObject({
+        x: 0.32,
+        y: 0.68,
+        ratio: 0.45,
+        angle: 0,
+      });
+
+      void cam.animate(
+        { x: 0.6, y: 0.4, ratio: 0.25 },
+        { duration: 200, easing: "quadraticInOut" },
+      );
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.getState()).toMatchObject({
+        x: 0.6,
+        y: 0.4,
+        ratio: 0.25,
+      });
+
+      // Even an explicit duration: 0 call produces a finite ratio (never 0/0 NaN!).
+      void cam.animate({ ratio: 0.8 }, { duration: 0 });
+      expect(Number.isFinite(cam.ratio)).toBe(true);
+      expect(cam.ratio).toBeCloseTo(0.8, 6);
+
+      resetSigmaCamera(cam, true, 180);
+      expect(cam.getState()).toEqual({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
+
+      // 3. Normal motion animates progressively over rAF, and flipping prefersReducedMotion live snaps immediately to the target!
+      reduced = false;
+      rafQueue.length = 0;
+      zoomInSigmaCamera(cam, false, 200);
+      expect(cam.isAnimated()).toBe(true);
+      expect(cam.ratio).toBeCloseTo(1, 6);
+
+      fakeNowMs += 50;
+      rafQueue.shift()?.(fakeNowMs);
+      expect(cam.isAnimated()).toBe(true);
+      expect(cam.ratio).toBeLessThan(1);
+      expect(cam.ratio).toBeGreaterThan(1 / 1.5);
+
+      // Live prefers-reduced-motion flip mid-animation cancels rAF and settles directly on 1 / 1.5!
+      reduced = true;
+      policy.syncReducedMotion(true);
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.ratio).toBeCloseTo(1 / 1.5, 6);
+
+      // Container measurability guard rejects [hidden] ancestors so hidden graphs never initialize or refresh Sigma.
+      const hiddenParent = document.createElement("section");
+      hiddenParent.hidden = true;
+      const childHost = document.createElement("div");
+      hiddenParent.appendChild(childHost);
+      expect(isSigmaContainerMeasurable(childHost)).toBe(false);
+      hiddenParent.hidden = false;
+      expect(isSigmaContainerMeasurable(childHost)).toBe(true);
+
+      policy.dispose();
+    } finally {
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      if (!hadWebGL || !hadWebGL2) {
+        vi.unstubAllGlobals();
+      }
     }
   });
 });

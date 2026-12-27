@@ -45,6 +45,10 @@
   import {
     DEFAULT_FA2_AUTO_STOP_MS,
     LayoutController,
+    type SigmaCameraLike,
+    type SigmaCameraMotionController,
+    installSigmaCameraMotionPolicy,
+    isSigmaContainerMeasurable,
   } from "$lib/skg/sigma-layout";
   import type { SkgStore } from "$lib/stores/skg.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
@@ -53,6 +57,7 @@
   export interface CortexSigmaRenderer {
     refresh(): void;
     kill(): void;
+    getCamera?(): SigmaCameraLike;
     setSetting?(key: string, value: unknown): void;
     on(
       event: "clickNode" | "enterNode" | "leaveNode",
@@ -343,31 +348,76 @@
     }
   });
 
+  let containerSizeTick = $state(0);
+  let cameraMotionPolicy: SigmaCameraMotionController | null = null;
+  const isGraphPaneVisible = $derived(
+    !isNarrowMobile || narrowTask === "graph",
+  );
+  const canRenderSigmaInContainer = $derived.by(() => {
+    void containerSizeTick;
+    return isGraphPaneVisible && isSigmaContainerMeasurable(sigmaContainerEl);
+  });
+
+  $effect(() => {
+    const el = sigmaContainerEl;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      containerSizeTick += 1;
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
+    cameraMotionPolicy?.syncReducedMotion(viewportStore.prefersReducedMotion);
+  });
+
   $effect(() => {
     const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
-    sigmaInstance?.setSetting?.("labelColor", {
+    if (!sigmaInstance || !canRenderSigmaInContainer) {
+      return;
+    }
+    sigmaInstance.setSetting?.("labelColor", {
       color: palette.sigmaLabelText,
     });
-    sigmaInstance?.refresh();
+    sigmaInstance.refresh();
   });
 
   $effect(() => {
     void session.inspectedEntityId;
     void hoveredNodeId;
-    sigmaInstance?.refresh();
+    if (!sigmaInstance || !canRenderSigmaInContainer) {
+      return;
+    }
+    sigmaInstance.refresh();
   });
 
   $effect(() => {
-    if (!mounted || !webglAvailable || !sigmaContainerEl) {
+    if (
+      !mounted ||
+      !webglAvailable ||
+      !sigmaContainerEl ||
+      !canRenderSigmaInContainer
+    ) {
       return;
     }
     const container = sigmaContainerEl;
     let cancelled = false;
     let createdRenderer: CortexSigmaRenderer | null = null;
+    let createdCameraPolicy: SigmaCameraMotionController | null = null;
 
     void loadSigma()
       .then((Sigma) => {
-        if (cancelled || isUnmounted || !webglAvailable) {
+        if (
+          cancelled ||
+          isUnmounted ||
+          !webglAvailable ||
+          !isSigmaContainerMeasurable(container)
+        ) {
           return;
         }
         syncTopologyToGraph(graph, causalSubgraph);
@@ -410,6 +460,11 @@
             return res;
           },
         });
+        createdCameraPolicy = installSigmaCameraMotionPolicy(
+          renderer.getCamera?.(),
+          () => viewportStore.prefersReducedMotion,
+        );
+        cameraMotionPolicy = createdCameraPolicy;
         renderer.on("clickNode", ({ node }) => {
           session.selectHit(node);
         });
@@ -432,7 +487,11 @@
         }
       })
       .catch(() => {
-        if (!cancelled && !isUnmounted) {
+        if (
+          !cancelled &&
+          !isUnmounted &&
+          isSigmaContainerMeasurable(container)
+        ) {
           sigmaReady = false;
           webglAvailable = false;
         }
@@ -442,6 +501,12 @@
       cancelled = true;
       sigmaReady = false;
       layoutController.stop();
+      if (createdCameraPolicy) {
+        createdCameraPolicy.dispose();
+        if (cameraMotionPolicy === createdCameraPolicy) {
+          cameraMotionPolicy = null;
+        }
+      }
       if (createdRenderer) {
         createdRenderer.kill();
         if (sigmaInstance === createdRenderer) {
@@ -896,8 +961,8 @@
   .tier-pills {
     display: inline-flex;
     flex-wrap: wrap;
-    gap: 2px;
-    padding: 2px;
+    gap: 4px;
+    padding: 3px;
     border-radius: 6px;
     background: var(--ui-surface-inset, #0b111e);
     border: 1px solid var(--ui-border-subtle, #243248);
@@ -906,19 +971,10 @@
   .tier-btn {
     padding: 4px 8px;
     border-radius: 4px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--ui-text-secondary, #cbd5e1);
     font: inherit;
     font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     cursor: pointer;
-  }
-
-  .tier-btn.active {
-    background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #f1f5f9);
-    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
   }
 
   .query-input {

@@ -2429,7 +2429,10 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       x: number;
       y: number;
       fill: string;
+      align: string;
+      width: number;
     }> = [];
+    const gridRects: Array<{ x: number; y: number }> = [];
     const moveToXs: number[] = [];
     const lineToXs: number[] = [];
     const mock2d = {
@@ -2446,7 +2449,11 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       save: vi.fn(),
       restore: vi.fn(),
       scale: vi.fn(),
-      fillRect: vi.fn(),
+      fillRect: vi.fn((rx: number, ry: number, rw: number, rh: number) => {
+        if (rh === 1 && rw > 20) {
+          gridRects.push({ x: rx, y: ry });
+        }
+      }),
       strokeRect: vi.fn(),
       beginPath: vi.fn(),
       moveTo: (x: number) => {
@@ -2456,9 +2463,16 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
         lineToXs.push(x);
       },
       stroke: vi.fn(),
-      measureText: (txt: string) => ({ width: txt.length * 6.5 }),
+      measureText: (txt: string) => ({ width: Array.from(txt).length * 7.4 }),
       fillText: (text: string, x: number, y: number) => {
-        paintedTextEntries.push({ text, x, y, fill: currentFill });
+        paintedTextEntries.push({
+          text,
+          x,
+          y,
+          fill: currentFill,
+          align: mock2d.textAlign,
+          width: Array.from(text).length * 7.4,
+        });
       },
     } as unknown as CanvasRenderingContext2D;
     const getContextSpy = vi
@@ -2510,6 +2524,7 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
 
     const paint = (): void => {
       paintedTextEntries.length = 0;
+      gridRects.length = 0;
       moveToXs.length = 0;
       lineToXs.length = 0;
       const cb = nextRafCb;
@@ -2577,6 +2592,51 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       expect(dataMoveXs.length).toBeGreaterThanOrEqual(2);
       for (const mx of dataMoveXs) {
         expect(mx).toBeGreaterThan(500);
+      }
+
+      // Signed rates (+/-180.0 deg/s), speeds (14.2 m/s), and latency (12500.0 us) keep both left and right text edges unclipped across 350px phone and 960px desktop widths!
+      traceBook.clear();
+      traceBook.getOrCreateBuffer(1).push({
+        timestamp: 10_000,
+        rollRateDegS: -180,
+        pitchRateDegS: 12.5,
+        yawRateDegS: 180,
+        groundspeedMps: 14.2,
+        climbRateMps: -2.4,
+        loopDtUs: 2500,
+        rttUs: 12_500,
+      });
+      const scopeCanvas = hostEl.querySelector<HTMLCanvasElement>(
+        '[data-testid="bench-oscilloscope"]',
+      )!;
+      for (const canvasW of [350, 960] as const) {
+        Object.defineProperty(scopeCanvas, "clientWidth", {
+          configurable: true,
+          value: canvasW,
+        });
+        paint();
+        const yTickEntries = paintedTextEntries.filter(
+          (e) =>
+            e.align === "right" &&
+            (/(?:deg\/s|m\/s|us)$/.test(e.text) || e.text === "0"),
+        );
+        expect(yTickEntries.length).toBeGreaterThanOrEqual(6);
+        for (const yt of yTickEntries) {
+          const matchingGrid = gridRects.find(
+            (g) => Math.abs(g.y - (yt.y - 4)) <= 2,
+          );
+          expect(matchingGrid).toBeDefined();
+          const leftEdge = yt.x - yt.width;
+          const rightEdge = yt.x;
+          expect(
+            leftEdge,
+            `width=${canvasW} "${yt.text}" leftEdge`,
+          ).toBeGreaterThanOrEqual(4);
+          expect(
+            rightEdge,
+            `width=${canvasW} "${yt.text}" rightEdge vs plotLeft=${matchingGrid!.x}`,
+          ).toBeLessThanOrEqual(matchingGrid!.x - 4);
+        }
       }
 
       // Live health leads above Parameter Drafts disclosure, and operator can expand, edit, collapse, and remount default-closed even with > 0 staged drafts!

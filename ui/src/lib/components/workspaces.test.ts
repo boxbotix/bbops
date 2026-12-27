@@ -11396,12 +11396,33 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       }),
     );
 
-    const teleopCalls: Array<{
-      vx: number;
-      vy: number;
-      vz: number;
-      release?: boolean;
-    }> = [];
+    interface RecordedTeleopCall {
+      readonly session?: string;
+      readonly seq?: number;
+      readonly vx: number;
+      readonly vy: number;
+      readonly vz: number;
+      readonly yaw_rate: number;
+      readonly engage?: boolean;
+      readonly stop?: boolean;
+    }
+    const teleopCalls: RecordedTeleopCall[] = [];
+    let teleopResponder:
+      | ((req: {
+          sysid: number;
+          session?: string;
+          seq?: number;
+          vx: number;
+          vy: number;
+          vz: number;
+          yaw_rate: number;
+          engage?: boolean;
+          stop?: boolean;
+        }) => Promise<{
+          ok: true;
+          result: { sysid: number; lease_active: boolean };
+        }>)
+      | null = null;
     const controlClient: ControlClient = {
       submitCommand: vi.fn().mockResolvedValue({
         ok: true,
@@ -11409,16 +11430,23 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       }),
       submitTeleop: vi.fn().mockImplementation(async (req) => {
         teleopCalls.push({
+          session: req.session,
+          seq: req.seq,
           vx: req.vx,
           vy: req.vy,
           vz: req.vz,
-          release: req.release,
+          yaw_rate: req.yaw_rate,
+          engage: req.engage,
+          stop: req.stop,
         });
+        if (teleopResponder && !req.stop) {
+          return teleopResponder(req);
+        }
         return {
           ok: true,
           result: {
             sysid: req.sysid,
-            lease_active: req.release !== true,
+            lease_active: req.stop !== true,
           },
         };
       }),
@@ -11535,6 +11563,31 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         hostEl.querySelector('[data-testid="cop-solo-tab-skg"]')?.textContent,
       ).toContain("Details");
 
+      // Focus Map from narrow Inspector awaits DOM flush before focusing .safety-hud-canvas!
+      const flushAsync = async () => {
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+        flushSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="cop-focus-map-btn"]')!
+        .click();
+      await flushAsync();
+      expect(
+        hostEl.querySelector<HTMLElement>(".cop-canvas-wrap")!.hidden,
+      ).toBe(false);
+      expect(
+        hostEl.querySelector<HTMLElement>('[data-testid="cop-solo-rail"]')!
+          .hidden,
+      ).toBe(true);
+      expect(document.activeElement).toBe(
+        hostEl.querySelector(".safety-hud-canvas"),
+      );
+
       // 3. Wide -> Narrow -> Wide Vehicle transitions: select Split layout at 1280x800, drop to 390x844, verify accurate narrow labels, single ControlPanel, VehicleHud in Controls, teleop release on leaving Controls, and wide Split restoration on return!
       setViewport(1280, 800);
       viewportStore.setWorkspace("pilot");
@@ -11624,6 +11677,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ).toBe("true");
 
       const callsBeforeLeave = teleopCalls.length;
+      const confirmedSession = teleopCalls.at(-1)?.session;
+      expect(typeof confirmedSession).toBe("string");
       hostEl
         .querySelector<HTMLButtonElement>(
           '[data-testid="pilot-narrow-tab-surface"]',
@@ -11635,8 +11690,273 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           .querySelector('[data-testid="control-panel"]')
           ?.getAttribute("data-engaged"),
       ).toBe("false");
-      expect(teleopCalls.length).toBeGreaterThan(callsBeforeLeave);
-      expect(teleopCalls.at(-1)).toMatchObject({ vx: 0, vy: 0, vz: 0 });
+      const confirmedStops = teleopCalls
+        .slice(callsBeforeLeave)
+        .filter((c) => c.stop === true);
+      expect(confirmedStops).toHaveLength(1);
+      expect(confirmedStops[0]).toEqual({
+        session: confirmedSession,
+        seq: expect.any(Number),
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw_rate: 0,
+        engage: undefined,
+        stop: true,
+      });
+
+      // 3b. Delayed initial engage reply (45ms): leaving Controls via keyboard ArrowLeft BEFORE confirmation sends one session-specific stop:true and late reply after returning to Controls NEVER reactivates teleop!
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-narrow-tab-controls"]',
+        )!
+        .click();
+      await flushMicro();
+      let resolveDelayedEngage:
+        | ((val: {
+            ok: true;
+            result: { sysid: number; lease_active: boolean };
+          }) => void)
+        | null = null;
+      teleopResponder = () =>
+        new Promise((resolve) => {
+          resolveDelayedEngage = resolve;
+        });
+      const beforePendingIdx = teleopCalls.length;
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="teleop-engage-btn"]')!
+        .click();
+      flushSync();
+      expect(teleopCalls).toHaveLength(beforePendingIdx + 1);
+      const pendingSession = teleopCalls.at(-1)?.session;
+      expect(teleopCalls.at(-1)?.engage).toBe(true);
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+
+      // Exit Controls -> Map / Video via keyboard ArrowLeft while initial reply is still pending!
+      const controlsTabBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-narrow-tab-controls"]',
+      )!;
+      controlsTabBtn.focus();
+      controlsTabBtn.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await flushMicro();
+      const pendingStops = teleopCalls
+        .slice(beforePendingIdx + 1)
+        .filter((c) => c.stop === true);
+      expect(pendingStops).toHaveLength(1);
+      expect(pendingStops[0]).toMatchObject({
+        session: pendingSession,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw_rate: 0,
+        stop: true,
+      });
+
+      // Return to Controls and resolve the late initial reply -> stays disengaged!
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-narrow-tab-controls"]',
+        )!
+        .click();
+      await flushMicro();
+      resolveDelayedEngage!({
+        ok: true,
+        result: { sysid: 1, lease_active: true },
+      });
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+      teleopResponder = null;
+
+      // 3c. Renewal grace (renewals stalled past 240ms confirmed deadline to 250ms where engaged===false and leaseRenewalPending===true):
+      // exiting Controls sends one session-specific stop:true and resolving stalled renewals after returning to Controls NEVER reactivates teleop!
+      vi.useFakeTimers();
+      let fakePerfMs = 10_000;
+      const perfSpy = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => fakePerfMs);
+      try {
+        const beforeGraceEngageIdx = teleopCalls.length;
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="teleop-engage-btn"]',
+          )!
+          .click();
+        await flushMicro();
+        expect(
+          hostEl
+            .querySelector('[data-testid="control-panel"]')
+            ?.getAttribute("data-engaged"),
+        ).toBe("true");
+        const graceSession = teleopCalls[beforeGraceEngageIdx]?.session;
+        expect(typeof graceSession).toBe("string");
+
+        const stalledRenewalResolvers: Array<
+          (val: {
+            ok: true;
+            result: { sysid: number; lease_active: boolean };
+          }) => void
+        > = [];
+        teleopResponder = () =>
+          new Promise((resolve) => {
+            stalledRenewalResolvers.push(resolve);
+          });
+
+        // Advance +50ms (renewal #1 stalls), +50ms (renewal #2 stalls), +150ms (250ms total > 240ms confirmed lease TTL -> renewal grace!).
+        fakePerfMs += 50;
+        await vi.advanceTimersByTimeAsync(50);
+        fakePerfMs += 50;
+        await vi.advanceTimersByTimeAsync(50);
+        fakePerfMs += 150;
+        await vi.advanceTimersByTimeAsync(150);
+        flushSync();
+        expect(stalledRenewalResolvers.length).toBeGreaterThanOrEqual(1);
+        expect(
+          hostEl
+            .querySelector('[data-testid="control-panel"]')
+            ?.getAttribute("data-engaged"),
+        ).toBe("false");
+
+        const beforeGraceExitIdx = teleopCalls.length;
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="pilot-narrow-tab-surface"]',
+          )!
+          .click();
+        await flushMicro();
+        const graceStops = teleopCalls
+          .slice(beforeGraceExitIdx)
+          .filter((c) => c.stop === true);
+        expect(graceStops).toHaveLength(1);
+        expect(graceStops[0]).toMatchObject({
+          session: graceSession,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          yaw_rate: 0,
+          stop: true,
+        });
+
+        // Return to Controls and resolve all stalled renewals -> stays disengaged!
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="pilot-narrow-tab-controls"]',
+          )!
+          .click();
+        await flushMicro();
+        for (const resolveRenewal of stalledRenewalResolvers) {
+          resolveRenewal({
+            ok: true,
+            result: { sysid: 1, lease_active: true },
+          });
+        }
+        await flushMicro();
+        expect(
+          hostEl
+            .querySelector('[data-testid="control-panel"]')
+            ?.getAttribute("data-engaged"),
+        ).toBe("false");
+      } finally {
+        teleopResponder = null;
+        perfSpy.mockRestore();
+        vi.useRealTimers();
+      }
+
+      // 3d. Lights-Out + retained wide layout ("split" <-> "map") on narrow Controls & Map / Video + resize release!
+      viewportStore.setLightsOut(true);
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="teleop-engage-btn"]')!
+        .click();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+      const lightsOutNarrowIdx = teleopCalls.length;
+      // Switching retained wide layout split -> map while narrow Controls stays visible MUST NOT disengage teleop!
+      viewportStore.setPilotLayout("map");
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+      expect(
+        teleopCalls.slice(lightsOutNarrowIdx).filter((c) => c.stop === true),
+      ).toHaveLength(0);
+
+      // Resizing narrow Controls -> wide 1280x800 while pilotLayout==="map" and lightsOut===true hides ControlPanel and disengages once!
+      const resizeToWideHiddenIdx = teleopCalls.length;
+      setViewport(1280, 800);
+      await flushMicro();
+      expect(
+        teleopCalls.slice(resizeToWideHiddenIdx).filter((c) => c.stop === true),
+      ).toHaveLength(1);
+
+      // Narrow Map / Video keeps primary safety dock reachable WITH Lights-Out ON across both retained "map" and "split" wide layouts!
+      setViewport(390, 844);
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="pilot-narrow-tab-surface"]',
+        )!
+        .click();
+      flushSync();
+      for (const retainedLayout of ["map", "split"] as const) {
+        viewportStore.setPilotLayout(retainedLayout);
+        flushSync();
+        expect(
+          hostEl
+            .querySelector('[data-testid="control-panel"]')
+            ?.getAttribute("data-compact-safety"),
+        ).toBe("true");
+        expect(
+          hostEl.querySelector('[data-testid="cmd-hold-position"]'),
+        ).not.toBeNull();
+        expect(
+          hostEl.querySelector('[data-testid="cmd-disarm"]'),
+        ).not.toBeNull();
+      }
+      viewportStore.setLightsOut(false);
+      flushSync();
+
+      // Engage at wide 1280x800 Split, then resize down to 390x844 (Map / Video active) -> disengages with one session-specific stop:true!
+      setViewport(1280, 800);
+      await flushMicro();
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="teleop-engage-btn"]')!
+        .click();
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+      const beforeWideToNarrowIdx = teleopCalls.length;
+      setViewport(390, 844);
+      await flushMicro();
+      expect(
+        hostEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("false");
+      expect(
+        teleopCalls.slice(beforeWideToNarrowIdx).filter((c) => c.stop === true),
+      ).toHaveLength(1);
 
       // Resize back above 480px -> restores wide Split layout and accurate "Vehicle · Split Horizon + Live Video" heading!
       setViewport(1280, 800);

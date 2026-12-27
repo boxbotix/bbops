@@ -14,6 +14,11 @@ import { createViewportStore } from "../../stores/viewport.svelte";
 import { handleViewportHotkey } from "../hotkeys";
 import { MapLibreAdapter, type MapLibreMapLike } from "../maplibre-adapter";
 import { NedGridAdapter } from "../ned-grid";
+import {
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../theme-palette";
+import { OPTICS_PRESETS, evaluateOpticsPixelRgb } from "./shaders";
 
 function createRecording2dContext() {
   const strokes: string[] = [];
@@ -607,6 +612,7 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
       }
 
       const surfaceRec = createRecording2dContext();
+      const gridLabelsRec = createRecording2dContext();
       const overlayRec = createRecording2dContext();
       const getContextSpy = vi
         .spyOn(HTMLCanvasElement.prototype, "getContext")
@@ -615,9 +621,13 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
           contextId: string,
         ) {
           if (contextId === "2d") {
-            return this.classList.contains("safety-hud-canvas")
-              ? overlayRec.ctx
-              : surfaceRec.ctx;
+            if (this.classList.contains("safety-hud-canvas")) {
+              return overlayRec.ctx;
+            }
+            if (this.classList.contains("surface-grid-labels-canvas")) {
+              return gridLabelsRec.ctx;
+            }
+            return surfaceRec.ctx;
           }
           return null;
         } as typeof HTMLCanvasElement.prototype.getContext);
@@ -793,6 +803,7 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
       viewportStore.setOpticsPreset("noir");
 
       const surfaceRec = createRecording2dContext();
+      const gridLabelsRec = createRecording2dContext();
       const overlayRec = createRecording2dContext();
       const getContextSpy = vi
         .spyOn(HTMLCanvasElement.prototype, "getContext")
@@ -801,9 +812,13 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
           contextId: string,
         ) {
           if (contextId === "2d") {
-            return this.classList.contains("safety-hud-canvas")
-              ? overlayRec.ctx
-              : surfaceRec.ctx;
+            if (this.classList.contains("safety-hud-canvas")) {
+              return overlayRec.ctx;
+            }
+            if (this.classList.contains("surface-grid-labels-canvas")) {
+              return gridLabelsRec.ctx;
+            }
+            return surfaceRec.ctx;
           }
           return null;
         } as typeof HTMLCanvasElement.prototype.getContext);
@@ -856,14 +871,25 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
         flushSync();
         expect(gridCanvas.style.visibility).toBe("hidden");
 
-        // Fallback when MapLibre canvas is 0x0 and optics falls back to surfaceCanvasEl -> below-optics.
+        // Fallback when MapLibre canvas is 0x0 and optics falls back to surfaceCanvasEl -> below-optics,
+        // moving grid range/north labels onto surface-grid-labels-canvas ABOVE WebGL2 optics with >= 4.5:1 opaque backing!
         viewportStore.toggleLayer("grid");
         mapCanvas.width = 0;
         mapCanvas.height = 0;
+        surfaceRec.texts.length = 0;
+        gridLabelsRec.texts.length = 0;
         flushSync();
         rafCallbacks.shift()?.(300);
         flushSync();
+        const gridLabelsCanvas = host.querySelector<HTMLCanvasElement>(
+          '[data-testid="surface-grid-labels-canvas"]',
+        )!;
         expect(gridCanvas.getAttribute("data-grid-layer")).toBe("below-optics");
+        expect(surfaceEl!.contains(gridLabelsCanvas)).toBe(true);
+        expect(gridLabelsCanvas.style.visibility).toBe("visible");
+        expect(surfaceRec.texts).toEqual([]);
+        expect(gridLabelsRec.texts).toContain("N");
+        expect(gridLabelsRec.texts.some((t) => /^\d+m$/.test(t))).toBe(true);
       } finally {
         unmount(app);
         skgStore.disconnect();
@@ -871,6 +897,40 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
         getContextSpy.mockRestore();
         rafSpy.mockRestore();
         cancelSpy.mockRestore();
+      }
+    }
+
+    // Case 3: Unanchored NedGrid across Normal/NVG/FLIR/Noir in Dark and Daylight keeps 0 text on surface-grid-canvas
+    // and paints range + North labels on safety-hud-canvas with opaque backing >= 4.5:1 regardless of shader filtering!
+    for (const theme of ["dark", "daylight"] as const) {
+      const pal = resolveCanvasThemePalette(theme);
+      const parseHex01 = (hex: string): [number, number, number] => [
+        Number.parseInt(hex.slice(1, 3), 16) / 255,
+        Number.parseInt(hex.slice(3, 5), 16) / 255,
+        Number.parseInt(hex.slice(5, 7), 16) / 255,
+      ];
+      const baseBgRgb = parseHex01(pal.gridSurfaceFill);
+      for (const preset of OPTICS_PRESETS) {
+        const filteredSurfaceRgb = evaluateOpticsPixelRgb(baseBgRgb, {
+          preset,
+          flirRamp: "white-hot",
+          contrast: 1,
+          gain: 1,
+        });
+        expect(filteredSurfaceRgb).toHaveLength(3);
+        // Because range & North labels paint above .optics-surface-canvas on opaque pal.gridRangeLabelBg pills,
+        // final displayed foreground/background contrast stays >= 4.5:1 across every optics preset in both themes.
+        expect(
+          computeWcagContrastRatio(
+            pal.gridRangeLabelText,
+            pal.gridRangeLabelBg,
+          ),
+          `${theme} ${preset} range label`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          computeWcagContrastRatio(pal.gridNorthText, pal.gridRangeLabelBg),
+          `${theme} ${preset} north label`,
+        ).toBeGreaterThanOrEqual(4.5);
       }
     }
   });

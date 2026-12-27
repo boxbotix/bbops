@@ -3946,26 +3946,86 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         const kbdFont = window.getComputedStyle(
           document.querySelector("kbd")!,
         ).fontFamily;
+        const htmlFontPx = Number.parseFloat(
+          window.getComputedStyle(document.documentElement).fontSize,
+        );
+        const bodyFontPx = Number.parseFloat(
+          window.getComputedStyle(document.body).fontSize,
+        );
+        const metaFontPx = Number.parseFloat(
+          window.getComputedStyle(
+            document.querySelector('[data-testid="stream-pill-telemetry"]')!,
+          ).fontSize,
+        );
+        const sub12Elements = Array.from(
+          document.querySelectorAll<HTMLElement>(
+            "h1, h2, h3, p, span, strong, button, label, th, td, kbd, select, input",
+          ),
+        )
+          .filter((el) => {
+            if (el.classList.contains("sr-only") || el.closest(".sr-only")) {
+              return false;
+            }
+            const r = el.getBoundingClientRect();
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              el.closest("[hidden]") === null &&
+              window.getComputedStyle(el).visibility !== "hidden"
+            );
+          })
+          .map((el) => ({
+            tag: el.getAttribute("data-testid") ?? el.className ?? el.tagName,
+            px: Number.parseFloat(window.getComputedStyle(el).fontSize),
+          }))
+          .filter((e) => e.px < 12);
+
         const offToggle = document.querySelector<HTMLElement>(
           '[data-testid="lights-out-toggle"]',
         )!;
         const offStyle = window.getComputedStyle(offToggle);
+        const offBefore = window.getComputedStyle(offToggle, "::before");
         return {
           undersized,
+          htmlFontPx,
+          bodyFontPx,
+          metaFontPx,
+          sub12Elements,
           titleIsSans: /sans-serif|system-ui|-apple-system/i.test(titleFont),
           kbdIsMono: /monospace|SFMono|Menlo/i.test(kbdFont),
           offBorderVisible:
             Number.parseFloat(offStyle.borderTopWidth) >= 1 &&
             offStyle.borderTopStyle === "solid" &&
-            offStyle.borderTopColor !== "rgba(0, 0, 0, 0)",
+            offStyle.borderTopColor !== "rgba(0, 0, 0, 0)" &&
+            Number.parseFloat(offBefore.width) >= 5,
           overflowPx: document.documentElement.scrollWidth - window.innerWidth,
         };
       });
       expect(desktopAudit.undersized).toEqual([]);
+      expect(desktopAudit.htmlFontPx).toBe(16);
+      expect(desktopAudit.bodyFontPx).toBe(13);
+      expect(desktopAudit.metaFontPx).toBeGreaterThanOrEqual(12);
+      expect(desktopAudit.sub12Elements).toEqual([]);
       expect(desktopAudit.titleIsSans).toBe(true);
       expect(desktopAudit.kbdIsMono).toBe(true);
       expect(desktopAudit.offBorderVisible).toBe(true);
       expect(desktopAudit.overflowPx).toBeLessThanOrEqual(0);
+
+      // External contact selection also preserves 60px desktop topbar height without clipping.
+      await page.evaluate((cid) => {
+        window.location.hash = `#sel=${encodeURIComponent(cid)}`;
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      }, info.externalContactId);
+      await expect(page.getByTestId("external-contact-banner")).toBeVisible();
+      const topbarHContact = await page
+        .getByTestId("invariant-safety-topbar")
+        .evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      expect(topbarHContact).toBe(60);
+
+      await page.keyboard.press("1");
+      await expect(page.getByTestId("vehicle-authority-banner")).toContainText(
+        "UXS #1",
+      );
     }
 
     // Verify 1024x768 topbar stays strictly unclipped even under wider Linux sans-serif glyph metrics (+0.03em tracking).
@@ -4155,17 +4215,63 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "data-optics-active",
       "false",
     );
-    const holdAnimDuration = await page.evaluate(() => {
+    const holdAudit = await page.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>(
+        '[data-testid="cmd-disarm"]',
+      )!;
+      const label = btn.querySelector<HTMLElement>(".hold-btn-label")!;
       const fill = document.querySelector<HTMLElement>(
         '[data-testid="cmd-disarm-progress"]',
-      );
-      if (!fill) return "";
+      )!;
       fill.classList.add("active");
       const dur = window.getComputedStyle(fill).animationDuration;
+      const lr = label.getBoundingClientRect();
+      const fr = fill.getBoundingClientRect();
       fill.classList.remove("active");
-      return dur;
+      return {
+        dur,
+        fillClearOfLabel: fr.top >= lr.bottom - 0.5,
+        fillHeight: Math.round(fr.height),
+      };
     });
-    expect(holdAnimDuration).toBe("0.6s");
+    expect(holdAudit.dur).toBe("0.6s");
+    expect(holdAudit.fillClearOfLabel).toBe(true);
+    expect(holdAudit.fillHeight).toBeGreaterThanOrEqual(3);
+
+    // Analysis tier toggle off-state border & switch marker + reduced-motion Sigma wheel/double-click direct finite updates!
+    await page.keyboard.press("k");
+    await expect(page.getByTestId("cortex-workspace")).toBeVisible();
+    const tierAudit = await page.evaluate(() => {
+      const lexicalTier = document.querySelector<HTMLElement>(
+        '[data-testid="cortex-tier-lexical"]',
+      )!;
+      const st = window.getComputedStyle(lexicalTier);
+      const before = window.getComputedStyle(lexicalTier, "::before");
+      const leadEl = document.querySelector<HTMLElement>(".col-head strong")!;
+      return {
+        ariaPressed: lexicalTier.getAttribute("aria-pressed"),
+        borderVisible:
+          Number.parseFloat(st.borderTopWidth) >= 1 &&
+          st.borderTopStyle === "solid" &&
+          st.borderTopColor !== "rgba(0, 0, 0, 0)",
+        markerVisible: Number.parseFloat(before.width) >= 5,
+        colHeadFontPx: Number.parseFloat(
+          window.getComputedStyle(leadEl).fontSize,
+        ),
+      };
+    });
+    expect(tierAudit.ariaPressed).toBe("false");
+    expect(tierAudit.borderVisible).toBe(true);
+    expect(tierAudit.markerVisible).toBe(true);
+    expect(tierAudit.colHeadFontPx).toBeGreaterThanOrEqual(12);
+
+    const sigmaHostDesktop = page.getByTestId("cortex-sigma-host");
+    await expect(sigmaHostDesktop).toHaveAttribute("data-sigma-ready", "true", {
+      timeout: 10_000,
+    });
+    await sigmaHostDesktop.hover();
+    await page.mouse.wheel(0, -120);
+    await sigmaHostDesktop.dblclick({ position: { x: 80, y: 80 } });
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
     // 4. Plain-English Diagnostics headings, 15s stripchart painted pixels across Dark & Daylight, and default-closed Parameter Drafts disclosure.
@@ -4224,19 +4330,22 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         isMobile: true,
       });
     const mobilePage = await mobileCtx.newPage();
-    try {
-      await mobilePage.goto(
-        `${info.baseURL}/#sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
-      );
-      await expect(mobilePage.getByTestId("fleet-nominal-badge")).toHaveText(
-        "FLEET NOMINAL (3)",
-        { timeout: 15_000 },
-      );
-      await expect(
-        mobilePage.getByTestId("cop-narrow-task-tabs"),
-      ).toBeVisible();
-      await expect(mobilePage.getByTestId("fleet-filmstrip")).toHaveCount(0);
+    const mobilePageErrors: string[] = [];
+    const mobileConsoleErrors: string[] = [];
+    mobilePage.on("pageerror", (err) => {
+      mobilePageErrors.push(err.message);
+    });
+    mobilePage.on("console", (msg) => {
+      if (msg.type() === "error") {
+        mobileConsoleErrors.push(msg.text());
+      }
+    });
 
+    const verifyMobileDrawersContainedAndScrollable = async () => {
+      const vpBox = await mobilePage
+        .getByTestId("tactical-viewport")
+        .boundingBox();
+      expect(vpBox).not.toBeNull();
       for (const [toggleId, drawerId, expectedHeading] of [
         ["layers-view-toggle", "layers-view-drawer", "Layers & View"],
         ["optics-drawer-toggle", "optics-drawer", "Camera & Map Optics"],
@@ -4261,8 +4370,51 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         expect(box).not.toBeNull();
         expect(box!.x).toBeGreaterThanOrEqual(0);
         expect(box!.x + box!.width).toBeLessThanOrEqual(390.5);
+        expect(box!.y).toBeGreaterThanOrEqual(vpBox!.y);
+        expect(box!.y + box!.height).toBeLessThanOrEqual(
+          vpBox!.y + vpBox!.height + 0.5,
+        );
+        const lastCtrlReachable = await drawer.evaluate((el) => {
+          const ctrls = Array.from(
+            el.querySelectorAll<HTMLElement>("button, input, select, textarea"),
+          ).filter((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          });
+          const last = ctrls.at(-1);
+          if (!last) return true;
+          last.scrollIntoView({ block: "nearest" });
+          const dr = el.getBoundingClientRect();
+          const lr = last.getBoundingClientRect();
+          return lr.top >= dr.top - 1 && lr.bottom <= dr.bottom + 1;
+        });
+        expect(lastCtrlReachable).toBe(true);
         await toggle.click();
       }
+    };
+
+    try {
+      await mobilePage.goto(
+        `${info.baseURL}/#sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
+      );
+      await expect(mobilePage.getByTestId("fleet-nominal-badge")).toHaveText(
+        "FLEET NOMINAL (3)",
+        { timeout: 15_000 },
+      );
+      await expect(
+        mobilePage.getByTestId("cop-narrow-task-tabs"),
+      ).toBeVisible();
+      await expect(mobilePage.getByTestId("fleet-filmstrip")).toHaveCount(0);
+
+      await verifyMobileDrawersContainedAndScrollable();
+
+      // Switch to narrow Inspector and click Focus Map -> awaits DOM flush so .safety-hud-canvas receives keyboard focus!
+      await mobilePage.getByTestId("cop-narrow-tab-inspector").click();
+      await expect(mobilePage.getByTestId("cop-focus-map-btn")).toBeVisible();
+      await mobilePage.getByTestId("cop-focus-map-btn").click();
+      await expect(
+        mobilePage.locator(".cop-canvas-wrap .safety-hud-canvas"),
+      ).toBeFocused();
 
       await mobilePage.goto(
         `${info.baseURL}/#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
@@ -4271,6 +4423,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         "Vehicle · Map",
       );
       await expect(mobilePage.getByTestId("vehicle-hud")).toHaveCount(0);
+      await verifyMobileDrawersContainedAndScrollable();
 
       const mobileSafetyMetrics = await mobilePage.evaluate(() => {
         const holdBtn = document.querySelector<HTMLElement>(
@@ -4295,6 +4448,12 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(mobileSafetyMetrics.disarmInViewport).toBe(true);
       expect(mobileSafetyMetrics.overflowPx).toBeLessThanOrEqual(0);
 
+      // Lights-Out on narrow Map / Video keeps Hold Position and Disarm reachable!
+      await mobilePage.getByTestId("lights-out-toggle").click();
+      await expect(mobilePage.getByTestId("cmd-hold-position")).toBeVisible();
+      await expect(mobilePage.getByTestId("cmd-disarm")).toBeVisible();
+      await mobilePage.getByTestId("lights-out-toggle").click();
+
       await mobilePage.getByTestId("pilot-narrow-tab-controls").click();
       await expect(mobilePage.getByTestId("vehicle-hud")).toBeVisible();
       await expect(mobilePage.getByTestId("control-panel")).toContainText(
@@ -4307,6 +4466,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         "Vehicle · Split Horizon + Map",
       );
 
+      // Narrow Analysis WebGL start on Matches -> Graph -> Fields -> Graph and narrow <-> wide resizes render sized Sigma canvases with zero fallback or page errors!
       await mobilePage.setViewportSize({ width: 390, height: 844 });
       await mobilePage.getByTestId("workspace-tab-cortex").click();
       await expect(
@@ -4315,14 +4475,52 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(mobilePage.getByTestId("cortex-hits-column")).toContainText(
         "Search Matches",
       );
+      await expect(
+        mobilePage.getByTestId("cortex-subgraph-fallback"),
+      ).toHaveCount(0);
+
+      const assertMobileSigmaCanvasSized = async () => {
+        const host = mobilePage.getByTestId("cortex-sigma-host");
+        await expect(host).toHaveAttribute("data-sigma-ready", "true", {
+          timeout: 10_000,
+        });
+        await expect(
+          mobilePage.getByTestId("cortex-subgraph-fallback"),
+        ).toHaveCount(0);
+        const dims = await host.evaluate((el) => {
+          const canvas = el.querySelector("canvas");
+          return canvas
+            ? { w: canvas.width, h: canvas.height, cw: el.clientWidth }
+            : { w: 0, h: 0, cw: 0 };
+        });
+        expect(dims.w).toBeGreaterThan(0);
+        expect(dims.h).toBeGreaterThan(0);
+        expect(dims.cw).toBeGreaterThan(0);
+      };
+
+      await mobilePage.getByTestId("cortex-narrow-tab-graph").click();
+      await assertMobileSigmaCanvasSized();
+
       await mobilePage.getByTestId("cortex-narrow-tab-fields").click();
       await expect(
         mobilePage.getByTestId("cortex-provenance-column"),
       ).toContainText("Recorded State Fields");
+
+      await mobilePage.getByTestId("cortex-narrow-tab-graph").click();
+      await assertMobileSigmaCanvasSized();
+
+      await mobilePage.setViewportSize({ width: 1024, height: 768 });
+      await assertMobileSigmaCanvasSized();
+      await mobilePage.setViewportSize({ width: 390, height: 844 });
+      await mobilePage.getByTestId("cortex-narrow-tab-matches").click();
+      await mobilePage.getByTestId("cortex-narrow-tab-graph").click();
+      await assertMobileSigmaCanvasSized();
     } finally {
       await mobileCtx.close();
     }
 
+    expect(mobilePageErrors).toEqual([]);
+    expect(mobileConsoleErrors).toEqual([]);
     expect(copStack.pageErrors).toEqual([]);
     expect(copStack.consoleErrors).toEqual([]);
   });

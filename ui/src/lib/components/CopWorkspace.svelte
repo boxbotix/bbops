@@ -3,7 +3,7 @@
   Copyright (c) 2026 boxbotix
 -->
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import TacticalCanvas from "$lib/components/TacticalCanvas.svelte";
   import {
     COP_SOLO_SECTIONS,
@@ -602,9 +602,10 @@
     );
   }
 
-  function focusTacticalCanvas(): void {
+  async function focusTacticalCanvas(): Promise<void> {
     if (isNarrowMobile && narrowTask !== "map") {
       narrowTask = "map";
+      await tick();
     }
     const canvasEl = stageEl?.querySelector<HTMLElement>(".safety-hud-canvas");
     if (!canvasEl) {
@@ -1204,7 +1205,7 @@
           type="button"
           class="focus-map-btn"
           data-testid="cop-focus-map-btn"
-          onclick={focusTacticalCanvas}
+          onclick={() => void focusTacticalCanvas()}
         >
           Focus Map
         </button>
@@ -1695,7 +1696,7 @@
 
   .cop-video-status {
     color: var(--ui-text-secondary, #94a3b8);
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cop-video-status[data-video-status="live"] {
@@ -1709,7 +1710,7 @@
     background: rgba(59, 130, 246, 0.14);
     color: var(--ui-text-primary, #e2e8f0);
     font: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
     cursor: pointer;
   }
@@ -1932,7 +1933,7 @@
     border: 1px solid var(--ui-border-subtle, #243248);
     background: var(--ui-surface-inset, #0b111e);
     color: var(--ui-text-secondary, #cbd5e1);
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     font-family: var(--ui-font-mono);
     line-height: 1.4;
     flex-shrink: 0;
@@ -2047,7 +2048,7 @@
 
   .summary-entity-title {
     margin: 0;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
     color: var(--ui-text-secondary, #94a3b8);
     max-width: 100%;
@@ -2069,7 +2070,7 @@
     background: rgba(34, 211, 238, 0.14);
     color: var(--skg-node-contact, #22d3ee);
     border: 1px solid rgba(34, 211, 238, 0.4);
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
     flex-shrink: 0;
     white-space: nowrap;

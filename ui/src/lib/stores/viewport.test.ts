@@ -1236,11 +1236,17 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
               [p.statusInfoText, [2, 132, 199, 0.12]],
             ];
       for (const [fg, rgba] of statusTintPairs) {
-        const blendedBg = blendRgbaOverHex(rgba, p.surfaceSecondary);
-        expect(
-          oracleContrast(fg, blendedBg),
-          `${theme} status tint ${fg} on ${blendedBg}`,
-        ).toBeGreaterThanOrEqual(4.5);
+        for (const baseSurface of [
+          p.surfacePrimary,
+          p.surfaceSecondary,
+          p.surfaceElevated,
+        ]) {
+          const blendedBg = blendRgbaOverHex(rgba, baseSurface);
+          expect(
+            oracleContrast(fg, blendedBg),
+            `${theme} status tint ${fg} on ${blendedBg} (over ${baseSurface})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
       }
 
       // Painted Canvas2D & Sigma foreground/background pairs across TacticalCanvas, VehicleHud, BenchWorkspace, and Sigma.

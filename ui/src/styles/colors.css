@@ -170,6 +170,9 @@ body {
   background: var(--ui-surface-primary);
   color: var(--ui-text-primary);
   font-family: var(--ui-font-sans);
+}
+
+body {
   font-size: var(--ui-type-body);
 }
 
@@ -206,9 +209,7 @@ input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]) {
 }
 
 /* Four-role visual grammar: on/off toggles retain a solid border and visible switch marker when off */
-button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn):not(
-    .tier-btn
-  ) {
+button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -218,7 +219,7 @@ button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn):not(
 
 button[aria-pressed="false"]:not(.filmstrip-card):not(.node-item):not(
     .engage-btn
-  ):not(.tier-btn) {
+  ) {
   border-color: var(--ui-border-strong);
   background: var(--ui-surface-inset);
   color: var(--ui-text-secondary);
@@ -226,14 +227,14 @@ button[aria-pressed="false"]:not(.filmstrip-card):not(.node-item):not(
 
 button[aria-pressed="true"]:not(.filmstrip-card):not(.node-item):not(
     .engage-btn
-  ):not(.tier-btn) {
+  ) {
   border-color: var(--ui-border-interactive);
   background: var(--ui-interactive-bg);
   color: var(--ui-text-primary);
 }
 
-button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn):not(
-    .tier-btn
+button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(
+    .engage-btn
   )::before {
   content: "";
   width: 6px;
@@ -245,7 +246,7 @@ button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn):not(
 
 button[aria-pressed="true"]:not(.filmstrip-card):not(.node-item):not(
     .engage-btn
-  ):not(.tier-btn)::before {
+  )::before {
   background: var(--ui-interactive-primary);
   border-color: var(--ui-interactive-primary);
 }

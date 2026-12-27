@@ -311,23 +311,23 @@
 
   @media (min-width: 900px) and (min-height: 540px) and (pointer: fine) {
     .banner.compact {
-      height: 52px;
-      min-height: 52px;
-      max-height: 52px;
+      height: 56px;
+      min-height: 56px;
+      max-height: 56px;
       width: auto;
       max-width: 100%;
       box-sizing: border-box;
       justify-content: center;
       overflow: hidden;
-      padding: 1px 6px;
-      font-size: 10px;
-      line-height: 1.15;
+      padding: 1px 5px;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.05;
     }
 
     .banner.compact .banner-primary {
       flex-wrap: wrap;
       align-content: flex-start;
-      max-height: 48px;
+      max-height: 52px;
       overflow: hidden;
       row-gap: 1px;
       column-gap: 4px;
@@ -354,29 +354,29 @@
     .vehicle-banner.compact [data-testid="armed-badge"] {
       order: -2;
       flex: 0 0 auto;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
     .vehicle-banner.compact [data-testid="poisoned-badge"] {
       order: -1;
       flex: 0 0 auto;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
-    .vehicle-banner.compact [data-testid="authority-badge"] {
+    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
       order: 0;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
-    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
+    .vehicle-banner.compact [data-testid="authority-badge"] {
       order: 1;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
     .vehicle-banner.compact [data-testid="banner-link-tier"] {
@@ -384,16 +384,16 @@
       flex: 0 20 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .contact-banner.compact .contact-tag,
     .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
       flex: 0 0 auto;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .contact-banner.compact .contact-title {
@@ -406,16 +406,16 @@
       order: 10;
       flex: 0 20 auto;
       min-width: 0;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
   }
 
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .banner.compact {
-      padding: 1px 5px;
-      font-size: 9.5px;
-      letter-spacing: -0.01em;
+      padding: 1px 4px;
+      font-size: var(--ui-type-meta, 12px);
+      letter-spacing: -0.02em;
     }
 
     .banner.compact .banner-primary {
@@ -423,19 +423,23 @@
       column-gap: 3px;
     }
 
+    .banner.compact .entity-domain {
+      max-width: 68px;
+    }
+
     .vehicle-banner.compact [data-testid="authority-badge"],
     .vehicle-banner.compact [data-testid="armed-badge"],
     .vehicle-banner.compact [data-testid="vehicle-freshness-badge"],
     .vehicle-banner.compact [data-testid="poisoned-badge"] {
-      padding: 1px 4px;
+      padding: 0 4px;
     }
 
     .vehicle-banner.compact [data-testid="banner-link-tier"],
     .contact-banner.compact .contact-tag,
     .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
-      padding: 1px 4px;
-      font-size: 9px;
+      padding: 0 4px;
+      font-size: var(--ui-type-meta, 12px);
     }
   }
 

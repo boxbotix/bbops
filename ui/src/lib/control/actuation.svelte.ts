@@ -285,6 +285,7 @@ export interface ActuationController {
   readonly activeSysId: number | null;
   readonly activeVehicleKey: string | null;
   readonly engaged: boolean;
+  readonly hasTeleopSession: boolean;
   readonly engagedSysId: number | null;
   readonly engagedVehicleKey: string | null;
   readonly engagedSession: string | null;
@@ -3817,6 +3818,9 @@ export function createActuationController(
         engagedVehicleKey === activeVehicleKey &&
         hasConfirmedLeaseForDispatch()
       );
+    },
+    get hasTeleopSession() {
+      return engagedVehicleKey !== null || engagedSession !== null;
     },
     get engagedSysId() {
       return leaseConfirmed && hasConfirmedLeaseForDispatch()

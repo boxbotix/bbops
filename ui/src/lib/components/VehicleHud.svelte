@@ -235,7 +235,7 @@
       ctx.strokeStyle = "rgba(241, 245, 249, 0.8)";
       ctx.fillStyle = "#f1f5f9";
       ctx.lineWidth = 1.2;
-      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       for (const deg of [-30, -20, -10, 10, 20, 30]) {
         const y = pitchOffsetPx - deg * pxPerPitchDeg;
         const halfSpan = Math.abs(deg) === 10 ? 18 : 26;
@@ -277,11 +277,11 @@
     ctx.stroke();
     if (pose.stale) {
       ctx.fillStyle = palette.pfdStalePillBg;
-      ctx.fillRect(cx - 58, horizonTop + 3, 116, 15);
+      ctx.fillRect(cx - 64, horizonTop + 3, 128, 16);
       ctx.fillStyle = palette.pfdStaleText;
-      ctx.font = "bold 11px ui-sans-serif, system-ui, sans-serif";
+      ctx.font = "bold 12px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("STALE TELEMETRY", cx, horizonTop + 14);
+      ctx.fillText("STALE TELEMETRY", cx, horizonTop + 15);
     }
     ctx.restore();
 
@@ -302,7 +302,7 @@
       const baseTick = Math.floor(headingDeg / 15) * 15;
       ctx.fillStyle = palette.pfdTapeText;
       ctx.strokeStyle = palette.pfdTapeTickStroke;
-      ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
       ctx.textAlign = "center";
 
       for (let offset = -90; offset <= 90; offset += 15) {
@@ -337,7 +337,7 @@
       ctx.stroke();
     } else {
       ctx.fillStyle = palette.pfdUnavailableText;
-      ctx.font = "bold 11px ui-sans-serif, system-ui, sans-serif";
+      ctx.font = "bold 12px ui-sans-serif, system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.fillText("HDG UNAVAILABLE", cx, 19);
     }

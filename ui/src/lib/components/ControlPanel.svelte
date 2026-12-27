@@ -115,6 +115,15 @@
     controller.signingMotionGateReason !== null,
   );
 
+  $effect(() => {
+    if (compactSafetyOnly) {
+      cancelPendingToggleIntent();
+      if (controller.hasTeleopSession) {
+        void controller.disengageTeleop({ sendZero: true });
+      }
+    }
+  });
+
   let trackedVehicleKey: string | null = null;
   $effect(() => {
     const current = readCurrentVehicleProp();
@@ -735,7 +744,7 @@
       if (hadActiveActionHold) {
         cancelBoundPress(activePress);
       }
-      if (!controller.engaged) {
+      if (!controller.engaged && !controller.hasTeleopSession) {
         cancelPendingToggleIntent();
         if (hadActiveActionHold) {
           ev.preventDefault();
@@ -2267,6 +2276,7 @@
     flex: 1 1 136px;
     min-width: 0;
     min-height: 32px;
+    padding-bottom: 8px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2292,7 +2302,11 @@
 
   .hold-progress-fill {
     position: absolute;
-    inset: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    height: 4px;
     transform-origin: left center;
     transform: scaleX(0);
     pointer-events: none;
@@ -2300,11 +2314,11 @@
   }
 
   .hold-progress-fill.arm-fill {
-    background: rgba(245, 158, 11, 0.42);
+    background: var(--status-warning, #f59e0b);
   }
 
   .hold-progress-fill.danger-fill {
-    background: rgba(239, 68, 68, 0.42);
+    background: var(--status-error, #ef4444);
   }
 
   .hold-progress-fill.active {
@@ -2358,7 +2372,7 @@
     overflow: hidden;
     width: 100%;
     min-height: 36px;
-    padding: 6px 12px;
+    padding: 6px 12px 9px;
     display: inline-flex;
     align-items: center;
     justify-content: center;

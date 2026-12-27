@@ -24,6 +24,13 @@
   import {
     DEFAULT_FA2_AUTO_STOP_MS,
     LayoutController,
+    type SigmaCameraLike,
+    type SigmaCameraMotionController,
+    installSigmaCameraMotionPolicy,
+    isSigmaContainerMeasurable,
+    resetSigmaCamera,
+    zoomInSigmaCamera,
+    zoomOutSigmaCamera,
   } from "$lib/skg/sigma-layout";
   import type { SkgStore } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
@@ -60,12 +67,6 @@
     layoutRunning = running;
   });
 
-  interface SigmaCameraLike {
-    animatedZoom(opts?: { duration?: number }): void;
-    animatedUnzoom(opts?: { duration?: number }): void;
-    animatedReset(opts?: { duration?: number }): void;
-  }
-
   interface SigmaInstanceLike {
     refresh(): void;
     kill(): void;
@@ -73,7 +74,14 @@
     setSetting?(key: string, value: unknown): void;
   }
 
+  let mounted = $state(false);
+  let containerSizeTick = $state(0);
   let sigmaInstance: SigmaInstanceLike | null = null;
+  let cameraMotionPolicy: SigmaCameraMotionController | null = null;
+  const canRenderSigmaInContainer = $derived.by(() => {
+    void containerSizeTick;
+    return isSigmaContainerMeasurable(sigmaContainerEl);
+  });
   const activeCanvasPalette = $derived(
     resolveCanvasThemePalette(viewportStore.uiTheme),
   );
@@ -135,7 +143,7 @@
   $effect(() => {
     const model = topologyModel;
     const { structureChanged } = syncTopologyToGraph(graph, model);
-    if (sigmaInstance) {
+    if (sigmaInstance && canRenderSigmaInContainer) {
       sigmaInstance.refresh();
       if (structureChanged) {
         layoutController.start(graph, DEFAULT_FA2_AUTO_STOP_MS, {
@@ -152,98 +160,160 @@
   });
 
   $effect(() => {
+    cameraMotionPolicy?.syncReducedMotion(viewportStore.prefersReducedMotion);
+  });
+
+  $effect(() => {
+    const el = sigmaContainerEl;
+    if (!el || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      containerSizeTick += 1;
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
     void viewportStore.selectedEntityId;
     void hoveredNodeId;
     const pal = activeCanvasPalette;
-    sigmaInstance?.setSetting?.("labelColor", { color: pal.sigmaLabelText });
-    sigmaInstance?.refresh();
+    if (!sigmaInstance || !canRenderSigmaInContainer) {
+      return;
+    }
+    sigmaInstance.setSetting?.("labelColor", { color: pal.sigmaLabelText });
+    sigmaInstance.refresh();
   });
 
-  onMount(() => {
-    webglAvailable = probeWebGLSupport();
+  $effect(() => {
+    if (
+      !mounted ||
+      !webglAvailable ||
+      !sigmaContainerEl ||
+      !canRenderSigmaInContainer
+    ) {
+      return;
+    }
+    const container = sigmaContainerEl;
     let disposed = false;
+    let createdRenderer: SigmaInstanceLike | null = null;
+    let createdCameraPolicy: SigmaCameraMotionController | null = null;
 
-    if (webglAvailable && sigmaContainerEl) {
-      void import("sigma")
-        .then(({ default: Sigma }) => {
-          if (disposed || !sigmaContainerEl) {
-            return;
-          }
-          const renderer = new Sigma(graph, sigmaContainerEl, {
-            renderEdgeLabels: false,
-            stagePadding: 32,
-            defaultNodeColor: "#60a5fa",
-            defaultEdgeColor: SKG_EDGE_PALETTE.default,
-            labelColor: { color: activeCanvasPalette.sigmaLabelText },
-            labelSize: 12,
-            defaultDrawNodeLabel: (ctx, data, settings) =>
-              drawSkgNodeLabel(ctx, data, settings, viewportStore.uiTheme),
-            defaultDrawNodeHover: (ctx, data, settings) =>
-              drawSkgNodeHover(ctx, data, settings, viewportStore.uiTheme),
-            nodeReducer: (node, data) => {
-              const res = { ...data };
-              const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
-              if (node === viewportStore.selectedEntityId) {
-                res.highlighted = true;
+    void import("sigma")
+      .then(({ default: Sigma }) => {
+        if (disposed || !isSigmaContainerMeasurable(container)) {
+          return;
+        }
+        const renderer = new Sigma(graph, container, {
+          renderEdgeLabels: false,
+          stagePadding: 32,
+          defaultNodeColor: "#60a5fa",
+          defaultEdgeColor: SKG_EDGE_PALETTE.default,
+          labelColor: { color: activeCanvasPalette.sigmaLabelText },
+          labelSize: 12,
+          defaultDrawNodeLabel: (ctx, data, settings) =>
+            drawSkgNodeLabel(ctx, data, settings, viewportStore.uiTheme),
+          defaultDrawNodeHover: (ctx, data, settings) =>
+            drawSkgNodeHover(ctx, data, settings, viewportStore.uiTheme),
+          nodeReducer: (node, data) => {
+            const res = { ...data };
+            const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
+            if (node === viewportStore.selectedEntityId) {
+              res.highlighted = true;
+            }
+            if (focusId && graph.hasNode(focusId) && node !== focusId) {
+              const isNeighbor =
+                graph.hasNode(node) && graph.areNeighbors(focusId, node);
+              if (!isNeighbor) {
+                res.color = activeCanvasPalette.sigmaDimmedNode;
+                res.label = "";
               }
-              if (focusId && graph.hasNode(focusId) && node !== focusId) {
-                const isNeighbor =
-                  graph.hasNode(node) && graph.areNeighbors(focusId, node);
-                if (!isNeighbor) {
-                  res.color = activeCanvasPalette.sigmaDimmedNode;
-                  res.label = "";
-                }
+            }
+            return res;
+          },
+          edgeReducer: (edge, data) => {
+            const res = { ...data };
+            const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
+            if (focusId && graph.hasNode(focusId) && graph.hasEdge(edge)) {
+              const [src, dst] = graph.extremities(edge);
+              if (src !== focusId && dst !== focusId) {
+                res.color = activeCanvasPalette.sigmaDimmedEdge;
               }
-              return res;
-            },
-            edgeReducer: (edge, data) => {
-              const res = { ...data };
-              const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
-              if (focusId && graph.hasNode(focusId) && graph.hasEdge(edge)) {
-                const [src, dst] = graph.extremities(edge);
-                if (src !== focusId && dst !== focusId) {
-                  res.color = activeCanvasPalette.sigmaDimmedEdge;
-                }
-              }
-              return res;
-            },
-          });
+            }
+            return res;
+          },
+        });
 
-          renderer.on("clickNode", ({ node }) => {
-            selectNode(node);
-          });
-          renderer.on("doubleClickNode", (payload) => {
-            payload.preventSigmaDefault();
-            selectNode(payload.node);
-            void expandNeighborhood(payload.node);
-          });
-          renderer.on("enterNode", ({ node }) => {
-            hoveredNodeId = node;
-            sigmaContainerEl?.setAttribute("data-hovered-node", node);
-          });
-          renderer.on("leaveNode", () => {
-            hoveredNodeId = null;
-            sigmaContainerEl?.setAttribute("data-hovered-node", "");
-          });
+        createdCameraPolicy = installSigmaCameraMotionPolicy(
+          renderer.getCamera(),
+          () => viewportStore.prefersReducedMotion,
+        );
+        cameraMotionPolicy = createdCameraPolicy;
 
-          sigmaInstance = renderer;
-          sigmaReady = true;
-          if (graph.order >= 2 && graph.size > 0) {
-            layoutController.start(graph, DEFAULT_FA2_AUTO_STOP_MS, {
-              reducedMotion: viewportStore.prefersReducedMotion,
-            });
-          }
-        })
-        .catch(() => {
+        renderer.on("clickNode", ({ node }) => {
+          selectNode(node);
+        });
+        renderer.on("doubleClickNode", (payload) => {
+          payload.preventSigmaDefault();
+          selectNode(payload.node);
+          void expandNeighborhood(payload.node);
+        });
+        renderer.on("enterNode", ({ node }) => {
+          hoveredNodeId = node;
+          container.setAttribute("data-hovered-node", node);
+        });
+        renderer.on("leaveNode", () => {
+          hoveredNodeId = null;
+          container.setAttribute("data-hovered-node", "");
+        });
+
+        createdRenderer = renderer;
+        sigmaInstance = renderer;
+        sigmaReady = true;
+        if (graph.order >= 2 && graph.size > 0) {
+          layoutController.start(graph, DEFAULT_FA2_AUTO_STOP_MS, {
+            reducedMotion: viewportStore.prefersReducedMotion,
+          });
+        }
+      })
+      .catch(() => {
+        if (!disposed && isSigmaContainerMeasurable(container)) {
           sigmaReady = false;
           webglAvailable = false;
-        });
-    }
+        }
+      });
 
     return () => {
       disposed = true;
       sigmaReady = false;
       layoutController.stop();
+      if (createdCameraPolicy) {
+        createdCameraPolicy.dispose();
+        if (cameraMotionPolicy === createdCameraPolicy) {
+          cameraMotionPolicy = null;
+        }
+      }
+      if (createdRenderer) {
+        createdRenderer.kill();
+        if (sigmaInstance === createdRenderer) {
+          sigmaInstance = null;
+        }
+      }
+    };
+  });
+
+  onMount(() => {
+    webglAvailable = probeWebGLSupport();
+    mounted = true;
+    return () => {
+      mounted = false;
+      sigmaReady = false;
+      layoutController.stop();
+      cameraMotionPolicy?.dispose();
+      cameraMotionPolicy = null;
       sigmaInstance?.kill();
       sigmaInstance = null;
     };
@@ -271,9 +341,11 @@
             class="ctrl-btn"
             aria-label="Zoom in topology"
             onclick={() =>
-              sigmaInstance?.getCamera().animatedZoom({
-                duration: viewportStore.prefersReducedMotion ? 0 : 150,
-              })}
+              zoomInSigmaCamera(
+                sigmaInstance?.getCamera(),
+                viewportStore.prefersReducedMotion,
+                150,
+              )}
           >
             +
           </button>
@@ -282,9 +354,11 @@
             class="ctrl-btn"
             aria-label="Zoom out topology"
             onclick={() =>
-              sigmaInstance?.getCamera().animatedUnzoom({
-                duration: viewportStore.prefersReducedMotion ? 0 : 150,
-              })}
+              zoomOutSigmaCamera(
+                sigmaInstance?.getCamera(),
+                viewportStore.prefersReducedMotion,
+                150,
+              )}
           >
             -
           </button>
@@ -293,9 +367,11 @@
             class="ctrl-btn"
             aria-label="Fit topology"
             onclick={() =>
-              sigmaInstance?.getCamera().animatedReset({
-                duration: viewportStore.prefersReducedMotion ? 0 : 180,
-              })}
+              resetSigmaCamera(
+                sigmaInstance?.getCamera(),
+                viewportStore.prefersReducedMotion,
+                180,
+              )}
           >
             Fit
           </button>
@@ -520,13 +596,13 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    background: transparent;
-    color: var(--ui-text-secondary, #94a3b8);
-    border: 1px solid transparent;
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
+    border: 1px solid var(--ui-border-strong, #475569);
     border-radius: 4px;
     padding: 3px 6px;
     font-family: inherit;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     text-align: left;
     cursor: pointer;
   }
@@ -623,7 +699,7 @@
     padding: 4px 6px;
     text-align: left;
     font-family: inherit;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     cursor: pointer;
   }
 
@@ -641,6 +717,6 @@
   .expand-error {
     margin: 0 0 6px;
     color: var(--skg-node-contact, #22d3ee);
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 </style>

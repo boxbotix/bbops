@@ -374,8 +374,8 @@
     ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
 
     ctx.fillStyle = palette.scopeTitleText;
-    ctx.font = "600 11px ui-sans-serif, system-ui, -apple-system, sans-serif";
-    ctx.fillText(title, x + 8, y + 14);
+    ctx.font = "600 12px ui-sans-serif, system-ui, -apple-system, sans-serif";
+    ctx.fillText(title, x + 8, y + 15);
 
     const plan = computeStripchartWindow(
       samples,
@@ -385,7 +385,7 @@
 
     if (plan.state === "waiting") {
       ctx.fillStyle = palette.scopeWaitingText;
-      ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.font = "12px ui-sans-serif, system-ui, -apple-system, sans-serif";
       ctx.fillText(
         "Waiting for 20 Hz live telemetry…",
         x + 8,
@@ -395,7 +395,7 @@
     }
 
     let legendX = x + width - 8;
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "right";
     for (let idx = series.length - 1; idx >= 0; idx -= 1) {
       const line = series[idx];
@@ -406,14 +406,14 @@
           ? `${line.label}:${latest.toFixed(1)}`
           : `${line.label}:--`;
       ctx.fillStyle = line.color;
-      ctx.fillText(tag, legendX, y + 14);
-      legendX -= (ctx.measureText?.(tag)?.width ?? tag.length * 6.5) + 10;
+      ctx.fillText(tag, legendX, y + 15);
+      legendX -= (ctx.measureText?.(tag)?.width ?? tag.length * 7.3) + 10;
     }
     ctx.textAlign = "left";
 
     if (plan.state === "unmeasured") {
       ctx.fillStyle = palette.scopeWaitingText;
-      ctx.font = "11px ui-sans-serif, system-ui, -apple-system, sans-serif";
+      ctx.font = "12px ui-sans-serif, system-ui, -apple-system, sans-serif";
       ctx.fillText(
         "No measured samples in last 15 s",
         x + 8,
@@ -422,23 +422,35 @@
       return;
     }
 
-    const yGutterW = Math.min(64, Math.max(46, Math.floor(width * 0.12)));
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const yLabelPadLeft = 6;
+    const yLabelGapRight = 6;
+    let maxYLabelWidth = 0;
+    for (const yTick of plan.yTicks) {
+      const measured = ctx.measureText?.(yTick.label)?.width ?? 0;
+      const estimated = Array.from(yTick.label).length * 7.35;
+      maxYLabelWidth = Math.max(maxYLabelWidth, measured, estimated);
+    }
+    const requiredGutterW = Math.ceil(
+      maxYLabelWidth + yLabelPadLeft + yLabelGapRight,
+    );
+    const maxAllowedGutterW = Math.max(56, Math.floor(width * 0.45));
+    const yGutterW = Math.min(maxAllowedGutterW, Math.max(56, requiredGutterW));
     const plotLeft = x + yGutterW;
     const plotRight = x + width - 10;
     const plotWidth = Math.max(24, plotRight - plotLeft);
-    const plotTop = y + 22;
-    const plotHeight = Math.max(18, height - 38);
+    const plotTop = y + 23;
+    const plotHeight = Math.max(18, height - 41);
     const plotBottom = plotTop + plotHeight;
     const span = plan.maxVal - plan.minVal;
 
-    ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
     ctx.textAlign = "right";
     for (const yTick of plan.yTicks) {
       const ty = plotTop + (1 - yTick.norm) * plotHeight;
       ctx.fillStyle = palette.scopeGridHairline;
       ctx.fillRect(plotLeft, Math.round(ty), plotWidth, 1);
       ctx.fillStyle = palette.scopeAxisText;
-      ctx.fillText(yTick.label, plotLeft - 5, ty + 3);
+      ctx.fillText(yTick.label, plotLeft - yLabelGapRight, ty + 4);
     }
 
     for (const xTick of plan.xTicks) {
@@ -448,7 +460,7 @@
       ctx.fillStyle = palette.scopeAxisText;
       ctx.textAlign =
         xTick.norm === 0 ? "left" : xTick.norm === 1 ? "right" : "center";
-      ctx.fillText(xTick.label, tx, plotBottom + 12);
+      ctx.fillText(xTick.label, tx, plotBottom + 13);
     }
     ctx.textAlign = "left";
 

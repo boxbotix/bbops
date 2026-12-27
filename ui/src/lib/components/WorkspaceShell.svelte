@@ -1042,7 +1042,7 @@
       flex-wrap: nowrap;
       justify-content: flex-start;
       gap: 5px;
-      padding: 2px 6px;
+      padding: 1px 6px;
       overflow: hidden;
     }
 
@@ -1055,7 +1055,7 @@
       justify-content: center;
       gap: 1px;
       max-width: 390px;
-      max-height: 54px;
+      max-height: 56px;
       overflow: hidden;
     }
 
@@ -1070,18 +1070,18 @@
 
     .workspace-title {
       flex-shrink: 0;
-      font-size: 13px;
-      line-height: 1.15;
+      font-size: var(--ui-type-body, 13px);
+      line-height: 1.1;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill {
       flex: 0 1 auto;
       min-width: 0;
-      max-width: 260px;
-      padding: 1px 6px;
-      font-size: 11px;
-      line-height: 1.15;
+      max-width: 265px;
+      padding: 0 6px;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.1;
     }
 
     .fleet-fault-btn {
@@ -1089,10 +1089,10 @@
       min-width: 24px;
       min-height: 24px;
       height: 24px;
-      max-width: 260px;
+      max-width: 265px;
       padding: 0 6px;
-      font-size: 10.5px;
-      line-height: 1.1;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.05;
     }
 
     .stream-pills {
@@ -1109,8 +1109,8 @@
       flex: 0 1 auto;
       min-width: 0;
       padding: 0 5px;
-      font-size: 10px;
-      line-height: 1.15;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.05;
     }
 
     .topbar-authority-slot {
@@ -1126,9 +1126,9 @@
       align-items: flex-end;
       justify-content: center;
       gap: 2px;
-      max-height: 54px;
+      max-height: 56px;
       overflow: hidden;
-      font-size: 11.5px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .workspace-tabs-track {
@@ -1151,9 +1151,9 @@
     .chrome-btn {
       min-height: 24px;
       height: 24px;
-      padding: 1px 6px;
+      padding: 0 5px;
       gap: 3px;
-      line-height: 1.1;
+      line-height: 1.05;
     }
 
     .mode-btn {
@@ -1179,7 +1179,7 @@
     background: var(--ui-surface-inset, #0b111e);
     border: 1px solid var(--ui-border-subtle, #243248);
     font-family: var(--ui-font-mono);
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     color: var(--ui-text-muted, #94a3b8);
   }
 
@@ -1206,7 +1206,7 @@
       position: relative;
       top: auto;
       gap: 6px;
-      padding: 2px 10px;
+      padding: 1px 10px;
       box-shadow: none;
     }
 
@@ -1222,13 +1222,17 @@
   }
 
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
+    .workspace-shell {
+      padding: 6px;
+    }
+
     .invariant-topbar {
       gap: 4px;
-      padding: 2px 6px;
+      padding: 1px 5px;
     }
 
     .topbar-brand-cluster {
-      max-width: 340px;
+      max-width: 325px;
       gap: 1px;
     }
 
@@ -1237,7 +1241,7 @@
     }
 
     .workspace-title {
-      font-size: 12px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .stream-pills {
@@ -1246,23 +1250,24 @@
 
     .stream-pill {
       padding: 0 4px;
-      font-size: 9.5px;
-      line-height: 1.15;
-      letter-spacing: -0.01em;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.05;
+      letter-spacing: -0.02em;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      max-width: 245px;
-      padding: 1px 5px;
-      font-size: 10px;
+      max-width: 220px;
+      padding: 0 4px;
+      font-size: var(--ui-type-meta, 12px);
+      letter-spacing: -0.015em;
     }
 
     .workspace-switcher {
       gap: 2px;
-      font-size: 10.5px;
-      letter-spacing: -0.01em;
+      font-size: var(--ui-type-meta, 12px);
+      letter-spacing: -0.02em;
     }
 
     .workspace-chrome-row {
@@ -1273,36 +1278,37 @@
     .chrome-btn {
       min-height: 24px;
       height: 24px;
-      padding: 1px 4px;
+      padding: 0 3px;
       gap: 2px;
-      line-height: 1.1;
+      line-height: 1.05;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
       padding: 0 2px;
-      font-size: 9.5px;
-      line-height: 1.05;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1;
     }
   }
 
   @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) and (pointer: fine) {
     .workspace-switcher {
       gap: 2px;
-      font-size: 11px;
+      font-size: var(--ui-type-meta, 12px);
+      letter-spacing: -0.01em;
     }
 
     .mode-btn,
     .chrome-btn {
       min-height: 24px;
       height: 24px;
-      padding: 1px 5px;
-      line-height: 1.1;
+      padding: 0 4px;
+      line-height: 1.05;
     }
 
     .mode-btn kbd,
     .chrome-btn kbd {
-      line-height: 1.05;
+      line-height: 1;
     }
   }
 </style>

@@ -218,6 +218,7 @@
   let mapContainerEl: HTMLDivElement | undefined = $state();
   let surfaceCanvasEl: HTMLCanvasElement | undefined = $state();
   let opticsCanvasEl: HTMLCanvasElement | undefined = $state();
+  let gridLabelsCanvasEl: HTMLCanvasElement | undefined = $state();
   let overlayCanvasEl: HTMLCanvasElement | undefined = $state();
   let toolbarEl: HTMLDivElement | undefined = $state();
   let layersToggleEl: HTMLButtonElement | undefined = $state();
@@ -232,6 +233,7 @@
   let canvasMeasured = $state(false);
   let measuredCanvasWidthPx = $state(640);
   let measuredCanvasHeightPx = $state(240);
+  let measuredToolbarBottomPx = $state(44);
   let layersDrawerOpen = $state(false);
   let opticsDrawerOpen = $state(false);
   let whiteboardDrawerOpen = $state(false);
@@ -1125,10 +1127,101 @@
     }
   });
 
+  function computeGridGeometry(widthPx: number, heightPx: number) {
+    const cam = adapter.getCamera();
+    const rawStepM = 90 / cam.zoomPxPerM;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStepM))));
+    const norm = rawStepM / mag;
+    const ringStepM = norm < 2 ? mag : norm < 5 ? 2 * mag : 5 * mag;
+    const cx = widthPx * 0.5;
+    const cy = heightPx * 0.5;
+    const maxRadiusPx = Math.hypot(cx, cy);
+    const toolbarBottomPx =
+      toolbarEl && toolbarEl.offsetHeight > 0
+        ? toolbarEl.offsetTop + toolbarEl.offsetHeight
+        : 46;
+    const northCourse = adapter.screenCourseRad(0);
+    const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
+    const axisLen = Math.min(widthPx, heightPx) * 0.46;
+    return {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      toolbarBottomPx,
+      northCourse,
+      eastCourse,
+      axisLen,
+    };
+  }
+
+  function drawGridLabels(
+    ctx: CanvasRenderingContext2D,
+    widthPx: number,
+    heightPx: number,
+  ): void {
+    const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    const {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      toolbarBottomPx,
+      northCourse,
+      axisLen,
+    } = computeGridGeometry(widthPx, heightPx);
+
+    ctx.save();
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    for (
+      let ringM = ringStepM;
+      ringM * cam.zoomPxPerM < maxRadiusPx;
+      ringM += ringStepM
+    ) {
+      const rPx = ringM * cam.zoomPxPerM;
+      const labelPos = resolveRangeRingLabelPosition(
+        cx,
+        cy,
+        rPx,
+        widthPx,
+        heightPx,
+        toolbarBottomPx,
+      );
+      if (labelPos) {
+        const ringLabel = `${ringM}m`;
+        const textW = Math.max(
+          ringLabel.length * 7.2,
+          ctx.measureText?.(ringLabel)?.width ?? ringLabel.length * 7.2,
+        );
+        ctx.fillStyle = palette.gridRangeLabelBg;
+        ctx.fillRect(labelPos.x - 2, labelPos.y - 11, textW + 4, 14);
+        ctx.fillStyle = palette.gridRangeLabelText;
+        ctx.fillText(ringLabel, labelPos.x, labelPos.y);
+      }
+    }
+
+    const nx = cx + Math.sin(northCourse) * (axisLen - 10);
+    const rawNy = cy - Math.cos(northCourse) * (axisLen - 10);
+    const ny = Math.max(toolbarBottomPx + 14, rawNy);
+    ctx.fillStyle = palette.gridRangeLabelBg;
+    ctx.fillRect(nx - 9, ny - 9, 18, 18);
+    ctx.fillStyle = palette.gridNorthText;
+    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("N", nx, ny);
+    ctx.restore();
+  }
+
   function drawSurfaceGrid(
     ctx: CanvasRenderingContext2D,
     widthPx: number,
     heightPx: number,
+    includeLabels = gridAboveOptics,
   ): void {
     const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
     ctx.clearRect(0, 0, widthPx, heightPx);
@@ -1141,19 +1234,16 @@
       return;
     }
 
-    const cam = adapter.getCamera();
-    const rawStepM = 90 / cam.zoomPxPerM;
-    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStepM))));
-    const norm = rawStepM / mag;
-    const ringStepM = norm < 2 ? mag : norm < 5 ? 2 * mag : 5 * mag;
-
-    const cx = widthPx * 0.5;
-    const cy = heightPx * 0.5;
-    const maxRadiusPx = Math.hypot(cx, cy);
-    const toolbarBottomPx =
-      toolbarEl && toolbarEl.offsetHeight > 0
-        ? toolbarEl.offsetTop + toolbarEl.offsetHeight
-        : 46;
+    const {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      northCourse,
+      eastCourse,
+      axisLen,
+    } = computeGridGeometry(widthPx, heightPx);
 
     ctx.save();
     ctx.strokeStyle =
@@ -1163,7 +1253,6 @@
           ? "rgba(28, 36, 50, 0.72)"
           : palette.gridRingStroke;
     ctx.lineWidth = 1;
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
 
     for (
       let ringM = ringStepM;
@@ -1174,34 +1263,9 @@
       ctx.beginPath();
       ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
       ctx.stroke();
-      const labelPos = resolveRangeRingLabelPosition(
-        cx,
-        cy,
-        rPx,
-        widthPx,
-        heightPx,
-        toolbarBottomPx,
-      );
-      if (labelPos) {
-        const ringLabel = `${ringM}m`;
-        if (showGeographicMap) {
-          const textW = Math.max(
-            ringLabel.length * 6.5,
-            ctx.measureText?.(ringLabel)?.width ?? ringLabel.length * 6.5,
-          );
-          ctx.fillStyle = palette.gridRangeLabelBg;
-          ctx.fillRect(labelPos.x - 2, labelPos.y - 10, textW + 4, 13);
-        }
-        ctx.fillStyle = palette.gridRangeLabelText;
-        ctx.fillText(ringLabel, labelPos.x, labelPos.y);
-      }
     }
 
     // Cardinal North/East crosshair rotated by camera bearing.
-    const northCourse = adapter.screenCourseRad(0);
-    const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
-    const axisLen = Math.min(widthPx, heightPx) * 0.46;
-
     ctx.strokeStyle =
       showGeographicMap && opticsOverlayActive
         ? "rgba(96, 165, 250, 0.55)"
@@ -1226,21 +1290,11 @@
       cy - Math.cos(eastCourse) * axisLen,
     );
     ctx.stroke();
-
-    // North arrow marker on outer ring, kept below toolbar band.
-    const nx = cx + Math.sin(northCourse) * (axisLen - 10);
-    const rawNy = cy - Math.cos(northCourse) * (axisLen - 10);
-    const ny = Math.max(toolbarBottomPx + 14, rawNy);
-    if (showGeographicMap) {
-      ctx.fillStyle = palette.gridRangeLabelBg;
-      ctx.fillRect(nx - 8, ny - 8, 16, 16);
-    }
-    ctx.fillStyle = palette.gridNorthText;
-    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("N", nx, ny);
     ctx.restore();
+
+    if (includeLabels) {
+      drawGridLabels(ctx, widthPx, heightPx);
+    }
   }
 
   function drawDomainGlyph(
@@ -1541,13 +1595,13 @@
       baselineY: number,
       accentHex?: string,
     ): void {
-      const measuredW = ctx2d.measureText?.(text)?.width ?? text.length * 6.5;
-      const boxW = Math.max(text.length * 6.2, measuredW) + (accentHex ? 8 : 6);
+      const measuredW = ctx2d.measureText?.(text)?.width ?? text.length * 7.2;
+      const boxW = Math.max(text.length * 7.0, measuredW) + (accentHex ? 8 : 6);
       ctx2d.fillStyle = themePalette.hudCalloutBg;
-      ctx2d.fillRect(x - 3, baselineY - 10, boxW, 13);
+      ctx2d.fillRect(x - 3, baselineY - 11, boxW, 14);
       if (accentHex) {
         ctx2d.fillStyle = accentHex;
-        ctx2d.fillRect(x - 3, baselineY - 10, 2, 13);
+        ctx2d.fillRect(x - 3, baselineY - 11, 2, 14);
       }
     }
     interface ContactDrawRecord {
@@ -1846,7 +1900,7 @@
               parts.push(formatBearingDeg(ann.bearingDeg));
             }
             const labelText = parts.join(" · ");
-            ctx2d.font = "600 11px ui-monospace, SFMono-Regular, monospace";
+            ctx2d.font = "600 12px ui-monospace, SFMono-Regular, monospace";
             drawHudTextBacking(
               ctx2d,
               labelText,
@@ -2000,16 +2054,16 @@
 
       if (plan.showCallout) {
         const labelX = proj.x + plan.boxHalfPx + 5;
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
         drawHudTextBacking(ctx, label, labelX, proj.y - 2);
         ctx.fillStyle = isStale
           ? themePalette.textMuted
           : themePalette.hudCalloutSecondaryText;
         ctx.fillText(label, labelX, proj.y - 2);
         if (plan.showSecondaryLine || isSelected) {
-          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 11);
+          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 12);
           ctx.fillStyle = themePalette.textMuted;
-          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 11);
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 12);
         }
       }
       ctx.restore();
@@ -2169,7 +2223,7 @@
       if (plan.showCallout) {
         const labelX = proj.x + plan.boxHalfPx + 5;
         ctx.save();
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
         drawHudTextBacking(ctx, callsign, labelX, proj.y - 4);
         ctx.fillStyle = snap.stale
           ? themePalette.hudCalloutSecondaryText
@@ -2179,9 +2233,9 @@
           drawHudTextBacking(ctx, telemetryLine, labelX, proj.y + 10);
           ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(telemetryLine, labelX, proj.y + 10);
-          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 23);
+          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 24);
           ctx.fillStyle = themePalette.textMuted;
-          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 23);
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 24);
         } else {
           drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 10);
           ctx.fillStyle = themePalette.textMuted;
@@ -2256,10 +2310,29 @@
     if (measuredCanvasHeightPx !== heightPx) {
       measuredCanvasHeightPx = heightPx;
     }
+    if (toolbarEl) {
+      const tbRect = toolbarEl.getBoundingClientRect();
+      const rawBottom =
+        toolbarEl.offsetHeight > 0
+          ? toolbarEl.offsetTop + toolbarEl.offsetHeight
+          : tbRect.height > 0 && rect.height > 0
+            ? Math.max(0, tbRect.bottom - rect.top)
+            : 0;
+      if (rawBottom > 0) {
+        const nextToolbarBottom = Math.ceil(rawBottom);
+        if (measuredToolbarBottomPx !== nextToolbarBottom) {
+          measuredToolbarBottomPx = nextToolbarBottom;
+        }
+      }
+    }
 
     adapter.setViewportSize(widthPx, heightPx);
 
-    for (const canvas of [surfaceCanvasEl, overlayCanvasEl]) {
+    for (const canvas of [
+      surfaceCanvasEl,
+      overlayCanvasEl,
+      ...(gridLabelsCanvasEl ? [gridLabelsCanvasEl] : []),
+    ]) {
       const targetW = Math.floor(widthPx * dpr);
       const targetH = Math.floor(heightPx * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -2368,15 +2441,29 @@
     };
   }
 
+  $effect(() => {
+    if (
+      layersDrawerOpen ||
+      opticsDrawerOpen ||
+      whiteboardDrawerOpen ||
+      copilotDrawerOpen
+    ) {
+      resizeCanvases();
+    }
+  });
+
   onMount(() => {
     resizeCanvases();
     canvasMeasured = true;
     const observer =
-      typeof ResizeObserver !== "undefined" && containerEl
+      typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => resizeCanvases())
         : null;
     if (observer && containerEl) {
       observer.observe(containerEl);
+    }
+    if (observer && toolbarEl) {
+      observer.observe(toolbarEl);
     }
 
     let unmounted = false;
@@ -2416,6 +2503,7 @@
     }
 
     let surfaceDirty = false;
+    let gridLabelsDirty = false;
     let overlayDirty = false;
     let rafId = 0;
     const opticsCrossfade = new OpticsCrossfadeMachine({
@@ -2442,8 +2530,23 @@
         lastRenderedVideoPrimary = videoPrimary;
         if (exitingVideoPrimary) {
           surfaceDirty = false;
+          gridLabelsDirty = false;
           overlayDirty = false;
         }
+
+        const liveSlotVideo = measureSlotVideoState();
+        const nextFullVideo = Boolean(liveSlotVideo?.coversFullSurface);
+        if (fullSurfaceVideoActive !== nextFullVideo) {
+          fullSurfaceVideoActive = nextFullVideo;
+        }
+
+        const liveBackdrop = resolveBackdropCanvas();
+        const liveGridAboveOptics =
+          showGeographicMap &&
+          liveBackdrop !== null &&
+          liveBackdrop !== surfaceCanvasEl &&
+          !nextFullVideo &&
+          !videoPrimary;
 
         const hasSurfaceDraw =
           !videoPrimary &&
@@ -2455,17 +2558,32 @@
               surfaceCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
               surfaceDirty = true;
             }
-            drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+            drawSurfaceGrid(surfaceCtx, widthPx, heightPx, liveGridAboveOptics);
           }
         } else if (surfaceDirty || enteringVideoPrimary) {
           surfaceDirty = false;
           resetAndClearCanvas(surfaceCanvasEl, widthPx, heightPx, dpr);
         }
 
-        const liveSlotVideo = measureSlotVideoState();
-        const nextFullVideo = Boolean(liveSlotVideo?.coversFullSurface);
-        if (fullSurfaceVideoActive !== nextFullVideo) {
-          fullSurfaceVideoActive = nextFullVideo;
+        if (gridLabelsCanvasEl) {
+          const hasSeparateGridLabels =
+            !videoPrimary &&
+            !liveGridAboveOptics &&
+            viewportStore.isLayerVisible("grid");
+          if (hasSeparateGridLabels) {
+            const labelsCtx = get2dContext(gridLabelsCanvasEl);
+            if (labelsCtx) {
+              if (!gridLabelsDirty) {
+                labelsCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+                gridLabelsDirty = true;
+              }
+              labelsCtx.clearRect(0, 0, widthPx, heightPx);
+              drawGridLabels(labelsCtx, widthPx, heightPx);
+            }
+          } else if (gridLabelsDirty || enteringVideoPrimary) {
+            gridLabelsDirty = false;
+            resetAndClearCanvas(gridLabelsCanvasEl, widthPx, heightPx, dpr);
+          }
         }
 
         if (opticsRenderer) {
@@ -2488,6 +2606,7 @@
                 coversFullSurface: false,
               };
           const nextSourceIsSurfaceCanvas =
+            liveBackdrop === surfaceCanvasEl ||
             (opticsInputs.source !== null &&
               opticsInputs.source === surfaceCanvasEl) ||
             (!opticsInputs.coversFullSurface &&
@@ -2833,6 +2952,7 @@
   class:has-floating-corridor={hasFloatingCorridor}
   bind:this={containerEl}
   style:--tactical-canvas-h="{measuredCanvasHeightPx}px"
+  style:--tactical-toolbar-bottom="{measuredToolbarBottomPx}px"
   style:--drawer-safe-left="{floatingOverlayInsets?.leftPx ?? 0}px"
   style:--drawer-safe-right="{floatingOverlayInsets?.rightPx ?? 0}px"
   data-testid="tactical-viewport"
@@ -2876,6 +2996,17 @@
       data-optics-active={opticsOverlayActive ? "true" : "false"}
       data-optics-status={opticsRendererStatus}
       style:visibility={opticsOverlayActive ? "visible" : "hidden"}
+      aria-hidden="true"
+    ></canvas>
+    <canvas
+      bind:this={gridLabelsCanvasEl}
+      class="surface-grid-labels-canvas"
+      data-testid="surface-grid-labels-canvas"
+      style:visibility={!videoPrimary &&
+      !gridAboveOptics &&
+      viewportStore.isLayerVisible("grid")
+        ? "visible"
+        : "hidden"}
       aria-hidden="true"
     ></canvas>
   </div>
@@ -3505,6 +3636,7 @@
 
   .surface-grid-canvas,
   .optics-surface-canvas,
+  .surface-grid-labels-canvas,
   .safety-hud-canvas {
     position: absolute;
     inset: 0;
@@ -3518,7 +3650,8 @@
     pointer-events: none;
   }
 
-  .surface-grid-canvas[data-grid-layer="above-optics"] {
+  .surface-grid-canvas[data-grid-layer="above-optics"],
+  .surface-grid-labels-canvas {
     z-index: 3;
     pointer-events: none;
   }
@@ -3656,7 +3789,13 @@
     z-index: 5;
     box-sizing: border-box;
     width: min(350px, calc(100% - 4px));
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
@@ -3691,7 +3830,13 @@
     z-index: 5;
     box-sizing: border-box;
     width: min(320px, calc(100% - 4px));
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
@@ -3710,7 +3855,13 @@
   .viewport-toolbar :global(.whiteboard-drawer),
   .viewport-toolbar :global(.copilot-drawer) {
     top: calc(100% + 4px);
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overscroll-behavior: contain;
     box-sizing: border-box;
   }
@@ -3747,7 +3898,13 @@
       left: 0;
       right: 0;
       width: 100%;
-      max-height: max(120px, calc(var(--tactical-canvas-h, 240px) - 56px));
+      max-height: max(
+        48px,
+        calc(
+          var(--tactical-canvas-h, 240px) -
+            var(--tactical-toolbar-bottom, 58px) - 12px
+        )
+      );
       overflow-y: auto;
     }
   }
@@ -3789,6 +3946,6 @@
     font-family: var(--ui-font-mono);
     font-variant-numeric: tabular-nums;
     color: var(--ui-text-primary, #f1f5f9);
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
   }
 </style>
