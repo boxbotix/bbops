@@ -568,9 +568,51 @@
     aria-label="Invariant safety and workspace header"
   >
     <div class="topbar-brand-cluster">
-      <h1 class="workspace-title" data-testid="workspace-title" title={banner}>
-        bbops
-      </h1>
+      <div class="topbar-brand-head">
+        <h1
+          class="workspace-title"
+          data-testid="workspace-title"
+          title={banner}
+        >
+          bbops
+        </h1>
+
+        {#if fleetHealth.state === "fault"}
+          <button
+            type="button"
+            class="fleet-fault-btn {fleetHealth.errorCount > 0
+              ? 'severity-error'
+              : 'severity-warning'}"
+            data-testid="fleet-fault-badge"
+            data-fleet-state="fault"
+            data-stale-fault={fleetHealth.hasStaleFaultContext
+              ? "true"
+              : "false"}
+            title={fleetHealth.badgeLabel}
+            onclick={jumpToFirstFault}
+          >
+            {fleetHealth.badgeLabel}
+          </button>
+        {:else if fleetHealth.state === "nominal"}
+          <span
+            class="fleet-nominal-pill"
+            data-testid="fleet-nominal-badge"
+            data-fleet-state="nominal"
+            title={fleetHealth.badgeLabel}
+          >
+            {fleetHealth.badgeLabel}
+          </span>
+        {:else}
+          <span
+            class="fleet-status-pill state-{fleetHealth.state}"
+            data-testid="fleet-health-badge"
+            data-fleet-state={fleetHealth.state}
+            title={fleetHealth.badgeLabel}
+          >
+            {fleetHealth.badgeLabel}
+          </span>
+        {/if}
+      </div>
 
       <div class="stream-pills" aria-label="Stream connection status">
         <span
@@ -596,40 +638,6 @@
           <strong>{streamPills.fleetData.stateLabel}</strong>
         </span>
       </div>
-
-      {#if fleetHealth.state === "fault"}
-        <button
-          type="button"
-          class="fleet-fault-btn {fleetHealth.errorCount > 0
-            ? 'severity-error'
-            : 'severity-warning'}"
-          data-testid="fleet-fault-badge"
-          data-fleet-state="fault"
-          data-stale-fault={fleetHealth.hasStaleFaultContext ? "true" : "false"}
-          title={fleetHealth.badgeLabel}
-          onclick={jumpToFirstFault}
-        >
-          {fleetHealth.badgeLabel}
-        </button>
-      {:else if fleetHealth.state === "nominal"}
-        <span
-          class="fleet-nominal-pill"
-          data-testid="fleet-nominal-badge"
-          data-fleet-state="nominal"
-          title={fleetHealth.badgeLabel}
-        >
-          {fleetHealth.badgeLabel}
-        </span>
-      {:else}
-        <span
-          class="fleet-status-pill state-{fleetHealth.state}"
-          data-testid="fleet-health-badge"
-          data-fleet-state={fleetHealth.state}
-          title={fleetHealth.badgeLabel}
-        >
-          {fleetHealth.badgeLabel}
-        </span>
-      {/if}
     </div>
 
     <div class="topbar-authority-slot">
@@ -663,58 +671,60 @@
         {/each}
       </div>
 
-      <button
-        type="button"
-        class="chrome-btn"
-        class:active={viewportStore.uiTheme === "daylight"}
-        data-testid="theme-toggle"
-        aria-pressed={viewportStore.uiTheme === "daylight"}
-        title={viewportStore.uiTheme === "daylight"
-          ? "Daylight high-contrast theme active (click for Dark theme)"
-          : "Switch to outdoor Daylight high-contrast theme"}
-        onclick={toggleUiTheme}
-      >
-        <span>Daylight</span>
-      </button>
+      <div class="workspace-chrome-row">
+        <button
+          type="button"
+          class="chrome-btn"
+          class:active={viewportStore.uiTheme === "daylight"}
+          data-testid="theme-toggle"
+          aria-pressed={viewportStore.uiTheme === "daylight"}
+          title={viewportStore.uiTheme === "daylight"
+            ? "Daylight high-contrast theme active (click for Dark theme)"
+            : "Switch to outdoor Daylight high-contrast theme"}
+          onclick={toggleUiTheme}
+        >
+          <span>Daylight</span>
+        </button>
 
-      <button
-        bind:this={lightsOutBtnEl}
-        type="button"
-        class="chrome-btn"
-        class:active={viewportStore.lightsOut}
-        data-testid="lights-out-toggle"
-        aria-pressed={viewportStore.lightsOut}
-        aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-          ? "L"
-          : undefined}
-        title={viewportStore.characterShortcutsEnabled
-          ? "Toggle Lights-Out display mode (L)"
-          : "Toggle Lights-Out display mode"}
-        onclick={toggleLightsOut}
-      >
-        <span>Lights-Out</span>
-        {#if viewportStore.characterShortcutsEnabled}
-          <kbd>L</kbd>
-        {/if}
-      </button>
+        <button
+          bind:this={lightsOutBtnEl}
+          type="button"
+          class="chrome-btn"
+          class:active={viewportStore.lightsOut}
+          data-testid="lights-out-toggle"
+          aria-pressed={viewportStore.lightsOut}
+          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+            ? "L"
+            : undefined}
+          title={viewportStore.characterShortcutsEnabled
+            ? "Toggle Lights-Out display mode (L)"
+            : "Toggle Lights-Out display mode"}
+          onclick={toggleLightsOut}
+        >
+          <span>Lights-Out</span>
+          {#if viewportStore.characterShortcutsEnabled}
+            <kbd>L</kbd>
+          {/if}
+        </button>
 
-      <button
-        type="button"
-        class="chrome-btn"
-        class:active={viewportStore.characterShortcutsEnabled}
-        data-testid="character-shortcuts-toggle"
-        aria-pressed={viewportStore.characterShortcutsEnabled}
-        title={viewportStore.characterShortcutsEnabled
-          ? "Single-character keyboard shortcuts active (click to disable)"
-          : "Single-character keyboard shortcuts disabled (Escape camera untether stays active)"}
-        onclick={toggleCharacterShortcuts}
-      >
-        <span>
-          {viewportStore.characterShortcutsEnabled
-            ? "Shortcuts: On"
-            : "Shortcuts: Off"}
-        </span>
-      </button>
+        <button
+          type="button"
+          class="chrome-btn"
+          class:active={viewportStore.characterShortcutsEnabled}
+          data-testid="character-shortcuts-toggle"
+          aria-pressed={viewportStore.characterShortcutsEnabled}
+          title={viewportStore.characterShortcutsEnabled
+            ? "Single-character keyboard shortcuts active (click to disable)"
+            : "Single-character keyboard shortcuts disabled (Escape camera untether stays active)"}
+          onclick={toggleCharacterShortcuts}
+        >
+          <span>
+            {viewportStore.characterShortcutsEnabled
+              ? "Shortcuts: On"
+              : "Shortcuts: Off"}
+          </span>
+        </button>
+      </div>
     </nav>
   </header>
 
@@ -841,6 +851,15 @@
     max-width: 100%;
   }
 
+  .topbar-brand-head {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .workspace-title {
     margin: 0;
     font-size: var(--ui-type-lead, 15px);
@@ -956,6 +975,15 @@
     font-size: var(--ui-type-body, 13px);
   }
 
+  .workspace-chrome-row {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
   .workspace-tabs-track {
     display: inline-flex;
     flex-wrap: wrap;
@@ -1014,23 +1042,33 @@
       flex-wrap: nowrap;
       justify-content: flex-start;
       gap: 5px;
-      padding: 3px 6px;
+      padding: 2px 6px;
       overflow: hidden;
     }
 
     .topbar-brand-cluster {
-      flex: 0 0 auto;
-      max-width: 360px;
-      flex-wrap: wrap;
-      align-content: center;
-      row-gap: 2px;
-      column-gap: 5px;
-      max-height: 52px;
+      flex: 0 1 auto;
+      display: flex;
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: flex-start;
+      justify-content: center;
+      gap: 1px;
+      max-width: 390px;
+      max-height: 54px;
       overflow: hidden;
     }
 
+    .topbar-brand-head {
+      display: flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      max-width: 100%;
+    }
+
     .workspace-title {
-      order: 0;
       flex-shrink: 0;
       font-size: 13px;
       line-height: 1.15;
@@ -1038,40 +1076,40 @@
 
     .fleet-nominal-pill,
     .fleet-status-pill {
-      order: 1;
       flex: 0 1 auto;
       min-width: 0;
-      max-width: 240px;
+      max-width: 260px;
       padding: 1px 6px;
       font-size: 11px;
       line-height: 1.15;
     }
 
     .fleet-fault-btn {
-      order: 1;
       flex: 0 1 auto;
       min-width: 24px;
       min-height: 24px;
-      max-width: 240px;
-      padding: 1px 6px;
-      font-size: 11px;
+      height: 24px;
+      max-width: 260px;
+      padding: 0 6px;
+      font-size: 10.5px;
       line-height: 1.1;
     }
 
     .stream-pills {
-      order: 2;
-      flex: 0 0 100%;
-      min-width: 0;
+      display: flex;
       flex-wrap: wrap;
-      gap: 2px;
+      align-items: center;
+      min-width: 0;
+      max-width: 100%;
+      gap: 1px 3px;
       overflow: hidden;
     }
 
     .stream-pill {
       flex: 0 1 auto;
       min-width: 0;
-      padding: 1px 6px;
-      font-size: 10.5px;
+      padding: 0 5px;
+      font-size: 10px;
       line-height: 1.15;
     }
 
@@ -1082,15 +1120,15 @@
 
     .workspace-switcher {
       flex: 0 0 auto;
-      max-width: 340px;
-      max-height: 52px;
-      flex-wrap: wrap;
-      align-content: center;
-      justify-content: flex-end;
-      row-gap: 2px;
-      column-gap: 4px;
+      display: flex;
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 2px;
+      max-height: 54px;
       overflow: hidden;
-      font-size: 12px;
+      font-size: 11.5px;
     }
 
     .workspace-tabs-track {
@@ -1099,6 +1137,14 @@
       flex-wrap: nowrap;
       border: none;
       background: transparent;
+    }
+
+    .workspace-chrome-row {
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 3px;
     }
 
     .mode-btn,
@@ -1160,13 +1206,12 @@
       position: relative;
       top: auto;
       gap: 6px;
-      padding: 3px 10px;
+      padding: 2px 10px;
       box-shadow: none;
     }
 
     .topbar-brand-cluster {
-      row-gap: 2px;
-      column-gap: 5px;
+      gap: 1px;
     }
 
     .workspace-stage-host {
@@ -1179,44 +1224,49 @@
   @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .invariant-topbar {
       gap: 4px;
-      padding: 3px 6px;
+      padding: 2px 6px;
     }
 
     .topbar-brand-cluster {
-      max-width: 288px;
-      row-gap: 2px;
-      column-gap: 4px;
+      max-width: 340px;
+      gap: 1px;
+    }
+
+    .topbar-brand-head {
+      gap: 4px;
     }
 
     .workspace-title {
       font-size: 12px;
     }
 
+    .stream-pills {
+      gap: 1px 2px;
+    }
+
     .stream-pill {
-      padding: 1px 4px;
+      padding: 0 4px;
       font-size: 9.5px;
+      line-height: 1.15;
       letter-spacing: -0.01em;
     }
 
     .fleet-nominal-pill,
     .fleet-status-pill,
     .fleet-fault-btn {
-      max-width: 215px;
+      max-width: 245px;
       padding: 1px 5px;
       font-size: 10px;
     }
 
     .workspace-switcher {
-      max-width: 288px;
-      max-height: 52px;
-      flex-wrap: wrap;
-      align-content: center;
-      justify-content: flex-end;
-      row-gap: 2px;
-      column-gap: 3px;
-      overflow: hidden;
-      font-size: 11px;
+      gap: 2px;
+      font-size: 10.5px;
       letter-spacing: -0.01em;
+    }
+
+    .workspace-chrome-row {
+      gap: 2px;
     }
 
     .mode-btn,
@@ -1231,21 +1281,15 @@
     .mode-btn kbd,
     .chrome-btn kbd {
       padding: 0 2px;
-      font-size: 10px;
+      font-size: 9.5px;
       line-height: 1.05;
     }
   }
 
   @media (min-width: 1200px) and (max-width: 1399px) and (min-height: 540px) and (pointer: fine) {
     .workspace-switcher {
-      max-width: 325px;
-      max-height: 52px;
-      flex-wrap: wrap;
-      align-content: center;
-      justify-content: flex-end;
-      row-gap: 2px;
-      column-gap: 4px;
-      overflow: hidden;
+      gap: 2px;
+      font-size: 11px;
     }
 
     .mode-btn,

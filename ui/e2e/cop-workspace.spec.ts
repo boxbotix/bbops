@@ -3968,6 +3968,63 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(desktopAudit.overflowPx).toBeLessThanOrEqual(0);
     }
 
+    // Verify 1024x768 topbar stays strictly unclipped even under wider Linux sans-serif glyph metrics (+0.03em tracking).
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const wideFontClipped = await page.evaluate(() => {
+      const topbar = document.querySelector<HTMLElement>(
+        '[data-testid="invariant-safety-topbar"]',
+      )!;
+      topbar.style.letterSpacing = "0.03em";
+      try {
+        const selectors = [
+          '[data-testid="stream-pill-telemetry"]',
+          '[data-testid="stream-pill-fleet"]',
+          '[data-testid="workspace-tab-cop"]',
+          '[data-testid="workspace-tab-bench"]',
+          '[data-testid="theme-toggle"]',
+          '[data-testid="lights-out-toggle"]',
+          '[data-testid="character-shortcuts-toggle"]',
+        ];
+        const failures: string[] = [];
+        for (const sel of selectors) {
+          const el = document.querySelector<HTMLElement>(sel);
+          if (!el) {
+            failures.push(`missing ${sel}`);
+            continue;
+          }
+          if (el.scrollWidth > el.clientWidth + 1) {
+            failures.push(`scroll-clip ${sel}`);
+          }
+          const rect = el.getBoundingClientRect();
+          let cur = el.parentElement;
+          while (cur && cur !== document.body) {
+            const st = window.getComputedStyle(cur);
+            if (
+              st.overflowX === "hidden" ||
+              st.overflowY === "hidden" ||
+              st.overflow === "hidden"
+            ) {
+              const cr = cur.getBoundingClientRect();
+              if (
+                rect.left < cr.left - 1 ||
+                rect.right > cr.right + 1 ||
+                rect.top < cr.top - 1 ||
+                rect.bottom > cr.bottom + 1
+              ) {
+                failures.push(`ancestor-clip ${sel}`);
+                break;
+              }
+            }
+            cur = cur.parentElement;
+          }
+        }
+        return failures;
+      } finally {
+        topbar.style.letterSpacing = "";
+      }
+    });
+    expect(wideFontClipped).toEqual([]);
+
     for (const [zw, zh] of [
       [720, 450],
       [512, 384],
