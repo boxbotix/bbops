@@ -13,6 +13,7 @@ Track: design (adds one legibility, theme, target-size, and narrow-layout requir
 Issue: #140
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:a12718121692
 
 ## Why
 
