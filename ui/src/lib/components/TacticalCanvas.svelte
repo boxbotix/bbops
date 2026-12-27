@@ -96,6 +96,7 @@
     computeRangeAndBearing,
     planScreenSpaceOverlays,
   } from "$lib/viewport/reticle-lod";
+  import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
 
   interface Props {
     telemetryStore: TelemetryStore;
@@ -217,6 +218,7 @@
   let mapContainerEl: HTMLDivElement | undefined = $state();
   let surfaceCanvasEl: HTMLCanvasElement | undefined = $state();
   let opticsCanvasEl: HTMLCanvasElement | undefined = $state();
+  let gridLabelsCanvasEl: HTMLCanvasElement | undefined = $state();
   let overlayCanvasEl: HTMLCanvasElement | undefined = $state();
   let toolbarEl: HTMLDivElement | undefined = $state();
   let layersToggleEl: HTMLButtonElement | undefined = $state();
@@ -231,6 +233,7 @@
   let canvasMeasured = $state(false);
   let measuredCanvasWidthPx = $state(640);
   let measuredCanvasHeightPx = $state(240);
+  let measuredToolbarBottomPx = $state(44);
   let layersDrawerOpen = $state(false);
   let opticsDrawerOpen = $state(false);
   let whiteboardDrawerOpen = $state(false);
@@ -1124,27 +1127,12 @@
     }
   });
 
-  function drawSurfaceGrid(
-    ctx: CanvasRenderingContext2D,
-    widthPx: number,
-    heightPx: number,
-  ): void {
-    ctx.clearRect(0, 0, widthPx, heightPx);
-    if (!showGeographicMap) {
-      ctx.fillStyle = "#090d16";
-      ctx.fillRect(0, 0, widthPx, heightPx);
-    }
-
-    if (!viewportStore.isLayerVisible("grid")) {
-      return;
-    }
-
+  function computeGridGeometry(widthPx: number, heightPx: number) {
     const cam = adapter.getCamera();
     const rawStepM = 90 / cam.zoomPxPerM;
     const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStepM))));
     const norm = rawStepM / mag;
     const ringStepM = norm < 2 ? mag : norm < 5 ? 2 * mag : 5 * mag;
-
     const cx = widthPx * 0.5;
     const cy = heightPx * 0.5;
     const maxRadiusPx = Math.hypot(cx, cy);
@@ -1152,6 +1140,110 @@
       toolbarEl && toolbarEl.offsetHeight > 0
         ? toolbarEl.offsetTop + toolbarEl.offsetHeight
         : 46;
+    const northCourse = adapter.screenCourseRad(0);
+    const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
+    const axisLen = Math.min(widthPx, heightPx) * 0.46;
+    return {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      toolbarBottomPx,
+      northCourse,
+      eastCourse,
+      axisLen,
+    };
+  }
+
+  function drawGridLabels(
+    ctx: CanvasRenderingContext2D,
+    widthPx: number,
+    heightPx: number,
+  ): void {
+    const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    const {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      toolbarBottomPx,
+      northCourse,
+      axisLen,
+    } = computeGridGeometry(widthPx, heightPx);
+
+    ctx.save();
+    ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    for (
+      let ringM = ringStepM;
+      ringM * cam.zoomPxPerM < maxRadiusPx;
+      ringM += ringStepM
+    ) {
+      const rPx = ringM * cam.zoomPxPerM;
+      const labelPos = resolveRangeRingLabelPosition(
+        cx,
+        cy,
+        rPx,
+        widthPx,
+        heightPx,
+        toolbarBottomPx,
+      );
+      if (labelPos) {
+        const ringLabel = `${ringM}m`;
+        const textW = Math.max(
+          ringLabel.length * 7.2,
+          ctx.measureText?.(ringLabel)?.width ?? ringLabel.length * 7.2,
+        );
+        ctx.fillStyle = palette.gridRangeLabelBg;
+        ctx.fillRect(labelPos.x - 2, labelPos.y - 11, textW + 4, 14);
+        ctx.fillStyle = palette.gridRangeLabelText;
+        ctx.fillText(ringLabel, labelPos.x, labelPos.y);
+      }
+    }
+
+    const nx = cx + Math.sin(northCourse) * (axisLen - 10);
+    const rawNy = cy - Math.cos(northCourse) * (axisLen - 10);
+    const ny = Math.max(toolbarBottomPx + 14, rawNy);
+    ctx.fillStyle = palette.gridRangeLabelBg;
+    ctx.fillRect(nx - 9, ny - 9, 18, 18);
+    ctx.fillStyle = palette.gridNorthText;
+    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("N", nx, ny);
+    ctx.restore();
+  }
+
+  function drawSurfaceGrid(
+    ctx: CanvasRenderingContext2D,
+    widthPx: number,
+    heightPx: number,
+    includeLabels = gridAboveOptics,
+  ): void {
+    const palette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    ctx.clearRect(0, 0, widthPx, heightPx);
+    if (!showGeographicMap) {
+      ctx.fillStyle = palette.gridSurfaceFill;
+      ctx.fillRect(0, 0, widthPx, heightPx);
+    }
+
+    if (!viewportStore.isLayerVisible("grid")) {
+      return;
+    }
+
+    const {
+      cam,
+      ringStepM,
+      cx,
+      cy,
+      maxRadiusPx,
+      northCourse,
+      eastCourse,
+      axisLen,
+    } = computeGridGeometry(widthPx, heightPx);
 
     ctx.save();
     ctx.strokeStyle =
@@ -1159,13 +1251,8 @@
         ? "rgba(148, 163, 184, 0.52)"
         : showGeographicMap
           ? "rgba(28, 36, 50, 0.72)"
-          : "rgba(51, 65, 85, 0.45)";
+          : palette.gridRingStroke;
     ctx.lineWidth = 1;
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle =
-      showGeographicMap && opticsOverlayActive
-        ? "rgba(148, 163, 184, 0.88)"
-        : "rgba(148, 163, 184, 0.72)";
 
     for (
       let ringM = ringStepM;
@@ -1176,30 +1263,15 @@
       ctx.beginPath();
       ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
       ctx.stroke();
-      const labelPos = resolveRangeRingLabelPosition(
-        cx,
-        cy,
-        rPx,
-        widthPx,
-        heightPx,
-        toolbarBottomPx,
-      );
-      if (labelPos) {
-        ctx.fillText(`${ringM}m`, labelPos.x, labelPos.y);
-      }
     }
 
     // Cardinal North/East crosshair rotated by camera bearing.
-    const northCourse = adapter.screenCourseRad(0);
-    const eastCourse = adapter.screenCourseRad(Math.PI * 0.5);
-    const axisLen = Math.min(widthPx, heightPx) * 0.46;
-
     ctx.strokeStyle =
       showGeographicMap && opticsOverlayActive
         ? "rgba(96, 165, 250, 0.55)"
         : webglMapActive
           ? "rgba(33, 56, 86, 0.72)"
-          : "rgba(96, 165, 250, 0.28)";
+          : palette.gridAxisStroke;
     ctx.beginPath();
     ctx.moveTo(
       cx - Math.sin(northCourse) * axisLen,
@@ -1218,17 +1290,11 @@
       cy - Math.cos(eastCourse) * axisLen,
     );
     ctx.stroke();
-
-    // North arrow marker on outer ring, kept below toolbar band.
-    const nx = cx + Math.sin(northCourse) * (axisLen - 10);
-    const rawNy = cy - Math.cos(northCourse) * (axisLen - 10);
-    const ny = Math.max(toolbarBottomPx + 14, rawNy);
-    ctx.fillStyle = "#60a5fa";
-    ctx.font = "bold 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText("N", nx, ny);
     ctx.restore();
+
+    if (includeLabels) {
+      drawGridLabels(ctx, widthPx, heightPx);
+    }
   }
 
   function drawDomainGlyph(
@@ -1323,10 +1389,12 @@
     isSelected: boolean,
     isTethered: boolean,
     boxStrokeHex: string,
+    selectedStrokeHex = "#f8fafc",
+    tetherStrokeHex = "#38bdf8",
   ): void {
     ctx.save();
     if (showBox) {
-      ctx.strokeStyle = isSelected ? "#f8fafc" : boxStrokeHex;
+      ctx.strokeStyle = isSelected ? selectedStrokeHex : boxStrokeHex;
       ctx.lineWidth = isSelected ? 1.6 : 1.1;
       const r = isSelected ? Math.max(20, boxHalfPx) : boxHalfPx;
       const tick = Math.max(4, Math.min(7, Math.round(r * 0.32)));
@@ -1347,7 +1415,7 @@
       ctx.stroke();
     }
     if (isTethered) {
-      ctx.strokeStyle = "#38bdf8";
+      ctx.strokeStyle = tetherStrokeHex;
       ctx.lineWidth = 1.4;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
@@ -1519,7 +1587,23 @@
       }
     }
 
-    // Pre-project visible contacts & vehicles to build one priority-ordered LOD/AABB plan.
+    const themePalette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    function drawHudTextBacking(
+      ctx2d: CanvasRenderingContext2D,
+      text: string,
+      x: number,
+      baselineY: number,
+      accentHex?: string,
+    ): void {
+      const measuredW = ctx2d.measureText?.(text)?.width ?? text.length * 7.2;
+      const boxW = Math.max(text.length * 7.0, measuredW) + (accentHex ? 8 : 6);
+      ctx2d.fillStyle = themePalette.hudCalloutBg;
+      ctx2d.fillRect(x - 3, baselineY - 11, boxW, 14);
+      if (accentHex) {
+        ctx2d.fillStyle = accentHex;
+        ctx2d.fillRect(x - 3, baselineY - 11, 2, 14);
+      }
+    }
     interface ContactDrawRecord {
       readonly contact: (typeof skgStore.externalContacts)[number];
       readonly dr: ReturnType<typeof deadReckonExternalContact>;
@@ -1815,9 +1899,17 @@
             if (ann.bearingDeg !== null) {
               parts.push(formatBearingDeg(ann.bearingDeg));
             }
-            ctx2d.font = "600 11px ui-monospace, SFMono-Regular, monospace";
-            ctx2d.fillStyle = palette.labelHex;
-            ctx2d.fillText(parts.join(" · "), labelAnchor.x, labelAnchor.y);
+            const labelText = parts.join(" · ");
+            ctx2d.font = "600 12px ui-monospace, SFMono-Regular, monospace";
+            drawHudTextBacking(
+              ctx2d,
+              labelText,
+              labelAnchor.x,
+              labelAnchor.y,
+              palette.strokeHex,
+            );
+            ctx2d.fillStyle = themePalette.hudCalloutPrimaryText;
+            ctx2d.fillText(labelText, labelAnchor.x + 2, labelAnchor.y);
           }
           ctx2d.restore();
         }
@@ -1944,6 +2036,7 @@
         ctx.restore();
       }
 
+      ctx.globalAlpha = 1;
       const isSelected = viewportStore.selectedEntityId === contact.id;
       const isTethered = viewportStore.tetheredEntityId === contact.id;
       drawReticle(
@@ -1955,16 +2048,22 @@
         isSelected,
         isTethered,
         palette.strokeHex,
+        themePalette.hudReticleSelectedStroke,
+        themePalette.hudTetherStroke,
       );
 
       if (plan.showCallout) {
         const labelX = proj.x + plan.boxHalfPx + 5;
-        ctx.fillStyle = isStale ? "#94a3b8" : "#cbd5e1";
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        drawHudTextBacking(ctx, label, labelX, proj.y - 2);
+        ctx.fillStyle = isStale
+          ? themePalette.textMuted
+          : themePalette.hudCalloutSecondaryText;
         ctx.fillText(label, labelX, proj.y - 2);
         if (plan.showSecondaryLine || isSelected) {
-          ctx.fillStyle = "#94a3b8";
-          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 11);
+          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 12);
+          ctx.fillStyle = themePalette.textMuted;
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 12);
         }
       }
       ctx.restore();
@@ -2081,7 +2180,7 @@
 
       if (snap.stale) {
         ctx.save();
-        ctx.strokeStyle = "#94a3b8";
+        ctx.strokeStyle = themePalette.hudStaleRingStroke;
         ctx.lineWidth = 1.4;
         ctx.setLineDash([3, 3]);
         ctx.beginPath();
@@ -2117,19 +2216,29 @@
         isSelected,
         isTethered,
         tone.strokeHex,
+        themePalette.hudReticleSelectedStroke,
+        themePalette.hudTetherStroke,
       );
 
       if (plan.showCallout) {
         const labelX = proj.x + plan.boxHalfPx + 5;
         ctx.save();
-        ctx.fillStyle = snap.stale ? "#cbd5e1" : "#e2e8f0";
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+        drawHudTextBacking(ctx, callsign, labelX, proj.y - 4);
+        ctx.fillStyle = snap.stale
+          ? themePalette.hudCalloutSecondaryText
+          : themePalette.hudCalloutPrimaryText;
         ctx.fillText(callsign, labelX, proj.y - 4);
-        ctx.fillStyle = "#94a3b8";
         if (plan.showSecondaryLine) {
+          drawHudTextBacking(ctx, telemetryLine, labelX, proj.y + 10);
+          ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(telemetryLine, labelX, proj.y + 10);
-          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 23);
+          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 24);
+          ctx.fillStyle = themePalette.textMuted;
+          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 24);
         } else {
+          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 10);
+          ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 10);
         }
         ctx.restore();
@@ -2201,10 +2310,29 @@
     if (measuredCanvasHeightPx !== heightPx) {
       measuredCanvasHeightPx = heightPx;
     }
+    if (toolbarEl) {
+      const tbRect = toolbarEl.getBoundingClientRect();
+      const rawBottom =
+        toolbarEl.offsetHeight > 0
+          ? toolbarEl.offsetTop + toolbarEl.offsetHeight
+          : tbRect.height > 0 && rect.height > 0
+            ? Math.max(0, tbRect.bottom - rect.top)
+            : 0;
+      if (rawBottom > 0) {
+        const nextToolbarBottom = Math.ceil(rawBottom);
+        if (measuredToolbarBottomPx !== nextToolbarBottom) {
+          measuredToolbarBottomPx = nextToolbarBottom;
+        }
+      }
+    }
 
     adapter.setViewportSize(widthPx, heightPx);
 
-    for (const canvas of [surfaceCanvasEl, overlayCanvasEl]) {
+    for (const canvas of [
+      surfaceCanvasEl,
+      overlayCanvasEl,
+      ...(gridLabelsCanvasEl ? [gridLabelsCanvasEl] : []),
+    ]) {
       const targetW = Math.floor(widthPx * dpr);
       const targetH = Math.floor(heightPx * dpr);
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -2313,15 +2441,29 @@
     };
   }
 
+  $effect(() => {
+    if (
+      layersDrawerOpen ||
+      opticsDrawerOpen ||
+      whiteboardDrawerOpen ||
+      copilotDrawerOpen
+    ) {
+      resizeCanvases();
+    }
+  });
+
   onMount(() => {
     resizeCanvases();
     canvasMeasured = true;
     const observer =
-      typeof ResizeObserver !== "undefined" && containerEl
+      typeof ResizeObserver !== "undefined"
         ? new ResizeObserver(() => resizeCanvases())
         : null;
     if (observer && containerEl) {
       observer.observe(containerEl);
+    }
+    if (observer && toolbarEl) {
+      observer.observe(toolbarEl);
     }
 
     let unmounted = false;
@@ -2361,6 +2503,7 @@
     }
 
     let surfaceDirty = false;
+    let gridLabelsDirty = false;
     let overlayDirty = false;
     let rafId = 0;
     const opticsCrossfade = new OpticsCrossfadeMachine({
@@ -2387,8 +2530,23 @@
         lastRenderedVideoPrimary = videoPrimary;
         if (exitingVideoPrimary) {
           surfaceDirty = false;
+          gridLabelsDirty = false;
           overlayDirty = false;
         }
+
+        const liveSlotVideo = measureSlotVideoState();
+        const nextFullVideo = Boolean(liveSlotVideo?.coversFullSurface);
+        if (fullSurfaceVideoActive !== nextFullVideo) {
+          fullSurfaceVideoActive = nextFullVideo;
+        }
+
+        const liveBackdrop = resolveBackdropCanvas();
+        const liveGridAboveOptics =
+          showGeographicMap &&
+          liveBackdrop !== null &&
+          liveBackdrop !== surfaceCanvasEl &&
+          !nextFullVideo &&
+          !videoPrimary;
 
         const hasSurfaceDraw =
           !videoPrimary &&
@@ -2400,26 +2558,46 @@
               surfaceCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
               surfaceDirty = true;
             }
-            drawSurfaceGrid(surfaceCtx, widthPx, heightPx);
+            drawSurfaceGrid(surfaceCtx, widthPx, heightPx, liveGridAboveOptics);
           }
         } else if (surfaceDirty || enteringVideoPrimary) {
           surfaceDirty = false;
           resetAndClearCanvas(surfaceCanvasEl, widthPx, heightPx, dpr);
         }
 
-        const liveSlotVideo = measureSlotVideoState();
-        const nextFullVideo = Boolean(liveSlotVideo?.coversFullSurface);
-        if (fullSurfaceVideoActive !== nextFullVideo) {
-          fullSurfaceVideoActive = nextFullVideo;
+        if (gridLabelsCanvasEl) {
+          const hasSeparateGridLabels =
+            !videoPrimary &&
+            !nextFullVideo &&
+            !liveGridAboveOptics &&
+            viewportStore.isLayerVisible("grid");
+          if (hasSeparateGridLabels) {
+            const labelsCtx = get2dContext(gridLabelsCanvasEl);
+            if (labelsCtx) {
+              if (!gridLabelsDirty) {
+                labelsCtx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+                gridLabelsDirty = true;
+              }
+              labelsCtx.clearRect(0, 0, widthPx, heightPx);
+              drawGridLabels(labelsCtx, widthPx, heightPx);
+            }
+          } else if (gridLabelsDirty || enteringVideoPrimary) {
+            gridLabelsDirty = false;
+            resetAndClearCanvas(gridLabelsCanvasEl, widthPx, heightPx, dpr);
+          }
         }
 
         if (opticsRenderer) {
+          const reducedMotion = viewportStore.prefersReducedMotion;
           opticsCrossfade.setTarget(
             viewportStore.opticsPreset,
             viewportStore.flirRamp,
             rafTimestampMs,
+            { reducedMotion },
           );
-          const opticsFrame = opticsCrossfade.step(rafTimestampMs);
+          const opticsFrame = opticsCrossfade.step(rafTimestampMs, {
+            reducedMotion,
+          });
           const opticsInputs = opticsFrame.active
             ? resolveOpticsInputs()
             : {
@@ -2429,6 +2607,7 @@
                 coversFullSurface: false,
               };
           const nextSourceIsSurfaceCanvas =
+            liveBackdrop === surfaceCanvasEl ||
             (opticsInputs.source !== null &&
               opticsInputs.source === surfaceCanvasEl) ||
             (!opticsInputs.coversFullSurface &&
@@ -2774,6 +2953,7 @@
   class:has-floating-corridor={hasFloatingCorridor}
   bind:this={containerEl}
   style:--tactical-canvas-h="{measuredCanvasHeightPx}px"
+  style:--tactical-toolbar-bottom="{measuredToolbarBottomPx}px"
   style:--drawer-safe-left="{floatingOverlayInsets?.leftPx ?? 0}px"
   style:--drawer-safe-right="{floatingOverlayInsets?.rightPx ?? 0}px"
   data-testid="tactical-viewport"
@@ -2817,6 +2997,18 @@
       data-optics-active={opticsOverlayActive ? "true" : "false"}
       data-optics-status={opticsRendererStatus}
       style:visibility={opticsOverlayActive ? "visible" : "hidden"}
+      aria-hidden="true"
+    ></canvas>
+    <canvas
+      bind:this={gridLabelsCanvasEl}
+      class="surface-grid-labels-canvas"
+      data-testid="surface-grid-labels-canvas"
+      style:visibility={!videoPrimary &&
+      !fullSurfaceVideoActive &&
+      !gridAboveOptics &&
+      viewportStore.isLayerVisible("grid")
+        ? "visible"
+        : "hidden"}
       aria-hidden="true"
     ></canvas>
   </div>
@@ -3005,7 +3197,7 @@
               onkeydown={handleLayersEscapeKeydown}
             >
               <div class="optics-drawer-head">
-                <span class="optics-drawer-title">LAYERS &amp; VIEW</span>
+                <span class="optics-drawer-title">Layers &amp; View</span>
                 <button
                   type="button"
                   class="chip"
@@ -3255,7 +3447,7 @@
         onkeydown={handleOpticsEscapeKeydown}
       >
         <div class="optics-drawer-head">
-          <span class="optics-drawer-title">SENSOR OPTICS &amp; LOD</span>
+          <span class="optics-drawer-title">Camera &amp; Map Optics</span>
           <button
             type="button"
             class="chip"
@@ -3446,6 +3638,7 @@
 
   .surface-grid-canvas,
   .optics-surface-canvas,
+  .surface-grid-labels-canvas,
   .safety-hud-canvas {
     position: absolute;
     inset: 0;
@@ -3459,7 +3652,8 @@
     pointer-events: none;
   }
 
-  .surface-grid-canvas[data-grid-layer="above-optics"] {
+  .surface-grid-canvas[data-grid-layer="above-optics"],
+  .surface-grid-labels-canvas {
     z-index: 3;
     pointer-events: none;
   }
@@ -3493,12 +3687,12 @@
     bottom: 8px;
     z-index: 3;
     padding: 3px 8px;
-    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.9));
-    border: 1px solid var(--ui-border-strong, #334155);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-strong, #475569);
     border-radius: 4px;
-    color: var(--ui-text-secondary, #94a3b8);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
     pointer-events: none;
   }
 
@@ -3508,6 +3702,8 @@
 
   .terrain-clearance-pill {
     right: 8px;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .viewport-toolbar {
@@ -3534,10 +3730,10 @@
     display: inline-flex;
     flex-wrap: nowrap;
     flex-shrink: 0;
-    gap: 3px;
+    gap: 4px;
     padding: 3px;
-    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.88));
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
     pointer-events: auto;
   }
@@ -3557,24 +3753,34 @@
   .chip {
     flex-shrink: 0;
     white-space: nowrap;
-    background: transparent;
-    color: var(--ui-text-secondary, #94a3b8);
-    border: 1px solid transparent;
-    border-radius: 4px;
-    padding: 2px 5px;
-    font-size: 10px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    border-radius: 5px;
+    padding: 3px 7px;
+    font-size: var(--ui-type-meta, 12px);
+    font-family: var(--ui-font-sans);
+    font-weight: 600;
     cursor: pointer;
   }
 
+  .chip:not([aria-pressed]) {
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+  }
+
+  .chip[aria-pressed="false"] {
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
+    border: 1px solid var(--ui-border-strong, #475569);
+  }
+
   .chip[aria-pressed="true"] {
-    color: var(--ui-text-primary, #e2e8f0);
-    background: rgba(59, 130, 246, 0.22);
-    border-color: var(--ui-border-interactive, #3b82f6);
+    color: var(--ui-text-primary, #f1f5f9);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    border: 1px solid var(--ui-border-interactive, #3b82f6);
   }
 
   .chip:disabled {
-    opacity: 0.4;
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
@@ -3585,7 +3791,13 @@
     z-index: 5;
     box-sizing: border-box;
     width: min(350px, calc(100% - 4px));
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
@@ -3593,12 +3805,12 @@
     gap: 8px;
     padding: 8px 10px;
     background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.96));
-    border: 1px solid var(--ui-border-strong, #334155);
+    border: 1px solid var(--ui-border-strong, #475569);
     border-radius: 6px;
     pointer-events: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .layers-section {
@@ -3608,10 +3820,9 @@
   }
 
   .drawer-group-heading {
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
-    color: var(--ui-text-secondary, #94a3b8);
-    letter-spacing: 0.03em;
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .optics-drawer {
@@ -3621,26 +3832,38 @@
     z-index: 5;
     box-sizing: border-box;
     width: min(320px, calc(100% - 4px));
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 8px 10px;
-    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
-    border: 1px solid var(--ui-border-strong, #334155);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.96));
+    border: 1px solid var(--ui-border-strong, #475569);
     border-radius: 6px;
     pointer-events: auto;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .viewport-toolbar :global(.whiteboard-drawer),
   .viewport-toolbar :global(.copilot-drawer) {
     top: calc(100% + 4px);
-    max-height: max(72px, calc(var(--tactical-canvas-h, 240px) - 48px));
+    max-height: max(
+      48px,
+      calc(
+        var(--tactical-canvas-h, 240px) - var(--tactical-toolbar-bottom, 44px) -
+          12px
+      )
+    );
     overscroll-behavior: contain;
     box-sizing: border-box;
   }
@@ -3661,6 +3884,33 @@
     );
   }
 
+  @media (max-width: 480px) {
+    .layers-view-drawer,
+    .optics-drawer,
+    .viewport-toolbar :global(.whiteboard-drawer),
+    .viewport-toolbar :global(.copilot-drawer),
+    .tactical-viewport.has-floating-corridor .layers-view-drawer,
+    .tactical-viewport.has-floating-corridor .optics-drawer,
+    .tactical-viewport.has-floating-corridor
+      .viewport-toolbar
+      :global(.whiteboard-drawer),
+    .tactical-viewport.has-floating-corridor
+      .viewport-toolbar
+      :global(.copilot-drawer) {
+      left: 0;
+      right: 0;
+      width: 100%;
+      max-height: max(
+        48px,
+        calc(
+          var(--tactical-canvas-h, 240px) -
+            var(--tactical-toolbar-bottom, 58px) - 12px
+        )
+      );
+      overflow-y: auto;
+    }
+  }
+
   .optics-drawer-head {
     display: flex;
     align-items: center;
@@ -3669,10 +3919,9 @@
   }
 
   .optics-drawer-title {
-    font-size: 10px;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    letter-spacing: 0.04em;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .optics-row {
@@ -3684,19 +3933,21 @@
 
   .optics-slider-row {
     display: grid;
-    grid-template-columns: 64px 1fr 44px;
+    grid-template-columns: 68px 1fr 48px;
     align-items: center;
     gap: 6px;
   }
 
   .optics-label {
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 10px;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .optics-value {
     text-align: right;
-    color: var(--ui-text-primary, #e2e8f0);
-    font-size: 10px;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ui-text-primary, #f1f5f9);
+    font-size: var(--ui-type-meta, 12px);
   }
 </style>

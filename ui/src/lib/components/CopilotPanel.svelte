@@ -194,7 +194,7 @@
     onkeydown={handleKeydown}
   >
     <div class="drawer-head">
-      <span class="drawer-title">COP DIRECTOR COPILOT (READ-ONLY)</span>
+      <span class="drawer-title">Map Assistant (Read-Only)</span>
       <button
         type="button"
         class="cp-chip"
@@ -239,7 +239,7 @@
         <input
           type="text"
           maxlength="2048"
-          placeholder="Ask SKG analyst or move view…"
+          placeholder="Ask about vehicles, contacts, or move map view…"
           data-testid="copilot-prompt-input"
           bind:value={promptText}
           disabled={submitting}
@@ -317,93 +317,97 @@
     max-height: min(22rem, 58vh);
     overflow-y: auto;
     pointer-events: auto;
-    background: rgba(15, 23, 42, 0.94);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    border-radius: 0.5rem;
-    padding: 0.65rem 0.75rem;
-    color: #e2e8f0;
-    font-size: 0.78rem;
-    box-shadow: 0 10px 28px rgba(2, 6, 23, 0.55);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 6px;
+    padding: 10px 12px;
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
+    box-shadow: 0 10px 28px rgba(2, 6, 23, 0.35);
   }
 
   .drawer-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
-    margin-bottom: 0.35rem;
+    gap: 8px;
+    margin-bottom: 6px;
   }
 
   .drawer-title {
-    font-size: 0.68rem;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    letter-spacing: 0.08em;
-    color: #bae6fd;
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
-  .cp-firewall-note {
-    margin: 0 0 0.45rem;
-    font-size: 0.7rem;
-    color: #94a3b8;
+  .cp-firewall-note,
+  .cp-status {
+    margin: 0 0 8px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .cp-offline {
-    padding: 0.5rem;
-    border-radius: 0.35rem;
-    background: rgba(30, 41, 59, 0.75);
-    border: 1px solid rgba(148, 163, 184, 0.3);
+    padding: 8px;
+    border-radius: 5px;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-subtle, #243248);
   }
 
   .cp-offline p {
-    margin: 0.25rem 0 0;
-    color: #cbd5e1;
-    font-size: 0.72rem;
+    margin: 4px 0 0;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cp-meta {
     display: flex;
     justify-content: space-between;
-    font-size: 0.69rem;
-    color: #94a3b8;
-    margin-bottom: 0.4rem;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-muted, #94a3b8);
+    margin-bottom: 6px;
   }
 
   .cp-form {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 6px;
   }
 
   .cp-form input {
     width: 100%;
     box-sizing: border-box;
-    background: rgba(15, 23, 42, 0.9);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.4);
-    border-radius: 0.3rem;
-    padding: 0.32rem 0.45rem;
-    font-size: 0.76rem;
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 5px 8px;
+    font: inherit;
+    font-size: var(--ui-type-body, 13px);
   }
 
   .cp-btns {
     display: flex;
-    gap: 0.35rem;
+    gap: 6px;
   }
 
   .cp-chip {
-    background: rgba(30, 41, 59, 0.9);
-    color: #e2e8f0;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    border-radius: 0.35rem;
-    padding: 0.22rem 0.55rem;
-    font-size: 0.72rem;
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 4px 9px;
+    font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
     cursor: pointer;
   }
 
   .cp-primary {
-    border-color: #38bdf8;
-    background: rgba(14, 165, 233, 0.25);
-    color: #e0f2fe;
+    border-color: var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .cp-chip:disabled {
@@ -412,58 +416,61 @@
   }
 
   .cp-error {
-    color: #fda4af;
-    font-size: 0.72rem;
-    margin: 0.35rem 0 0;
+    color: var(--status-error-text, #fca5a5);
+    font-size: var(--ui-type-meta, 12px);
+    margin: 6px 0 0;
   }
 
   .cp-history {
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
-    margin-top: 0.55rem;
-    border-top: 1px solid rgba(148, 163, 184, 0.22);
-    padding-top: 0.45rem;
+    gap: 7px;
+    margin-top: 8px;
+    border-top: 1px solid var(--ui-border-subtle, #243248);
+    padding-top: 7px;
   }
 
   .cp-turn {
-    background: rgba(30, 41, 59, 0.55);
-    border-radius: 0.35rem;
-    padding: 0.4rem;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    border-radius: 5px;
+    padding: 6px 8px;
   }
 
   .cp-turn-q {
     font-weight: 600;
-    color: #bae6fd;
-    font-size: 0.72rem;
+    color: var(--status-info-text, #7dd3fc);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .cp-turn-a {
-    margin: 0.2rem 0 0.3rem;
-    font-size: 0.74rem;
-    color: #f1f5f9;
+    margin: 4px 0 5px;
+    font-size: var(--ui-type-body, 13px);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .cp-tags,
   .cp-feeds {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.25rem;
-    margin-top: 0.2rem;
+    gap: 4px;
+    margin-top: 4px;
   }
 
   .cp-tag,
   .cp-feed-pill {
-    font-size: 0.66rem;
-    padding: 0.1rem 0.35rem;
-    border-radius: 0.25rem;
-    background: rgba(51, 65, 85, 0.85);
-    color: #cbd5e1;
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    color: var(--ui-text-secondary, #cbd5e1);
   }
 
   .cp-blocked {
-    margin-top: 0.25rem;
-    font-size: 0.7rem;
-    color: #fda4af;
+    margin-top: 4px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--status-error-text, #fca5a5);
   }
 </style>

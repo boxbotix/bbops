@@ -285,7 +285,7 @@
     data-testid="authority-banner-standby"
     aria-label="Entity status banner"
   >
-    <span>No UXS vehicle or external COP contact selected.</span>
+    <span>No vehicle or contact selected.</span>
   </section>
 {/if}
 
@@ -298,10 +298,10 @@
     min-width: 0;
     max-width: 100%;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
   }
 
   .banner.compact {
@@ -309,25 +309,25 @@
     background: var(--ui-surface-elevated, #172033);
   }
 
-  @media (min-width: 900px) and (min-height: 540px) {
+  @media (min-width: 900px) and (min-height: 540px) and (pointer: fine) {
     .banner.compact {
-      height: 52px;
-      min-height: 52px;
-      max-height: 52px;
+      height: 56px;
+      min-height: 56px;
+      max-height: 56px;
       width: auto;
       max-width: 100%;
       box-sizing: border-box;
       justify-content: center;
       overflow: hidden;
-      padding: 1px 6px;
-      font-size: 10px;
-      line-height: 1.15;
+      padding: 1px 5px;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1.05;
     }
 
     .banner.compact .banner-primary {
       flex-wrap: wrap;
       align-content: flex-start;
-      max-height: 48px;
+      max-height: 52px;
       overflow: hidden;
       row-gap: 1px;
       column-gap: 4px;
@@ -354,29 +354,29 @@
     .vehicle-banner.compact [data-testid="armed-badge"] {
       order: -2;
       flex: 0 0 auto;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
     .vehicle-banner.compact [data-testid="poisoned-badge"] {
       order: -1;
       flex: 0 0 auto;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
-    .vehicle-banner.compact [data-testid="authority-badge"] {
+    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
       order: 0;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
-    .vehicle-banner.compact [data-testid="vehicle-freshness-badge"] {
+    .vehicle-banner.compact [data-testid="authority-badge"] {
       order: 1;
       flex: 0 1 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
+      padding: 0 5px;
     }
 
     .vehicle-banner.compact [data-testid="banner-link-tier"] {
@@ -384,16 +384,16 @@
       flex: 0 20 auto;
       min-width: 0;
       max-width: 100%;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .contact-banner.compact .contact-tag,
     .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
       flex: 0 0 auto;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
 
     .contact-banner.compact .contact-title {
@@ -406,16 +406,17 @@
       order: 10;
       flex: 0 20 auto;
       min-width: 0;
-      padding: 1px 5px;
-      font-size: 9.5px;
+      padding: 0 5px;
+      font-size: var(--ui-type-meta, 12px);
     }
   }
 
-  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) {
+  @media (min-width: 900px) and (max-width: 1199px) and (min-height: 540px) and (pointer: fine) {
     .banner.compact {
-      padding: 1px 5px;
-      font-size: 9.5px;
-      letter-spacing: -0.01em;
+      padding: 1px 3px;
+      font-size: var(--ui-type-meta, 12px);
+      line-height: 1;
+      letter-spacing: -0.025em;
     }
 
     .banner.compact .banner-primary {
@@ -423,19 +424,24 @@
       column-gap: 3px;
     }
 
+    .banner.compact .entity-domain {
+      max-width: 56px;
+    }
+
     .vehicle-banner.compact [data-testid="authority-badge"],
     .vehicle-banner.compact [data-testid="armed-badge"],
     .vehicle-banner.compact [data-testid="vehicle-freshness-badge"],
     .vehicle-banner.compact [data-testid="poisoned-badge"] {
-      padding: 1px 4px;
+      padding: 0 3px;
+      font-weight: 600;
     }
 
     .vehicle-banner.compact [data-testid="banner-link-tier"],
     .contact-banner.compact .contact-tag,
     .contact-banner.compact .contact-feed-pill,
     .contact-banner.compact [data-testid="contact-stale-badge"] {
-      padding: 1px 4px;
-      font-size: 9px;
+      padding: 0 3px;
+      font-size: var(--ui-type-meta, 12px);
     }
   }
 
@@ -463,8 +469,10 @@
   }
 
   .entity-tag {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
     font-weight: 700;
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -473,7 +481,7 @@
 
   .entity-domain {
     font-weight: 700;
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     white-space: pre;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -482,37 +490,38 @@
   .safety-badge {
     position: relative;
     padding: 2px 8px;
-    border-radius: 4px;
+    border-radius: 999px;
     font-weight: 700;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border: 1px solid var(--ui-border-subtle, #243248);
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    cursor: default;
   }
 
   .severity-error {
-    color: var(--status-error, #ef4444);
+    color: var(--status-error-text, #fca5a5);
     background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
     border-color: var(--status-error, #ef4444);
   }
 
   .severity-warning {
-    color: var(--status-warning, #f59e0b);
+    color: var(--status-warning-text, #fbbf24);
     background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border-color: var(--status-warning, #f59e0b);
   }
 
   .severity-success {
-    color: var(--status-success, #22c55e);
+    color: var(--status-success-text, #4ade80);
     background: var(--status-success-bg, rgba(34, 197, 94, 0.16));
     border-color: var(--status-success, #22c55e);
   }
 
   .severity-nominal {
-    color: var(--ui-text-secondary, #94a3b8);
-    background: rgba(51, 65, 85, 0.25);
-    border-color: var(--ui-border-strong, #334155);
+    color: var(--ui-text-secondary, #cbd5e1);
+    background: var(--ui-surface-inset, #0b111e);
+    border-color: var(--ui-border-subtle, #243248);
   }
 
   .link-pill,
@@ -520,18 +529,20 @@
     padding: 2px 8px;
     border-radius: 999px;
     color: var(--skg-node-contact, #22d3ee);
-    border: 1px solid rgba(34, 211, 238, 0.35);
-    font-size: 11px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-size: var(--ui-type-meta, 12px);
     max-width: min(260px, 100%);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    cursor: default;
   }
 
   .contact-stale-pill {
-    color: var(--ui-text-secondary, #94a3b8);
-    border: 1px dashed rgba(148, 163, 184, 0.55);
-    background: rgba(51, 65, 85, 0.3);
+    color: var(--ui-text-secondary, #cbd5e1);
+    border: 1px dashed var(--ui-border-strong, #475569);
+    background: var(--ui-surface-inset, #0b111e);
     font-weight: 700;
   }
 
@@ -539,27 +550,33 @@
     display: inline-flex;
     gap: 4px;
     padding: 1px 6px;
-    border-radius: 4px;
-    font-size: 11px;
+    border-radius: 999px;
+    font-size: var(--ui-type-meta, 12px);
     border: 1px solid transparent;
+    cursor: default;
+  }
+
+  .health-chip strong {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   .chip-label {
-    opacity: 0.8;
+    color: inherit;
   }
 
   .contact-tag {
     flex-shrink: 0;
-    padding: 2px 7px;
-    border-radius: 4px;
-    background: rgba(34, 211, 238, 0.14);
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--ui-surface-inset, #0b111e);
     color: var(--skg-node-contact, #22d3ee);
-    border: 1px solid rgba(34, 211, 238, 0.4);
+    border: 1px solid var(--ui-border-subtle, #243248);
     font-weight: 700;
   }
 
   .contact-title {
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     max-width: min(260px, 100%);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -567,12 +584,12 @@
   }
 
   .contact-meta {
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 11px;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
     overflow-wrap: anywhere;
   }
 
   .standby-banner {
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
   }
 </style>

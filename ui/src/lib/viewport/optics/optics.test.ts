@@ -691,4 +691,56 @@ describe("viewport/optics — GLSL ES 3.00 shaders, cross-fade state machine, an
     expect(taintedVideoFake.clearColor).toHaveBeenLastCalledWith(0, 0, 0, 0);
     taintedInsetRenderer.dispose();
   });
+
+  // spec: cop-ui / Basemap and video-only WebGL2 sensor optics shaders and safety HUD color invariance
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("settles OpticsCrossfadeMachine directly on target on the first reduced-motion frame (including same-timestamp step and inactive settled normal) while keeping 500ms normal-motion smoothstep", () => {
+    const machine = new OpticsCrossfadeMachine();
+
+    // 1. Reduced-motion setTarget settles immediately at intensity=1 with zero 500ms ramp, even on a same-timestamp step.
+    machine.setTarget("nvg", "white-hot", 1000, { reducedMotion: true });
+    const snapNvg = machine.step(1000);
+    expect(snapNvg).toEqual({
+      active: true,
+      transitioning: false,
+      fromPreset: "nvg",
+      toPreset: "nvg",
+      fromRamp: "white-hot",
+      toRamp: "white-hot",
+      linearProgress: 1,
+      intensity: 1,
+    });
+
+    // 2. Start a normal-motion 500ms ramp toward FLIR ironbow, verify mid-ramp smoothstep, then toggle reducedMotion mid-fade on the SAME timestamp -> settles immediately!
+    machine.setTarget("flir", "ironbow", 2000, { reducedMotion: false });
+    const midNormal = machine.step(2125, { reducedMotion: false });
+    expect(midNormal.transitioning).toBe(true);
+    expect(midNormal.intensity).toBeCloseTo(0.15625, 6);
+
+    const sameTimestampReduced = machine.step(2125, { reducedMotion: true });
+    expect(sameTimestampReduced).toEqual({
+      active: true,
+      transitioning: false,
+      fromPreset: "flir",
+      toPreset: "flir",
+      fromRamp: "ironbow",
+      toRamp: "ironbow",
+      linearProgress: 1,
+      intensity: 1,
+    });
+
+    // 3. Returning to Normal under reducedMotion settles on the first frame with active === false (zero idle blits).
+    machine.setTarget("normal", "ironbow", 3000);
+    const settledNormal = machine.step(3000, { reducedMotion: true });
+    expect(settledNormal).toEqual({
+      active: false,
+      transitioning: false,
+      fromPreset: "normal",
+      toPreset: "normal",
+      fromRamp: "ironbow",
+      toRamp: "ironbow",
+      linearProgress: 1,
+      intensity: 1,
+    });
+  });
 });

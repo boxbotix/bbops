@@ -13,10 +13,16 @@ import {
 import { createViewportStore } from "../stores/viewport.svelte";
 import {
   DEFAULT_TRACE_CAPACITY,
+  STRIPCHART_WINDOW_MS,
   type TelemetrySample,
   TelemetryTraceBook,
   VehicleRingBuffer,
+  computeStripchartWindow,
 } from "./ring-buffer";
+import {
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../viewport/theme-palette";
 import type { UxsDomainKind } from "../uxs";
 import {
   BENCH_TUNING_SPECS,
@@ -207,11 +213,27 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       expect(healthBar?.textContent).toContain("1120 us");
       expect(healthBar?.textContent).toContain("3");
 
-      // 2. First view (0 staged) visibly identifies sample domain defaults & plain-language local-draft notice.
+      // 2. First view (0 staged) defaults Parameter Drafts closed with baseline & count badges visible in header; expanding shows sample-default provenance & plain-language local-draft notice.
       expect(
         hostEl.querySelector('[data-testid="bench-baseline-source-badge"]')
           ?.textContent,
       ).toContain("SAMPLE DOMAIN DEFAULTS");
+      expect(
+        hostEl.querySelector('[data-testid="bench-staged-count"]')?.textContent,
+      ).toContain("0 staged");
+      const tuningToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="bench-tuning-toggle"]',
+      )!;
+      const tuningBody = hostEl.querySelector<HTMLElement>(
+        '[data-testid="bench-tuning-body"]',
+      )!;
+      expect(tuningToggle.getAttribute("aria-expanded")).toBe("false");
+      expect(tuningBody.hidden).toBe(true);
+      tuningToggle.click();
+      flushSync();
+      expect(tuningToggle.getAttribute("aria-expanded")).toBe("true");
+      expect(tuningBody.hidden).toBe(false);
+
       expect(
         hostEl.querySelector('[data-testid="bench-provenance-headline"]')
           ?.textContent,
@@ -237,7 +259,7 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       expect(
         hostEl.querySelector('[data-testid="bench-change-summary"]')
           ?.textContent,
-      ).toContain("TARGET UXS #2 (rover)");
+      ).toContain("Target UXS #2 (rover)");
       expect(
         hostEl.querySelector('[data-testid="bench-change-summary-list"]')
           ?.textContent,
@@ -1790,7 +1812,7 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
     flushSync();
 
     try {
-      // 3. Before editing UXS #1 (0 staged), verify sample-default provenance, plain-language local-draft copy, per-param baseline/bounds, and nearby unavailable-apply text.
+      // 3. Before editing UXS #1 (0 staged), verify disclosure defaults closed with visible count + baseline, then expand to check sample-default provenance, plain-language local-draft copy, per-param baseline/bounds, and nearby unavailable-apply text.
       expect(
         hostEl.querySelector('[data-testid="bench-staged-count"]')?.textContent,
       ).toBe("0 staged");
@@ -1801,6 +1823,13 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
         "domain-default",
       );
       expect(badgeEl?.textContent).toContain("SAMPLE DOMAIN DEFAULTS");
+      const tuningToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="bench-tuning-toggle"]',
+      )!;
+      expect(tuningToggle.getAttribute("aria-expanded")).toBe("false");
+      tuningToggle.click();
+      flushSync();
+      expect(tuningToggle.getAttribute("aria-expanded")).toBe("true");
       expect(
         hostEl.querySelector('[data-testid="bench-provenance-headline"]')
           ?.textContent,
@@ -1851,7 +1880,7 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       const summaryText =
         hostEl.querySelector('[data-testid="bench-change-summary"]')
           ?.textContent ?? "";
-      expect(summaryText).toContain("TARGET UXS #1 (quadcopter)");
+      expect(summaryText).toContain("Target UXS #1 (quadcopter)");
       expect(summaryText).toContain("3.20 → 3.45 1/s");
       expect(summaryText).toContain("(+0.25 1/s)");
       expect(summaryText).toContain("[0.10–8.00 1/s, step 0.05]");
@@ -2166,6 +2195,12 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
     try {
       const rng = createSeededRng(0x430ff1ce);
       const ids = [v1.id, v2.id] as const;
+      (
+        hostEl.querySelector(
+          '[data-testid="bench-tuning-toggle"]',
+        ) as HTMLButtonElement
+      ).click();
+      flushSync();
 
       for (let step = 0; step < 220; step += 1) {
         const action = rng();
@@ -2294,6 +2329,467 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
     } finally {
       unmount(app);
       hostEl.remove();
+    }
+  });
+
+  // spec: cop-ui / Task-modal 4-workspace shell, invariant safety topbar, and Fleet Filmstrip
+  // spec: cop-ui / Diagnostics sample baseline provenance, exact numeric staging, and non-actuating offline readiness
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("computes one coherent 15s stripchart timestamp window across waiting, unmeasured, partial 50ms startup, irregular, and >15s gapped buffers, paints >= 4.5:1 Dark/Daylight canvas copy, and lets the operator collapse/expand Parameter Drafts even with active edits", () => {
+    const mkSample = (
+      timestamp: number,
+      rollRateDegS: number | null,
+      loopDtUs: number | null = 1000,
+    ): TelemetrySample => ({
+      timestamp,
+      rollRateDegS,
+      pitchRateDegS: null,
+      yawRateDegS: null,
+      groundspeedMps: null,
+      climbRateMps: null,
+      loopDtUs,
+      rttUs: null,
+    });
+
+    // 1. Empty buffer -> waiting state with -15s..0s X-axis ticks.
+    const waitingPlan = computeStripchartWindow([], [(s) => s.rollRateDegS], {
+      symmetricZero: true,
+      unit: "deg/s",
+    });
+    expect(waitingPlan.state).toBe("waiting");
+    expect(waitingPlan.xTicks.map((t) => t.label)).toEqual([
+      "-15s",
+      "-10s",
+      "-5s",
+      "0s",
+    ]);
+
+    // 2. Partial 50ms startup (2 samples at t=10_000 and t=10_050): plotted near 0s right edge, never stretched across full 15s width!
+    const startupPlan = computeStripchartWindow(
+      [mkSample(10_000, 12.5), mkSample(10_050, -8.0)],
+      [(s) => s.rollRateDegS],
+      { symmetricZero: true, unit: "deg/s" },
+    );
+    expect(startupPlan.state).toBe("ready");
+    expect(startupPlan.windowEndMs).toBe(10_050);
+    expect(startupPlan.windowStartMs).toBe(10_050 - STRIPCHART_WINDOW_MS);
+    expect(startupPlan.visibleSamples).toHaveLength(2);
+    expect(startupPlan.visibleSamples[0]!.xNorm).toBeCloseTo(
+      14_950 / 15_000,
+      6,
+    );
+    expect(startupPlan.visibleSamples[1]!.xNorm).toBe(1);
+    expect(startupPlan.minVal).toBe(-12.5);
+    expect(startupPlan.maxVal).toBe(12.5);
+    expect(startupPlan.yTicks.map((t) => t.label)).toEqual([
+      "+12.5 deg/s",
+      "0",
+      "-12.5 deg/s",
+    ]);
+
+    // 3. Irregular & >15s buffer: older out-of-window spike (480 deg/s at t=2_000 when t_max=20_000) is excluded from BOTH visibleSamples and Y-amplitude bounds!
+    const irregularPlan = computeStripchartWindow(
+      [
+        mkSample(2_000, 480),
+        mkSample(5_000, -6),
+        mkSample(12_500, null),
+        mkSample(17_000, 15),
+        mkSample(20_000, -4),
+      ],
+      [(s) => s.rollRateDegS],
+      { symmetricZero: true, unit: "deg/s" },
+    );
+    expect(irregularPlan.visibleSamples.map((e) => e.sample.timestamp)).toEqual(
+      [5_000, 12_500, 17_000, 20_000],
+    );
+    expect(irregularPlan.visibleSamples.map((e) => e.xNorm)).toEqual([
+      0,
+      0.5,
+      12_000 / 15_000,
+      1,
+    ]);
+    expect(irregularPlan.maxVal).toBe(15);
+    expect(irregularPlan.minVal).toBe(-15);
+
+    // 4. Painted Canvas2D verification across waiting, unmeasured, and active states in both Dark and Daylight themes + operator disclosure control with drafts.
+    let nextRafCb: FrameRequestCallback | null = null;
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        nextRafCb = cb;
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    let currentFill = "#000000";
+    const paintedTextEntries: Array<{
+      text: string;
+      x: number;
+      y: number;
+      fill: string;
+      align: string;
+      width: number;
+    }> = [];
+    const gridRects: Array<{ x: number; y: number }> = [];
+    const moveToXs: number[] = [];
+    const lineToXs: number[] = [];
+    const mock2d = {
+      font: "",
+      lineWidth: 1,
+      strokeStyle: "",
+      textAlign: "left",
+      get fillStyle() {
+        return currentFill;
+      },
+      set fillStyle(val: string) {
+        currentFill = val.toLowerCase();
+      },
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn((rx: number, ry: number, rw: number, rh: number) => {
+        if (rh === 1 && rw > 20) {
+          gridRects.push({ x: rx, y: ry });
+        }
+      }),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: (x: number) => {
+        moveToXs.push(x);
+      },
+      lineTo: (x: number) => {
+        lineToXs.push(x);
+      },
+      stroke: vi.fn(),
+      measureText: (txt: string) => ({ width: Array.from(txt).length * 7.4 }),
+      fillText: (text: string, x: number, y: number) => {
+        paintedTextEntries.push({
+          text,
+          x,
+          y,
+          fill: currentFill,
+          align: mock2d.textAlign,
+          width: Array.from(text).length * 7.4,
+        });
+      },
+    } as unknown as CanvasRenderingContext2D;
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((kind: string) =>
+        kind === "2d"
+          ? mock2d
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+
+    const skgStore = createSkgStore();
+    const quad1 = buildVehicleStoredPayload(1, {
+      "uxs.domain.kind": "quadcopter",
+    });
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: quad1.id,
+        revision: 1,
+        payload: quad1,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+    const telemetryStore = createTelemetryStore({ now: () => 20_000 });
+    const traceBook = new TelemetryTraceBook();
+    const draftStore = createDiagnosticsDraftStore();
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.selectEntity(quad1.id);
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    let app = mount(BenchWorkspace, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        traceBook,
+        draftStore,
+      },
+    });
+    flushSync();
+
+    const paint = (): void => {
+      paintedTextEntries.length = 0;
+      gridRects.length = 0;
+      moveToXs.length = 0;
+      lineToXs.length = 0;
+      const cb = nextRafCb;
+      expect(cb).not.toBeNull();
+      cb!(16);
+    };
+
+    try {
+      // Waiting state in Dark & Daylight meets >= 4.5:1 against scopeBandBg.
+      for (const theme of ["dark", "daylight"] as const) {
+        viewportStore.setUiTheme(theme);
+        flushSync();
+        paint();
+        const bandBg = resolveCanvasThemePalette(theme).scopeBandBg;
+        const waitingEntries = paintedTextEntries.filter((e) =>
+          e.text.includes("Waiting for 20 Hz live telemetry"),
+        );
+        expect(waitingEntries).toHaveLength(3);
+        for (const entry of paintedTextEntries) {
+          expect(
+            computeWcagContrastRatio(entry.fill, bandBg),
+            `${theme} waiting canvas text "${entry.text}" (${entry.fill} on ${bandBg})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // Unmeasured state (pose-less frame) paints compliant notice in Dark & Daylight.
+      traceBook.getOrCreateBuffer(1).push(mkSample(10_000, null, null));
+      for (const theme of ["dark", "daylight"] as const) {
+        viewportStore.setUiTheme(theme);
+        flushSync();
+        paint();
+        const bandBg = resolveCanvasThemePalette(theme).scopeBandBg;
+        expect(
+          paintedTextEntries.some((e) =>
+            e.text.includes("No measured samples in last 15 s"),
+          ),
+        ).toBe(true);
+        for (const entry of paintedTextEntries) {
+          expect(
+            computeWcagContrastRatio(entry.fill, bandBg),
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // Partial 50ms startup (2 measured samples at 10_000 and 10_050): both data x-positions lie in the rightmost 5% of the plot!
+      traceBook.clear();
+      traceBook.getOrCreateBuffer(1).push(mkSample(10_000, 10, 950));
+      traceBook.getOrCreateBuffer(1).push(mkSample(10_050, 20, 1050));
+      viewportStore.setUiTheme("daylight");
+      flushSync();
+      paint();
+      expect(paintedTextEntries.map((e) => e.text)).toEqual(
+        expect.arrayContaining(["-15s", "-10s", "-5s", "0s", "+20 deg/s"]),
+      );
+      const daylightBandBg = resolveCanvasThemePalette("daylight").scopeBandBg;
+      for (const entry of paintedTextEntries) {
+        expect(
+          computeWcagContrastRatio(entry.fill, daylightBandBg),
+          `Daylight active canvas "${entry.text}" (${entry.fill} on ${daylightBandBg})`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+      // Data polyline lineTo x coordinate for t=10_050 is at plotRight (550 on 560px default width), and moveTo for t=10_000 is > 545 (never stretched to plotLeft ~64).
+      const dataMoveXs = moveToXs.filter((x) => x > 100);
+      expect(dataMoveXs.length).toBeGreaterThanOrEqual(2);
+      for (const mx of dataMoveXs) {
+        expect(mx).toBeGreaterThan(500);
+      }
+
+      // Signed rates (+/-180.0 deg/s), speeds (14.2 m/s), and latency (12500.0 us) keep both left and right text edges unclipped across 350px phone and 960px desktop widths!
+      traceBook.clear();
+      traceBook.getOrCreateBuffer(1).push({
+        timestamp: 10_000,
+        rollRateDegS: -180,
+        pitchRateDegS: 12.5,
+        yawRateDegS: 180,
+        groundspeedMps: 14.2,
+        climbRateMps: -2.4,
+        loopDtUs: 2500,
+        rttUs: 12_500,
+      });
+      const scopeCanvas = hostEl.querySelector<HTMLCanvasElement>(
+        '[data-testid="bench-oscilloscope"]',
+      )!;
+      const expectedTitles = [
+        "Roll, Pitch & Yaw Rate (deg/s)",
+        "Ground & Climb Speed (m/s)",
+        "Controller Loop & Link Latency (µs)",
+      ] as const;
+      const expectedNineYTicks = [
+        "+180 deg/s",
+        "0",
+        "-180 deg/s",
+        "+14.2 m/s",
+        "0",
+        "-14.2 m/s",
+        "12500 µs",
+        "6250",
+        "0 µs",
+      ];
+      for (const canvasW of [350, 412, 960] as const) {
+        Object.defineProperty(scopeCanvas, "clientWidth", {
+          configurable: true,
+          value: canvasW,
+        });
+        paint();
+        const yTickEntries = paintedTextEntries.filter(
+          (e) =>
+            e.align === "right" && !e.text.includes(":") && e.text !== "0s",
+        );
+        expect(yTickEntries.map((e) => e.text)).toEqual(expectedNineYTicks);
+        expect(yTickEntries).toHaveLength(9);
+        for (const yt of yTickEntries) {
+          const matchingGrid = gridRects.find(
+            (g) => Math.abs(g.y - (yt.y - 4)) <= 2,
+          );
+          expect(matchingGrid).toBeDefined();
+          const leftEdge = yt.x - yt.width;
+          const rightEdge = yt.x;
+          expect(
+            leftEdge,
+            `width=${canvasW} "${yt.text}" leftEdge`,
+          ).toBeGreaterThanOrEqual(4);
+          expect(
+            rightEdge,
+            `width=${canvasW} "${yt.text}" rightEdge vs plotLeft=${matchingGrid!.x}`,
+          ).toBeLessThanOrEqual(matchingGrid!.x - 4);
+        }
+
+        // Verify all 3 bands avoid title-vs-legend horizontal overlap and reserve top plot space beneath stacked legend rows!
+        const bandHeight = Math.floor((330 - 12) / 3);
+        expectedTitles.forEach((bandTitle, bandIdx) => {
+          const bandTop = bandIdx * (bandHeight + 6);
+          const bandBottom = bandIdx === 2 ? 330 : bandTop + bandHeight;
+          const titleEntry = paintedTextEntries.find(
+            (e) => e.text === bandTitle,
+          )!;
+          expect(titleEntry).toBeDefined();
+          const bandLegends = paintedTextEntries.filter(
+            (e) =>
+              e.align === "right" &&
+              e.text.includes(":") &&
+              e.y >= bandTop &&
+              e.y <= bandBottom,
+          );
+          expect(bandLegends.length).toBeGreaterThanOrEqual(2);
+          for (const leg of bandLegends) {
+            const legLeft = leg.x - leg.width;
+            expect(
+              legLeft,
+              `width=${canvasW} "${bandTitle}" legend "${leg.text}" left`,
+            ).toBeGreaterThanOrEqual(4);
+            expect(
+              leg.x,
+              `width=${canvasW} "${bandTitle}" legend "${leg.text}" right`,
+            ).toBeLessThanOrEqual(canvasW - 4);
+            if (Math.abs(leg.y - titleEntry.y) < 10) {
+              expect(
+                legLeft,
+                `width=${canvasW} "${bandTitle}" inline legend clearance`,
+              ).toBeGreaterThanOrEqual(titleEntry.x + titleEntry.width + 8);
+            } else {
+              expect(
+                leg.y,
+                `width=${canvasW} "${bandTitle}" stacked legend row y`,
+              ).toBeGreaterThanOrEqual(titleEntry.y + 12);
+            }
+          }
+          const maxHeaderBaseline = Math.max(
+            titleEntry.y,
+            ...bandLegends.map((l) => l.y),
+          );
+          const bandGrids = gridRects.filter(
+            (g) => g.y >= bandTop && g.y <= bandBottom,
+          );
+          expect(bandGrids).toHaveLength(3);
+          const topGridY = Math.min(...bandGrids.map((g) => g.y));
+          expect(
+            topGridY,
+            `width=${canvasW} "${bandTitle}" plotTop reserves header space`,
+          ).toBeGreaterThanOrEqual(maxHeaderBaseline + 6);
+        });
+      }
+
+      // Live health leads above Parameter Drafts disclosure, and operator can expand, edit, collapse, and remount default-closed even with > 0 staged drafts!
+      const sections = Array.from(
+        hostEl.querySelectorAll(".bench-stage > section"),
+      );
+      expect(
+        sections.map((s) => s.getAttribute("data-testid") ?? s.className),
+      ).toEqual([
+        "bench-health-strip",
+        expect.stringContaining("scope-panel"),
+        "bench-event-console",
+        "bench-tuning-rack",
+      ]);
+
+      const toggleBtn = () =>
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="bench-tuning-toggle"]',
+        )!;
+      const bodyEl = () =>
+        hostEl.querySelector<HTMLElement>('[data-testid="bench-tuning-body"]')!;
+      expect(toggleBtn().getAttribute("aria-expanded")).toBe("false");
+      expect(bodyEl().hidden).toBe(true);
+
+      toggleBtn().click();
+      flushSync();
+      expect(toggleBtn().getAttribute("aria-expanded")).toBe("true");
+      expect(bodyEl().hidden).toBe(false);
+
+      const kpSlider = hostEl.querySelector<HTMLInputElement>(
+        '[data-param-key="uxs.control.heading_kp"] input[type="range"]',
+      )!;
+      kpSlider.value = "3.75";
+      kpSlider.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="bench-staged-count"]')?.textContent,
+      ).toBe("1 staged");
+
+      // Operator collapses disclosure while holding 1 staged edit -> stays collapsed with "1 staged" visible in header, and preserves 3.75 on re-open!
+      toggleBtn().click();
+      flushSync();
+      expect(toggleBtn().getAttribute("aria-expanded")).toBe("false");
+      expect(bodyEl().hidden).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="bench-staged-count"]')?.textContent,
+      ).toBe("1 staged");
+
+      toggleBtn().click();
+      flushSync();
+      expect(bodyEl().hidden).toBe(false);
+      expect(
+        (
+          hostEl.querySelector(
+            '[data-param-key="uxs.control.heading_kp"] input[type="number"]',
+          ) as HTMLInputElement
+        ).value,
+      ).toBe("3.75");
+
+      // Remounting BenchWorkspace with an existing 1-staged draft STILL defaults Parameter Drafts closed (no auto-open on staged count)!
+      unmount(app);
+      app = mount(BenchWorkspace, {
+        target: hostEl,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          traceBook,
+          draftStore,
+        },
+      });
+      flushSync();
+      expect(toggleBtn().getAttribute("aria-expanded")).toBe("false");
+      expect(bodyEl().hidden).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="bench-staged-count"]')?.textContent,
+      ).toBe("1 staged");
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      getContextSpy.mockRestore();
+      cafSpy.mockRestore();
+      rafSpy.mockRestore();
     }
   });
 });

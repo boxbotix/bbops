@@ -37,11 +37,16 @@ import {
   declutterPresetFromDensity,
   nextDeclutterDensity,
 } from "../viewport/reticle-lod";
+import { UI_THEMES, type UiTheme, isUiTheme } from "../viewport/theme-palette";
 import type {
   CopEntityState,
   SkgStore,
   VehicleEntityState,
 } from "./skg.svelte";
+
+export { UI_THEMES };
+export type { UiTheme };
+export { isUiTheme };
 
 export const WORKSPACE_MODES = ["cop", "pilot", "bench", "cortex"] as const;
 export type WorkspaceMode = (typeof WORKSPACE_MODES)[number];
@@ -108,6 +113,9 @@ export interface ViewportStoreOptions {
   initialHash?: string;
   storage?: ShortcutStorageLike | null;
   initialCharacterShortcutsEnabled?: boolean;
+  initialSystemPrefersHighContrast?: boolean;
+  initialUiThemeOverride?: UiTheme | null;
+  initialPrefersReducedMotion?: boolean;
 }
 
 export interface ViewportStore {
@@ -115,6 +123,9 @@ export interface ViewportStore {
   readonly pilotLayout: PilotLayout;
   readonly lightsOut: boolean;
   readonly characterShortcutsEnabled: boolean;
+  readonly uiTheme: UiTheme;
+  readonly uiThemeOverride: UiTheme | null;
+  readonly prefersReducedMotion: boolean;
   readonly selectedEntityId: string | null;
   readonly tetheredEntityId: string | null;
   readonly chaseLock: boolean;
@@ -139,6 +150,10 @@ export interface ViewportStore {
   togglePilotLayout(): void;
   setLightsOut(enabled?: boolean): void;
   setCharacterShortcutsEnabled(enabled?: boolean): void;
+  setUiTheme(theme: UiTheme | null): void;
+  toggleUiTheme(): void;
+  setSystemPrefersHighContrast(prefersMore: boolean): void;
+  setPrefersReducedMotion(reduced: boolean): void;
   selectEntity(entityId: string | null): void;
   tetherEntity(entityId: string | null): void;
   setChaseLock(enabled: boolean): void;
@@ -797,6 +812,20 @@ export function parseViewportHash(hash: string): ViewportSnapshot {
   };
 }
 
+function detectMediaQueryMatch(query: string): boolean {
+  if (
+    typeof window === "undefined" ||
+    typeof window.matchMedia !== "function"
+  ) {
+    return false;
+  }
+  try {
+    return Boolean(window.matchMedia(query)?.matches);
+  } catch {
+    return false;
+  }
+}
+
 export function createViewportStore(
   options: ViewportStoreOptions = {},
 ): ViewportStore {
@@ -812,6 +841,24 @@ export function createViewportStore(
     options.initialCharacterShortcutsEnabled !== undefined
       ? Boolean(options.initialCharacterShortcutsEnabled)
       : readStoredCharacterShortcutsEnabled(options.storage),
+  );
+  let systemPrefersHighContrast = $state<boolean>(
+    options.initialSystemPrefersHighContrast !== undefined
+      ? Boolean(options.initialSystemPrefersHighContrast)
+      : detectMediaQueryMatch("(prefers-contrast: more)"),
+  );
+  let uiThemeOverride = $state<UiTheme | null>(
+    isUiTheme(options.initialUiThemeOverride)
+      ? options.initialUiThemeOverride
+      : null,
+  );
+  let prefersReducedMotion = $state<boolean>(
+    options.initialPrefersReducedMotion !== undefined
+      ? Boolean(options.initialPrefersReducedMotion)
+      : detectMediaQueryMatch("(prefers-reduced-motion: reduce)"),
+  );
+  const uiTheme = $derived<UiTheme>(
+    uiThemeOverride ?? (systemPrefersHighContrast ? "daylight" : "dark"),
   );
   let selectedEntityId = $state<string | null>(initial.selectedEntityId);
   let tetheredEntityId = $state<string | null>(initial.tetheredEntityId);
@@ -918,6 +965,15 @@ export function createViewportStore(
     get characterShortcutsEnabled() {
       return characterShortcutsEnabled;
     },
+    get uiTheme() {
+      return uiTheme;
+    },
+    get uiThemeOverride() {
+      return uiThemeOverride;
+    },
+    get prefersReducedMotion() {
+      return prefersReducedMotion;
+    },
     get selectedEntityId() {
       return selectedEntityId;
     },
@@ -1001,6 +1057,28 @@ export function createViewportStore(
         enabled !== undefined ? Boolean(enabled) : !characterShortcutsEnabled;
       characterShortcutsEnabled = next;
       writeStoredCharacterShortcutsEnabled(options.storage, next);
+    },
+
+    setUiTheme(theme: UiTheme | null) {
+      if (theme === null) {
+        uiThemeOverride = null;
+        return;
+      }
+      if (isUiTheme(theme)) {
+        uiThemeOverride = theme;
+      }
+    },
+
+    toggleUiTheme() {
+      uiThemeOverride = uiTheme === "daylight" ? "dark" : "daylight";
+    },
+
+    setSystemPrefersHighContrast(prefersMore: boolean) {
+      systemPrefersHighContrast = Boolean(prefersMore);
+    },
+
+    setPrefersReducedMotion(reduced: boolean) {
+      prefersReducedMotion = Boolean(reduced);
     },
 
     selectEntity(entityId: string | null) {
@@ -1224,6 +1302,7 @@ export function createViewportStore(
 
     reset() {
       applySnapshot(defaultViewportSnapshot());
+      uiThemeOverride = null;
       hasExplicitCamera = false;
       hashRevision += 1;
     },

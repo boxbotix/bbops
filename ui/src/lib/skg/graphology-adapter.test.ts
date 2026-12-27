@@ -29,6 +29,18 @@ import {
   formatTransitionEvent,
   syncTopologyToGraph,
 } from "./graphology-adapter";
+import {
+  LayoutController,
+  installSigmaCameraMotionPolicy,
+  isSigmaContainerMeasurable,
+  resetSigmaCamera,
+  zoomInSigmaCamera,
+  zoomOutSigmaCamera,
+} from "./sigma-layout";
+import {
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../viewport/theme-palette";
 
 function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.replace(/^#/, "");
@@ -504,7 +516,7 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
     const headers = Array.from(inspector!.querySelectorAll("thead th")).map(
       (th) => th.textContent?.trim(),
     );
-    expect(headers).toEqual(["Predicate", "Value", "Source", "Timestamp"]);
+    expect(headers).toEqual(["Field", "Value", "Source", "Timestamp"]);
 
     const bodyRows = Array.from(inspector!.querySelectorAll("tbody tr"));
     expect(bodyRows).toHaveLength(4);
@@ -673,6 +685,357 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
       const hoverWidth = Array.from(hoverLabel.text).length * 7;
       expect(hoverLabel.x).toBeGreaterThanOrEqual(pill.x);
       expect(hoverLabel.x + hoverWidth).toBeLessThanOrEqual(pill.x + pill.w);
+    }
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("skips ForceAtlas2 worker startup under reducedMotion while retaining seeded coordinates and paints >= 4.5:1 Sigma labels and hover pills in both Dark and Daylight themes", async () => {
+    const sectorId = "boxbotix.local.cop.geo.sector.bravo";
+    const v1 = makeVehicle(1, sectorId);
+    const model = buildSkgTopologyModel([v1], []);
+    const graph = new MultiDirectedGraph();
+    syncTopologyToGraph(graph, model);
+    const seededV1 = {
+      x: graph.getNodeAttribute(v1.id, "x") as number,
+      y: graph.getNodeAttribute(v1.id, "y") as number,
+    };
+    const seededSector = {
+      x: graph.getNodeAttribute(sectorId, "x") as number,
+      y: graph.getNodeAttribute(sectorId, "y") as number,
+    };
+
+    const runningTransitions: boolean[] = [];
+    const controller = new LayoutController((running) => {
+      runningTransitions.push(running);
+    });
+
+    // When Worker + URL.createObjectURL exist, normal motion starts the FA2 worker, whereas reducedMotion stops any active worker and skips worker creation while retaining seeded positions untouched.
+    let workerConstructions = 0;
+    let workerTerminations = 0;
+    class FakeWorker {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(_url: string | URL) {
+        workerConstructions += 1;
+      }
+      postMessage(): void {}
+      addEventListener(): void {}
+      removeEventListener(): void {}
+      terminate(): void {
+        workerTerminations += 1;
+      }
+    }
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:bbops-fa2-test");
+    URL.revokeObjectURL = vi.fn();
+    vi.stubGlobal("Worker", FakeWorker);
+    try {
+      expect(controller.start(graph, 3000, { reducedMotion: false })).toBe(
+        true,
+      );
+      expect(workerConstructions).toBe(1);
+      expect(runningTransitions).toEqual([true]);
+
+      expect(controller.start(graph, 3000, { reducedMotion: true })).toBe(
+        false,
+      );
+      expect(workerConstructions).toBe(1);
+      expect(workerTerminations).toBe(1);
+      expect(runningTransitions).toEqual([true, false]);
+      expect(graph.getNodeAttribute(v1.id, "x")).toBe(seededV1.x);
+      expect(graph.getNodeAttribute(v1.id, "y")).toBe(seededV1.y);
+      expect(graph.getNodeAttribute(sectorId, "x")).toBe(seededSector.x);
+      expect(graph.getNodeAttribute(sectorId, "y")).toBe(seededSector.y);
+    } finally {
+      controller.stop();
+      vi.unstubAllGlobals();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+
+    // Verify actual painted fillStyle pairs for drawSkgNodeLabel and drawSkgNodeHover in Dark and Daylight themes.
+    for (const theme of ["dark", "daylight"] as const) {
+      const palette = resolveCanvasThemePalette(theme);
+      let activeFill = "#000000";
+      const rectFills: string[] = [];
+      const textFills: string[] = [];
+      const ctx = {
+        canvas: { clientWidth: 360, width: 720 },
+        font: "",
+        lineWidth: 1,
+        strokeStyle: "",
+        get fillStyle() {
+          return activeFill;
+        },
+        set fillStyle(val: string) {
+          activeFill = val.toLowerCase();
+        },
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        arc: vi.fn(),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        measureText: (txt: string) => ({ width: Array.from(txt).length * 7 }),
+        fillRect: () => {
+          rectFills.push(activeFill);
+        },
+        strokeRect: vi.fn(),
+        fillText: () => {
+          textFills.push(activeFill);
+        },
+      } as unknown as CanvasRenderingContext2D;
+
+      drawSkgNodeLabel(
+        ctx,
+        { x: 120, y: 90, size: 8, label: "quadcopter#1", color: "#3b82f6" },
+        {
+          labelSize: 12,
+          labelFont: "sans-serif",
+          labelWeight: "600",
+          labelColor: { color: palette.sigmaLabelText },
+        },
+        theme,
+      );
+      expect(textFills).toHaveLength(1);
+      expect(
+        computeWcagContrastRatio(textFills[0]!, palette.sigmaStageBg),
+      ).toBeGreaterThanOrEqual(4.5);
+
+      textFills.length = 0;
+      drawSkgNodeHover(
+        ctx,
+        { x: 120, y: 90, size: 8, label: "quadcopter#1", color: "#3b82f6" },
+        {
+          labelSize: 12,
+          labelFont: "sans-serif",
+          labelWeight: "600",
+          labelColor: { color: palette.sigmaLabelText },
+        },
+        theme,
+      );
+      expect(rectFills).toHaveLength(1);
+      expect(textFills).toHaveLength(1);
+      expect(rectFills[0]).not.toBe("#ffffff");
+      expect(
+        computeWcagContrastRatio(textFills[0]!, rectFills[0]!),
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+
+    // Real installed Sigma Camera under fixed clock: reduced-motion snaps buttons, wheel (250ms), and double-click/tap (200ms) finitely on frame 1 (zero NaN), normal motion animates across rAF, and live reduced-motion flip cancels and snaps mid-animation!
+    const hadWebGL = "WebGLRenderingContext" in globalThis;
+    const hadWebGL2 = "WebGL2RenderingContext" in globalThis;
+    if (!hadWebGL) {
+      vi.stubGlobal("WebGLRenderingContext", class {});
+    }
+    if (!hadWebGL2) {
+      vi.stubGlobal("WebGL2RenderingContext", class {});
+    }
+    const { Camera } = await import("sigma");
+    let fakeNowMs = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNowMs);
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        rafQueue.push(cb);
+        return rafQueue.length;
+      });
+    const cafSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    try {
+      let reduced = true;
+      const cam = new Camera();
+      const policy = installSigmaCameraMotionPolicy(cam, () => reduced)!;
+      expect(policy).not.toBeNull();
+
+      // 1. Buttons (+, -, Fit) under reduced motion with fixed Date.now -> finite first-frame state, zero rAF, zero NaN!
+      zoomInSigmaCamera(cam, true, 150);
+      expect(cam.isAnimated()).toBe(false);
+      expect(Number.isFinite(cam.ratio)).toBe(true);
+      expect(cam.ratio).toBeCloseTo(1 / 1.5, 6);
+
+      zoomOutSigmaCamera(cam, true, 150);
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.ratio).toBeCloseTo(1, 6);
+
+      // 2. Wheel (250ms) and double-click/double-tap (200ms) gesture calls into cam.animate(...) under reduced motion -> immediate finite snap!
+      void cam.animate(
+        { x: 0.32, y: 0.68, ratio: 0.45 },
+        { duration: 250, easing: "quadraticOut" },
+      );
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.getState()).toMatchObject({
+        x: 0.32,
+        y: 0.68,
+        ratio: 0.45,
+        angle: 0,
+      });
+
+      void cam.animate(
+        { x: 0.6, y: 0.4, ratio: 0.25 },
+        { duration: 200, easing: "quadraticInOut" },
+      );
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.getState()).toMatchObject({
+        x: 0.6,
+        y: 0.4,
+        ratio: 0.25,
+      });
+
+      // Even an explicit duration: 0 call produces a finite ratio (never 0/0 NaN!).
+      void cam.animate({ ratio: 0.8 }, { duration: 0 });
+      expect(Number.isFinite(cam.ratio)).toBe(true);
+      expect(cam.ratio).toBeCloseTo(0.8, 6);
+
+      resetSigmaCamera(cam, true, 180);
+      expect(cam.getState()).toEqual({ x: 0.5, y: 0.5, ratio: 1, angle: 0 });
+
+      // 3. Normal motion animates progressively over rAF, and flipping prefersReducedMotion live snaps immediately to the target!
+      reduced = false;
+      rafQueue.length = 0;
+      zoomInSigmaCamera(cam, false, 200);
+      expect(cam.isAnimated()).toBe(true);
+      expect(cam.ratio).toBeCloseTo(1, 6);
+
+      fakeNowMs += 50;
+      rafQueue.shift()?.(fakeNowMs);
+      expect(cam.isAnimated()).toBe(true);
+      expect(cam.ratio).toBeLessThan(1);
+      expect(cam.ratio).toBeGreaterThan(1 / 1.5);
+
+      // Live prefers-reduced-motion flip mid-animation cancels rAF and settles directly on 1 / 1.5!
+      reduced = true;
+      policy.syncReducedMotion(true);
+      expect(cam.isAnimated()).toBe(false);
+      expect(cam.ratio).toBeCloseTo(1 / 1.5, 6);
+
+      // Container measurability guard rejects [hidden] ancestors so hidden graphs never initialize or refresh Sigma.
+      const hiddenParent = document.createElement("section");
+      hiddenParent.hidden = true;
+      const childHost = document.createElement("div");
+      hiddenParent.appendChild(childHost);
+      expect(isSigmaContainerMeasurable(childHost)).toBe(false);
+      hiddenParent.hidden = false;
+      expect(isSigmaContainerMeasurable(childHost)).toBe(true);
+
+      policy.dispose();
+    } finally {
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      if (!hadWebGL || !hadWebGL2) {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("settles an in-flight 250 ms Sigma camera zoom immediately when prefersReducedMotion flips true on mounted SkgPane", async () => {
+    const hadWebGL = "WebGLRenderingContext" in globalThis;
+    const hadWebGL2 = "WebGL2RenderingContext" in globalThis;
+    if (!hadWebGL) {
+      vi.stubGlobal("WebGLRenderingContext", class {});
+    }
+    if (!hadWebGL2) {
+      vi.stubGlobal("WebGL2RenderingContext", class {});
+    }
+    const { Camera } = await import("sigma");
+
+    let clockMs = 8_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
+    let nextRafId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation((id: number) => {
+        rafQueue.delete(id);
+      });
+
+    const skgStore = createSkgStore();
+    const telemetryStore = createTelemetryStore();
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.setPrefersReducedMotion(false);
+
+    const realCamera = new Camera();
+    class CameraBackedSigma {
+      getCamera() {
+        return realCamera;
+      }
+      refresh(): void {}
+      kill(): void {}
+      on(): void {}
+      setSetting(): void {}
+    }
+
+    const mockGraphql: GraphQLClient = {
+      endpoint: "/graph-gateway/graphql",
+      entity: vi.fn(),
+      entitiesByPrefix: vi.fn(),
+      entitiesByPredicate: vi.fn(),
+      pathSearch: vi.fn(),
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(SkgPane, {
+      target: hostEl,
+      props: {
+        skgStore,
+        telemetryStore,
+        viewportStore,
+        graphqlClient: mockGraphql,
+        probeWebGL: () => true,
+        loadSigma: async () =>
+          CameraBackedSigma as unknown as NonNullable<
+            Parameters<typeof SkgPane>[1]["loadSigma"]
+          > extends () => Promise<infer C>
+            ? C
+            : never,
+      },
+    });
+    flushSync();
+
+    try {
+      await vi.waitFor(() => {
+        flushSync();
+        expect(
+          hostEl
+            .querySelector('[data-testid="skg-sigma-stage"]')
+            ?.getAttribute("data-sigma-ready"),
+        ).toBe("true");
+      });
+
+      realCamera.animate({ ratio: 0.6 }, { duration: 250 });
+      expect(realCamera.isAnimated()).toBe(true);
+      expect(realCamera.getState().ratio).toBe(1);
+      expect(rafQueue.size).toBeGreaterThan(0);
+
+      // Flip prefersReducedMotion -> true on mounted SkgPane without calling policy.syncReducedMotion manually!
+      viewportStore.setPrefersReducedMotion(true);
+      flushSync();
+
+      expect(realCamera.isAnimated()).toBe(false);
+      expect(realCamera.getState().ratio).toBeCloseTo(0.6, 6);
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      if (!hadWebGL || !hadWebGL2) {
+        vi.unstubAllGlobals();
+      }
     }
   });
 });

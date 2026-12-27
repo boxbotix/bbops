@@ -27,11 +27,11 @@
   data-testid="fleet-filmstrip"
   aria-label="Fleet and COP contact filmstrip"
 >
-  <span class="filmstrip-label">FLEET &amp; CONTACTS ({items.length})</span>
+  <span class="filmstrip-label">Fleet &amp; Contacts ({items.length})</span>
 
   {#if items.length === 0}
     <span class="filmstrip-empty" data-testid="filmstrip-empty">
-      Awaiting UXS vehicles or external COP contacts on ENTITY_STATES…
+      Waiting for vehicles or external contacts…
     </span>
   {:else}
     <div class="filmstrip-cards">
@@ -91,24 +91,24 @@
     padding: 6px 10px;
     max-width: 100%;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
     overflow-x: auto;
   }
 
   .filmstrip-label {
     flex-shrink: 0;
-    font-size: 10px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
-    letter-spacing: 0.05em;
-    color: var(--ui-text-muted, #64748b);
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .filmstrip-empty {
     min-width: 0;
-    color: var(--ui-text-muted, #64748b);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-muted, #94a3b8);
   }
 
   .filmstrip-cards {
@@ -123,12 +123,12 @@
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
-    max-width: 240px;
+    max-width: 260px;
     min-width: 0;
     border-radius: 5px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border: 1px solid var(--ui-border-strong, #475569);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
     text-align: left;
     cursor: pointer;
@@ -141,17 +141,19 @@
 
   .filmstrip-card.selected {
     border-color: var(--ui-border-interactive, #3b82f6);
-    box-shadow: 0 0 0 1px rgba(59, 130, 246, 0.45);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    box-shadow: 0 0 0 1px var(--ui-border-interactive, #3b82f6);
   }
 
   .shortcut-key {
     flex-shrink: 0;
     padding: 1px 4px;
     border-radius: 3px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: rgba(15, 23, 42, 0.7);
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 10px;
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .status-dot {
@@ -190,16 +192,18 @@
   }
 
   .card-primary {
-    font-size: 11px;
-    color: var(--ui-text-primary, #e2e8f0);
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-body, 13px);
+    color: var(--ui-text-primary, #f1f5f9);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .card-secondary {
-    font-size: 10px;
-    color: var(--ui-text-secondary, #94a3b8);
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

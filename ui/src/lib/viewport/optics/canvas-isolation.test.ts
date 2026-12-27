@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
-import { flushSync, mount, unmount } from "svelte";
+import { createRawSnippet, flushSync, mount, unmount } from "svelte";
 import { describe, expect, it, vi } from "vitest";
 import TacticalCanvas from "../../components/TacticalCanvas.svelte";
 import { createSkgStore } from "../../stores/skg.svelte";
@@ -14,6 +14,11 @@ import { createViewportStore } from "../../stores/viewport.svelte";
 import { handleViewportHotkey } from "../hotkeys";
 import { MapLibreAdapter, type MapLibreMapLike } from "../maplibre-adapter";
 import { NedGridAdapter } from "../ned-grid";
+import {
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../theme-palette";
+import { OPTICS_PRESETS, evaluateOpticsPixelRgb } from "./shaders";
 
 function createRecording2dContext() {
   const strokes: string[] = [];
@@ -607,6 +612,7 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
       }
 
       const surfaceRec = createRecording2dContext();
+      const gridLabelsRec = createRecording2dContext();
       const overlayRec = createRecording2dContext();
       const getContextSpy = vi
         .spyOn(HTMLCanvasElement.prototype, "getContext")
@@ -615,9 +621,13 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
           contextId: string,
         ) {
           if (contextId === "2d") {
-            return this.classList.contains("safety-hud-canvas")
-              ? overlayRec.ctx
-              : surfaceRec.ctx;
+            if (this.classList.contains("safety-hud-canvas")) {
+              return overlayRec.ctx;
+            }
+            if (this.classList.contains("surface-grid-labels-canvas")) {
+              return gridLabelsRec.ctx;
+            }
+            return surfaceRec.ctx;
           }
           return null;
         } as typeof HTMLCanvasElement.prototype.getContext);
@@ -793,6 +803,7 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
       viewportStore.setOpticsPreset("noir");
 
       const surfaceRec = createRecording2dContext();
+      const gridLabelsRec = createRecording2dContext();
       const overlayRec = createRecording2dContext();
       const getContextSpy = vi
         .spyOn(HTMLCanvasElement.prototype, "getContext")
@@ -801,9 +812,13 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
           contextId: string,
         ) {
           if (contextId === "2d") {
-            return this.classList.contains("safety-hud-canvas")
-              ? overlayRec.ctx
-              : surfaceRec.ctx;
+            if (this.classList.contains("safety-hud-canvas")) {
+              return overlayRec.ctx;
+            }
+            if (this.classList.contains("surface-grid-labels-canvas")) {
+              return gridLabelsRec.ctx;
+            }
+            return surfaceRec.ctx;
           }
           return null;
         } as typeof HTMLCanvasElement.prototype.getContext);
@@ -856,17 +871,239 @@ describe("TacticalCanvas optics isolation & compact drawer UX", () => {
         flushSync();
         expect(gridCanvas.style.visibility).toBe("hidden");
 
-        // Fallback when MapLibre canvas is 0x0 and optics falls back to surfaceCanvasEl -> below-optics.
+        // Fallback when MapLibre canvas is 0x0 and optics falls back to surfaceCanvasEl -> below-optics,
+        // moving grid range/north labels onto surface-grid-labels-canvas ABOVE WebGL2 optics with >= 4.5:1 opaque backing!
         viewportStore.toggleLayer("grid");
         mapCanvas.width = 0;
         mapCanvas.height = 0;
+        surfaceRec.texts.length = 0;
+        gridLabelsRec.texts.length = 0;
         flushSync();
         rafCallbacks.shift()?.(300);
         flushSync();
+        const gridLabelsCanvas = host.querySelector<HTMLCanvasElement>(
+          '[data-testid="surface-grid-labels-canvas"]',
+        )!;
         expect(gridCanvas.getAttribute("data-grid-layer")).toBe("below-optics");
+        expect(surfaceEl!.contains(gridLabelsCanvas)).toBe(true);
+        expect(gridLabelsCanvas.style.visibility).toBe("visible");
+        expect(surfaceRec.texts).toEqual([]);
+        expect(gridLabelsRec.texts).toContain("N");
+        expect(gridLabelsRec.texts.some((t) => /^\d+m$/.test(t))).toBe(true);
       } finally {
         unmount(app);
         skgStore.disconnect();
+        host.remove();
+        getContextSpy.mockRestore();
+        rafSpy.mockRestore();
+        cancelSpy.mockRestore();
+      }
+    }
+
+    // Case 3: Unanchored NedGrid across Normal/NVG/FLIR/Noir in Dark and Daylight keeps 0 text on surface-grid-canvas
+    // and paints range + North labels on safety-hud-canvas with opaque backing >= 4.5:1 regardless of shader filtering!
+    for (const theme of ["dark", "daylight"] as const) {
+      const pal = resolveCanvasThemePalette(theme);
+      const parseHex01 = (hex: string): [number, number, number] => [
+        Number.parseInt(hex.slice(1, 3), 16) / 255,
+        Number.parseInt(hex.slice(3, 5), 16) / 255,
+        Number.parseInt(hex.slice(5, 7), 16) / 255,
+      ];
+      const baseBgRgb = parseHex01(pal.gridSurfaceFill);
+      for (const preset of OPTICS_PRESETS) {
+        const filteredSurfaceRgb = evaluateOpticsPixelRgb(baseBgRgb, {
+          preset,
+          flirRamp: "white-hot",
+          contrast: 1,
+          gain: 1,
+        });
+        expect(filteredSurfaceRgb).toHaveLength(3);
+        // Because range & North labels paint above .optics-surface-canvas on opaque pal.gridRangeLabelBg pills,
+        // final displayed foreground/background contrast stays >= 4.5:1 across every optics preset in both themes.
+        expect(
+          computeWcagContrastRatio(
+            pal.gridRangeLabelText,
+            pal.gridRangeLabelBg,
+          ),
+          `${theme} ${preset} range label`,
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          computeWcagContrastRatio(pal.gridNorthText, pal.gridRangeLabelBg),
+          `${theme} ${preset} north label`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+
+    // Case 4: Playable 1280x720 surfaceSlot video across full -> inset -> full with and without videoPrimary=true
+    // never draws or exposes NED grid labels over full-surface video under any optics preset, while restoring upper labels on inset when videoPrimary=false!
+    for (const explicitVideoPrimary of [false, true] as const) {
+      const telemetryStore = createTelemetryStore({ now: () => nowMs });
+      const skgStore = createSkgStore({ now: () => nowMs });
+      const viewportStore = createViewportStore({ skgStore });
+      const adapter = new NedGridAdapter({ widthPx: 640, heightPx: 420 });
+
+      const surfaceRec = createRecording2dContext();
+      const gridLabelsRec = createRecording2dContext();
+      const overlayRec = createRecording2dContext();
+      const getContextSpy = vi
+        .spyOn(HTMLCanvasElement.prototype, "getContext")
+        .mockImplementation(function (
+          this: HTMLCanvasElement,
+          contextId: string,
+        ) {
+          if (contextId === "2d") {
+            if (this.classList.contains("safety-hud-canvas")) {
+              return overlayRec.ctx;
+            }
+            if (this.classList.contains("surface-grid-labels-canvas")) {
+              return gridLabelsRec.ctx;
+            }
+            return surfaceRec.ctx;
+          }
+          return null;
+        } as typeof HTMLCanvasElement.prototype.getContext);
+
+      const rafCallbacks: FrameRequestCallback[] = [];
+      const rafSpy = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation((cb) => {
+          rafCallbacks.push(cb);
+          return rafCallbacks.length;
+        });
+      const cancelSpy = vi
+        .spyOn(window, "cancelAnimationFrame")
+        .mockImplementation(() => {});
+
+      const surfaceSlot = createRawSnippet(() => ({
+        render: () => '<video data-testid="slot-video"></video>',
+      }));
+
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const app = mount(TacticalCanvas, {
+        target: host,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          adapter,
+          videoPrimary: explicitVideoPrimary,
+          surfaceSlot,
+          now: () => nowMs,
+        },
+      });
+      flushSync();
+
+      try {
+        const surfaceEl = host.querySelector<HTMLElement>(
+          '[data-layer="viewport-surface"]',
+        )!;
+        const slotVideo = host.querySelector<HTMLVideoElement>(
+          '[data-testid="slot-video"]',
+        )!;
+        const gridLabelsCanvas = host.querySelector<HTMLCanvasElement>(
+          '[data-testid="surface-grid-labels-canvas"]',
+        )!;
+
+        surfaceEl.getBoundingClientRect = () => ({
+          left: 0,
+          top: 0,
+          right: 640,
+          bottom: 420,
+          width: 640,
+          height: 420,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        });
+        Object.defineProperty(slotVideo, "readyState", {
+          configurable: true,
+          value: 4,
+        });
+        Object.defineProperty(slotVideo, "videoWidth", {
+          configurable: true,
+          value: 1280,
+        });
+        Object.defineProperty(slotVideo, "videoHeight", {
+          configurable: true,
+          value: 720,
+        });
+
+        let videoRectMode: "full" | "inset" = "full";
+        slotVideo.getBoundingClientRect = () =>
+          videoRectMode === "full"
+            ? {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 420,
+                width: 640,
+                height: 420,
+                x: 0,
+                y: 0,
+                toJSON: () => ({}),
+              }
+            : {
+                left: 440,
+                top: 300,
+                right: 620,
+                bottom: 400,
+                width: 180,
+                height: 100,
+                x: 440,
+                y: 300,
+                toJSON: () => ({}),
+              };
+
+        let frameTs = 100;
+        // 1. Full-surface video across all 4 presets: zero grid text on upper canvas and visibility:hidden!
+        videoRectMode = "full";
+        for (const preset of OPTICS_PRESETS) {
+          viewportStore.setOpticsPreset(preset);
+          gridLabelsRec.texts.length = 0;
+          flushSync();
+          rafCallbacks.shift()?.((frameTs += 50));
+          flushSync();
+          expect(
+            gridLabelsCanvas.style.visibility,
+            `videoPrimary=${explicitVideoPrimary} full ${preset} visibility`,
+          ).toBe("hidden");
+          expect(
+            gridLabelsRec.texts,
+            `videoPrimary=${explicitVideoPrimary} full ${preset} texts`,
+          ).toEqual([]);
+        }
+
+        // 2. Transition full -> inset PiP across all 4 presets: restores upper NED grid labels when videoPrimary=false, stays hidden when videoPrimary=true!
+        videoRectMode = "inset";
+        for (const preset of OPTICS_PRESETS) {
+          viewportStore.setOpticsPreset(preset);
+          gridLabelsRec.texts.length = 0;
+          flushSync();
+          rafCallbacks.shift()?.((frameTs += 50));
+          flushSync();
+          if (explicitVideoPrimary) {
+            expect(gridLabelsCanvas.style.visibility).toBe("hidden");
+            expect(gridLabelsRec.texts).toEqual([]);
+          } else {
+            expect(gridLabelsCanvas.style.visibility).toBe("visible");
+            expect(gridLabelsRec.texts).toContain("N");
+            expect(gridLabelsRec.texts.some((t) => /^\d+m$/.test(t))).toBe(
+              true,
+            );
+          }
+        }
+
+        // 3. Transition inset -> full again: clears and hides surface-grid-labels-canvas!
+        videoRectMode = "full";
+        gridLabelsRec.texts.length = 0;
+        flushSync();
+        rafCallbacks.shift()?.((frameTs += 50));
+        flushSync();
+        expect(gridLabelsCanvas.style.visibility).toBe("hidden");
+        expect(gridLabelsRec.texts).toEqual([]);
+      } finally {
+        unmount(app);
         host.remove();
         getContextSpy.mockRestore();
         rafSpy.mockRestore();

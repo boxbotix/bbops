@@ -16,6 +16,11 @@ import {
   declutterPresetFromDensity,
   nextDeclutterDensity,
 } from "../viewport/reticle-lod";
+import {
+  UI_THEMES,
+  computeWcagContrastRatio,
+  resolveCanvasThemePalette,
+} from "../viewport/theme-palette";
 import { createSkgStore } from "./skg.svelte";
 import { buildVehicleStoredPayload, createSeededRng } from "./test-helpers";
 import {
@@ -1081,5 +1086,199 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
     expect(sawIntermediateDensity).toBe(true);
     expect(sawAllPresets.size).toBe(OPTICS_PRESETS.length);
     expect(sawAllRamps.size).toBe(FLIR_RAMPS.length);
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("tracks uiTheme (defaulting to prefers-contrast: more with session override and zero localStorage or URL hash churn), prefersReducedMotion, and >= 4.5:1 WCAG 2.2 AA Dark/Daylight DOM and canvas pairs", () => {
+    const writes: Array<[string, string]> = [];
+    const storage: ShortcutStorageLike = {
+      getItem: () => null,
+      setItem: (k, v) => {
+        writes.push([k, v]);
+      },
+    };
+
+    const defaultStore = createViewportStore({ storage });
+    expect(defaultStore.uiTheme).toBe("dark");
+    expect(defaultStore.uiThemeOverride).toBeNull();
+    expect(defaultStore.prefersReducedMotion).toBe(false);
+    expect(defaultStore.toUrlHash()).toBe("");
+
+    // Live OS prefers-contrast: more switches default uiTheme when no session override is set.
+    defaultStore.setSystemPrefersHighContrast(true);
+    expect(defaultStore.uiTheme).toBe("daylight");
+    expect(defaultStore.uiThemeOverride).toBeNull();
+    expect(defaultStore.toUrlHash()).toBe("");
+    expect(writes).toHaveLength(0);
+
+    // Operator session override takes precedence over OS prefers-contrast changes without touching storage or URL hash.
+    defaultStore.toggleUiTheme();
+    expect(defaultStore.uiTheme).toBe("dark");
+    expect(defaultStore.uiThemeOverride).toBe("dark");
+    defaultStore.setSystemPrefersHighContrast(true);
+    expect(defaultStore.uiTheme).toBe("dark");
+    defaultStore.setSystemPrefersHighContrast(false);
+    expect(defaultStore.uiTheme).toBe("dark");
+
+    defaultStore.toggleUiTheme();
+    expect(defaultStore.uiTheme).toBe("daylight");
+    expect(defaultStore.uiThemeOverride).toBe("daylight");
+    expect(defaultStore.toUrlHash()).toBe("");
+    expect(writes).toHaveLength(0);
+
+    // Clearing override returns precedence to live OS prefers-contrast; reset() clears override too.
+    defaultStore.setSystemPrefersHighContrast(true);
+    defaultStore.setUiTheme(null);
+    expect(defaultStore.uiThemeOverride).toBeNull();
+    expect(defaultStore.uiTheme).toBe("daylight");
+    defaultStore.setUiTheme("dark");
+    expect(defaultStore.uiTheme).toBe("dark");
+    defaultStore.reset();
+    expect(defaultStore.uiThemeOverride).toBeNull();
+    expect(defaultStore.uiTheme).toBe("daylight");
+
+    // Initial high-contrast & reduced-motion constructor flags hydrate cleanly with zero URL hash churn.
+    const hcReducedStore = createViewportStore({
+      initialSystemPrefersHighContrast: true,
+      initialPrefersReducedMotion: true,
+    });
+    expect(hcReducedStore.uiTheme).toBe("daylight");
+    expect(hcReducedStore.prefersReducedMotion).toBe(true);
+    hcReducedStore.setPrefersReducedMotion(false);
+    expect(hcReducedStore.prefersReducedMotion).toBe(false);
+    hcReducedStore.setPrefersReducedMotion(true);
+    expect(hcReducedStore.prefersReducedMotion).toBe(true);
+    expect(hcReducedStore.toUrlHash()).toBe("");
+
+    // Independent WCAG 2.2 relative luminance & contrast ratio oracle (W3C WCAG 2.2 § 1.4.3).
+    const oracleContrast = (fgHex: string, bgHex: string): number => {
+      const toLinear = (hex2: string): number => {
+        const s = Number.parseInt(hex2, 16) / 255;
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      const lum = (hex: string): number => {
+        const h = hex.replace(/^#/, "");
+        return (
+          0.2126 * toLinear(h.slice(0, 2)) +
+          0.7152 * toLinear(h.slice(2, 4)) +
+          0.0722 * toLinear(h.slice(4, 6))
+        );
+      };
+      const l1 = lum(fgHex);
+      const l2 = lum(bgHex);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+
+    const blendRgbaOverHex = (
+      rgba: readonly [number, number, number, number],
+      bgHex: string,
+    ): string => {
+      const h = bgHex.replace(/^#/, "");
+      const br = Number.parseInt(h.slice(0, 2), 16);
+      const bg = Number.parseInt(h.slice(2, 4), 16);
+      const bb = Number.parseInt(h.slice(4, 6), 16);
+      const a = rgba[3];
+      const mix = (fg: number, b: number) =>
+        Math.round(fg * a + b * (1 - a))
+          .toString(16)
+          .padStart(2, "0");
+      return `#${mix(rgba[0], br)}${mix(rgba[1], bg)}${mix(rgba[2], bb)}`;
+    };
+
+    for (const theme of UI_THEMES) {
+      const p = resolveCanvasThemePalette(theme);
+      // Reserved safety stroke hues stay strictly invariant across both themes.
+      expect(p.statusErrorStroke).toBe("#ef4444");
+      expect(p.statusWarningStroke).toBe("#f59e0b");
+      expect(p.statusSuccessStroke).toBe("#22c55e");
+
+      const surfaces = [
+        p.surfacePrimary,
+        p.surfaceSecondary,
+        p.surfaceElevated,
+        p.surfaceInset,
+      ];
+      const domTexts = [
+        p.textPrimary,
+        p.textSecondary,
+        p.textMuted,
+        p.statusErrorText,
+        p.statusWarningText,
+        p.statusSuccessText,
+        p.statusInfoText,
+      ];
+      for (const bg of surfaces) {
+        for (const fg of domTexts) {
+          const ratio = oracleContrast(fg, bg);
+          expect(computeWcagContrastRatio(fg, bg)).toBeCloseTo(ratio, 6);
+          expect(
+            ratio,
+            `${theme} DOM text ${fg} on ${bg} = ${ratio.toFixed(2)}:1`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // Blended status tint fills (error, warning, success, info) over secondary card surface.
+      const statusTintPairs: ReadonlyArray<
+        readonly [string, readonly [number, number, number, number]]
+      > =
+        theme === "dark"
+          ? [
+              [p.statusErrorText, [239, 68, 68, 0.16]],
+              [p.statusWarningText, [245, 158, 11, 0.16]],
+              [p.statusSuccessText, [34, 197, 94, 0.16]],
+              [p.statusInfoText, [56, 189, 248, 0.16]],
+            ]
+          : [
+              [p.statusErrorText, [220, 38, 38, 0.12]],
+              [p.statusWarningText, [217, 119, 6, 0.14]],
+              [p.statusSuccessText, [22, 163, 74, 0.12]],
+              [p.statusInfoText, [2, 132, 199, 0.12]],
+            ];
+      for (const [fg, rgba] of statusTintPairs) {
+        for (const baseSurface of [
+          p.surfacePrimary,
+          p.surfaceSecondary,
+          p.surfaceElevated,
+        ]) {
+          const blendedBg = blendRgbaOverHex(rgba, baseSurface);
+          expect(
+            oracleContrast(fg, blendedBg),
+            `${theme} status tint ${fg} on ${blendedBg} (over ${baseSurface})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // Painted Canvas2D & Sigma foreground/background pairs across TacticalCanvas, VehicleHud, BenchWorkspace, and Sigma.
+      const canvasPairs: ReadonlyArray<readonly [string, string, string]> = [
+        ["gridRangeLabel", p.gridRangeLabelText, p.gridSurfaceFill],
+        ["gridRangeLabelBg", p.gridRangeLabelText, p.gridRangeLabelBg],
+        ["gridNorth", p.gridNorthText, p.gridSurfaceFill],
+        ["hudCalloutPrimary", p.hudCalloutPrimaryText, p.hudCalloutBg],
+        ["hudCalloutSecondary", p.hudCalloutSecondaryText, p.hudCalloutBg],
+        ["hudCalloutMuted", p.textMuted, p.hudCalloutBg],
+        ["pfdUnavailable", p.pfdUnavailableText, p.pfdUnavailableBg],
+        ["pfdTapeText", p.pfdTapeText, p.pfdTapeBg],
+        ["pfdStaleText", p.pfdStaleText, p.pfdStalePillBg],
+        ["scopeTitle", p.scopeTitleText, p.scopeBandBg],
+        ["scopeWaiting", p.scopeWaitingText, p.scopeBandBg],
+        ["scopeAxis", p.scopeAxisText, p.scopeBandBg],
+        ["scopeSeriesSky", p.scopeSeries.sky, p.scopeBandBg],
+        ["scopeSeriesViolet", p.scopeSeries.violet, p.scopeBandBg],
+        ["scopeSeriesCyan", p.scopeSeries.cyan, p.scopeBandBg],
+        ["scopeSeriesBlue", p.scopeSeries.blue, p.scopeBandBg],
+        ["scopeSeriesPurple", p.scopeSeries.purple, p.scopeBandBg],
+        ["scopeSeriesIndigo", p.scopeSeries.indigo, p.scopeBandBg],
+        ["sigmaLabel", p.sigmaLabelText, p.sigmaStageBg],
+        ["sigmaHover", p.sigmaHoverText, p.sigmaHoverPillFill],
+      ];
+      for (const [name, fg, bg] of canvasPairs) {
+        const ratio = oracleContrast(fg, bg);
+        expect(
+          ratio,
+          `${theme} canvas ${name} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 });

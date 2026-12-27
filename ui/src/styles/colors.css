@@ -10,48 +10,144 @@
 :root {
   color-scheme: dark;
 
+  /* 3-step typography & font-family tokens (#140)
+   * - sans: UI headings, labels, status copy, tabs, buttons, and prose
+   * - mono: live numeric telemetry, coordinates, entity/endpoint/revision/predicate IDs, and <kbd>
+   */
+  --ui-font-sans:
+    ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  --ui-font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --ui-type-meta: 0.75rem; /* 12px */
+  --ui-type-body: 0.8125rem; /* 13px */
+  --ui-type-lead: 0.9375rem; /* 15px */
+
   /* Dark tactical COP surfaces */
   --ui-surface-primary: #090d16;
   --ui-surface-secondary: #101726;
   --ui-surface-elevated: #172033;
-  --ui-surface-overlay: rgba(16, 23, 38, 0.88);
+  --ui-surface-inset: #0b111e;
+  --ui-surface-overlay: rgba(16, 23, 38, 0.94);
 
   /* Borders & dividers */
-  --ui-border-subtle: #1e293b;
-  --ui-border-strong: #334155;
+  --ui-border-subtle: #243248;
+  --ui-border-strong: #475569;
   --ui-border-interactive: #3b82f6;
 
-  /* Typography */
-  --ui-text-primary: #e2e8f0;
-  --ui-text-secondary: #94a3b8;
-  --ui-text-muted: #64748b;
+  /* WCAG 2.2 AA (>= 4.5:1) Dark typography */
+  --ui-text-primary: #f1f5f9;
+  --ui-text-secondary: #cbd5e1;
+  --ui-text-muted: #94a3b8;
 
   /* Interactive accents (non-safety) */
   --ui-interactive-primary: #3b82f6;
   --ui-interactive-hover: #60a5fa;
+  --ui-interactive-bg: rgba(59, 130, 246, 0.22);
   --ui-focus-ring: #38bdf8;
 
   /* RESERVED SAFETY COLORS (#7 Guardrail: NEVER use for decorative/SKG community styling)
    * - error (red): MCU failsafe, poisoned entity, link/trunk fault
    * - warning (amber): DirectCrsfOverride (P1 preemption), deadman clamp, clock unlock
    * - success (green): Armed healthy UXS vehicle
+   * Stroke hues (#ef4444 / #f59e0b / #22c55e) remain invariant while *-text tokens meet >= 4.5:1 AA.
    */
   --status-error: #ef4444;
+  --status-error-text: #fca5a5;
   --status-error-bg: rgba(239, 68, 68, 0.16);
   --status-warning: #f59e0b;
+  --status-warning-text: #fbbf24;
   --status-warning-bg: rgba(245, 158, 11, 0.16);
   --status-success: #22c55e;
+  --status-success-text: #4ade80;
   --status-success-bg: rgba(34, 197, 94, 0.16);
   --status-info: #38bdf8;
+  --status-info-text: #7dd3fc;
   --status-info-bg: rgba(56, 189, 248, 0.16);
 
   /* Non-safety SKG & external-contact palette (blue/cyan/indigo/violet/teal/slate only) */
   --skg-node-vehicle: #60a5fa;
   --skg-node-contact: #22d3ee;
-  --skg-node-generic: #a78bfa;
-  --skg-node-neighbor: #818cf8;
+  --skg-node-generic: #c4b5fd;
+  --skg-node-neighbor: #a5b4fc;
   --skg-edge-default: #475569;
   --skg-edge-highlight: #2dd4bf;
+}
+
+@media (prefers-contrast: more) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --ui-surface-primary: #f1f5f9;
+    --ui-surface-secondary: #ffffff;
+    --ui-surface-elevated: #e8eef5;
+    --ui-surface-inset: #f8fafc;
+    --ui-surface-overlay: rgba(255, 255, 255, 0.96);
+    --ui-border-subtle: #94a3b8;
+    --ui-border-strong: #334155;
+    --ui-border-interactive: #1d4ed8;
+    --ui-text-primary: #0f172a;
+    --ui-text-secondary: #1e293b;
+    --ui-text-muted: #475569;
+    --ui-interactive-primary: #1d4ed8;
+    --ui-interactive-hover: #1e40af;
+    --ui-interactive-bg: rgba(29, 78, 216, 0.14);
+    --ui-focus-ring: #1d4ed8;
+    --status-error: #ef4444;
+    --status-error-text: #991b1b;
+    --status-error-bg: rgba(220, 38, 38, 0.12);
+    --status-warning: #f59e0b;
+    --status-warning-text: #92400e;
+    --status-warning-bg: rgba(217, 119, 6, 0.14);
+    --status-success: #22c55e;
+    --status-success-text: #166534;
+    --status-success-bg: rgba(22, 163, 74, 0.12);
+    --status-info: #0284c7;
+    --status-info-text: #075985;
+    --status-info-bg: rgba(2, 132, 199, 0.12);
+    --skg-node-vehicle: #1d4ed8;
+    --skg-node-contact: #155e75;
+    --skg-node-generic: #5b21b6;
+    --skg-node-neighbor: #3730a3;
+    --skg-edge-default: #475569;
+    --skg-edge-highlight: #0f766e;
+  }
+}
+
+:root[data-theme="daylight"] {
+  color-scheme: light;
+  --ui-surface-primary: #f1f5f9;
+  --ui-surface-secondary: #ffffff;
+  --ui-surface-elevated: #e8eef5;
+  --ui-surface-inset: #f8fafc;
+  --ui-surface-overlay: rgba(255, 255, 255, 0.96);
+  --ui-border-subtle: #94a3b8;
+  --ui-border-strong: #334155;
+  --ui-border-interactive: #1d4ed8;
+  --ui-text-primary: #0f172a;
+  --ui-text-secondary: #1e293b;
+  --ui-text-muted: #475569;
+  --ui-interactive-primary: #1d4ed8;
+  --ui-interactive-hover: #1e40af;
+  --ui-interactive-bg: rgba(29, 78, 216, 0.14);
+  --ui-focus-ring: #1d4ed8;
+  --status-error: #ef4444;
+  --status-error-text: #991b1b;
+  --status-error-bg: rgba(220, 38, 38, 0.12);
+  --status-warning: #f59e0b;
+  --status-warning-text: #92400e;
+  --status-warning-bg: rgba(217, 119, 6, 0.14);
+  --status-success: #22c55e;
+  --status-success-text: #166534;
+  --status-success-bg: rgba(22, 163, 74, 0.12);
+  --status-info: #0284c7;
+  --status-info-text: #075985;
+  --status-info-bg: rgba(2, 132, 199, 0.12);
+  --skg-node-vehicle: #1d4ed8;
+  --skg-node-contact: #155e75;
+  --skg-node-generic: #5b21b6;
+  --skg-node-neighbor: #3730a3;
+  --skg-edge-default: #475569;
+  --skg-edge-highlight: #0f766e;
 }
 
 *,
@@ -73,13 +169,86 @@ body {
   min-height: 100%;
   background: var(--ui-surface-primary);
   color: var(--ui-text-primary);
-  font-family:
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  font-family: var(--ui-font-sans);
+}
+
+body {
+  font-size: var(--ui-type-body);
+}
+
+kbd {
+  font-family: var(--ui-font-mono);
+  font-size: var(--ui-type-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Desktop WCAG 2.2 SC 2.5.8 >= 24x24 px interactive target baseline */
+button,
+summary {
+  min-height: 24px;
+  min-width: 24px;
+}
+
+select,
+input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]) {
+  min-height: 24px;
+}
+
+/* Coarse-pointer & narrow-mobile >= 44x44 px touch target baseline */
+@media (pointer: coarse), (max-width: 480px) {
+  button,
+  summary {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  select,
+  input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]) {
+    min-height: 44px;
+  }
+}
+
+/* Four-role visual grammar: on/off toggles retain a solid border and visible switch marker when off */
+button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(.engage-btn) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-style: solid;
+  border-width: 1px;
+}
+
+button[aria-pressed="false"]:not(.filmstrip-card):not(.node-item):not(
+    .engage-btn
+  ) {
+  border-color: var(--ui-border-strong);
+  background: var(--ui-surface-inset);
+  color: var(--ui-text-secondary);
+}
+
+button[aria-pressed="true"]:not(.filmstrip-card):not(.node-item):not(
+    .engage-btn
+  ) {
+  border-color: var(--ui-border-interactive);
+  background: var(--ui-interactive-bg);
+  color: var(--ui-text-primary);
+}
+
+button[aria-pressed]:not(.filmstrip-card):not(.node-item):not(
+    .engage-btn
+  )::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  flex-shrink: 0;
+}
+
+button[aria-pressed="true"]:not(.filmstrip-card):not(.node-item):not(
+    .engage-btn
+  )::before {
+  background: var(--ui-interactive-primary);
+  border-color: var(--ui-interactive-primary);
 }
 
 :focus-visible {
@@ -95,4 +264,33 @@ body {
 [data-workspace-stage]:focus-visible {
   outline: 2px solid var(--ui-focus-ring);
   outline-offset: -2px;
+}
+
+/* Independent OS Forced Colors support (never conflated with Daylight theme) */
+@media (forced-colors: active) {
+  :root {
+    forced-color-adjust: auto;
+  }
+
+  button[aria-pressed="true"],
+  button[aria-current="page"],
+  [role="tab"][aria-selected="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* Reduced motion: snap decorative CSS transitions while preserving 600 ms Hold to Arm/Disarm fill */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  *:not(.hold-progress-fill),
+  *:not(.hold-progress-fill)::before,
+  *:not(.hold-progress-fill)::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

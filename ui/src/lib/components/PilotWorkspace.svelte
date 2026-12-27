@@ -24,6 +24,7 @@
     extractAbnormalHealthChips,
     formatLiveVideoStaleCopy,
     overlayLatestTelemetryTransition,
+    stepTablistIndex,
   } from "$lib/hud/view-model";
   import {
     type SkgStore,
@@ -58,6 +59,7 @@
     videoStore?: VideoStreamStore;
     controlClient?: ControlClient;
     freshnessContext?: FleetFreshnessContext;
+    viewportWidth?: number;
     onActiveControlStateChange?: (
       next: ActiveVehicleControlPanelState | null,
     ) => void;
@@ -73,11 +75,51 @@
     videoStore,
     controlClient,
     freshnessContext,
+    viewportWidth,
     onActiveControlStateChange,
     now,
     onSyncHash,
     guardedActions,
   }: Props = $props();
+
+  let localViewportWidth = $state(
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  const resolvedWidth = $derived(viewportWidth ?? localViewportWidth);
+  const isNarrowMobile = $derived(resolvedWidth <= 480);
+
+  type PilotNarrowTask = "surface" | "controls";
+  const PILOT_NARROW_TASKS: readonly PilotNarrowTask[] = [
+    "surface",
+    "controls",
+  ];
+  let narrowTask = $state<PilotNarrowTask>("surface");
+  let narrowSurfaceTabEl: HTMLButtonElement | undefined = $state();
+  let narrowControlsTabEl: HTMLButtonElement | undefined = $state();
+
+  function handleNarrowTaskKeydown(
+    task: PilotNarrowTask,
+    ev: KeyboardEvent,
+  ): void {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+      return;
+    }
+    const currentIdx = PILOT_NARROW_TASKS.indexOf(task);
+    const nextIdx = stepTablistIndex(
+      currentIdx,
+      ev.key,
+      PILOT_NARROW_TASKS.length,
+    );
+    if (nextIdx === null) {
+      return;
+    }
+    ev.preventDefault();
+    const nextTask = PILOT_NARROW_TASKS[nextIdx] ?? "surface";
+    narrowTask = nextTask;
+    (nextTask === "surface" ? narrowSurfaceTabEl : narrowControlsTabEl)?.focus({
+      preventScroll: true,
+    });
+  }
 
   let pilotSurfaceMode = $state<"video" | "map">("video");
   let lastVideoEntityId: string | null = null;
@@ -115,23 +157,23 @@
   }
 
   onMount(() => {
+    const syncLocalWidth = (): void => {
+      localViewportWidth = window.innerWidth;
+    };
+    if (viewportWidth === undefined && typeof window !== "undefined") {
+      syncLocalWidth();
+      window.addEventListener("resize", syncLocalWidth);
+    }
     return () => {
+      if (viewportWidth === undefined && typeof window !== "undefined") {
+        window.removeEventListener("resize", syncLocalWidth);
+      }
       onActiveControlStateChange?.(null);
       if (ownedController) {
         ownedController.dispose();
         ownedController = null;
       }
     };
-  });
-
-  $effect(() => {
-    if (
-      viewportStore.pilotLayout === "map" &&
-      viewportStore.lightsOut &&
-      actuationController.engaged
-    ) {
-      void actuationController.disengageTeleop({ sendZero: true });
-    }
   });
 
   const selectedEntity = $derived(viewportStore.selectedEntity);
@@ -142,6 +184,20 @@
     isExternalContactEntity(selectedEntity) ? selectedEntity : null,
   );
   const commandableVehicle = $derived(viewportStore.selectedCommandableVehicle);
+
+  const teleopControlsVisible = $derived(
+    commandableVehicle !== null &&
+      !selectedContact &&
+      (isNarrowMobile
+        ? narrowTask === "controls"
+        : !(viewportStore.pilotLayout === "map" && viewportStore.lightsOut)),
+  );
+
+  $effect.pre(() => {
+    if (!teleopControlsVisible && actuationController.hasTeleopSession) {
+      void actuationController.disengageTeleop({ sendZero: true });
+    }
+  });
   const collisionIndex = $derived(
     freshnessContext?.collisionIndex ??
       buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
@@ -341,21 +397,24 @@
     {#if contactSummary}
       <div class="pilot-toolbar-left">
         <span class="pilot-mode-label" data-testid="pilot-mode-label">
-          VEHICLE WORKSPACE · EXTERNAL CONTACT READ-ONLY
+          Vehicle · External Contact (Read-Only)
         </span>
       </div>
     {:else}
       <div class="pilot-toolbar-left">
         <span class="pilot-mode-label" data-testid="pilot-mode-label">
-          VEHICLE WORKSPACE ·
-          {#if viewportStore.pilotLayout === "map"}
+          {#if isNarrowMobile}
             {showPilotLiveVideoSurface
-              ? "VIDEO-PRIMARY + ATTITUDE PIP"
-              : "MAP-PRIMARY + ATTITUDE PIP"}
+              ? "Vehicle · Live Video"
+              : "Vehicle · Map"}
+          {:else if viewportStore.pilotLayout === "map"}
+            {showPilotLiveVideoSurface
+              ? "Vehicle · Live Video + Horizon Inset"
+              : "Vehicle · Map + Horizon Inset"}
           {:else}
             {showPilotLiveVideoSurface
-              ? "50/50 PFD + VIDEO SPLIT"
-              : "50/50 PFD + MAP SPLIT"}
+              ? "Vehicle · Split Horizon + Live Video"
+              : "Vehicle · Split Horizon + Map"}
           {/if}
         </span>
 
@@ -450,23 +509,69 @@
           </div>
         {/if}
 
-        <button
-          type="button"
-          class="swap-btn"
-          data-testid="pilot-layout-toggle"
-          aria-keyshortcuts={viewportStore.characterShortcutsEnabled
-            ? "M"
-            : undefined}
-          onclick={toggleLayout}
-        >
-          {viewportStore.characterShortcutsEnabled
-            ? "Swap Layout [M] →"
-            : "Swap Layout →"}
-          {viewportStore.pilotLayout === "map" ? "50/50 Split" : "Map-Primary"}
-        </button>
+        {#if !isNarrowMobile}
+          <button
+            type="button"
+            class="swap-btn"
+            data-testid="pilot-layout-toggle"
+            aria-keyshortcuts={viewportStore.characterShortcutsEnabled
+              ? "M"
+              : undefined}
+            onclick={toggleLayout}
+          >
+            {viewportStore.characterShortcutsEnabled
+              ? "Swap Layout [M] →"
+              : "Swap Layout →"}
+            {viewportStore.pilotLayout === "map"
+              ? "Split Horizon"
+              : "Map + Horizon"}
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
+
+  {#if !contactSummary && isNarrowMobile}
+    <div
+      class="pilot-narrow-tabs"
+      data-testid="pilot-narrow-task-tabs"
+      role="tablist"
+      aria-label="Vehicle task pane"
+    >
+      <button
+        bind:this={narrowSurfaceTabEl}
+        type="button"
+        role="tab"
+        class="narrow-tab"
+        class:active={narrowTask === "surface"}
+        aria-selected={narrowTask === "surface"}
+        tabindex={narrowTask === "surface" ? 0 : -1}
+        data-testid="pilot-narrow-tab-surface"
+        onclick={() => {
+          narrowTask = "surface";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("surface", ev)}
+      >
+        Map / Video
+      </button>
+      <button
+        bind:this={narrowControlsTabEl}
+        type="button"
+        role="tab"
+        class="narrow-tab"
+        class:active={narrowTask === "controls"}
+        aria-selected={narrowTask === "controls"}
+        tabindex={narrowTask === "controls" ? 0 : -1}
+        data-testid="pilot-narrow-tab-controls"
+        onclick={() => {
+          narrowTask = "controls";
+        }}
+        onkeydown={(ev) => handleNarrowTaskKeydown("controls", ev)}
+      >
+        Controls
+      </button>
+    </div>
+  {/if}
 
   {#if contactSummary}
     <div
@@ -480,8 +585,8 @@
           <strong>{contactSummary.title}</strong>
         </div>
         <p class="isolation-copy">
-          External COP tracks carry no BoxBotix 0xB1 authority or actuation
-          channel. Vehicle PFD and guarded command surfaces are withheld.
+          External contacts carry no BoxBotix vehicle authority or command
+          channel. Attitude instruments and vehicle commands are withheld.
         </p>
         <div class="contact-facts">
           <span>type: <strong>{contactSummary.contactType}</strong></span>
@@ -507,6 +612,64 @@
         />
       </div>
     </div>
+  {:else if isNarrowMobile}
+    <div
+      class="pilot-narrow-stage"
+      data-testid="pilot-narrow-stage"
+      data-narrow-task={narrowTask}
+    >
+      <div class="pilot-canvas-fill" hidden={narrowTask !== "surface"}>
+        <TacticalCanvas
+          {telemetryStore}
+          {skgStore}
+          {viewportStore}
+          videoPrimary={showPilotLiveVideoSurface}
+          surfaceSlot={pilotVideoSurfaceSlot}
+          {now}
+          {onSyncHash}
+        />
+      </div>
+
+      {#if narrowTask === "controls"}
+        <VehicleHud
+          {telemetryStore}
+          vehicle={selectedVehicle}
+          {collisionIndex}
+          skgStatus={skgStore.status}
+          theme={viewportStore.uiTheme}
+          {now}
+        />
+      {/if}
+
+      {#if commandableVehicle}
+        <div
+          class="pilot-action-seam"
+          class:compact-safety-dock={narrowTask === "surface"}
+          data-testid="pilot-guarded-actions"
+        >
+          {#if guardedActions}
+            {@render guardedActions(commandableVehicle)}
+          {:else}
+            <ControlPanel
+              vehicle={commandableVehicle}
+              {telemetryStore}
+              {skgStore}
+              {freshnessContext}
+              {collisionIndex}
+              videoLive={videoLiveForSelected}
+              compactSafetyOnly={narrowTask === "surface"}
+              onControlStateChange={handlePanelControlStateChange}
+              controller={actuationController}
+              {now}
+            />
+          {/if}
+        </div>
+      {:else if isPoisonedOwnshipSelected}
+        <div class="pilot-poisoned-guard" data-testid="pilot-poisoned-guard">
+          POISONED ENTITY — commandable actuation slot withheld.
+        </div>
+      {/if}
+    </div>
   {:else if viewportStore.pilotLayout === "map"}
     <div class="pilot-map-primary" data-testid="pilot-map-primary">
       <TacticalCanvas
@@ -529,6 +692,7 @@
             vehicle={selectedVehicle}
             {collisionIndex}
             skgStatus={skgStore.status}
+            theme={viewportStore.uiTheme}
             {now}
           />
         </div>
@@ -569,6 +733,7 @@
           vehicle={selectedVehicle}
           {collisionIndex}
           skgStatus={skgStore.status}
+          theme={viewportStore.uiTheme}
           {now}
         />
 
@@ -618,9 +783,10 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    min-height: 300px;
+    min-height: 260px;
     min-width: 0;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .pilot-toolbar {
@@ -631,9 +797,9 @@
     gap: 8px;
     padding: 6px 10px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid var(--ui-border-subtle, #1e293b);
+    border: 1px solid var(--ui-border-subtle, #243248);
     border-radius: 6px;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .pilot-toolbar-left {
@@ -644,9 +810,9 @@
   }
 
   .pilot-mode-label {
-    font-size: 11px;
+    font-size: var(--ui-type-body, 13px);
     font-weight: 700;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .abnormal-strip {
@@ -657,24 +823,29 @@
 
   .exception-chip {
     padding: 2px 7px;
-    border-radius: 4px;
-    font-size: 11px;
+    border-radius: 999px;
+    font-size: var(--ui-type-meta, 12px);
     border: 1px solid transparent;
   }
 
+  .exception-chip strong {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
   .exception-chip.severity-error {
-    color: var(--status-error, #ef4444);
+    color: var(--status-error-text, #fca5a5);
     background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
     border-color: var(--status-error, #ef4444);
   }
 
   .exception-chip.severity-warning {
-    color: var(--status-warning, #f59e0b);
+    color: var(--status-warning-text, #fbbf24);
     background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
     border-color: var(--status-warning, #f59e0b);
   }
 
-  @media (min-width: 900px) and (min-height: 540px) {
+  @media (min-width: 900px) and (min-height: 540px) and (pointer: fine) {
     .pilot-toolbar {
       height: 38px;
       min-height: 38px;
@@ -748,18 +919,20 @@
 
     .swap-btn,
     .video-ctrl-btn {
+      min-height: 26px;
+      padding: 2px 8px;
       white-space: nowrap;
     }
   }
 
   .swap-btn {
     padding: 4px 10px;
-    border-radius: 4px;
+    border-radius: 5px;
     border: 1px solid var(--ui-border-interactive, #3b82f6);
-    background: rgba(59, 130, 246, 0.16);
-    color: var(--ui-text-primary, #e2e8f0);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
     cursor: pointer;
   }
@@ -773,30 +946,77 @@
   }
 
   .video-status-pill {
-    padding: 3px 8px;
+    padding: 2px 8px;
     border-radius: 999px;
-    background: var(--ui-surface-elevated, #172033);
-    border: 1px solid var(--ui-border-strong, #334155);
-    color: var(--ui-text-secondary, #94a3b8);
-    font-size: 11px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
     white-space: nowrap;
+    cursor: default;
   }
 
   .video-status-pill[data-video-status="live"] {
-    border-color: var(--ui-border-interactive, #3b82f6);
-    color: var(--ui-text-primary, #e2e8f0);
+    border-color: var(--ui-border-strong, #475569);
+    color: var(--ui-text-primary, #f1f5f9);
   }
 
   .video-ctrl-btn {
     padding: 4px 9px;
-    border-radius: 4px;
-    border: 1px solid var(--ui-border-strong, #334155);
+    border-radius: 5px;
+    border: 1px solid var(--ui-border-strong, #475569);
     background: var(--ui-surface-elevated, #172033);
-    color: var(--ui-text-primary, #e2e8f0);
+    color: var(--ui-text-primary, #f1f5f9);
     font: inherit;
-    font-size: 11px;
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .pilot-narrow-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 6px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .narrow-tab {
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .narrow-tab.active {
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: inset 0 -2px 0 var(--ui-interactive-primary, #3b82f6);
+  }
+
+  .pilot-narrow-stage {
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    min-width: 0;
+  }
+
+  .pilot-canvas-fill[hidden] {
+    display: none;
+  }
+
+  .pilot-narrow-stage .pilot-canvas-fill:not([hidden]) {
+    flex: 1 1 auto;
+    min-height: 200px;
   }
 
   .pilot-video-surface {
@@ -836,11 +1056,16 @@
   .pilot-action-seam {
     padding: 8px 10px;
     border-radius: 6px;
-    border: 1px solid var(--ui-border-strong, #334155);
-    background: rgba(15, 23, 42, 0.95);
-    font-size: 11px;
-    color: var(--ui-text-primary, #e2e8f0);
-    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+    border: 1px solid var(--ui-border-strong, #475569);
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.96));
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-primary, #f1f5f9);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+  }
+
+  .pilot-action-seam.compact-safety-dock {
+    padding: 6px 8px;
+    box-shadow: none;
   }
 
   .pilot-action-seam.floating {
@@ -857,9 +1082,9 @@
     padding: 8px 10px;
     border-radius: 6px;
     border: 1px solid var(--status-error, #ef4444);
-    background: rgba(239, 68, 68, 0.14);
-    color: var(--status-error, #ef4444);
-    font-size: 11px;
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
+    color: var(--status-error-text, #fca5a5);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
   }
 
@@ -899,8 +1124,8 @@
     overflow-wrap: anywhere;
     border-radius: 6px;
     background: var(--ui-surface-secondary, #101726);
-    border: 1px solid rgba(34, 211, 238, 0.35);
-    font-size: 11px;
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-size: var(--ui-type-meta, 12px);
   }
 
   .contact-card-head {
@@ -913,17 +1138,17 @@
   .contact-badge {
     align-self: flex-start;
     padding: 2px 6px;
-    border-radius: 4px;
-    background: rgba(34, 211, 238, 0.14);
+    border-radius: 999px;
+    background: var(--ui-surface-inset, #0b111e);
     color: var(--skg-node-contact, #22d3ee);
-    border: 1px solid rgba(34, 211, 238, 0.4);
-    font-size: 10px;
+    border: 1px solid var(--skg-node-contact, #22d3ee);
+    font-size: var(--ui-type-meta, 12px);
     font-weight: 700;
   }
 
   .isolation-copy {
     margin: 0;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
     line-height: 1.4;
   }
 
@@ -931,8 +1156,13 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    color: var(--ui-text-secondary, #94a3b8);
+    color: var(--ui-text-secondary, #cbd5e1);
     overflow-wrap: anywhere;
+  }
+
+  .contact-facts strong {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   @media (max-width: 960px), (max-height: 699px) {

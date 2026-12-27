@@ -29,6 +29,10 @@ export interface OpticsCrossfadeMachineOptions {
   readonly durationMs?: number;
 }
 
+export interface OpticsCrossfadeStepOptions {
+  readonly reducedMotion?: boolean;
+}
+
 function smoothstep01(t: number): number {
   const c = Math.max(0, Math.min(1, t));
   return c * c * (3 - 2 * c);
@@ -89,8 +93,23 @@ export class OpticsCrossfadeMachine {
     return Math.min(1, this.startProgress + elapsed / this.durationMs);
   }
 
-  setTarget(preset: OpticsPreset, ramp: FlirRamp, nowMs: number): void {
+  setTarget(
+    preset: OpticsPreset,
+    ramp: FlirRamp,
+    nowMs: number,
+    options?: OpticsCrossfadeStepOptions,
+  ): void {
     const safeNow = isFiniteNumber(nowMs) ? nowMs : this.startMs;
+    if (options?.reducedMotion) {
+      this.fromPreset = preset;
+      this.fromRamp = ramp;
+      this.toPreset = preset;
+      this.toRamp = ramp;
+      this.startMs = safeNow;
+      this.startProgress = 1;
+      this.settled = true;
+      return;
+    }
     if (sameOpticsMode(this.toPreset, this.toRamp, preset, ramp)) {
       return;
     }
@@ -133,8 +152,27 @@ export class OpticsCrossfadeMachine {
     this.settled = false;
   }
 
-  step(nowMs: number): OpticsCrossfadeFrame {
+  step(
+    nowMs: number,
+    options?: OpticsCrossfadeStepOptions,
+  ): OpticsCrossfadeFrame {
     const safeNow = isFiniteNumber(nowMs) ? nowMs : this.startMs;
+    if (options?.reducedMotion) {
+      this.settled = true;
+      this.fromPreset = this.toPreset;
+      this.fromRamp = this.toRamp;
+      this.startProgress = 1;
+      return {
+        active: this.toPreset !== "normal",
+        transitioning: false,
+        fromPreset: this.toPreset,
+        fromRamp: this.toRamp,
+        toPreset: this.toPreset,
+        toRamp: this.toRamp,
+        intensity: 1,
+        linearProgress: 1,
+      };
+    }
     const linearProgress = this.computeLinearProgress(safeNow);
     if (linearProgress >= 1 && !this.settled) {
       this.settled = true;

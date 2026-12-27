@@ -285,6 +285,7 @@ export interface ActuationController {
   readonly activeSysId: number | null;
   readonly activeVehicleKey: string | null;
   readonly engaged: boolean;
+  readonly hasTeleopSession: boolean;
   readonly engagedSysId: number | null;
   readonly engagedVehicleKey: string | null;
   readonly engagedSession: string | null;
@@ -322,6 +323,7 @@ export interface ActuationController {
   setPadVector(normX: number, normY: number, dragging: boolean): void;
   releasePadPointer(): void;
   clearHeldMovement(): void;
+  resetStickState(): void;
   handlePadKeyDown(event: PadKeyEventLike): boolean;
   handlePadKeyUp(event: PadKeyEventLike): boolean;
   handleFocusLoss(): void;
@@ -3818,6 +3820,9 @@ export function createActuationController(
         hasConfirmedLeaseForDispatch()
       );
     },
+    get hasTeleopSession() {
+      return engagedVehicleKey !== null || engagedSession !== null;
+    },
     get engagedSysId() {
       return leaseConfirmed && hasConfirmedLeaseForDispatch()
         ? engagedSysId
@@ -3935,6 +3940,7 @@ export function createActuationController(
     setPadVector,
     releasePadPointer,
     clearHeldMovement,
+    resetStickState,
     handlePadKeyDown,
     handlePadKeyUp,
     handleFocusLoss,

@@ -137,7 +137,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       "Video: Live",
     );
     await expect(page.getByTestId("pilot-mode-label")).toContainText(
-      "VIDEO-PRIMARY + ATTITUDE PIP",
+      "Vehicle · Live Video + Horizon Inset",
     );
     await expect(page.getByTestId("layers-view-toggle")).toHaveCount(0);
     await expect(page.getByTestId("show-fleet-btn")).toHaveCount(0);
@@ -276,7 +276,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await page.keyboard.press("m");
     await expect(page.getByTestId("pilot-split-view")).toBeVisible();
     await expect(page.getByTestId("pilot-mode-label")).toContainText(
-      "50/50 PFD + VIDEO SPLIT",
+      "Vehicle · Split Horizon + Live Video",
     );
 
     // Switch to FLIR Black-Hot in 50/50 Split: center video is grayscale while scissored top/bottom letterbox bars
@@ -330,7 +330,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await expect(surfaceToggle).toHaveText("Show Video");
     await expect(pilotVideo).toHaveCount(0);
     await expect(page.getByTestId("pilot-mode-label")).toContainText(
-      "50/50 PFD + MAP SPLIT",
+      "Vehicle · Split Horizon + Map",
     );
     await expect
       .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
@@ -450,9 +450,28 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await expect(page.getByTestId("pilot-video-controls")).toHaveCount(0);
     await expect(page.locator("video")).toHaveCount(0);
 
-    // 6. Verify zero horizontal overflow at 1024x768 and 200% zoom (512x384), and zero console/pageerror faults.
+    // 6. Verify narrow 390x844 Vehicle · Live Video <-> Vehicle · Map heading + wide restoration, and zero horizontal overflow across 1024x768, 512x384, and 390x844.
     await page.keyboard.press("1");
+    await expect(page.getByTestId("pilot-video-status")).toHaveText(
+      "Video: Live",
+      { timeout: 15_000 },
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByTestId("pilot-mode-label")).toHaveText(
+      "Vehicle · Live Video",
+    );
+    await expect(page.getByTestId("vehicle-hud")).toHaveCount(0);
+    await page.getByTestId("pilot-surface-toggle").click();
+    await expect(page.getByTestId("pilot-mode-label")).toHaveText(
+      "Vehicle · Map",
+    );
+    await page.getByTestId("pilot-surface-toggle").click();
+    await expect(page.getByTestId("pilot-mode-label")).toHaveText(
+      "Vehicle · Live Video",
+    );
+
     for (const vp of [
+      { width: 390, height: 844 },
       { width: 1024, height: 768 },
       { width: 512, height: 384 },
     ]) {
@@ -463,6 +482,10 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       );
       expect(overflow).toBeLessThanOrEqual(0);
     }
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await expect(page.getByTestId("pilot-mode-label")).toContainText(
+      "Vehicle · Split Horizon + Live Video",
+    );
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
