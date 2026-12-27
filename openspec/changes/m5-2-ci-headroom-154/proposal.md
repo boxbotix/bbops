@@ -1,6 +1,6 @@
 # Proposal: Raise CI Job Headroom, Cut 2x SwiftShader Raster Load, and Harden E2E Polls (`#154`, `#148`)
 
-Approved-by:
+Approved-by: cglusky (2026-12-27) sha256:64cf4a26bc35
 
 ## Decisions you are making by approving
 
