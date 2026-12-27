@@ -193,7 +193,7 @@
         : !(viewportStore.pilotLayout === "map" && viewportStore.lightsOut)),
   );
 
-  $effect(() => {
+  $effect.pre(() => {
     if (!teleopControlsVisible && actuationController.hasTeleopSession) {
       void actuationController.disengageTeleop({ sendZero: true });
     }

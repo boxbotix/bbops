@@ -373,9 +373,14 @@
     ctx.lineWidth = 1;
     ctx.strokeRect(x + 0.5, y + 0.5, width - 1, height - 1);
 
+    const titleX = x + 8;
+    const titleBaselineY = y + 15;
     ctx.fillStyle = palette.scopeTitleText;
     ctx.font = "600 12px ui-sans-serif, system-ui, -apple-system, sans-serif";
-    ctx.fillText(title, x + 8, y + 15);
+    const measuredTitleW = ctx.measureText?.(title)?.width ?? 0;
+    const titleWidth = Math.max(measuredTitleW, Array.from(title).length * 6.4);
+    const titleRight = titleX + titleWidth;
+    ctx.fillText(title, titleX, titleBaselineY);
 
     const plan = computeStripchartWindow(
       samples,
@@ -394,20 +399,37 @@
       return;
     }
 
-    let legendX = x + width - 8;
     ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.textAlign = "right";
-    for (let idx = series.length - 1; idx >= 0; idx -= 1) {
-      const line = series[idx];
-      if (!line) continue;
-      const latest = line.pick(samples[samples.length - 1]!);
+    const latestSample = samples[samples.length - 1]!;
+    const legendGap = 10;
+    const legendItems = series.map((line) => {
+      const latest = line.pick(latestSample);
       const tag =
         latest !== null
           ? `${line.label}:${latest.toFixed(1)}`
           : `${line.label}:--`;
-      ctx.fillStyle = line.color;
-      ctx.fillText(tag, legendX, y + 15);
-      legendX -= (ctx.measureText?.(tag)?.width ?? tag.length * 7.3) + 10;
+      const itemWidth = Math.max(
+        ctx.measureText?.(tag)?.width ?? 0,
+        Array.from(tag).length * 7.3,
+      );
+      return { tag, color: line.color, width: itemWidth };
+    });
+    const totalLegendWidth =
+      legendItems.reduce((sum, item) => sum + item.width, 0) +
+      Math.max(0, legendItems.length - 1) * legendGap;
+    const inlineLegendLeft = x + width - 8 - totalLegendWidth;
+    const stackLegendRow = inlineLegendLeft < titleRight + 8;
+    const legendRowHeight = stackLegendRow ? 14 : 0;
+    const legendBaselineY = stackLegendRow ? y + 29 : titleBaselineY;
+
+    let legendX = x + width - 8;
+    ctx.textAlign = "right";
+    for (let idx = legendItems.length - 1; idx >= 0; idx -= 1) {
+      const item = legendItems[idx];
+      if (!item) continue;
+      ctx.fillStyle = item.color;
+      ctx.fillText(item.tag, legendX, legendBaselineY);
+      legendX -= item.width + legendGap;
     }
     ctx.textAlign = "left";
 
@@ -417,7 +439,7 @@
       ctx.fillText(
         "No measured samples in last 15 s",
         x + 8,
-        y + height * 0.55,
+        Math.max(y + 29 + legendRowHeight + 12, y + height * 0.55),
       );
       return;
     }
@@ -439,8 +461,8 @@
     const plotLeft = x + yGutterW;
     const plotRight = x + width - 10;
     const plotWidth = Math.max(24, plotRight - plotLeft);
-    const plotTop = y + 23;
-    const plotHeight = Math.max(18, height - 41);
+    const plotTop = y + 23 + legendRowHeight;
+    const plotHeight = Math.max(18, height - 41 - legendRowHeight);
     const plotBottom = plotTop + plotHeight;
     const span = plan.maxVal - plan.minVal;
 

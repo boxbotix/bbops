@@ -115,15 +115,6 @@
     controller.signingMotionGateReason !== null,
   );
 
-  $effect(() => {
-    if (compactSafetyOnly) {
-      cancelPendingToggleIntent();
-      if (controller.hasTeleopSession) {
-        void controller.disengageTeleop({ sendZero: true });
-      }
-    }
-  });
-
   let trackedVehicleKey: string | null = null;
   $effect(() => {
     const current = readCurrentVehicleProp();
@@ -159,6 +150,16 @@
   let teleopSectionEl: HTMLDivElement | undefined = $state();
   let sitlSectionEl: HTMLDivElement | undefined = $state();
   let padEl: HTMLDivElement | undefined = $state();
+  $effect(() => {
+    const currentPad = padEl;
+    if (!currentPad) {
+      return;
+    }
+    return () => {
+      activePointerId = null;
+      controller.clearHeldMovement();
+    };
+  });
   let engageBtnEl: HTMLButtonElement | undefined = $state();
   let frameSelectEl: HTMLSelectElement | undefined = $state();
   let sitlToggleEl: HTMLButtonElement | undefined = $state();
@@ -660,6 +661,15 @@
     suppressPadBlur = false;
   }
 
+  $effect.pre(() => {
+    if (compactSafetyOnly) {
+      cancelPendingToggleIntent();
+      if (controller.hasTeleopSession) {
+        void controller.disengageTeleop({ sendZero: true });
+      }
+    }
+  });
+
   $effect(() => {
     if (!safety.isSitlLocal && sitlLabOpen) {
       sitlLabOpen = false;
@@ -814,6 +824,11 @@
           activePress.released = true;
         }
       }
+      if (activePointerId !== null && ev.pointerId === activePointerId) {
+        finishPadPointer(ev);
+      } else if (activePointerId === null && controller.pointerDragging) {
+        controller.releasePadPointer();
+      }
       if (engagePointerId === null || ev.pointerId !== engagePointerId) {
         return;
       }
@@ -949,6 +964,7 @@
       window.removeEventListener("pointercancel", onWindowPointerEnd);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       onControlStateChange?.(null);
+      activePointerId = null;
       if (!externalController && ownedController) {
         ownedController.dispose();
         ownedController = null;

@@ -37,11 +37,24 @@
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
   import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
 
+  type SkgSigmaConstructor = new (
+    graph: MultiDirectedGraph,
+    container: HTMLElement,
+    settings: Record<string, unknown>,
+  ) => SigmaInstanceLike;
+
+  const defaultLoadSigma = (): Promise<SkgSigmaConstructor> =>
+    import("sigma").then(
+      (mod) => mod.default as unknown as SkgSigmaConstructor,
+    );
+
   interface Props {
     skgStore: SkgStore;
     telemetryStore: TelemetryStore;
     viewportStore: ViewportStore;
     graphqlClient: GraphQLClient;
+    probeWebGL?: () => boolean;
+    loadSigma?: () => Promise<SkgSigmaConstructor>;
     onSyncHash?: (hash: string) => void;
   }
 
@@ -50,6 +63,8 @@
     telemetryStore,
     viewportStore,
     graphqlClient,
+    probeWebGL = probeWebGLSupport,
+    loadSigma = defaultLoadSigma,
     onSyncHash,
   }: Props = $props();
 
@@ -72,12 +87,16 @@
     kill(): void;
     getCamera(): SigmaCameraLike;
     setSetting?(key: string, value: unknown): void;
+    on(
+      event: string,
+      cb: (payload: { node: string; preventSigmaDefault: () => void }) => void,
+    ): void;
   }
 
   let mounted = $state(false);
   let containerSizeTick = $state(0);
   let sigmaInstance: SigmaInstanceLike | null = null;
-  let cameraMotionPolicy: SigmaCameraMotionController | null = null;
+  let cameraMotionPolicy: SigmaCameraMotionController | null = $state.raw(null);
   const canRenderSigmaInContainer = $derived.by(() => {
     void containerSizeTick;
     return isSigmaContainerMeasurable(sigmaContainerEl);
@@ -160,7 +179,8 @@
   });
 
   $effect(() => {
-    cameraMotionPolicy?.syncReducedMotion(viewportStore.prefersReducedMotion);
+    const reducedMotion = viewportStore.prefersReducedMotion;
+    cameraMotionPolicy?.syncReducedMotion(reducedMotion);
   });
 
   $effect(() => {
@@ -202,8 +222,8 @@
     let createdRenderer: SigmaInstanceLike | null = null;
     let createdCameraPolicy: SigmaCameraMotionController | null = null;
 
-    void import("sigma")
-      .then(({ default: Sigma }) => {
+    void loadSigma()
+      .then((Sigma) => {
         if (disposed || !isSigmaContainerMeasurable(container)) {
           return;
         }
@@ -214,11 +234,17 @@
           defaultEdgeColor: SKG_EDGE_PALETTE.default,
           labelColor: { color: activeCanvasPalette.sigmaLabelText },
           labelSize: 12,
-          defaultDrawNodeLabel: (ctx, data, settings) =>
-            drawSkgNodeLabel(ctx, data, settings, viewportStore.uiTheme),
-          defaultDrawNodeHover: (ctx, data, settings) =>
-            drawSkgNodeHover(ctx, data, settings, viewportStore.uiTheme),
-          nodeReducer: (node, data) => {
+          defaultDrawNodeLabel: (
+            ctx: CanvasRenderingContext2D,
+            data: Parameters<typeof drawSkgNodeLabel>[1],
+            settings: Parameters<typeof drawSkgNodeLabel>[2],
+          ) => drawSkgNodeLabel(ctx, data, settings, viewportStore.uiTheme),
+          defaultDrawNodeHover: (
+            ctx: CanvasRenderingContext2D,
+            data: Parameters<typeof drawSkgNodeHover>[1],
+            settings: Parameters<typeof drawSkgNodeHover>[2],
+          ) => drawSkgNodeHover(ctx, data, settings, viewportStore.uiTheme),
+          nodeReducer: (node: string, data: Record<string, unknown>) => {
             const res = { ...data };
             const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
             if (node === viewportStore.selectedEntityId) {
@@ -234,7 +260,7 @@
             }
             return res;
           },
-          edgeReducer: (edge, data) => {
+          edgeReducer: (edge: string, data: Record<string, unknown>) => {
             const res = { ...data };
             const focusId = hoveredNodeId ?? viewportStore.selectedEntityId;
             if (focusId && graph.hasNode(focusId) && graph.hasEdge(edge)) {
@@ -250,6 +276,9 @@
         createdCameraPolicy = installSigmaCameraMotionPolicy(
           renderer.getCamera(),
           () => viewportStore.prefersReducedMotion,
+        );
+        createdCameraPolicy?.syncReducedMotion(
+          viewportStore.prefersReducedMotion,
         );
         cameraMotionPolicy = createdCameraPolicy;
 
@@ -306,7 +335,7 @@
   });
 
   onMount(() => {
-    webglAvailable = probeWebGLSupport();
+    webglAvailable = probeWebGL();
     mounted = true;
     return () => {
       mounted = false;

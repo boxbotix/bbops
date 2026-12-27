@@ -2762,4 +2762,139 @@ describe("cortex/search-client.ts, view-model.ts & CortexWorkspace.svelte", () =
       hostEl.remove();
     }
   });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  it("settles an in-flight 250 ms Sigma camera zoom immediately when prefersReducedMotion flips true on mounted CortexWorkspace", async () => {
+    const hadWebGL = "WebGLRenderingContext" in globalThis;
+    const hadWebGL2 = "WebGL2RenderingContext" in globalThis;
+    if (!hadWebGL) {
+      vi.stubGlobal("WebGLRenderingContext", class {});
+    }
+    if (!hadWebGL2) {
+      vi.stubGlobal("WebGL2RenderingContext", class {});
+    }
+    const { Camera } = await import("sigma");
+
+    let clockMs = 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
+    let nextRafId = 1;
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    const rafSpy = vi
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation((id: number) => {
+        rafQueue.delete(id);
+      });
+
+    const skgStore = createSkgStore();
+    const rover = buildVehicleStoredPayload(2, {
+      "uxs.domain.kind": "rover",
+      "dc.terms.title": "Rover Two",
+    });
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: rover.id,
+        revision: 1,
+        payload: rover,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.setPrefersReducedMotion(false);
+    viewportStore.selectEntity(rover.id);
+
+    const realCamera = new Camera();
+    class CameraBackedSigma {
+      getCamera() {
+        return realCamera;
+      }
+      refresh(): void {}
+      kill(): void {}
+      on(): void {}
+      setSetting(): void {}
+    }
+
+    const mockGraphql: GraphQLClient = {
+      endpoint: "/graph-gateway/graphql",
+      entity: vi.fn(),
+      entitiesByPrefix: vi.fn(),
+      entitiesByPredicate: vi.fn(),
+      pathSearch: vi.fn().mockResolvedValue({
+        data: {
+          entities: [{ id: rover.id, depth: 0 }],
+          paths: [],
+          truncated: false,
+        },
+        damagedEntities: 0,
+      }),
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const app = mount(CortexWorkspace, {
+      target: hostEl,
+      props: {
+        skgStore,
+        viewportStore,
+        graphqlClient: mockGraphql,
+        viewportWidth: 1280,
+        probeWebGL: () => true,
+        loadSigma: async () =>
+          CameraBackedSigma as unknown as NonNullable<
+            Parameters<typeof CortexWorkspace>[1]["loadSigma"]
+          > extends () => Promise<infer C>
+            ? C
+            : never,
+      },
+    });
+    flushSync();
+
+    try {
+      await vi.waitFor(() => {
+        flushSync();
+        expect(
+          hostEl
+            .querySelector('[data-testid="cortex-sigma-host"]')
+            ?.getAttribute("data-sigma-ready"),
+        ).toBe("true");
+      });
+
+      // Start an in-flight 250 ms zoom to ratio 0.6 under normal motion at fixed clockMs.
+      realCamera.animate({ ratio: 0.6 }, { duration: 250 });
+      expect(realCamera.isAnimated()).toBe(true);
+      expect(realCamera.getState().ratio).toBe(1);
+      expect(rafQueue.size).toBeGreaterThan(0);
+
+      // Flip viewportStore.prefersReducedMotion -> true without calling policy.syncReducedMotion manually!
+      viewportStore.setPrefersReducedMotion(true);
+      flushSync();
+
+      expect(realCamera.isAnimated()).toBe(false);
+      expect(realCamera.getState().ratio).toBeCloseTo(0.6, 6);
+      expect(rafQueue.size).toBe(0);
+    } finally {
+      unmount(app);
+      hostEl.remove();
+      nowSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      if (!hadWebGL || !hadWebGL2) {
+        vi.unstubAllGlobals();
+      }
+    }
+  });
 });

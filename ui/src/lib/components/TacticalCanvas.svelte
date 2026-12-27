@@ -2568,6 +2568,7 @@
         if (gridLabelsCanvasEl) {
           const hasSeparateGridLabels =
             !videoPrimary &&
+            !nextFullVideo &&
             !liveGridAboveOptics &&
             viewportStore.isLayerVisible("grid");
           if (hasSeparateGridLabels) {
@@ -3003,6 +3004,7 @@
       class="surface-grid-labels-canvas"
       data-testid="surface-grid-labels-canvas"
       style:visibility={!videoPrimary &&
+      !fullSurfaceVideoActive &&
       !gridAboveOptics &&
       viewportStore.isLayerVisible("grid")
         ? "visible"

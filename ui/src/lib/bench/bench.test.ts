@@ -2609,7 +2609,23 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
       const scopeCanvas = hostEl.querySelector<HTMLCanvasElement>(
         '[data-testid="bench-oscilloscope"]',
       )!;
-      for (const canvasW of [350, 960] as const) {
+      const expectedTitles = [
+        "Roll, Pitch & Yaw Rate (deg/s)",
+        "Ground & Climb Speed (m/s)",
+        "Controller Loop & Link Latency (µs)",
+      ] as const;
+      const expectedNineYTicks = [
+        "+180 deg/s",
+        "0",
+        "-180 deg/s",
+        "+14.2 m/s",
+        "0",
+        "-14.2 m/s",
+        "12500 µs",
+        "6250",
+        "0 µs",
+      ];
+      for (const canvasW of [350, 412, 960] as const) {
         Object.defineProperty(scopeCanvas, "clientWidth", {
           configurable: true,
           value: canvasW,
@@ -2617,10 +2633,10 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
         paint();
         const yTickEntries = paintedTextEntries.filter(
           (e) =>
-            e.align === "right" &&
-            (/(?:deg\/s|m\/s|us)$/.test(e.text) || e.text === "0"),
+            e.align === "right" && !e.text.includes(":") && e.text !== "0s",
         );
-        expect(yTickEntries.length).toBeGreaterThanOrEqual(6);
+        expect(yTickEntries.map((e) => e.text)).toEqual(expectedNineYTicks);
+        expect(yTickEntries).toHaveLength(9);
         for (const yt of yTickEntries) {
           const matchingGrid = gridRects.find(
             (g) => Math.abs(g.y - (yt.y - 4)) <= 2,
@@ -2637,6 +2653,60 @@ describe("bench/ring-buffer.ts & tuning-rack.ts — 20 Hz trace ring & staged tu
             `width=${canvasW} "${yt.text}" rightEdge vs plotLeft=${matchingGrid!.x}`,
           ).toBeLessThanOrEqual(matchingGrid!.x - 4);
         }
+
+        // Verify all 3 bands avoid title-vs-legend horizontal overlap and reserve top plot space beneath stacked legend rows!
+        const bandHeight = Math.floor((330 - 12) / 3);
+        expectedTitles.forEach((bandTitle, bandIdx) => {
+          const bandTop = bandIdx * (bandHeight + 6);
+          const bandBottom = bandIdx === 2 ? 330 : bandTop + bandHeight;
+          const titleEntry = paintedTextEntries.find(
+            (e) => e.text === bandTitle,
+          )!;
+          expect(titleEntry).toBeDefined();
+          const bandLegends = paintedTextEntries.filter(
+            (e) =>
+              e.align === "right" &&
+              e.text.includes(":") &&
+              e.y >= bandTop &&
+              e.y <= bandBottom,
+          );
+          expect(bandLegends.length).toBeGreaterThanOrEqual(2);
+          for (const leg of bandLegends) {
+            const legLeft = leg.x - leg.width;
+            expect(
+              legLeft,
+              `width=${canvasW} "${bandTitle}" legend "${leg.text}" left`,
+            ).toBeGreaterThanOrEqual(4);
+            expect(
+              leg.x,
+              `width=${canvasW} "${bandTitle}" legend "${leg.text}" right`,
+            ).toBeLessThanOrEqual(canvasW - 4);
+            if (Math.abs(leg.y - titleEntry.y) < 10) {
+              expect(
+                legLeft,
+                `width=${canvasW} "${bandTitle}" inline legend clearance`,
+              ).toBeGreaterThanOrEqual(titleEntry.x + titleEntry.width + 8);
+            } else {
+              expect(
+                leg.y,
+                `width=${canvasW} "${bandTitle}" stacked legend row y`,
+              ).toBeGreaterThanOrEqual(titleEntry.y + 12);
+            }
+          }
+          const maxHeaderBaseline = Math.max(
+            titleEntry.y,
+            ...bandLegends.map((l) => l.y),
+          );
+          const bandGrids = gridRects.filter(
+            (g) => g.y >= bandTop && g.y <= bandBottom,
+          );
+          expect(bandGrids).toHaveLength(3);
+          const topGridY = Math.min(...bandGrids.map((g) => g.y));
+          expect(
+            topGridY,
+            `width=${canvasW} "${bandTitle}" plotTop reserves header space`,
+          ).toBeGreaterThanOrEqual(maxHeaderBaseline + 6);
+        });
       }
 
       // Live health leads above Parameter Drafts disclosure, and operator can expand, edit, collapse, and remount default-closed even with > 0 staged drafts!

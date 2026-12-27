@@ -349,7 +349,7 @@
   });
 
   let containerSizeTick = $state(0);
-  let cameraMotionPolicy: SigmaCameraMotionController | null = null;
+  let cameraMotionPolicy: SigmaCameraMotionController | null = $state.raw(null);
   const isGraphPaneVisible = $derived(
     !isNarrowMobile || narrowTask === "graph",
   );
@@ -373,7 +373,8 @@
   });
 
   $effect(() => {
-    cameraMotionPolicy?.syncReducedMotion(viewportStore.prefersReducedMotion);
+    const reducedMotion = viewportStore.prefersReducedMotion;
+    cameraMotionPolicy?.syncReducedMotion(reducedMotion);
   });
 
   $effect(() => {
@@ -463,6 +464,9 @@
         createdCameraPolicy = installSigmaCameraMotionPolicy(
           renderer.getCamera?.(),
           () => viewportStore.prefersReducedMotion,
+        );
+        createdCameraPolicy?.syncReducedMotion(
+          viewportStore.prefersReducedMotion,
         );
         cameraMotionPolicy = createdCameraPolicy;
         renderer.on("clickNode", ({ node }) => {
