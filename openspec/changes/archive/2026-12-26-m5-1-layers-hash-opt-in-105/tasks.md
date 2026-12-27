@@ -13,4 +13,4 @@
 
 ## 4. Post-Approval OpenSpec Archive
 
-- [ ] 4.1 Archive `openspec/changes/m5-1-layers-hash-opt-in-105` to `openspec/changes/archive/<YYYY-MM-DD>-m5-1-layers-hash-opt-in-105` and promote `specs/cop-ui/spec.md` to `openspec/specs/cop-ui/spec.md` in one docs-only commit after cross-provider `APPROVE` and before arming auto-merge.
+- [x] 4.1 Archive `openspec/changes/m5-1-layers-hash-opt-in-105` to `openspec/changes/archive/<YYYY-MM-DD>-m5-1-layers-hash-opt-in-105` and promote `specs/cop-ui/spec.md` to `openspec/specs/cop-ui/spec.md` in one docs-only commit after cross-provider `APPROVE` and before arming auto-merge.
