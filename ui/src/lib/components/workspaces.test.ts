@@ -33,8 +33,12 @@ import {
   type VideoStreamStore,
   createVideoStreamStore,
 } from "../video/whep.svelte";
-import type { ControlClient } from "../control/actuation.svelte";
+import {
+  type ControlClient,
+  createControlClient,
+} from "../control/actuation.svelte";
 import Page from "../../routes/+page.svelte";
+import ControlPanel from "./ControlPanel.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
 
 describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)", () => {
@@ -12179,11 +12183,10 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
     flushSync();
 
     const flushMicro = async (): Promise<void> => {
+      await vi.advanceTimersByTimeAsync(1);
       for (let i = 0; i < 6; i += 1) {
         await Promise.resolve();
       }
-      flushSync();
-      await Promise.resolve();
       flushSync();
     };
 
@@ -12417,6 +12420,446 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
     } finally {
       unmount(app);
       hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
+      setViewport(prevWidth, prevHeight);
+    }
+  });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
+  it("emits strictly one same-session stop:true with zero axes and no preceding renewal when exiting active keyboard or pointer teleop via G/B/K hotkeys, WorkspaceShell unmount, or standalone ControlPanel unmount", async () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    const setViewport = (w: number, h: number): void => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        writable: true,
+        value: w,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        writable: true,
+        value: h,
+      });
+      window.dispatchEvent(new Event("resize"));
+      flushSync();
+    };
+
+    vi.useFakeTimers();
+    const baseMs = Date.parse("2026-11-24T11:20:00.000Z");
+    vi.setSystemTime(baseMs);
+    const nowClock = () => Date.now();
+
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: nowClock,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: nowClock,
+    });
+    telemetryStore.connect();
+    ws1Rig.latest.serverOpen();
+    skgStore.connect();
+    ws2Rig.latest.serverOpen();
+
+    let revSeq = 1;
+    const pushFreshSnapshots = (): string => {
+      const rev = revSeq++;
+      const ts = nowClock();
+      const iso = new Date(ts).toISOString();
+      const quad = buildVehicleStoredPayload(
+        1,
+        {
+          "uxs.domain.kind": "quadcopter",
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "uxs.link.tier": "direct-bench",
+          "uxs.health.armed": true,
+        },
+        { observedAt: iso, updatedAt: iso },
+      );
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: quad.id,
+          revision: rev,
+          payload: quad,
+        }),
+      );
+      if (!skgStore.synced) {
+        skgStore.ingestRawFrame(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      telemetryStore.ingestRawFrame(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.1",
+          timestamp: ts,
+          payload: {
+            sysid: 1,
+            domain: "quadcopter",
+            seq: rev,
+            msg_id: 30,
+            quat_wxyz: [1, 0, 0, 0],
+            has_attitude: true,
+            body_rates: [0, 0, 0],
+            ned_xyz: [0, 0, 0],
+            has_local_pos: true,
+            ned_vel: [0, 0, 0],
+            lat_lon_alt: [30.2672, -97.7431, 0],
+            has_global_pos: true,
+            hdg_deg: 0,
+            has_heading: true,
+            timestamp: ts,
+          },
+        }),
+      );
+      flushSync();
+      return quad.id;
+    };
+
+    interface RecordedTeleopFetch {
+      readonly sysid: number;
+      readonly session?: string;
+      readonly seq?: number;
+      readonly vx: number;
+      readonly vy: number;
+      readonly vz: number;
+      readonly yaw_rate: number;
+      readonly engage?: boolean;
+      readonly stop?: boolean;
+    }
+    const teleopFetches: RecordedTeleopFetch[] = [];
+    const recordingFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/control/teleop")) {
+        const body = JSON.parse(
+          String(init?.body ?? "{}"),
+        ) as RecordedTeleopFetch;
+        teleopFetches.push(body);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              sysid: body.sysid,
+              lease_active: !body.stop,
+            },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      if (url.includes("/control/status")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              signing_active: false,
+              holdoff_ms: 0,
+              server_now_ms: nowClock(),
+              vehicles: [],
+            },
+          }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }
+      return new Response(JSON.stringify({ streams: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const controlClient = createControlClient({ fetchImpl: recordingFetch });
+
+    const flushMicro = async (): Promise<void> => {
+      await vi.advanceTimersByTimeAsync(1);
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      flushSync();
+    };
+
+    const startInputAndConfirmMotion = async (
+      rootEl: HTMLElement,
+      inputKind: "keyboard" | "pointer",
+    ): Promise<string> => {
+      pushFreshSnapshots();
+      const engageBtn = rootEl.querySelector<HTMLButtonElement>(
+        '[data-testid="teleop-engage-btn"]',
+      )!;
+      expect(engageBtn).not.toBeNull();
+      engageBtn.click();
+      await flushMicro();
+      expect(
+        rootEl
+          .querySelector('[data-testid="control-panel"]')
+          ?.getAttribute("data-engaged"),
+      ).toBe("true");
+
+      const pad = rootEl.querySelector<HTMLDivElement>(
+        '[data-testid="teleop-velocity-pad"]',
+      )!;
+      expect(pad).not.toBeNull();
+      pad.getBoundingClientRect = () => ({
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 100,
+        width: 100,
+        height: 100,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      pad.focus({ preventScroll: true });
+
+      const startIdx = teleopFetches.length;
+      if (inputKind === "keyboard") {
+        pad.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "w",
+            code: "KeyW",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      } else {
+        pad.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+            pointerId: 31,
+            clientX: 50,
+            clientY: 10,
+          }),
+        );
+      }
+      await vi.advanceTimersByTimeAsync(60);
+      pushFreshSnapshots();
+      await flushMicro();
+
+      const motionReqs = teleopFetches.slice(startIdx);
+      expect(motionReqs.some((r) => r.vx > 0)).toBe(true);
+      const activeSession = teleopFetches.at(-1)?.session;
+      expect(typeof activeSession).toBe("string");
+      return activeSession!;
+    };
+
+    const quadId = pushFreshSnapshots();
+    const viewportStore = createViewportStore({ skgStore });
+    viewportStore.selectEntity(quadId);
+    viewportStore.setWorkspace("pilot");
+
+    const onWindowKeyDown = (ev: KeyboardEvent): void => {
+      handleViewportHotkey(
+        {
+          key: ev.key,
+          code: ev.code,
+          ctrlKey: ev.ctrlKey,
+          metaKey: ev.metaKey,
+          altKey: ev.altKey,
+          shiftKey: ev.shiftKey,
+          repeat: ev.repeat,
+          defaultPrevented: ev.defaultPrevented,
+          target: ev.target as HTMLElement | null,
+          preventDefault: () => ev.preventDefault(),
+        },
+        viewportStore,
+      );
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+
+    try {
+      // 1. All 24 workspace hotkey exits: 390x844 Controls & 1280x800 x map/split x keyboard/pointer x G/B/K!
+      setViewport(1280, 800);
+      const shellHost = document.createElement("div");
+      document.body.appendChild(shellHost);
+      const shellApp = mount(WorkspaceShell, {
+        target: shellHost,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          controlClient,
+          now: nowClock,
+        },
+      });
+      flushSync();
+
+      try {
+        for (const widthPx of [390, 1280] as const) {
+          for (const pilotLayout of ["map", "split"] as const) {
+            for (const inputKind of ["keyboard", "pointer"] as const) {
+              for (const hotkey of [
+                { key: "g", code: "KeyG", dest: "cop" },
+                { key: "b", code: "KeyB", dest: "bench" },
+                { key: "k", code: "KeyK", dest: "cortex" },
+              ] as const) {
+                viewportStore.setLightsOut(false);
+                viewportStore.setPilotLayout(pilotLayout);
+                viewportStore.setWorkspace("pilot");
+                setViewport(widthPx, widthPx === 390 ? 844 : 800);
+                if (widthPx === 390) {
+                  shellHost
+                    .querySelector<HTMLButtonElement>(
+                      '[data-testid="pilot-narrow-tab-controls"]',
+                    )!
+                    .click();
+                  flushSync();
+                }
+                await flushMicro();
+
+                const activeSession = await startInputAndConfirmMotion(
+                  shellHost,
+                  inputKind,
+                );
+                const pad = shellHost.querySelector<HTMLDivElement>(
+                  '[data-testid="teleop-velocity-pad"]',
+                )!;
+                const beforeExitIdx = teleopFetches.length;
+
+                pad.dispatchEvent(
+                  new KeyboardEvent("keydown", {
+                    key: hotkey.key,
+                    code: hotkey.code,
+                    bubbles: true,
+                    cancelable: true,
+                  }),
+                );
+                await flushMicro();
+
+                expect(viewportStore.workspace).toBe(hotkey.dest);
+                const exitReqs = teleopFetches.slice(beforeExitIdx);
+                expect(
+                  exitReqs,
+                  `hotkey=${hotkey.key} width=${widthPx} layout=${pilotLayout} input=${inputKind}`,
+                ).toHaveLength(1);
+                expect(exitReqs[0]).toMatchObject({
+                  session: activeSession,
+                  stop: true,
+                  vx: 0,
+                  vy: 0,
+                  vz: 0,
+                  yaw_rate: 0,
+                });
+              }
+            }
+          }
+        }
+      } finally {
+        unmount(shellApp);
+        shellHost.remove();
+      }
+
+      // 2. Direct WorkspaceShell unmount while holding KeyW and separately while dragging pad!
+      for (const inputKind of ["keyboard", "pointer"] as const) {
+        viewportStore.setLightsOut(false);
+        viewportStore.setPilotLayout("split");
+        viewportStore.setWorkspace("pilot");
+        setViewport(1280, 800);
+
+        const unmountHost = document.createElement("div");
+        document.body.appendChild(unmountHost);
+        const unmountApp = mount(WorkspaceShell, {
+          target: unmountHost,
+          props: {
+            telemetryStore,
+            skgStore,
+            viewportStore,
+            controlClient,
+            now: nowClock,
+          },
+        });
+        flushSync();
+        await flushMicro();
+
+        const activeSession = await startInputAndConfirmMotion(
+          unmountHost,
+          inputKind,
+        );
+        const beforeExitIdx = teleopFetches.length;
+        unmount(unmountApp);
+        unmountHost.remove();
+        await flushMicro();
+
+        const exitReqs = teleopFetches.slice(beforeExitIdx);
+        expect(
+          exitReqs,
+          `WorkspaceShell unmount input=${inputKind}`,
+        ).toHaveLength(1);
+        expect(exitReqs[0]).toMatchObject({
+          session: activeSession,
+          stop: true,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          yaw_rate: 0,
+        });
+      }
+
+      // 3. Unmounting a standalone ControlPanel that owns its controller while holding KeyW and separately while dragging pad!
+      for (const inputKind of ["keyboard", "pointer"] as const) {
+        pushFreshSnapshots();
+        const vehicle = viewportStore.selectedCommandableVehicle!;
+        expect(vehicle).not.toBeNull();
+        const panelHost = document.createElement("div");
+        document.body.appendChild(panelHost);
+        const panelApp = mount(ControlPanel, {
+          target: panelHost,
+          props: {
+            vehicle,
+            telemetryStore,
+            skgStore,
+            client: controlClient,
+            now: nowClock,
+          },
+        });
+        flushSync();
+        await flushMicro();
+
+        const activeSession = await startInputAndConfirmMotion(
+          panelHost,
+          inputKind,
+        );
+        const beforeExitIdx = teleopFetches.length;
+        unmount(panelApp);
+        panelHost.remove();
+        await flushMicro();
+
+        const exitReqs = teleopFetches.slice(beforeExitIdx);
+        expect(
+          exitReqs,
+          `standalone ControlPanel unmount input=${inputKind}`,
+        ).toHaveLength(1);
+        expect(exitReqs[0]).toMatchObject({
+          session: activeSession,
+          stop: true,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          yaw_rate: 0,
+        });
+      }
+    } finally {
+      window.removeEventListener("keydown", onWindowKeyDown);
       telemetryStore.disconnect();
       skgStore.disconnect();
       vi.useRealTimers();

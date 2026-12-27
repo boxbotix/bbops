@@ -323,6 +323,7 @@ export interface ActuationController {
   setPadVector(normX: number, normY: number, dragging: boolean): void;
   releasePadPointer(): void;
   clearHeldMovement(): void;
+  resetStickState(): void;
   handlePadKeyDown(event: PadKeyEventLike): boolean;
   handlePadKeyUp(event: PadKeyEventLike): boolean;
   handleFocusLoss(): void;
@@ -3939,6 +3940,7 @@ export function createActuationController(
     setPadVector,
     releasePadPointer,
     clearHeldMovement,
+    resetStickState,
     handlePadKeyDown,
     handlePadKeyUp,
     handleFocusLoss,

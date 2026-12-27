@@ -157,7 +157,7 @@
     }
     return () => {
       activePointerId = null;
-      controller.clearHeldMovement();
+      controller.resetStickState();
     };
   });
   let engageBtnEl: HTMLButtonElement | undefined = $state();
