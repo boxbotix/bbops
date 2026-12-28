@@ -11,6 +11,7 @@ Track: design (modifies requirements across three capabilities under `openspec/s
 Issue: #152
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:1d4f4adbe044
 
 ## Why
 
