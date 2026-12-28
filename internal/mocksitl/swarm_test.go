@@ -1416,12 +1416,26 @@ func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(
 				Param1:  1, Param2: float32(boatTeleopWord),
 			},
 		}, base.Add(100*time.Millisecond))
-		if boat.authority != mavcodec.AuthorityMCUFailsafe {
-			t.Fatalf("boat authority during P4 DO_SET_MODE = %v, want AuthorityMCUFailsafe", boat.authority)
+		if boat.authority != mavcodec.AuthorityMCUFailsafe || boat.mode != mavcodec.ModeTeleopVelocity {
+			t.Fatalf("boat during P4 DO_SET_MODE: auth=%v mode=%v, want AuthorityMCUFailsafe / ModeTeleopVelocity",
+				boat.authority, boat.mode)
+		}
+		if boat.vel != [3]float64{2.25, -0.75, 0} {
+			t.Fatalf("boat vel during P4 ModeTeleopVelocity = %v, want active drift [2.25 -0.75 0]", boat.vel)
+		}
+		nedAt100ms := boat.ned
+
+		// t=200ms (still inside P4 before 300ms expiry): boat actively drifts by [0.225, -0.075, 0].
+		s.advanceAllMotionLocked(base.Add(200 * time.Millisecond))
+		if math.Abs(boat.ned[0]-(nedAt100ms[0]+0.225)) > 1e-6 || math.Abs(boat.ned[1]-(nedAt100ms[1]-0.075)) > 1e-6 {
+			t.Fatalf("boat P4 pre-expiry drift at 200ms = %v (from %v), want [+0.225, -0.075] offset", boat.ned, nedAt100ms)
 		}
 
-		// t=300ms: blackout expires into AuthorityCompanionTeleop + ModeHoldPosition.
+		// t=300ms: blackout expires into AuthorityCompanionTeleop + ModeHoldPosition after integrating full 200ms P4 drift.
 		s.checkDeadlinesLocked(base.Add(300 * time.Millisecond))
+		if math.Abs(boat.ned[0]-(nedAt100ms[0]+0.45)) > 1e-6 || math.Abs(boat.ned[1]-(nedAt100ms[1]-0.15)) > 1e-6 {
+			t.Fatalf("boat NED at 300ms P4 expiry = %v (from %v), want [+0.45, -0.15] offset", boat.ned, nedAt100ms)
+		}
 		if boat.authority != mavcodec.AuthorityCompanionTeleop || boat.mode != mavcodec.ModeHoldPosition {
 			t.Fatalf("boat at P4 expiry: auth=%v mode=%v, want CompanionTeleop / ModeHoldPosition", boat.authority, boat.mode)
 		}
@@ -1463,6 +1477,365 @@ func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(
 		}, base.Add(1000*time.Millisecond))
 		if math.Abs(boat.vel[0]-2.25) > 1e-6 || math.Abs(boat.vel[1]-2.45) > 1e-5 {
 			t.Fatalf("boat Auto vel after Hold = %v, want [2.25 2.45 0]", boat.vel)
+		}
+	})
+
+	t.Run("DO_SET_MODE(Hold) and CRSF-on with nonzero current stop autonomous and teleop motion cleanly while retaining current", func(t *testing.T) {
+		s, boat, _ := newConnectedPeer(t, 2, 3) // SurfaceBoat #3 (startup current [1.8, 0])
+		const boatTeleopWord uint32 = 0xB1002100
+		const boatAutoWord uint32 = 0xB1002200
+		const boatHoldWord uint32 = 0xB1002300
+
+		// 1a. Cruising boat with startup current [1.8, 0] receives DO_SET_MODE(ModeHoldPosition).
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatHoldWord),
+			},
+		}, base.Add(100*time.Millisecond))
+		if boat.mode != mavcodec.ModeHoldPosition || boat.authority != mavcodec.AuthorityCompanionTeleop {
+			t.Fatalf("DO_SET_MODE(Hold) from Auto: mode=%v auth=%v, want ModeHoldPosition / AuthorityCompanionTeleop",
+				boat.mode, boat.authority)
+		}
+		if boat.vel != [3]float64{} || boat.crossCurrentNED != [2]float64{1.8, 0.0} {
+			t.Fatalf("DO_SET_MODE(Hold) from Auto: vel=%v current=%v, want [0 0 0] and [1.8 0]",
+				boat.vel, boat.crossCurrentNED)
+		}
+		autoHeldNED := boat.ned
+		s.checkDeadlinesLocked(base.Add(600 * time.Millisecond))
+		s.advanceAllMotionLocked(base.Add(600 * time.Millisecond))
+		if boat.ned != autoHeldNED || boat.vel != [3]float64{} {
+			t.Fatalf("boat drifted after DO_SET_MODE(Hold) from Auto: ned %v -> %v, vel=%v",
+				autoHeldNED, boat.ned, boat.vel)
+		}
+
+		// 1b. Active #84 teleop + yaw rate + nonzero current [2.25, -0.75] stopped by DO_SET_MODE(ModeHoldPosition).
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base.Add(650*time.Millisecond))
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              3.5, Vy: 1.25, YawRate: 0.5,
+			},
+		}, base.Add(700*time.Millisecond))
+		if boat.mode != mavcodec.ModeTeleopVelocity || boat.vel != [3]float64{5.75, 0.5, 0} || !boat.teleopActive || !boat.hasTeleopRx {
+			t.Fatalf("boat active teleop setup: mode=%v vel=%v teleopActive=%v hasTeleopRx=%v",
+				boat.mode, boat.vel, boat.teleopActive, boat.hasTeleopRx)
+		}
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatHoldWord),
+			},
+		}, base.Add(800*time.Millisecond))
+		if boat.mode != mavcodec.ModeHoldPosition || boat.authority != mavcodec.AuthorityCompanionTeleop ||
+			boat.vel != [3]float64{} || boat.cmdVel != [3]float64{} || boat.yawRateDegS != 0 ||
+			boat.teleopActive || boat.hasTeleopRx || boat.crossCurrentNED != [2]float64{2.25, -0.75} {
+			t.Fatalf("DO_SET_MODE(Hold) from Teleop: mode=%v auth=%v vel=%v cmdVel=%v yawRate=%v active=%v rx=%v current=%v",
+				boat.mode, boat.authority, boat.vel, boat.cmdVel, boat.yawRateDegS, boat.teleopActive, boat.hasTeleopRx, boat.crossCurrentNED)
+		}
+		teleopHeldNED := boat.ned
+		teleopHeldYaw := boat.yawDeg
+		s.checkDeadlinesLocked(base.Add(1300 * time.Millisecond))
+		s.advanceAllMotionLocked(base.Add(1300 * time.Millisecond))
+		if boat.ned != teleopHeldNED || boat.yawDeg != teleopHeldYaw || boat.vel != [3]float64{} {
+			t.Fatalf("boat moved after DO_SET_MODE(Hold) from Teleop: ned %v -> %v, yaw %v -> %v, vel=%v",
+				teleopHeldNED, boat.ned, teleopHeldYaw, boat.yawDeg, boat.vel)
+		}
+
+		// 2. Moving boat (active #84 teleop and Auto cruise) stopped by MAVCmdUser1 CRSF-on (Param2=1) with nonzero current [2.25, -0.75].
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatTeleopWord),
+			},
+		}, base.Add(1350*time.Millisecond))
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              4.0, Vy: -1.25, YawRate: 0.25,
+			},
+		}, base.Add(1400*time.Millisecond))
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: 1, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base.Add(1500*time.Millisecond))
+		if boat.authority != mavcodec.AuthorityDirectCRSFOverride || boat.mode != mavcodec.ModeHoldPosition ||
+			!boat.flags.TeleopDeadmanClamped || boat.vel != [3]float64{} || boat.cmdVel != [3]float64{} ||
+			boat.teleopActive || boat.hasTeleopRx || boat.crossCurrentNED != [2]float64{2.25, -0.75} {
+			t.Fatalf("CRSF-on state: auth=%v mode=%v clamped=%v vel=%v cmdVel=%v active=%v rx=%v current=%v",
+				boat.authority, boat.mode, boat.flags.TeleopDeadmanClamped, boat.vel, boat.cmdVel, boat.teleopActive, boat.hasTeleopRx, boat.crossCurrentNED)
+		}
+		crsfHeldNED := boat.ned
+		s.checkDeadlinesLocked(base.Add(2000 * time.Millisecond))
+		s.advanceAllMotionLocked(base.Add(2000 * time.Millisecond))
+		if boat.ned != crsfHeldNED || boat.vel != [3]float64{} || boat.crossCurrentNED != [2]float64{2.25, -0.75} {
+			t.Fatalf("boat moved during CRSF-on Hold: ned %v -> %v, vel=%v, current=%v",
+				crsfHeldNED, boat.ned, boat.vel, boat.crossCurrentNED)
+		}
+		// DO_SET_MODE(Hold) during P1 preserves AuthorityDirectCRSFOverride and stationary Hold; CRSF release restores drift in Teleop/Auto.
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatHoldWord),
+			},
+		}, base.Add(2050*time.Millisecond))
+		if boat.authority != mavcodec.AuthorityDirectCRSFOverride || boat.mode != mavcodec.ModeHoldPosition || boat.vel != [3]float64{} {
+			t.Fatalf("DO_SET_MODE(Hold) under P1: auth=%v mode=%v vel=%v", boat.authority, boat.mode, boat.vel)
+		}
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: 0, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base.Add(2100*time.Millisecond))
+		if boat.authority != mavcodec.AuthorityCompanionTeleop || boat.mode != mavcodec.ModeTeleopVelocity ||
+			boat.vel != [3]float64{2.25, -0.75, 0} {
+			t.Fatalf("CRSF-off while armed: auth=%v mode=%v vel=%v", boat.authority, boat.mode, boat.vel)
+		}
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatAutoWord),
+			},
+		}, base.Add(2150*time.Millisecond))
+		if math.Abs(boat.vel[0]-2.25) > 1e-6 || math.Abs(boat.vel[1]-2.45) > 1e-5 {
+			t.Fatalf("Auto after CRSF-off vel = %v, want [2.25 2.45 0]", boat.vel)
+		}
+	})
+
+	t.Run("Auto disarm/arm restores Teleop authority and #84 intake, staged Auto while disarmed resumes anchored cruise, and disarmed CRSF release restores ModeDisarmed", func(t *testing.T) {
+		// 1. Auto -> disarm -> arm on Quadcopter #1 restores ModeTeleopVelocity + AuthorityCompanionTeleop and accepts #84.
+		sQ, quad, _ := newConnectedPeer(t, 0, 1)
+		const quadAutoWord uint32 = 0xB1000200
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 1.5, Param4: -0.5, Param5: 0,
+			},
+		}, base.Add(200*time.Millisecond))
+		if quad.armed || quad.mode != mavcodec.ModeDisarmed || quad.vel != [3]float64{} {
+			t.Fatalf("Quad disarm from Auto: armed=%v mode=%v vel=%v", quad.armed, quad.mode, quad.vel)
+		}
+		quadDisarmedNED := quad.ned
+		sQ.advanceAllMotionLocked(base.Add(700 * time.Millisecond))
+		if quad.ned != quadDisarmedNED || quad.vel != [3]float64{} {
+			t.Fatalf("Quad moved while disarmed: ned %v -> %v, vel=%v", quadDisarmedNED, quad.ned, quad.vel)
+		}
+
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 1.5, Param4: -0.5, Param5: 1,
+			},
+		}, base.Add(700*time.Millisecond))
+		if !quad.armed || quad.mode != mavcodec.ModeTeleopVelocity || quad.authority != mavcodec.AuthorityCompanionTeleop {
+			t.Fatalf("Quad re-arm after Auto disarm: armed=%v mode=%v auth=%v, want true / ModeTeleopVelocity / AuthorityCompanionTeleop",
+				quad.armed, quad.mode, quad.authority)
+		}
+		if quad.vel != [3]float64{1.5, -0.5, 0} {
+			t.Fatalf("Quad re-arm vel = %v, want drift-only [1.5 -0.5 0]", quad.vel)
+		}
+		sQ.advanceAllMotionLocked(base.Add(800 * time.Millisecond))
+		if math.Abs(quad.ned[0]-(quadDisarmedNED[0]+0.15)) > 1e-6 || math.Abs(quad.ned[1]-(quadDisarmedNED[1]-0.05)) > 1e-6 {
+			t.Fatalf("Quad 100ms step after re-arm = %v (from %v), want [+0.15, -0.05]", quad.ned, quadDisarmedNED)
+		}
+		if wake := sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              4.0, Vy: 2.5,
+			},
+		}, base.Add(800*time.Millisecond)); !wake || quad.cmdVel != [3]float64{4.0, 2.5, 0} || quad.vel != [3]float64{5.5, 2.0, 0} {
+			t.Fatalf("Quad #84 after Auto->disarm->arm refused: wake=%v cmdVel=%v vel=%v", wake, quad.cmdVel, quad.vel)
+		}
+
+		// 2a. Pure-wire Auto -> disarm -> stage DO_SET_MODE(Auto) -> arm on Quadcopter #1 resumes continuous orbit.
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(quadAutoWord),
+			},
+		}, base.Add(900*time.Millisecond))
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 0, Param4: 0, Param5: 0,
+			},
+		}, base.Add(1100*time.Millisecond))
+		stagedWireNED := quad.ned
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(quadAutoWord),
+			},
+		}, base.Add(1200*time.Millisecond))
+		if quad.armed || quad.mode != mavcodec.ModeAutonomousVelocity || quad.authority != mavcodec.AuthorityCompanionAutonomous || quad.vel != [3]float64{} {
+			t.Fatalf("Quad disarmed Auto stage: armed=%v mode=%v auth=%v vel=%v",
+				quad.armed, quad.mode, quad.authority, quad.vel)
+		}
+		sQ.advanceAllMotionLocked(base.Add(1500 * time.Millisecond))
+		if quad.ned != stagedWireNED || quad.vel != [3]float64{} {
+			t.Fatalf("Quad moved while disarmed with staged Auto: ned %v -> %v, vel=%v", stagedWireNED, quad.ned, quad.vel)
+		}
+		sQ.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 0, Param4: 0, Param5: 1,
+			},
+		}, base.Add(1500*time.Millisecond))
+		quadPhase := quad.phaseRad
+		if !quad.armed || quad.mode != mavcodec.ModeAutonomousVelocity || quad.authority != mavcodec.AuthorityCompanionAutonomous ||
+			quad.ned != stagedWireNED || math.Abs(math.Hypot(quad.vel[0], quad.vel[1])-math.Sqrt(12.20)) > 1e-6 {
+			t.Fatalf("Quad arm from staged Auto: armed=%v mode=%v auth=%v ned=%v vel=%v",
+				quad.armed, quad.mode, quad.authority, quad.ned, quad.vel)
+		}
+		sQ.advanceAllMotionLocked(base.Add(1600 * time.Millisecond))
+		wantQP := quadPhase + 0.25*0.1
+		wantQN := stagedWireNED[0] + 20.0*(math.Sin(wantQP)-math.Sin(quadPhase))
+		wantQE := stagedWireNED[1] + 20.0*(math.Cos(quadPhase)-math.Cos(wantQP))
+		if math.Abs(quad.ned[0]-wantQN) > 1e-5 || math.Abs(quad.ned[1]-wantQE) > 1e-5 {
+			t.Fatalf("Quad 100ms orbit step after staged Auto arm = %v, want [%.6f %.6f %.6f]",
+				quad.ned, wantQN, wantQE, stagedWireNED[2])
+		}
+
+		// 2b. Rover #2 Auto -> disarm -> stage DO_SET_MODE(Auto) -> disarmed reposition -> arm proves both reanchorOrbitLocked and Rover recomputeEffectiveVelLocked on arm.
+		sR, rover, _ := newConnectedPeer(t, 1, 2)
+		const roverAutoWord uint32 = 0xB1001200
+		sR.handleInboundFrameLocked(rover, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 0, Param4: 0, Param5: 0,
+			},
+		}, base.Add(400*time.Millisecond))
+		sR.handleInboundFrameLocked(rover, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(roverAutoWord),
+			},
+		}, base.Add(500*time.Millisecond))
+		benchShiftedNED := [3]float64{85.0, -55.0, 0.0}
+		rover.ned = benchShiftedNED
+		sR.handleInboundFrameLocked(rover, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 0, Param4: 0, Param5: 1,
+			},
+		}, base.Add(600*time.Millisecond))
+		roverPhase := rover.phaseRad
+		if !rover.armed || rover.mode != mavcodec.ModeAutonomousVelocity || rover.authority != mavcodec.AuthorityCompanionAutonomous ||
+			rover.ned != benchShiftedNED || math.Abs(math.Hypot(rover.vel[0], rover.vel[1])-math.Sqrt(4.05)) > 1e-6 {
+			t.Fatalf("Rover arm from staged Auto: armed=%v mode=%v auth=%v ned=%v vel=%v",
+				rover.armed, rover.mode, rover.authority, rover.ned, rover.vel)
+		}
+		sR.advanceAllMotionLocked(base.Add(700 * time.Millisecond))
+		wantRP := roverPhase + 0.25*0.1
+		wantRN := benchShiftedNED[0] + 20.0*(math.Sin(wantRP)-math.Sin(roverPhase))
+		wantRE := benchShiftedNED[1] + 20.0*(math.Cos(roverPhase)-math.Cos(wantRP))
+		if math.Abs(rover.ned[0]-wantRN) > 1e-5 || math.Abs(rover.ned[1]-wantRE) > 1e-5 {
+			t.Fatalf("Rover 100ms orbit step after bench-shifted staged Auto arm = %v, want [%.6f %.6f 0]",
+				rover.ned, wantRN, wantRE)
+		}
+
+		// 3. CRSF release while already disarmed restores AuthorityCompanionTeleop + ModeDisarmed with zero motion, then arms cleanly into Teleop.
+		sB, boat, _ := newConnectedPeer(t, 2, 3)
+		sB.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 2.25, Param4: -0.75, Param5: 0,
+			},
+		}, base.Add(100*time.Millisecond))
+		sB.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: 1, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base.Add(200*time.Millisecond))
+		if boat.armed || boat.authority != mavcodec.AuthorityDirectCRSFOverride || boat.mode != mavcodec.ModeHoldPosition {
+			t.Fatalf("disarmed CRSF-on: armed=%v auth=%v mode=%v", boat.armed, boat.authority, boat.mode)
+		}
+		sB.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: 0, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base.Add(300*time.Millisecond))
+		if boat.armed || boat.authority != mavcodec.AuthorityCompanionTeleop || boat.mode != mavcodec.ModeDisarmed ||
+			boat.flags.TeleopDeadmanClamped || boat.vel != [3]float64{} || boat.crossCurrentNED != [2]float64{2.25, -0.75} {
+			t.Fatalf("disarmed CRSF-off: armed=%v auth=%v mode=%v clamped=%v vel=%v current=%v, want false / CompanionTeleop / ModeDisarmed / false / [0 0 0] / [2.25 -0.75]",
+				boat.armed, boat.authority, boat.mode, boat.flags.TeleopDeadmanClamped, boat.vel, boat.crossCurrentNED)
+		}
+		disarmedRelNED := boat.ned
+		sB.advanceAllMotionLocked(base.Add(800 * time.Millisecond))
+		if boat.ned != disarmedRelNED || boat.vel != [3]float64{} {
+			t.Fatalf("boat moved after disarmed CRSF release: ned %v -> %v, vel=%v", disarmedRelNED, boat.ned, boat.vel)
+		}
+		sB.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  0, Param2: -1, Param3: 2.25, Param4: -0.75, Param5: 1,
+			},
+		}, base.Add(900*time.Millisecond))
+		if !boat.armed || boat.mode != mavcodec.ModeTeleopVelocity || boat.authority != mavcodec.AuthorityCompanionTeleop ||
+			boat.vel != [3]float64{2.25, -0.75, 0} {
+			t.Fatalf("arm after disarmed CRSF release: armed=%v mode=%v auth=%v vel=%v",
+				boat.armed, boat.mode, boat.authority, boat.vel)
 		}
 	})
 
