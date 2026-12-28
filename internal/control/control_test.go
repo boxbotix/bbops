@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mavlink"
+	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/component"
 	"github.com/c360studio/semengine/natsclient"
@@ -1192,6 +1194,240 @@ func TestHTTPControlHandlersValidationAndEnvelopes(t *testing.T) {
 }
 
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *testing.T) {
+	newP1BenchHarness := func(t *testing.T) (*Service, *fakeFrameSender, *fakeCommandStore) {
+		t.Helper()
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		now := time.Date(2026, 12, 28, 16, 30, 0, 0, time.UTC)
+
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  targets,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		targets.set(mavlink.ActuationTarget{
+			SysID:                   1,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+			Domain:                  uxsvocab.DomainQuadcopter,
+			Authority:               uxsvocab.AuthorityDirectCRSFOverride,
+			CompanionMode:           uxsvocab.ModeHoldPosition,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   true,
+			PeerAddr:                netip.MustParseAddrPort("127.0.0.1:19651"),
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		})
+		return svc, sender, store
+	}
+
+	// 1. Omitted, JSON null, duplicate-trailing-null, normalized action names, out-of-range
+	//    values, underflow/rounding tokens (1e-400, -1e-400, 0.99999999999999999,
+	//    16777216.000000001, 1e500), and quoted/boolean tokens MUST fail closed at
+	//    ServeCommand with 400, zero CommandEntity rows, and zero UDP frames.
+	refusedBodies := []struct {
+		name     string
+		body     string
+		wantCode string
+	}{
+		{name: "omitted_param1", body: `{"sysid":1,"action":"sitl-crsf-override"}`, wantCode: "invalid_command_param"},
+		{name: "null_param1", body: `{"sysid":1,"action":"sitl-crsf-override","param1":null}`, wantCode: "invalid_command_param"},
+		{name: "normalized_omitted_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE \n"}`, wantCode: "invalid_command_param"},
+		{name: "normalized_null_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":null}`, wantCode: "invalid_command_param"},
+		{name: "trailing_null_overwrites_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1,"param1":null}`, wantCode: "invalid_command_param"},
+		{name: "param1_two", body: `{"sysid":1,"action":"sitl-crsf-override","param1":2}`, wantCode: "invalid_command_param"},
+		{name: "param1_negative_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1}`, wantCode: "invalid_command_param"},
+		{name: "param1_fractional_half", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.5}`, wantCode: "invalid_command_param"},
+		{name: "crsf_underflow_pos_1e_minus_400", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "crsf_underflow_neg_1e_minus_400", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1e-400}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_to_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.99999999999999999}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_above_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1.00000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_neg_near_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-0.000000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "crsf_overflow_1e500", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e500}`, wantCode: "invalid_command_param"},
+		{name: "crsf_normalized_underflow_1e_minus_400", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_underflow_pos_1e_minus_400", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_underflow_neg_1e_minus_400", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":-1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_to_one", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":0.99999999999999999}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_350_fraction", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":350.0000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_max_boundary", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_normalized_rounding_max", body: `{"sysid":1,"action":"  SITL-COMPANION-BLACKOUT  ","param1":16777216.000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_above_max_16777217", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777217}`, wantCode: "invalid_command_param"},
+		{name: "blackout_negative_one", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":-1}`, wantCode: "invalid_command_param"},
+		{name: "blackout_overflow_1e500", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":1e500}`, wantCode: "invalid_command_param"},
+		{name: "crsf_quoted_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":"0"}`, wantCode: "invalid_json"},
+		{name: "crsf_quoted_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":"1"}`, wantCode: "invalid_json"},
+		{name: "blackout_quoted_350", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":"350"}`, wantCode: "invalid_json"},
+		{name: "crsf_boolean_true", body: `{"sysid":1,"action":"sitl-crsf-override","param1":true}`, wantCode: "invalid_json"},
+		{name: "crsf_boolean_false", body: `{"sysid":1,"action":"sitl-crsf-override","param1":false}`, wantCode: "invalid_json"},
+		{name: "cross_current_overflow_1e500", body: `{"sysid":1,"action":"sitl-cross-current","param1":1e500}`, wantCode: "non_finite_value"},
+	}
+	for _, tc := range refusedBodies {
+		t.Run("refused_"+tc.name, func(t *testing.T) {
+			svc, sender, store := newP1BenchHarness(t)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, CommandFrontDoorPath, strings.NewReader(tc.body))
+			svc.ServeCommand(rec, req, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d body=%s, want 400", tc.name, rec.Code, rec.Body.String())
+			}
+			var env Envelope[CommandResult]
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.OK || env.Error == nil || env.Error.Code != tc.wantCode {
+				t.Fatalf("%s: envelope = %+v err=%v, want ok=false code=%s", tc.name, env, err, tc.wantCode)
+			}
+			if gotFrames := sender.snapshot(); len(gotFrames) != 0 {
+				t.Fatalf("%s: sent %d UDP frames on 400 refusal, want 0", tc.name, len(gotFrames))
+			}
+			store.mu.Lock()
+			entCount := len(store.entities)
+			store.mu.Unlock()
+			if entCount != 0 {
+				t.Fatalf("%s: created %d CommandEntity rows on 400 refusal, want 0", tc.name, entCount)
+			}
+		})
+	}
+
+	// 2. Explicit 0 and 1 (raw JSON, exact numeric equivalents like 0.0/-0/1.0/1e0/0.1e1/10e-1,
+	//    and Go CommandRequest json.Marshal round-trip, including normalized action names) succeed
+	//    with literal Param1=0, Param2=0|1, Param5=-1 on 31010, while sitl-companion-blackout
+	//    preserves its omitted/null/0 -> 350 ms default and exact integer equivalents up to 16777216.
+	marshaledZero, err := json.Marshal(CommandRequest{
+		SysID:  1,
+		Action: ActionSITLCRSFOverride,
+		Param1: 0,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal explicit Param1=0 CommandRequest: %v", err)
+	}
+	if !strings.Contains(string(marshaledZero), `"param1":0`) {
+		t.Fatalf("json.Marshal(CommandRequest{Param1: 0}) = %s, want explicit \"param1\":0", string(marshaledZero))
+	}
+
+	acceptedBodies := []struct {
+		name       string
+		body       string
+		wantParam1 float32
+		wantParam2 float32
+		wantParam3 float32
+		wantParam4 float32
+		wantParam5 float32
+	}{
+		{
+			name: "crsf_explicit_zero_raw", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_decimal", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_neg_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0e0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_normalized", body: `{"sysid":1,"action":" SITL-CRSF-OVERRIDE ","param1":0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_marshaled_struct", body: string(marshaledZero),
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_raw", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_decimal", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1.0}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e0}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_frac_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.1e1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_neg_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":10e-1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_omitted_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout"}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_null_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":null}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_zero_decimal_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":0.0}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_exp_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":3.5e2}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_exact_max_16777216", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.0}`,
+			wantParam1: 16777216, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "cross_current_omitted_zero_drift", body: `{"sysid":1,"action":"sitl-cross-current"}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "cross_current_float_drift", body: `{"sysid":1,"action":"sitl-cross-current","param1":2.25,"param2":-1.5}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 2.25, wantParam4: -1.5, wantParam5: -1,
+		},
+		{
+			name: "cross_current_subnormal_underflow_zero", body: `{"sysid":1,"action":"sitl-cross-current","param1":1e-400,"param2":0}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+	}
+	for _, tc := range acceptedBodies {
+		t.Run("accepted_"+tc.name, func(t *testing.T) {
+			svc, sender, _ := newP1BenchHarness(t)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, CommandFrontDoorPath, strings.NewReader(tc.body))
+			svc.ServeCommand(rec, req, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status = %d body=%s, want 200", tc.name, rec.Code, rec.Body.String())
+			}
+			var cmdLongs []mavcodec.CommandLong
+			for _, sf := range sender.snapshot() {
+				if cl, ok := sf.frame.Message.(mavcodec.CommandLong); ok {
+					cmdLongs = append(cmdLongs, cl)
+				}
+			}
+			if len(cmdLongs) != 1 {
+				t.Fatalf("%s: sent %d COMMAND_LONG frames, want 1", tc.name, len(cmdLongs))
+			}
+			got := cmdLongs[0]
+			if got.Command != mavcodec.MAVCmdUser1 ||
+				got.Param1 != tc.wantParam1 ||
+				got.Param2 != tc.wantParam2 ||
+				got.Param3 != tc.wantParam3 ||
+				got.Param4 != tc.wantParam4 ||
+				got.Param5 != tc.wantParam5 {
+				t.Fatalf("%s: COMMAND_LONG = (cmd=%d p1=%v p2=%v p3=%v p4=%v p5=%v), want (31010 p1=%v p2=%v p3=%v p4=%v p5=%v)",
+					tc.name, got.Command, got.Param1, got.Param2, got.Param3, got.Param4, got.Param5,
+					tc.wantParam1, tc.wantParam2, tc.wantParam3, tc.wantParam4, tc.wantParam5)
+			}
+		})
+	}
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
 // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
 func TestServicePreemptionAndPeerChangeFenceBeforeTransmit(t *testing.T) {
@@ -1438,7 +1674,7 @@ func TestServiceAmbiguousAckAndEmergencyDisarm(t *testing.T) {
 	targets.set(target)
 
 	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 
@@ -1498,7 +1734,7 @@ func TestServiceAmbiguousAckAndEmergencyDisarm(t *testing.T) {
 	// Ambiguous 400 ACK still cannot confirm Emergency Disarm without fresh disarmed HEARTBEAT.
 	now = now.Add(20 * time.Millisecond)
 	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	if ent, _ := store.get(emergDisarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
@@ -2075,7 +2311,7 @@ func TestServiceRestartSafeIDsAndIndeterminateRecovery(t *testing.T) {
 		t.Fatalf("post-restart HEARTBEAT promoted recovered command without #77 COMMAND_ACK: %+v", ent)
 	}
 	svc2.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now.Add(10*time.Millisecond))
 	if ent, _ := sharedStore.get(postRestartCmd.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
@@ -2563,7 +2799,7 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 	}
 	now = now.Add(20 * time.Millisecond)
 	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
@@ -2638,7 +2874,7 @@ func TestServiceAmbiguousAckAcrossReconciliationAndIncompleteRecovery(t *testing
 	// Delayed pre-restart Arm #77 ACCEPTED arrives before recovery succeeds: Disarm MUST stay commit_unknown!
 	now = now.Add(25 * time.Millisecond)
 	svc2.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	if ent, _ := sharedStore.get(postRestartDisarm.CommandID); ent.PhaseState != PhaseCommitUnknown {
@@ -2713,7 +2949,7 @@ func TestServiceReservedCommandNotAckEligibleBeforeDispatch(t *testing.T) {
 		}
 		now = now.Add(1400 * time.Millisecond)
 		svc.OnCommandAckFrame(1, 10, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		}, now)
 	}
@@ -2741,7 +2977,7 @@ func TestServiceReservedCommandNotAckEligibleBeforeDispatch(t *testing.T) {
 	// Unambiguous #77 ACCEPTED frame (distinct seq=11) for Disarm now confirms Disarm cleanly because Arm was already ACKed before Disarm dispatched!
 	now = now.Add(50 * time.Millisecond)
 	svc.OnCommandAckFrame(1, 11, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed {
@@ -2889,7 +3125,7 @@ func TestServiceSupersededCommandStopsIdleGCSHeartbeats(t *testing.T) {
 	// while keeping Disarm in commit_unknown (pr58-control-simplification D2).
 	now = now.Add(20 * time.Millisecond)
 	svc.OnCommandAck(1, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	now = now.Add(50 * time.Millisecond)
@@ -3001,7 +3237,7 @@ func TestServiceRecoveryPreservesTerminalHeartbeatAckAmbiguityAndSupersession(t 
 		// Disarm MUST become commit_unknown (NEVER confirmed)!
 		now = now.Add(25 * time.Millisecond)
 		svc2.OnCommandAck(1, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		}, now)
 		if ent, _ := sharedStore.get(disarmRes.CommandID); ent.PhaseState != PhaseCommitUnknown {
@@ -3256,7 +3492,7 @@ func TestServiceSendFrameOrderingWithFastNegativeAckAndConcurrentDisarm(t *testi
 		armInSend := make(chan struct{})
 		releaseArmSend := make(chan struct{})
 		sender.onSend = func(frame mavcodec.Frame, _ netip.AddrPort) error {
-			if cl, ok := frame.Message.(mavcodec.CommandLong); ok && cl.Command == mavcodec.MAVCmdComponentArmDisarm && cl.Param1 == 1 {
+			if cl, ok := frame.Message.(mavcodec.CommandLong); ok && cl.Command == mavcodec.MAVCmdUser1 && cl.Param5 == 1 {
 				close(armInSend)
 				<-releaseArmSend
 			}
@@ -3394,7 +3630,7 @@ func TestServiceIdleLateAckClearsUniqueOutstandingCountBeforeNextRejection(t *te
 		// 2. Arm's single late #77 ACCEPTED arrives (resolving commit_unknown when active, or consuming detached slot when idle).
 		now = now.Add(50 * time.Millisecond)
 		svc.OnCommandAck(1, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		}, now)
 		armAfterAck, _ := store.get(armRes.CommandID)
@@ -3414,7 +3650,7 @@ func TestServiceIdleLateAckClearsUniqueOutstandingCountBeforeNextRejection(t *te
 		}
 		now = now.Add(20 * time.Millisecond)
 		svc.OnCommandAck(1, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultDenied,
 		}, now)
 		if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseRejected || ent.AckResult != int(mavcodec.MAVResultDenied) {
@@ -3720,7 +3956,7 @@ func TestServiceDuplicateCommandAckBeforeAndAfterDisarmNeverConfirmsArmedVehicle
 			t.Fatalf("SubmitCommand Arm: %v", err)
 		}
 		armAck := mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		}
 		now = now.Add(20 * time.Millisecond)
@@ -3805,7 +4041,7 @@ func TestServiceDuplicateCommandAckBeforeAndAfterDisarmNeverConfirmsArmedVehicle
 				t.Fatalf("SubmitCommand Arm: %v", err)
 			}
 			ackAccepted := mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			}
 			now = now.Add(15 * time.Millisecond)
@@ -3947,7 +4183,7 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 	// 2) Deliver Arm's sole late #77 ACCEPTED while idle (no active command in flight).
 	now = now.Add(50 * time.Millisecond)
 	svc1.OnCommandAckFrame(1, 19, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultAccepted,
 	}, now)
 	wantAcceptedMask := (1 << int(mavcodec.MAVResultAccepted)) | ackPoolFormatV2Bit
@@ -3980,7 +4216,7 @@ func TestServiceIdleAckConsumptionPersistsAcrossRestartBeforeExplicitDenial(t *t
 
 	now = now.Add(20 * time.Millisecond)
 	svc2.OnCommandAckFrame(1, 20, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultDenied,
 	}, now)
 
@@ -4296,7 +4532,7 @@ func TestServicePostLinkRestoreDelayedOldAckNeverConfirmsDisarmWhileArmed(t *tes
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now)
@@ -4329,7 +4565,7 @@ func TestServicePostLinkRestoreDelayedOldAckNeverConfirmsDisarmWhileArmed(t *tes
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now)
@@ -4394,7 +4630,7 @@ func TestServicePostLinkRestoreDelayedOldAckNeverConfirmsDisarmWhileArmed(t *tes
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -4417,7 +4653,7 @@ func TestServicePostLinkRestoreDelayedOldAckNeverConfirmsDisarmWhileArmed(t *tes
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -4672,12 +4908,12 @@ func TestServiceAmbiguousAckPoolAccountingIsOrderIndependentAndOwnerNeutral(t *t
 
 		now = now.Add(15 * time.Millisecond)
 		svc.OnCommandAckFrame(1, 31, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  first,
 		}, now)
 		now = now.Add(15 * time.Millisecond)
 		svc.OnCommandAckFrame(1, 32, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  second,
 		}, now)
 
@@ -4749,7 +4985,7 @@ func TestServiceAmbiguousAckPoolAccountingIsOrderIndependentAndOwnerNeutral(t *t
 	}
 	now1 = now1.Add(10 * time.Millisecond)
 	svcReboot.OnCommandAckFrame(1, 90, mavcodec.CommandAck{
-		Command: mavcodec.MAVCmdComponentArmDisarm,
+		Command: mavcodec.MAVCmdUser1,
 		Result:  mavcodec.MAVResultTemporarilyRejected,
 	}, now1)
 	if ent, _ := store1.get(freshArm.CommandID); ent.PhaseState != PhaseRejected || ent.AckResult != int(mavcodec.MAVResultTemporarilyRejected) {
@@ -5085,7 +5321,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -5126,7 +5362,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now)
@@ -5191,7 +5427,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -5228,7 +5464,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -6120,7 +6356,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -6150,7 +6386,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -6203,7 +6439,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -6230,7 +6466,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -6257,7 +6493,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -6579,7 +6815,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultDenied,
 				},
 			}, peer, now), now)
@@ -6603,7 +6839,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultDenied,
 				},
 			}, peer, now), now)
@@ -6636,7 +6872,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 					SystemID:    1,
 					ComponentID: mavcodec.CompIDAutopilot1,
 					Message: mavcodec.CommandAck{
-						Command: mavcodec.MAVCmdComponentArmDisarm,
+						Command: mavcodec.MAVCmdUser1,
 						Result:  mavcodec.MAVResultAccepted,
 					},
 				}, peer, now), now)
@@ -6649,7 +6885,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 					SystemID:    1,
 					ComponentID: mavcodec.CompIDAutopilot1,
 					Message: mavcodec.CommandAck{
-						Command: mavcodec.MAVCmdComponentArmDisarm,
+						Command: mavcodec.MAVCmdUser1,
 						Result:  mavcodec.MAVResultAccepted,
 					},
 				}, peer, now), now)
@@ -6668,7 +6904,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 					SystemID:    1,
 					ComponentID: mavcodec.CompIDAutopilot1,
 					Message: mavcodec.CommandAck{
-						Command: mavcodec.MAVCmdComponentArmDisarm,
+						Command: mavcodec.MAVCmdUser1,
 						Result:  mavcodec.MAVResultAccepted,
 					},
 				}, peer, now), now)
@@ -6718,7 +6954,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -6738,7 +6974,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -6796,7 +7032,7 @@ func TestServiceStaleOrDuplicateHeartbeatCannotConfirmDisarmWithWrappedArmAck(t 
 		SystemID:    1,
 		ComponentID: mavcodec.CompIDAutopilot1,
 		Message: mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		},
 	}, peer, now, monoNow), now)
@@ -6849,7 +7085,7 @@ func TestServiceStaleOrDuplicateHeartbeatCannotConfirmDisarmWithWrappedArmAck(t 
 		SystemID:    1,
 		ComponentID: mavcodec.CompIDAutopilot1,
 		Message: mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		},
 	}, peer, now, monoNow), now)
@@ -7131,7 +7367,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultDenied,
 				},
 			}, peer, now), now)
@@ -7152,7 +7388,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultDenied,
 				},
 			}, peer, now), now)
@@ -7205,7 +7441,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultAccepted,
 				},
 			}, peer, now), now)
@@ -7221,7 +7457,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultAccepted,
 				},
 			}, peer, now), now)
@@ -7256,7 +7492,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultFailed,
 				},
 			}, peer, now), now)
@@ -7298,7 +7534,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -7318,7 +7554,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -7347,7 +7583,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7361,7 +7597,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7453,7 +7689,7 @@ func TestServiceDelayedWrappedOrUnconfirmedGapDisarmedHeartbeatCannotReconcileTi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7538,7 +7774,7 @@ func TestServiceDelayedWrappedOrUnconfirmedGapDisarmedHeartbeatCannotReconcileTi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7583,7 +7819,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -7614,7 +7850,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -7656,7 +7892,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -7673,7 +7909,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7710,7 +7946,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			PhaseState:   PhaseRejected,
 			Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 			SysID:        1,
-			CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+			CmdID:        int(mavcodec.MAVCmdUser1),
 			Action:       ActionDisarm,
 			AckResult:    int(mavcodec.MAVResultDenied),
 			AckAccounted: 1,
@@ -7723,7 +7959,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			PhaseState:   PhaseConfirmed,
 			Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 			SysID:        1,
-			CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+			CmdID:        int(mavcodec.MAVCmdUser1),
 			Action:       ActionDisarm,
 			AckResult:    UnacknowledgedResult,
 			AckAccounted: 1,
@@ -7760,7 +7996,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -7846,7 +8082,7 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -8113,7 +8349,7 @@ func TestServiceMultiWrapDisarmedHeartbeatOverrideLossAndUncertainOrderGuard(t *
 		}
 		tSub = tSub.Add(10 * time.Millisecond)
 		svcSub.OnCommandAck(1, mavcodec.CommandAck{
-			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Command: mavcodec.MAVCmdUser1,
 			Result:  mavcodec.MAVResultAccepted,
 		}, tSub)
 		if entSub, _ := subStore.get(disarmSub.CommandID); entSub.PhaseState != PhaseConfirmed || entSub.AckResult != int(mavcodec.MAVResultAccepted) {
@@ -8245,7 +8481,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -8422,7 +8658,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -8460,7 +8696,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultDenied,
 				},
 			}, peer, now), now)
@@ -8502,7 +8738,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 					SystemID:    1,
 					ComponentID: mavcodec.CompIDAutopilot1,
 					Message: mavcodec.CommandAck{
-						Command: mavcodec.MAVCmdComponentArmDisarm,
+						Command: mavcodec.MAVCmdUser1,
 						Result:  mavcodec.MAVResultDenied,
 					},
 				}, peer, now), now)
@@ -8524,7 +8760,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 					SystemID:    1,
 					ComponentID: mavcodec.CompIDAutopilot1,
 					Message: mavcodec.CommandAck{
-						Command: mavcodec.MAVCmdComponentArmDisarm,
+						Command: mavcodec.MAVCmdUser1,
 						Result:  mavcodec.MAVResultDenied,
 					},
 				}, peer, now), now)
@@ -8537,7 +8773,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 				SystemID:    1,
 				ComponentID: mavcodec.CompIDAutopilot1,
 				Message: mavcodec.CommandAck{
-					Command: mavcodec.MAVCmdComponentArmDisarm,
+					Command: mavcodec.MAVCmdUser1,
 					Result:  mavcodec.MAVResultAccepted,
 				},
 			}, peer, now), now)
@@ -8574,7 +8810,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -8598,7 +8834,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultDenied,
 			},
 		}, peer, now), now)
@@ -8629,7 +8865,7 @@ func TestServiceWrapHeldTeleopHoleLossRepeatHeartbeatIdleDupAckFormatV2AndSessio
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultFailed,
 			},
 		}, peer, now), now)
@@ -8939,7 +9175,7 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -9409,7 +9645,7 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peer, now), now)
@@ -9909,7 +10145,7 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 			SystemID:    1,
 			ComponentID: mavcodec.CompIDAutopilot1,
 			Message: mavcodec.CommandAck{
-				Command: mavcodec.MAVCmdComponentArmDisarm,
+				Command: mavcodec.MAVCmdUser1,
 				Result:  mavcodec.MAVResultAccepted,
 			},
 		}, peerPre, *nowPre), *nowPre)
@@ -10038,7 +10274,7 @@ func TestServiceMotionSuspensionPersistenceCadenceRecoveryDiscreteRestrictionsAn
 		if _, err := svcGap.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition}); !errors.As(err, &ce) || ce.Code != "authority_preempted" {
 			t.Fatalf("Hold after unconfirmed disarmed mcu-failsafe HB = %v, want 409 authority_preempted", err)
 		}
-		if vErr := validateCommandTarget(1, ActionDisarm, false, tgtUncorroborated, ok); vErr != nil {
+		if vErr := validateCommandTarget(1, ActionDisarm, true, tgtUncorroborated, ok); vErr != nil {
 			t.Fatalf("emergency Disarm eligibility after unconfirmed disarmed mcu-failsafe HB = %v, want nil", vErr)
 		}
 		if got := senderGap.countByMsgID(mavcodec.MsgIDCommandLong); got != 0 {
@@ -11566,7 +11802,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					PhaseState: PhasePending,
 					Target:     "boxbotix.bbops.robotics.uxs.vehicle.1",
 					SysID:      1,
-					CmdID:      int(mavcodec.MAVCmdComponentArmDisarm),
+					CmdID:      int(mavcodec.MAVCmdUser1),
 					Action:     ActionDisarm,
 					AckResult:  UnacknowledgedResult,
 					IssuedMs:   time.Date(2026, 11, 28, 9, 5, 0, 0, time.UTC).UnixMilli(),
@@ -11963,7 +12199,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							PhaseState:   legacyPhase,
 							Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 							SysID:        1,
-							CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+							CmdID:        int(mavcodec.MAVCmdUser1),
 							Action:       ActionArm,
 							Peer:         "",
 							AckResult:    UnacknowledgedResult,
@@ -12000,7 +12236,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						}
 						now = now.Add(10 * time.Millisecond)
 						deniedAck := mavcodec.CommandAck{
-							Command: mavcodec.MAVCmdComponentArmDisarm,
+							Command: mavcodec.MAVCmdUser1,
 							Result:  mavcodec.MAVResultDenied,
 						}
 						if withFrameSeq {
@@ -12016,7 +12252,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 								SystemID:    1,
 								ComponentID: mavcodec.CompIDAutopilot1,
 								Message: mavcodec.CommandAck{
-									Command: mavcodec.MAVCmdComponentArmDisarm,
+									Command: mavcodec.MAVCmdUser1,
 									Result:  mavcodec.MAVResultFailed,
 								},
 							}, peerB, now), now)
@@ -12024,7 +12260,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							svc1.OnCommandAck(1, deniedAck, now)
 							now = now.Add(10 * time.Millisecond)
 							svc1.OnCommandAck(1, mavcodec.CommandAck{
-								Command: mavcodec.MAVCmdComponentArmDisarm,
+								Command: mavcodec.MAVCmdUser1,
 								Result:  mavcodec.MAVResultFailed,
 							}, now)
 						}
@@ -12079,7 +12315,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						// Peer A's Disarm MUST become PhaseCommitUnknown (AckResult=-1), NEVER PhaseConfirmed!
 						now = now.Add(10 * time.Millisecond)
 						acceptedAck := mavcodec.CommandAck{
-							Command: mavcodec.MAVCmdComponentArmDisarm,
+							Command: mavcodec.MAVCmdUser1,
 							Result:  mavcodec.MAVResultAccepted,
 						}
 						if withFrameSeq {
@@ -12124,7 +12360,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				PhaseState:   PhaseCommitUnknown,
 				Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 				SysID:        1,
-				CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+				CmdID:        int(mavcodec.MAVCmdUser1),
 				Action:       ActionArm,
 				Peer:         peerB.String(),
 				Domain:       uxsvocab.DomainQuadcopter,
@@ -12151,7 +12387,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			nowCtrl = nowCtrl.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcCtrl, trCtrl.IngestFrame(mavcodec.Frame{
 				Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
 			}, peerB, nowCtrl), nowCtrl)
 			if gotCtrlB := lookupStoredEntity(t, peeredStore, ctrlDisarmB.CommandID); gotCtrlB.PhaseState != PhaseCommitUnknown {
 				t.Fatalf("known-peerB control Disarm B = %+v, want PhaseCommitUnknown", gotCtrlB)
@@ -12174,7 +12410,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			nowCtrl = nowCtrl.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcCtrl, trCtrl.IngestFrame(mavcodec.Frame{
 				Sequence: 11, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
 			}, peerA, nowCtrl), nowCtrl)
 			if gotCtrlA := lookupStoredEntity(t, peeredStore, ctrlDisarmA.CommandID); gotCtrlA.PhaseState != PhaseConfirmed || gotCtrlA.AckResult != int(mavcodec.MAVResultAccepted) {
 				t.Fatalf("known-peerB control Disarm A = %+v, want PhaseConfirmed AckResult=0", gotCtrlA)
@@ -12352,7 +12588,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				now1 = now1.Add(10 * time.Millisecond)
 				deliverTrackerOutcome(svc1, tr1.IngestFrame(mavcodec.Frame{
 					Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
 				}, peerA, now1), now1)
 				if rec.transitionFailureCount() < 1 {
 					t.Fatalf("Case B expected injected Transition failure to execute, count=%d", rec.transitionFailureCount())
@@ -12481,7 +12717,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							PhaseState:   legacyPhase,
 							Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 							SysID:        1,
-							CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+							CmdID:        int(mavcodec.MAVCmdUser1),
 							Action:       ActionArm,
 							Peer:         "",
 							AckResult:    UnacknowledgedResult,
@@ -12498,7 +12734,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 							PhaseState:   PhasePreempted,
 							Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 							SysID:        1,
-							CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+							CmdID:        int(mavcodec.MAVCmdUser1),
 							Action:       ActionDisarm,
 							Peer:         peerB.String(),
 							Domain:       uxsvocab.DomainQuadcopter,
@@ -12535,7 +12771,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 
 						now = now.Add(10 * time.Millisecond)
 						acceptedAck := mavcodec.CommandAck{
-							Command: mavcodec.MAVCmdComponentArmDisarm,
+							Command: mavcodec.MAVCmdUser1,
 							Result:  mavcodec.MAVResultAccepted,
 						}
 						if withFrameSeq {
@@ -12579,7 +12815,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				PhaseState:   PhaseRejected,
 				Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 				SysID:        1,
-				CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+				CmdID:        int(mavcodec.MAVCmdUser1),
 				Action:       ActionArm,
 				Peer:         "",
 				AckResult:    int(mavcodec.MAVResultDenied),
@@ -12605,7 +12841,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			nowClean = nowClean.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcClean, trClean.IngestFrame(mavcodec.Frame{
 				Sequence: 31, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
 			}, peerA, nowClean), nowClean)
 			if gotClean := lookupStoredEntity(t, cleanStore, cleanDisarm.CommandID); gotClean.PhaseState != PhaseConfirmed || gotClean.AckResult != int(mavcodec.MAVResultAccepted) {
 				t.Fatalf("clean answered legacy Arm falsely tainted sequenced Disarm ACK: %+v", gotClean)
@@ -12752,7 +12988,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 						PhaseState:   PhaseCommitUnknown,
 						Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 						SysID:        1,
-						CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+						CmdID:        int(mavcodec.MAVCmdUser1),
 						Action:       ActionDisarm,
 						Peer:         peerA.String(),
 						Domain:       uxsvocab.DomainQuadcopter,
@@ -12799,7 +13035,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					PhaseState:   PhaseCommitUnknown,
 					Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 					SysID:        1,
-					CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+					CmdID:        int(mavcodec.MAVCmdUser1),
 					Action:       ActionDisarm,
 					Peer:         peerA.String(),
 					Domain:       uxsvocab.DomainQuadcopter,
@@ -12843,7 +13079,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 					PhaseState:   PhaseCommitUnknown,
 					Target:       "boxbotix.bbops.robotics.uxs.vehicle.1",
 					SysID:        1,
-					CmdID:        int(mavcodec.MAVCmdComponentArmDisarm),
+					CmdID:        int(mavcodec.MAVCmdUser1),
 					Action:       ActionDisarm,
 					Peer:         peerA.String(),
 					Domain:       uxsvocab.DomainQuadcopter,
@@ -12869,7 +13105,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				deliverDisarmedPeerA(t, svcFB, trFB, now, admitBeforeRec)
 				deliverTrackerOutcome(svcFB, trFB.IngestFrame(mavcodec.Frame{
 					Sequence: 12, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
 				}, peerA, now.Add(1100*time.Millisecond)), now.Add(1100*time.Millisecond))
 				gotFB := lookupStoredEntity(t, v2FallbackStore, v2FallbackID)
 				if gotFB.PhaseState != PhaseCommitUnknown || gotFB.AckResult != UnacknowledgedResult || gotFB.Displaced != DisplacedIntact {
@@ -12896,7 +13132,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			nowLive = nowLive.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcLive, trLive.IngestFrame(mavcodec.Frame{
 				Sequence: 2, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: 27},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: 27},
 			}, peerA, nowLive), nowLive)
 			got27 := lookupStoredEntity(t, liveStore, res27.CommandID)
 			if got27.PhaseState != PhaseRejected || got27.AckResult != 27 || (got27.AckPoolMask&(1<<27)) == 0 || got27.Displaced != DisplacedIntact {
@@ -12938,12 +13174,12 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 			nowE2E = nowE2E.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcE2EW, trE2EW.IngestFrame(mavcodec.Frame{
 				Sequence: 3, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: 27},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: 27},
 			}, peerA, nowE2E), nowE2E)
 			nowE2E = nowE2E.Add(10 * time.Millisecond)
 			deliverTrackerOutcome(svcE2EW, trE2EW.IngestFrame(mavcodec.Frame{
 				Sequence: 4, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: 27},
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: 27},
 			}, peerA, nowE2E), nowE2E)
 			gotE2EBefore := lookupStoredEntity(t, e2eStore, e2eDisarm.CommandID)
 			if gotE2EBefore.PhaseState != PhaseCommitUnknown || gotE2EBefore.AckAccounted != 1 || gotE2EBefore.Displaced != DisplacedIntact || (gotE2EBefore.AckPoolMask&(ackPoolFormatV2Bit|(1<<27))) != (ackPoolFormatV2Bit|(1<<27)) {
@@ -12968,7 +13204,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				PhaseState: PhaseCommitUnknown,
 				Target:     "boxbotix.bbops.robotics.uxs.vehicle.1",
 				SysID:      1,
-				CmdID:      int(mavcodec.MAVCmdComponentArmDisarm),
+				CmdID:      int(mavcodec.MAVCmdUser1),
 				Action:     ActionDisarm,
 				Peer:       peerA.String(),
 				Domain:     uxsvocab.DomainQuadcopter,
@@ -13063,7 +13299,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				now = now.Add(50 * time.Millisecond)
 				deliverTrackerOutcome(svcR, trR.IngestFrame(mavcodec.Frame{
 					Sequence: 51, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
 				}, peerA, now), now)
 				now = now.Add(time.Second)
 				deliverTrackerOutcome(svcR, trR.IngestFrame(makeHBWithDomainAndTier(t, 1, 52, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerA, now), now)
@@ -13167,7 +13403,7 @@ func TestServicePostRestartPeerContinuityAndPeerScopedAckIsolation(t *testing.T)
 				nowH2 = nowH2.Add(10 * time.Millisecond)
 				deliverTrackerOutcome(svcH2A, trH2A.IngestFrame(mavcodec.Frame{
 					Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
 				}, peerA, nowH2), nowH2)
 			}
 			preH2 := lookupStoredEntity(t, baseH2, disarmH2.CommandID)
@@ -13260,7 +13496,7 @@ func TestServiceD2LateCommandAckResolvesUnambiguousCommitUnknownWhileHeartbeatNe
 		now = now.Add(100 * time.Millisecond)
 		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
 			Sequence: 3, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultAccepted},
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
 		}, peerA, now), now)
 		gotConfirmed := lookupStoredEntity(t, store, disarmRes.CommandID)
 		if gotConfirmed.PhaseState != PhaseConfirmed || gotConfirmed.AckResult != int(mavcodec.MAVResultAccepted) {
@@ -13285,7 +13521,7 @@ func TestServiceD2LateCommandAckResolvesUnambiguousCommitUnknownWhileHeartbeatNe
 		now = now.Add(100 * time.Millisecond)
 		deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
 			Sequence: 5, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
-			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
 		}, peerA, now), now)
 		gotRejected := lookupStoredEntity(t, store, armRes.CommandID)
 		if gotRejected.PhaseState != PhaseRejected || gotRejected.AckResult != int(mavcodec.MAVResultDenied) {
@@ -13500,7 +13736,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 		}
 		for i, snap := range snapsD1 {
 			seeded := seedSnapshot(t, snap.entities)
-			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect1/snap[%d](%s)", i, snap.op), seeded, disarmD1.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD1B.Add(2*time.Second))
+			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect1/snap[%d](%s)", i, snap.op), seeded, disarmD1.CommandID, mavcodec.MAVCmdUser1, nowD1B.Add(2*time.Second))
 		}
 		if gotD1 := lookupStoredEntity(t, baseD1, disarmD1.CommandID); gotD1.Displaced != DisplacedBroken || gotD1.PhaseState != PhaseCommitUnknown {
 			t.Fatalf("Defect 1 final Disarm = %+v, want PhaseCommitUnknown Displaced=1", gotD1)
@@ -13577,7 +13813,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 		}
 		for i, snap := range snapsD2 {
 			seeded := seedSnapshot(t, snap.entities)
-			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect2/snap[%d](%s)", i, snap.op), seeded, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(2*time.Second))
+			assertPeerADisarmedAndAckedStaysUnknown(t, fmt.Sprintf("Defect2/snap[%d](%s)", i, snap.op), seeded, disarmD2.CommandID, mavcodec.MAVCmdUser1, nowD2B.Add(2*time.Second))
 		}
 		if gHold, gDisarm := lookupStoredEntity(t, baseD2, holdD2.CommandID), lookupStoredEntity(t, baseD2, disarmD2.CommandID); gHold.Displaced != DisplacedBroken || gDisarm.Displaced != DisplacedBroken {
 			t.Fatalf("Defect 2 final Hold=%+v Disarm=%+v, want both Displaced=1", gHold, gDisarm)
@@ -13601,14 +13837,14 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 				},
 				{
 					ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
-					SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+					SysID: 1, CmdID: int(mavcodec.MAVCmdUser1), Action: ActionDisarm,
 					Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
 					AckResult: UnacknowledgedResult, Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
 					IssuedMs: nowD2.UnixMilli(), UpdatedMs: nowD2.UnixMilli(),
 				},
 			}
 			seededPartial := seedSnapshot(t, partialRows)
-			assertPeerADisarmedAndAckedStaysUnknown(t, "Defect2/hand_seeded_same_boot_partial", seededPartial, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(3*time.Second))
+			assertPeerADisarmedAndAckedStaysUnknown(t, "Defect2/hand_seeded_same_boot_partial", seededPartial, disarmD2.CommandID, mavcodec.MAVCmdUser1, nowD2B.Add(3*time.Second))
 			if gotProp := lookupStoredEntity(t, seededPartial, disarmD2.CommandID); gotProp.Displaced != DisplacedIntact {
 				t.Fatalf("same-boot ambiguous history falsely persisted unobserved Displaced=1 on newer Disarm: %+v", gotProp)
 			}
@@ -13692,7 +13928,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			if postRestartDisarm.PhaseState != PhaseCommitUnknown || postRestartDisarm.Displaced != DisplacedIntact {
 				t.Fatalf("return-then-dispatch Disarm after restart = %+v, want PhaseCommitUnknown Displaced=-1 (unobserved break must not be recorded)", postRestartDisarm)
 			}
-			assertPeerADisarmedAndAckedStaysUnknown(t, "ReturnThenDispatch/post_restart_conservative", returnStore, disarmRet.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowRet2.Add(time.Second))
+			assertPeerADisarmedAndAckedStaysUnknown(t, "ReturnThenDispatch/post_restart_conservative", returnStore, disarmRet.CommandID, mavcodec.MAVCmdUser1, nowRet2.Add(time.Second))
 			if postAckDisarm := lookupStoredEntity(t, returnStore, disarmRet.CommandID); postAckDisarm.Displaced != DisplacedIntact {
 				t.Fatalf("return-then-dispatch Disarm after Peer A heartbeat/ACK = %+v, want Displaced=-1", postAckDisarm)
 			}
@@ -13783,7 +14019,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 			},
 			{
 				ID: disarmD2.CommandID, PhaseState: PhaseCommitUnknown, Target: "boxbotix.bbops.robotics.uxs.vehicle.1",
-				SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+				SysID: 1, CmdID: int(mavcodec.MAVCmdUser1), Action: ActionDisarm,
 				Peer: peerA.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierSITLLocal,
 				AckResult: UnacknowledgedResult, AckAccounted: 1, AckPoolMask: ackPoolFormatV2Bit | (1 << 27) | (1 << 2),
 				Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
@@ -13792,7 +14028,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 		}
 		seededBit27 := seedSnapshot(t, bit27Rows)
 		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/sibling_hold", seededBit27, holdD2.CommandID, mavcodec.MAVCmdNavLoiterUnlim, nowD2B.Add(4*time.Second))
-		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/bit27_disarm", seededBit27, disarmD2.CommandID, mavcodec.MAVCmdComponentArmDisarm, nowD2B.Add(5*time.Second))
+		assertPeerADisarmedAndAckedStaysUnknown(t, "Bit27/bit27_disarm", seededBit27, disarmD2.CommandID, mavcodec.MAVCmdUser1, nowD2B.Add(5*time.Second))
 
 		// Rule 1 (#issuecomment-7241686354): Recovery and runtime continuity mark a command displaced
 		// ONLY when the evidence applies to THAT command across clock rollback, peer return,
@@ -13906,7 +14142,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 					if gDisarm := lookupStoredEntity(t, st, disarmRes.CommandID); gDisarm.Displaced != DisplacedIntact || gDisarm.PhaseState != PhaseCommitUnknown {
 						t.Fatalf("rolled-back Disarm falsely displaced on restart = %+v, want PhaseCommitUnknown Displaced=-1", gDisarm)
 					}
-					assertPeerADisarmedAndAckedStaysUnknown(t, "History1/"+orderName, st, disarmRes.CommandID, mavcodec.MAVCmdComponentArmDisarm, now2.Add(time.Second))
+					assertPeerADisarmedAndAckedStaysUnknown(t, "History1/"+orderName, st, disarmRes.CommandID, mavcodec.MAVCmdUser1, now2.Add(time.Second))
 
 					// Now switch Peer A Domain to Rover on svc2 -> Disarm's own continuity breaks, so Disarm becomes Displaced=1.
 					now2 = now2.Add(2 * time.Second)
@@ -14248,12 +14484,12 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 						switch op {
 						case 0, 1:
 							// Submit a command (either fast-ACK settled or timed-out commit_unknown).
-							actions := []string{ActionHoldPosition, ActionDisarm, ActionModeTeleop}
+							actions := []string{ActionHoldPosition, ActionModeTeleop}
 							if curTierStr == uxsvocab.LinkTierSITLLocal {
-								actions = append(actions, ActionSITLCompanionBlackout)
+								actions = append(actions, ActionDisarm, ActionSITLCompanionBlackout)
 							}
 							act := actions[rng.Intn(len(actions))]
-							settleFast := !isSITLOnlyAction(act) && rng.Intn(3) == 0
+							settleFast := !isSITLFaultAction(act) && rng.Intn(3) == 0
 							curNow = curNow.Add(15 * time.Millisecond)
 							targets.set(mavlink.ActuationTarget{
 								SysID:                   1,
@@ -14300,7 +14536,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 								}
 								model = append(model, &refCmd{
 									id: res.CommandID, cmdID: int(res.CmdID), peer: curPeer, domain: curDomainStr,
-									sitlOnly: false, terminal: isTerm, wantPhase: res.Phase, wantAckRes: res.AckResult,
+									sitlOnly: res.CmdID == mavcodec.MAVCmdUser1, terminal: isTerm, wantPhase: res.Phase, wantAckRes: res.AckResult,
 									displaced: DisplacedIntact,
 								})
 							} else {
@@ -14312,7 +14548,7 @@ func TestServicePostRestartPeerDisplacementDefectsAndTotalOrderLaws(t *testing.T
 								emitHB()
 								mc := &refCmd{
 									id: res.CommandID, cmdID: int(res.CmdID), peer: curPeer, domain: curDomainStr,
-									sitlOnly: isSITLOnlyAction(act), terminal: false,
+									sitlOnly: res.CmdID == mavcodec.MAVCmdUser1, terminal: false,
 									wantPhase: PhaseCommitUnknown, wantAckRes: UnacknowledgedResult,
 									displaced: DisplacedIntact,
 								}
@@ -16490,4 +16726,674 @@ func TestRound3Port22188SequenceAnd257UnchangedHeartbeats(t *testing.T) {
 			t.Fatalf("second engage after 257 unchanged heartbeats = (%+v, %v), want active lease", res, err)
 		}
 	})
+}
+
+type udpLoopbackFrameSender struct {
+	conn *net.UDPConn
+
+	mu              sync.Mutex
+	failNextCmdLong error
+	sent            []sentFrameRecord
+}
+
+func (u *udpLoopbackFrameSender) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
+	_, isCmd := frame.Message.(mavcodec.CommandLong)
+	u.mu.Lock()
+	if isCmd && u.failNextCmdLong != nil {
+		err := u.failNextCmdLong
+		u.failNextCmdLong = nil
+		u.mu.Unlock()
+		return err
+	}
+	u.sent = append(u.sent, sentFrameRecord{frame: frame, peer: peer})
+	u.mu.Unlock()
+
+	raw, err := mavcodec.EncodeFrame(frame)
+	if err != nil {
+		return err
+	}
+	_, err = u.conn.WriteToUDPAddrPort(raw, peer)
+	return err
+}
+
+func (u *udpLoopbackFrameSender) lastCommandLong() (mavcodec.CommandLong, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for i := len(u.sent) - 1; i >= 0; i-- {
+		if cl, ok := u.sent[i].frame.Message.(mavcodec.CommandLong); ok {
+			return cl, true
+		}
+	}
+	return mavcodec.CommandLong{}, false
+}
+
+func (u *udpLoopbackFrameSender) commandLongCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	n := 0
+	for _, rec := range u.sent {
+		if _, ok := rec.frame.Message.(mavcodec.CommandLong); ok {
+			n++
+		}
+	}
+	return n
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServicePositionalSITLFaultLabAndOptionBArmDisarmWireParityWithMockSITL(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tracker, err := mavlink.NewTracker("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+	sender := &udpLoopbackFrameSender{conn: sink}
+	store := newFakeCommandStore()
+	svc, err := NewService(Options{
+		Org:               "boxbotix",
+		Platform:          "bbops",
+		Targets:           tracker,
+		Sender:            sender,
+		Store:             store,
+		CommandAckTimeout: 1500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	boatFailsafeIncCh := make(chan struct{}, 4)
+	rxDone := make(chan struct{})
+	go func() {
+		defer close(rxDone)
+		buf := make([]byte, 512)
+		for {
+			n, addr, rErr := sink.ReadFromUDPAddrPort(buf)
+			if rErr != nil {
+				return
+			}
+			frame, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			now := time.Now().UTC()
+			out := tracker.IngestFrame(frame, addr, now)
+			deliverTrackerOutcome(svc, out, now)
+			for _, ev := range out.Events {
+				if ev.SysID == 3 && ev.Kind == mavlink.EventKindFailsafeIncrement {
+					select {
+					case boatFailsafeIncCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		Vehicles:     3,
+		KinematicsHz: 20.0,
+		HeartbeatHz:  10.0,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	defer func() {
+		_ = swarm.Stop(context.Background())
+		_ = sink.Close()
+		<-rxDone
+	}()
+
+	waitAdmitted := func(sysid uint8) mavlink.ActuationTarget {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if tgt, ok := tracker.ActuationTarget(sysid); ok && !tgt.CurrentLinkHbUnconfirmed && tgt.PeerAddr.IsValid() {
+				return tgt
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for admitted sysid %d", sysid)
+		return mavlink.ActuationTarget{}
+	}
+	waitAdmitted(1)
+	waitAdmitted(2)
+	waitAdmitted(3)
+
+	submitAndAwaitConfirmed := func(req CommandRequest) (CommandResult, mavcodec.CommandLong) {
+		t.Helper()
+		res, subErr := svc.SubmitCommand(ctx, req)
+		if subErr != nil {
+			t.Fatalf("SubmitCommand(%+v): %v", req, subErr)
+		}
+		cl, ok := sender.lastCommandLong()
+		if !ok {
+			t.Fatalf("SubmitCommand(%+v) recorded no CommandLong", req)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			svc.Advance(ctx, time.Now().UTC())
+			if ent, exists := store.get(res.CommandID); exists && ent.PhaseState == PhaseConfirmed && ent.AckResult == int(mavcodec.MAVResultAccepted) {
+				return res, cl
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		ent, _ := store.get(res.CommandID)
+		t.Fatalf("SubmitCommand(%+v) did not reach PhaseConfirmed: %+v", req, ent)
+		return CommandResult{}, mavcodec.CommandLong{}
+	}
+
+	// 1. Invalid blackout & CRSF parameters fail closed locally (400 invalid_command_param) with 0 UDP packets.
+	beforeBad := sender.commandLongCount()
+	for _, badBlackout := range []float64{-1, -0.5, 0.5, 1e-9, 16_777_217} {
+		_, badErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout, Param1: badBlackout})
+		var ce *ControlError
+		if !errors.As(badErr, &ce) || ce.Status != http.StatusBadRequest || ce.Code != "invalid_command_param" {
+			t.Fatalf("bad blackout param1=%v err=%v, want 400 invalid_command_param", badBlackout, badErr)
+		}
+	}
+	for _, badCRSF := range []float64{-1, -0.1, 0.5, 2, 1e-100} {
+		_, badErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCRSFOverride, Param1: badCRSF})
+		var ce *ControlError
+		if !errors.As(badErr, &ce) || ce.Status != http.StatusBadRequest || ce.Code != "invalid_command_param" {
+			t.Fatalf("bad crsf param1=%v err=%v, want 400 invalid_command_param", badCRSF, badErr)
+		}
+	}
+	if got := sender.commandLongCount(); got != beforeBad {
+		t.Fatalf("invalid parameter requests transmitted %d #76 frames, want 0", got-beforeBad)
+	}
+
+	// 2. Zero-start peer (Quadcopter #1, CrossCurrentNED == [0, 0]): default 350ms blackout, boundary 1ms blackout,
+	//    CRSF 1 -> P1 (blocking Arm/Disarm with 409 authority_preempted) -> CRSF 0 -> P2, Disarm, and Arm.
+	_, clDefaultBlackout := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout})
+	if clDefaultBlackout.Command != mavcodec.MAVCmdUser1 || clDefaultBlackout.Param1 != 350 ||
+		clDefaultBlackout.Param2 != -1 || clDefaultBlackout.Param3 != 0 || clDefaultBlackout.Param4 != 0 || clDefaultBlackout.Param5 != -1 {
+		t.Fatalf("default blackout CommandLong = %+v, want positional USER_1 (350, -1, 0, 0, -1)", clDefaultBlackout)
+	}
+	if st1, _ := swarm.VehicleState(1); !st1.Armed || st1.CrossCurrentNED != [2]float64{0, 0} || st1.FailsafeCount != 1 {
+		t.Fatalf("Quadcopter #1 after default blackout = %+v, want Armed=true CrossCurrent=[0,0] FailsafeCount=1", st1)
+	}
+	// Wait for 350ms blackout recovery to companion-teleop.
+	recDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(recDeadline) {
+		st1, _ := swarm.VehicleState(1)
+		tgt1, _ := tracker.ActuationTarget(1)
+		if st1.Authority == mavcodec.AuthorityCompanionTeleop && tgt1.Authority == uxsvocab.AuthorityCompanionTeleop {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Boundary 1ms blackout succeeds without unintended disarm or CRSF flip.
+	_, clMinBlackout := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout, Param1: 1})
+	if clMinBlackout.Param1 != 1 || clMinBlackout.Param2 != -1 || clMinBlackout.Param5 != -1 {
+		t.Fatalf("1ms blackout CommandLong = %+v", clMinBlackout)
+	}
+	recDeadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(recDeadline) {
+		st1, _ := swarm.VehicleState(1)
+		tgt1, _ := tracker.ActuationTarget(1)
+		if st1.Authority == mavcodec.AuthorityCompanionTeleop && tgt1.Authority == uxsvocab.AuthorityCompanionTeleop {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	fsBeforeCRSF, _ := swarm.VehicleState(1)
+	_, clCRSFOn := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionSITLCRSFOverride, Param1: 1})
+	if clCRSFOn.Param1 != 0 || clCRSFOn.Param2 != 1 || clCRSFOn.Param3 != 0 || clCRSFOn.Param4 != 0 || clCRSFOn.Param5 != -1 {
+		t.Fatalf("CRSF on CommandLong = %+v, want (0, 1, 0, 0, -1)", clCRSFOn)
+	}
+	stAfterCRSFOn, _ := swarm.VehicleState(1)
+	if !stAfterCRSFOn.Armed || stAfterCRSFOn.Authority != mavcodec.AuthorityDirectCRSFOverride || stAfterCRSFOn.FailsafeCount != fsBeforeCRSF.FailsafeCount {
+		t.Fatalf("Quadcopter #1 after CRSF on = %+v (prev failsafes=%d)", stAfterCRSFOn, fsBeforeCRSF.FailsafeCount)
+	}
+	// Wait for tracker to observe P1 so operator preemption blocks Arm and Disarm.
+	p1Deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(p1Deadline) {
+		if tgt1, _ := tracker.ActuationTarget(1); tgt1.Authority == uxsvocab.AuthorityDirectCRSFOverride {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	beforeP1Refusals := sender.commandLongCount()
+	for _, blockedAct := range []string{ActionArm, ActionDisarm} {
+		_, p1Err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: blockedAct})
+		var ce *ControlError
+		if !errors.As(p1Err, &ce) || ce.Status != http.StatusConflict || ce.Code != "authority_preempted" {
+			t.Fatalf("P1 %s err=%v, want 409 authority_preempted", blockedAct, p1Err)
+		}
+	}
+	if got := sender.commandLongCount(); got != beforeP1Refusals {
+		t.Fatalf("P1-blocked Arm/Disarm transmitted %d frames, want 0", got-beforeP1Refusals)
+	}
+
+	// Fault action sitl-crsf-override with explicit Param1=0 remains exempt from P1 and restores P2!
+	_, clCRSFOff := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionSITLCRSFOverride, Param1: 0})
+	if clCRSFOff.Param1 != 0 || clCRSFOff.Param2 != 0 || clCRSFOff.Param3 != 0 || clCRSFOff.Param4 != 0 || clCRSFOff.Param5 != -1 {
+		t.Fatalf("CRSF off CommandLong = %+v, want (0, 0, 0, 0, -1)", clCRSFOff)
+	}
+	p2Deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(p2Deadline) {
+		st1, _ := swarm.VehicleState(1)
+		tgt1, _ := tracker.ActuationTarget(1)
+		if st1.Armed && st1.Authority == mavcodec.AuthorityCompanionTeleop && tgt1.Authority == uxsvocab.AuthorityCompanionTeleop {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	_, clDisarm1 := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionDisarm})
+	if clDisarm1.Param1 != 0 || clDisarm1.Param2 != -1 || clDisarm1.Param3 != 0 || clDisarm1.Param4 != 0 || clDisarm1.Param5 != 0 {
+		t.Fatalf("Quadcopter #1 Disarm CommandLong = %+v, want (0, -1, 0, 0, 0)", clDisarm1)
+	}
+	if st1, _ := swarm.VehicleState(1); st1.Armed || st1.Mode != mavcodec.ModeDisarmed {
+		t.Fatalf("Quadcopter #1 after Disarm = %+v, want Armed=false ModeDisarmed", st1)
+	}
+
+	_, clArm1 := submitAndAwaitConfirmed(CommandRequest{SysID: 1, Action: ActionArm})
+	if clArm1.Param1 != 0 || clArm1.Param2 != -1 || clArm1.Param3 != 0 || clArm1.Param4 != 0 || clArm1.Param5 != 1 {
+		t.Fatalf("Quadcopter #1 Arm CommandLong = %+v, want (0, -1, 0, 0, 1)", clArm1)
+	}
+	if st1, _ := swarm.VehicleState(1); !st1.Armed || st1.Mode != mavcodec.ModeTeleopVelocity {
+		t.Fatalf("Quadcopter #1 after Arm = %+v, want Armed=true ModeTeleopVelocity", st1)
+	}
+
+	// 3. Session-commanded [N, E] drift preservation on SurfaceBoat #3 across failed send, blackout, CRSF 1/0,
+	//    armed P4 emergency Disarm, Arm, and explicit [0, 0] clear followed by switch.
+	_, clDrift := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCrossCurrent, Param1: 2.25, Param2: -1.5})
+	if clDrift.Param1 != 0 || clDrift.Param2 != -1 || clDrift.Param3 != 2.25 || clDrift.Param4 != -1.5 || clDrift.Param5 != -1 {
+		t.Fatalf("SurfaceBoat #3 cross-current CommandLong = %+v, want (0, -1, 2.25, -1.5, -1)", clDrift)
+	}
+	if st3, _ := swarm.VehicleState(3); st3.CrossCurrentNED != [2]float64{2.25, -1.5} {
+		t.Fatalf("SurfaceBoat #3 CrossCurrentNED = %v, want [2.25 -1.5]", st3.CrossCurrentNED)
+	}
+
+	// A failed SendFrame on ActionSITLCrossCurrent MUST NOT poison tracked [2.25, -1.5] drift!
+	sender.mu.Lock()
+	sender.failNextCmdLong = errors.New("simulated UDP write error")
+	sender.mu.Unlock()
+	if _, failErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionSITLCrossCurrent, Param1: 9.5, Param2: 9.5}); failErr == nil {
+		t.Fatal("expected simulated UDP write error on ActionSITLCrossCurrent")
+	}
+
+	// Blackout, CRSF 1, CRSF 0, armed P4 emergency Disarm, and Arm ALL preserve [2.25, -1.5]!
+	for {
+		select {
+		case <-boatFailsafeIncCh:
+		default:
+			goto drainedBoatFailsafeInc
+		}
+	}
+drainedBoatFailsafeInc:
+	_, clBoatBlackout := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCompanionBlackout, Param1: 1400})
+	if clBoatBlackout.Param3 != 2.25 || clBoatBlackout.Param4 != -1.5 {
+		t.Fatalf("Boat blackout lost tracked drift: %+v", clBoatBlackout)
+	}
+	// Await post-deliverTrackerOutcome delivery of SurfaceBoat #3's blackout failsafe_increment
+	// (the P4 heartbeat was already sent right after the blackout ACK under the simulator lock),
+	// then assert armed P4 before checking Arm preemption and confirmed emergency Disarm.
+	select {
+	case <-boatFailsafeIncCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SurfaceBoat #3 failsafe_increment delivery before emergency Disarm")
+	}
+	tgt3ArmedP4, okArmedP4 := tracker.ActuationTarget(3)
+	if !okArmedP4 || tgt3ArmedP4.Authority != uxsvocab.AuthorityMCUFailsafe || !tgt3ArmedP4.Armed {
+		t.Fatalf("SurfaceBoat #3 target after failsafe_increment = (%+v, %v), want armed mcu-failsafe", tgt3ArmedP4, okArmedP4)
+	}
+	var armedP4CE *ControlError
+	if _, p4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm}); !errors.As(p4ArmErr, &armedP4CE) ||
+		armedP4CE.Status != http.StatusConflict || armedP4CE.Code != "authority_preempted" {
+		t.Fatalf("armed P4 ActionArm err=%v, want 409 authority_preempted", p4ArmErr)
+	}
+	_, clBoatP4Disarm := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionDisarm})
+	if clBoatP4Disarm.Param3 != 2.25 || clBoatP4Disarm.Param4 != -1.5 || clBoatP4Disarm.Param5 != 0 {
+		t.Fatalf("Boat P4 emergency Disarm CommandLong = %+v", clBoatP4Disarm)
+	}
+	if st3, _ := swarm.VehicleState(3); st3.Armed || st3.CrossCurrentNED != [2]float64{2.25, -1.5} {
+		t.Fatalf("SurfaceBoat #3 after P4 emergency Disarm = %+v, want Armed=false CrossCurrent=[2.25 -1.5]", st3)
+	}
+	// While disarmed in P4 (before 1400ms blackout expires), ActionArm MUST STILL fail with 409 authority_preempted!
+	disarmedP4Deadline := time.Now().Add(time.Second)
+	for time.Now().Before(disarmedP4Deadline) {
+		if tgt3, _ := tracker.ActuationTarget(3); tgt3.Authority == uxsvocab.AuthorityMCUFailsafe && !tgt3.Armed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tgt3DisarmedP4, okDisarmedP4 := tracker.ActuationTarget(3)
+	if !okDisarmedP4 || tgt3DisarmedP4.Authority != uxsvocab.AuthorityMCUFailsafe || tgt3DisarmedP4.Armed {
+		t.Fatalf("SurfaceBoat #3 target after P4 emergency Disarm = (%+v, %v), want disarmed mcu-failsafe", tgt3DisarmedP4, okDisarmedP4)
+	}
+	_, disarmedP4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm})
+	var disarmedP4CE *ControlError
+	if !errors.As(disarmedP4ArmErr, &disarmedP4CE) || disarmedP4CE.Status != http.StatusConflict || disarmedP4CE.Code != "authority_preempted" {
+		t.Fatalf("disarmed P4 ActionArm err=%v, want 409 authority_preempted", disarmedP4ArmErr)
+	}
+	// Wait for 1400ms blackout to recover to companion-teleop, then re-arm and toggle CRSF 1 -> 0!
+	boatRecDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(boatRecDeadline) {
+		st3, _ := swarm.VehicleState(3)
+		tgt3, _ := tracker.ActuationTarget(3)
+		if st3.Authority == mavcodec.AuthorityCompanionTeleop && tgt3.Authority == uxsvocab.AuthorityCompanionTeleop {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_, clBoatArm := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionArm})
+	if clBoatArm.Param3 != 2.25 || clBoatArm.Param4 != -1.5 || clBoatArm.Param5 != 1 {
+		t.Fatalf("Boat Arm CommandLong = %+v", clBoatArm)
+	}
+	_, clBoatCRSFOn := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCRSFOverride, Param1: 1})
+	_, clBoatCRSFOff := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCRSFOverride, Param1: 0})
+	if clBoatCRSFOn.Param3 != 2.25 || clBoatCRSFOn.Param4 != -1.5 || clBoatCRSFOff.Param3 != 2.25 || clBoatCRSFOff.Param4 != -1.5 {
+		t.Fatalf("Boat CRSF toggle lost tracked drift: on=%+v off=%+v", clBoatCRSFOn, clBoatCRSFOff)
+	}
+	if st3, _ := swarm.VehicleState(3); !st3.Armed || st3.CrossCurrentNED != [2]float64{2.25, -1.5} {
+		t.Fatalf("SurfaceBoat #3 after blackout/disarm/arm/CRSF sequence = %+v, want Armed=true CrossCurrent=[2.25 -1.5]", st3)
+	}
+
+	// Explicit [-0.0, 0.0] clear resets CrossCurrentNED to [+0, +0] and stays [0, 0] across a subsequent switch!
+	negZero := math.Copysign(0, -1)
+	_, clClear := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCrossCurrent, Param1: negZero, Param2: negZero})
+	if clClear.Param3 != 0 || clClear.Param4 != 0 || math.Signbit(float64(clClear.Param3)) || math.Signbit(float64(clClear.Param4)) {
+		t.Fatalf("explicit [-0, -0] clear CommandLong = %+v, want unsigned +0/+0", clClear)
+	}
+	_, clAfterClear := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCRSFOverride, Param1: 0})
+	if clAfterClear.Param3 != 0 || clAfterClear.Param4 != 0 {
+		t.Fatalf("switch after explicit [0, 0] clear stamped non-zero drift: %+v", clAfterClear)
+	}
+	if st3, _ := swarm.VehicleState(3); st3.CrossCurrentNED != [2]float64{0, 0} {
+		t.Fatalf("SurfaceBoat #3 after explicit clear + switch = %+v, want [0 0]", st3.CrossCurrentNED)
+	}
+
+	// 4. Unit checks on non-SITL 403 hardware-switch message, boundary maxExactSITLBlackoutMs (16_777_216),
+	//    disarmed/uncertain P4 Arm refusal vs HoldPosition pass-through, and session/incarnation drift reset.
+	unitTargets := newFakeTargetSource()
+	unitSender := &fakeFrameSender{}
+	unitStore := newFakeCommandStore()
+	unitNow := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	unitSvc, err := NewService(Options{
+		Org: "boxbotix", Platform: "bbops", Targets: unitTargets, Sender: unitSender, Store: unitStore,
+		Now: func() time.Time { return unitNow },
+	})
+	if err != nil {
+		t.Fatalf("NewService(unit): %v", err)
+	}
+	unitPeer := netip.MustParseAddrPort("127.0.0.1:29551")
+	unitVKey, _ := uxsvocab.FormatVehicleKey(unitPeer, 1)
+	for _, tier := range []string{uxsvocab.LinkTierDirectBench, uxsvocab.LinkTierMeshHighRate, uxsvocab.LinkTierMeshSupervisory} {
+		unitTargets.set(mavlink.ActuationTarget{
+			SysID: 1, EntityID: "boxbotix.bbops.robotics.uxs.vehicle.1", PeerAddr: unitPeer,
+			Domain: uxsvocab.DomainQuadcopter, Authority: uxsvocab.AuthorityCompanionTeleop,
+			CompanionMode: uxsvocab.ModeDisarmed, LinkTier: tier,
+		})
+		for _, act := range []string{ActionArm, ActionDisarm} {
+			_, tierErr := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: act})
+			var ce *ControlError
+			if !errors.As(tierErr, &ce) || ce.Status != http.StatusForbidden || ce.Code != "sitl_only_action" ||
+				!strings.Contains(ce.Message, "Use RC hardware arm switch") {
+				t.Fatalf("tier=%s action=%s err=%v, want 403 sitl_only_action naming 'Use RC hardware arm switch'", tier, act, tierErr)
+			}
+		}
+		_, faultErr := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout})
+		var faultCE *ControlError
+		if !errors.As(faultErr, &faultCE) || faultCE.Status != http.StatusForbidden || faultCE.Code != "sitl_only_action" ||
+			strings.Contains(faultCE.Message, "Use RC hardware arm switch") {
+			t.Fatalf("tier=%s blackout err=%v, want 403 sitl_only_action without hardware-switch suffix", tier, faultErr)
+		}
+	}
+	if len(unitSender.snapshot()) != 0 {
+		t.Fatalf("non-SITL refusals emitted %d frames, want 0", len(unitSender.snapshot()))
+	}
+
+	// Uncertain disarmed P4 blocks ActionArm while keeping disarmed HoldPosition eligible.
+	for _, uncertain := range []bool{false, true} {
+		tgtP4 := mavlink.ActuationTarget{
+			SysID: 1, EntityID: "boxbotix.bbops.robotics.uxs.vehicle.1", PeerAddr: unitPeer,
+			Domain: uxsvocab.DomainQuadcopter, Armed: false, LinkTier: uxsvocab.LinkTierSITLLocal,
+			CompanionMode: uxsvocab.ModeDisarmed, Authority: uxsvocab.AuthorityMCUFailsafe,
+		}
+		if uncertain {
+			tgtP4.Authority = uxsvocab.AuthorityCompanionTeleop
+			tgtP4.TeleopUncertain = true
+			tgtP4.UncertainAuthority = uxsvocab.AuthorityMCUFailsafe
+			tgtP4.UncertainArmed = false
+		}
+		unitTargets.set(tgtP4)
+		_, armErr := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+		var ce *ControlError
+		if !errors.As(armErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "authority_preempted" {
+			t.Fatalf("uncertain=%v disarmed P4 ActionArm err=%v, want 409 authority_preempted", uncertain, armErr)
+		}
+		if _, holdErr := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition}); holdErr != nil {
+			t.Fatalf("uncertain=%v disarmed P4 HoldPosition err=%v, want nil", uncertain, holdErr)
+		}
+		unitSvc.OnCommandAck(1, mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultDenied}, unitNow)
+	}
+
+	// Max exact u32 blackout boundary (16_777_216 ms) + incarnation rollover & eviction drift reset.
+	unitTargets.set(mavlink.ActuationTarget{
+		SysID: 1, EntityID: "boxbotix.bbops.robotics.uxs.vehicle.1", PeerAddr: unitPeer,
+		Domain: uxsvocab.DomainSurfaceBoat, Armed: true, LinkTier: uxsvocab.LinkTierSITLLocal,
+		CompanionMode: uxsvocab.ModeTeleopVelocity, Authority: uxsvocab.AuthorityCompanionTeleop,
+		SessionGen: 1, AuthorityIncarnation: "inc-1",
+	})
+	if _, err := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCrossCurrent, Param1: 1.5, Param2: -0.75}); err != nil {
+		t.Fatalf("seed unit drift: %v", err)
+	}
+	unitSvc.OnCommandAck(1, mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted}, unitNow)
+
+	if _, err := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCompanionBlackout, Param1: 16_777_216}); err != nil {
+		t.Fatalf("boundary 16_777_216 blackout: %v", err)
+	}
+	snaps := unitSender.snapshot()
+	lastCL := snaps[len(snaps)-1].frame.Message.(mavcodec.CommandLong)
+	if lastCL.Param1 != 16_777_216 || lastCL.Param3 != 1.5 || lastCL.Param4 != -0.75 {
+		t.Fatalf("boundary 16_777_216 CommandLong = %+v", lastCL)
+	}
+	unitSvc.OnCommandAck(1, mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted}, unitNow)
+
+	// AuthorityIncarnation rollover ("inc-1" -> "inc-2") clears sitlDrift back to [0, 0].
+	unitTargets.set(mavlink.ActuationTarget{
+		SysID: 1, EntityID: "boxbotix.bbops.robotics.uxs.vehicle.1", PeerAddr: unitPeer,
+		Domain: uxsvocab.DomainSurfaceBoat, Armed: true, LinkTier: uxsvocab.LinkTierSITLLocal,
+		CompanionMode: uxsvocab.ModeTeleopVelocity, Authority: uxsvocab.AuthorityCompanionTeleop,
+		SessionGen: 1, AuthorityIncarnation: "inc-2",
+	})
+	if _, err := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
+		t.Fatalf("post-incarnation Disarm: %v", err)
+	}
+	snaps = unitSender.snapshot()
+	incCL := snaps[len(snaps)-1].frame.Message.(mavcodec.CommandLong)
+	if incCL.Param3 != 0 || incCL.Param4 != 0 {
+		t.Fatalf("AuthorityIncarnation rollover failed to clear sitlDrift: %+v", incCL)
+	}
+	unitSvc.OnCommandAck(1, mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted}, unitNow)
+
+	// Re-seed drift, then evict session (SessionGen 1 -> 2) and verify sitlDrift resets to [0, 0].
+	if _, err := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionSITLCrossCurrent, Param1: 3.0, Param2: 1.0}); err != nil {
+		t.Fatalf("re-seed drift: %v", err)
+	}
+	unitSvc.OnCommandAck(1, mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted}, unitNow)
+	unitSvc.OnSessionEvicted(mavlink.EvictedSession{VehicleKey: unitVKey, SysID: 1, SessionGen: 1})
+	unitTargets.set(mavlink.ActuationTarget{
+		SysID: 1, EntityID: "boxbotix.bbops.robotics.uxs.vehicle.1", PeerAddr: unitPeer,
+		Domain: uxsvocab.DomainSurfaceBoat, Armed: false, LinkTier: uxsvocab.LinkTierSITLLocal,
+		CompanionMode: uxsvocab.ModeDisarmed, Authority: uxsvocab.AuthorityCompanionTeleop,
+		SessionGen: 2, AuthorityIncarnation: "inc-3",
+	})
+	if _, err := unitSvc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm}); err != nil {
+		t.Fatalf("post-eviction Arm: %v", err)
+	}
+	snaps = unitSender.snapshot()
+	evictCL := snaps[len(snaps)-1].frame.Message.(mavcodec.CommandLong)
+	if evictCL.Param3 != 0 || evictCL.Param4 != 0 || evictCL.Param5 != 1 {
+		t.Fatalf("OnSessionEvicted failed to clear sitlDrift: %+v", evictCL)
+	}
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServiceDual400Vs31010ArmDisarmRecoveryContinuity(t *testing.T) {
+	ctx := context.Background()
+	peerBench := netip.MustParseAddrPort("127.0.0.1:29601")
+	peerFlip := netip.MustParseAddrPort("127.0.0.1:29602")
+	targetBenchID, err := uxsvocab.VehicleEntityIDForEndpoint("boxbotix", "bbops", peerBench, 1)
+	if err != nil {
+		t.Fatalf("VehicleEntityIDForEndpoint(peerBench): %v", err)
+	}
+	targetFlipID, err := uxsvocab.VehicleEntityIDForEndpoint("boxbotix", "bbops", peerFlip, 2)
+	if err != nil {
+		t.Fatalf("VehicleEntityIDForEndpoint(peerFlip): %v", err)
+	}
+
+	for _, admitBeforeRecovery := range []bool{true, false} {
+		t.Run(fmt.Sprintf("admitBeforeRecovery=%v", admitBeforeRecovery), func(t *testing.T) {
+			store := newFakeCommandStore()
+			tBase := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+
+			legacy400OpenID := "boxbotix.bbops.robotics.uxs.command.s1t100noldboot01c1"
+			legacy400TerminalID := "boxbotix.bbops.robotics.uxs.command.s1t090noldboot01c0"
+			sitl31010OpenID := "boxbotix.bbops.robotics.uxs.command.s2t100noldboot01c2"
+			sitl31010TerminalID := "boxbotix.bbops.robotics.uxs.command.s2t090noldboot01c0"
+
+			for _, row := range []*CommandEntity{
+				{
+					ID: legacy400TerminalID, PhaseState: PhaseConfirmed, Target: targetBenchID,
+					SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionArm,
+					Peer: peerBench.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierDirectBench,
+					AckResult: int(mavcodec.MAVResultAccepted), AckAccounted: 1, AckPoolMask: ackPoolFormatV2Bit | 1,
+					Displaced: DisplacedIntact, Detail: "Accepted by vehicle",
+					IssuedMs: tBase.UnixMilli(), UpdatedMs: tBase.Add(50 * time.Millisecond).UnixMilli(),
+				},
+				{
+					ID: legacy400OpenID, PhaseState: PhaseCommitUnknown, Target: targetBenchID,
+					SysID: 1, CmdID: int(mavcodec.MAVCmdComponentArmDisarm), Action: ActionDisarm,
+					Peer: peerBench.String(), Domain: uxsvocab.DomainQuadcopter, LinkTier: uxsvocab.LinkTierDirectBench,
+					AckResult: UnacknowledgedResult, AckAccounted: 0, AckPoolMask: ackPoolFormatV2Bit,
+					Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+					IssuedMs: tBase.Add(100 * time.Millisecond).UnixMilli(), UpdatedMs: tBase.Add(1600 * time.Millisecond).UnixMilli(),
+				},
+				{
+					ID: sitl31010TerminalID, PhaseState: PhaseConfirmed, Target: targetFlipID,
+					SysID: 2, CmdID: int(mavcodec.MAVCmdUser1), Action: ActionArm,
+					Peer: peerFlip.String(), Domain: uxsvocab.DomainRover, LinkTier: uxsvocab.LinkTierSITLLocal,
+					AckResult: int(mavcodec.MAVResultAccepted), AckAccounted: 1, AckPoolMask: ackPoolFormatV2Bit | 1,
+					Displaced: DisplacedIntact, Detail: "Accepted by vehicle",
+					IssuedMs: tBase.UnixMilli(), UpdatedMs: tBase.Add(50 * time.Millisecond).UnixMilli(),
+				},
+				{
+					ID: sitl31010OpenID, PhaseState: PhaseCommitUnknown, Target: targetFlipID,
+					SysID: 2, CmdID: int(mavcodec.MAVCmdUser1), Action: ActionDisarm,
+					Peer: peerFlip.String(), Domain: uxsvocab.DomainRover, LinkTier: uxsvocab.LinkTierSITLLocal,
+					AckResult: UnacknowledgedResult, AckAccounted: 0, AckPoolMask: ackPoolFormatV2Bit,
+					Displaced: DisplacedIntact, Detail: CommitUnknownDetail,
+					IssuedMs: tBase.Add(100 * time.Millisecond).UnixMilli(), UpdatedMs: tBase.Add(1600 * time.Millisecond).UnixMilli(),
+				},
+			} {
+				if err := store.Create(ctx, row); err != nil {
+					t.Fatalf("seed %s: %v", row.ID, err)
+				}
+			}
+
+			tr, err := mavlink.NewTracker("boxbotix", "bbops")
+			if err != nil {
+				t.Fatalf("NewTracker: %v", err)
+			}
+			now := tBase.Add(3 * time.Second)
+			svc, err := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: tr, Sender: &fakeFrameSender{}, Store: store,
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("NewService: %v", err)
+			}
+
+			admitPeersOnDirectBench := func() {
+				deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 10, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierDirectBench), peerBench, now), now)
+				deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 2, 10, mavcodec.DomainRover, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierDirectBench), peerFlip, now), now)
+			}
+
+			if admitBeforeRecovery {
+				admitPeersOnDirectBench()
+				now = now.Add(20 * time.Millisecond)
+				svc.Advance(ctx, now)
+			} else {
+				svc.Advance(ctx, now)
+				now = now.Add(20 * time.Millisecond)
+				admitPeersOnDirectBench()
+				now = now.Add(20 * time.Millisecond)
+				svc.Advance(ctx, now)
+			}
+
+			// 1. Pre-upgrade CmdID=400 bench Disarm MUST remain DisplacedIntact (-1), NOT falsely displaced!
+			got400 := lookupStoredEntity(t, store, legacy400OpenID)
+			if got400.Displaced != DisplacedIntact || got400.PhaseState != PhaseCommitUnknown {
+				t.Fatalf("pre-upgrade CmdID=400 bench row falsely displaced on recovery: %+v", got400)
+			}
+			// 2. Post-upgrade CmdID=31010 SITL Disarm returning on direct-bench MUST be marked DisplacedBroken (1)!
+			got31010 := lookupStoredEntity(t, store, sitl31010OpenID)
+			if got31010.Displaced != DisplacedBroken || got31010.PhaseState != PhaseCommitUnknown {
+				t.Fatalf("CmdID=31010 SITL row returning on direct-bench failed to displace: %+v", got31010)
+			}
+			// 3. Settled terminal rows remain completely untouched.
+			for _, termID := range []string{legacy400TerminalID, sitl31010TerminalID} {
+				gotTerm := lookupStoredEntity(t, store, termID)
+				if gotTerm.PhaseState != PhaseConfirmed || gotTerm.Displaced != DisplacedIntact {
+					t.Fatalf("terminal row %s mutated during recovery: %+v", termID, gotTerm)
+				}
+			}
+
+			// 4. Recovered commands carry ackAmbiguous=true across restart: an incoming #77 DENIED (Result=2) on CmdID=400
+			//    from direct-bench peerBench records AckAccounted=1 and bit 2 in the 400 pool while keeping DisplacedIntact=-1
+			//    (isolated from the 31010 pool), whereas sitl31010OpenID remains DisplacedBroken=1 and PhaseCommitUnknown.
+			now = now.Add(30 * time.Millisecond)
+			deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+				Sequence: 11, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdComponentArmDisarm, Result: mavcodec.MAVResultDenied},
+			}, peerBench, now), now)
+			deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+				Sequence: 11, SystemID: 2, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
+			}, peerFlip, now), now)
+
+			deniedBit := 1 << int(mavcodec.MAVResultDenied)
+			got400Accounted := lookupStoredEntity(t, store, legacy400OpenID)
+			if got400Accounted.PhaseState != PhaseCommitUnknown || got400Accounted.Displaced != DisplacedIntact ||
+				got400Accounted.AckAccounted != 1 || (got400Accounted.AckPoolMask&deniedBit) == 0 {
+				t.Fatalf("pre-upgrade CmdID=400 bench row failed continuity/pool check on direct-bench: %+v", got400Accounted)
+			}
+			got31010AfterAck := lookupStoredEntity(t, store, sitl31010OpenID)
+			if got31010AfterAck.PhaseState != PhaseCommitUnknown || got31010AfterAck.AckResult != UnacknowledgedResult ||
+				got31010AfterAck.Displaced != DisplacedBroken {
+				t.Fatalf("displaced CmdID=31010 row failed continuity fence on direct-bench 31010 ACK: %+v", got31010AfterAck)
+			}
+
+			// 5. Moreover, legacy400OpenID's 400 ACK pool does NOT taint the 31010 ACK pool on peerBench:
+			//    if peerBench switches to sitl-local, a fresh 31010 ActionArm settles cleanly to PhaseConfirmed!
+			now = now.Add(30 * time.Millisecond)
+			deliverTrackerOutcome(svc, tr.IngestFrame(makeHBWithDomainAndTier(t, 1, 12, mavcodec.DomainQuadcopter, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop, mavcodec.LinkTierSITLLocal), peerBench, now), now)
+			freshArm, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+			if err != nil {
+				t.Fatalf("fresh sitl-local ActionArm on peerBench: %v", err)
+			}
+			now = now.Add(10 * time.Millisecond)
+			deliverTrackerOutcome(svc, tr.IngestFrame(mavcodec.Frame{
+				Sequence: 13, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+			}, peerBench, now), now)
+			gotFreshArm := lookupStoredEntity(t, store, freshArm.CommandID)
+			if gotFreshArm.PhaseState != PhaseConfirmed || gotFreshArm.AckResult != int(mavcodec.MAVResultAccepted) {
+				t.Fatalf("fresh 31010 ActionArm tainted by pre-upgrade 400 pool: %+v", gotFreshArm)
+			}
+		})
+	}
 }

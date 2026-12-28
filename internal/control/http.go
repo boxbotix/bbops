@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +40,65 @@ type Envelope[T any] struct {
 type ErrorDetail struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// UnmarshalJSON decodes a CommandRequest while preserving both "param1" presence and
+// its exact RFC 8259 numeric token so discrete integer actions (sitl-crsf-override and
+// sitl-companion-blackout) validate exact integers before IEEE-754 float64 underflow
+// or rounding, while rejecting quoted numbers and non-number tokens as invalid JSON.
+func (r *CommandRequest) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	type wireCommandRequest struct {
+		VehicleID string          `json:"vehicle_id,omitempty"`
+		SysID     uint8           `json:"sysid,omitempty"`
+		Action    string          `json:"action"`
+		Param1    json.RawMessage `json:"param1"`
+		Param2    float64         `json:"param2,omitempty"`
+		Param3    float64         `json:"param3,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var wire wireCommandRequest
+	if err := dec.Decode(&wire); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON content")
+	}
+	*r = CommandRequest{
+		VehicleID:       wire.VehicleID,
+		SysID:           wire.SysID,
+		Action:          wire.Action,
+		Param2:          wire.Param2,
+		Param3:          wire.Param3,
+		decodedFromJSON: true,
+	}
+	rawParam1 := bytes.TrimSpace(wire.Param1)
+	if len(rawParam1) > 0 && !bytes.Equal(rawParam1, []byte("null")) {
+		rawToken := string(rawParam1)
+		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+			return errors.New("param1 must be a JSON number")
+		}
+		parsed, _ := strconv.ParseFloat(rawToken, 64)
+		r.hasParam1 = true
+		r.rawParam1 = rawToken
+		r.Param1 = parsed
+	}
+	return nil
+}
+
+// parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
+// integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
+func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsUint64() || r.Num().Uint64() > uint64(maxVal) {
+		return 0, false
+	}
+	return uint32(r.Num().Uint64()), true
 }
 
 // ServeCommand handles POST /control/command after host middleware validates

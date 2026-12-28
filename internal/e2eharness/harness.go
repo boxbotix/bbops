@@ -1231,42 +1231,56 @@ func (s *Stack) handleOutboundFrameLocked(vs *vehicleSimState, frame mavcodec.Fr
 	}
 }
 
+const maxExactHarnessU32Ms = 16_777_216.0
+
+func cleanHarnessZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func allHarnessCommandParamsFinite(msg mavcodec.CommandLong) bool {
+	params := [7]float32{msg.Param1, msg.Param2, msg.Param3, msg.Param4, msg.Param5, msg.Param6, msg.Param7}
+	for _, p := range params {
+		v := float64(p)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func exactHarnessU32Ms(val float32) (uint32, bool) {
+	v := float64(val)
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > maxExactHarnessU32Ms || math.Trunc(v) != v {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+func harnessSITLSwitchParam(val float32) (value bool, present bool, ok bool) {
+	if val < 0 {
+		return false, false, true
+	}
+	if val == 0 {
+		return false, true, true
+	}
+	if val == 1 {
+		return true, true, true
+	}
+	return false, false, false
+}
+
 func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.CommandLong, now time.Time) uint8 {
-	if vs.denyAllCommands {
+	if vs.denyAllCommands || !allHarnessCommandParamsFinite(msg) {
 		return mavcodec.MAVResultDenied
 	}
 	switch msg.Command {
 	case mavcodec.MAVCmdComponentArmDisarm:
-		if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
-			return mavcodec.MAVResultDenied
-		}
-		if msg.Param1 >= 0.5 {
-			if vs.authority == mavcodec.AuthorityMCUFailsafe {
-				return mavcodec.MAVResultTemporarilyRejected
-			}
-			vs.armed = true
-			if vs.mode == mavcodec.ModeDisarmed {
-				vs.mode = mavcodec.ModeTeleopVelocity
-			}
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.flags.TeleopDeadmanClamped = false
-			return mavcodec.MAVResultAccepted
-		}
-		vs.armed = false
-		vs.mode = mavcodec.ModeDisarmed
-		vs.teleopControlled = true
-		vs.teleopActive = false
-		vs.cmdVel = [3]float64{}
-		vs.yawRateDegS = 0
-		if vs.authority == mavcodec.AuthorityMCUFailsafe {
-			vs.authority = mavcodec.AuthorityCompanionTeleop
-			vs.flags.CompanionTrunkHealthy = true
-		}
-		if !s.signingKey.IsZero() {
-			vs.verifiedDisarmCount++
-		}
-		recomputeEffectiveVelLocked(vs)
-		return mavcodec.MAVResultAccepted
+		// Matches boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/mavlink.rs:2793-2796):
+		// deny MAVLink ARM_DISARM until companion arm request frame & MCU-side checks land (bbstack#90).
+		return mavcodec.MAVResultDenied
 
 	case mavcodec.MAVCmdNavLoiterUnlim:
 		if vs.authority == mavcodec.AuthorityDirectCRSFOverride || vs.authority == mavcodec.AuthorityMCUFailsafe {
@@ -1321,18 +1335,28 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 		}
 
 	case mavcodec.MAVCmdUser1:
+		// Positional bbstack MAV_CMD_USER_1 (31010) contract:
+		// param1 = trunk_blackout_ms (exact u32 in 0..=16_777_216; 0 unchanged),
+		// param2 = crsf_override_active (<0 unchanged, 0 off, 1 on),
+		// param3, param4 = drift_ned_m_s [north, east] (water current on SurfaceBoat, wind on Quadcopter, ignored on Rover),
+		// param5 = arm_switch_high (<0 unchanged, 0 disarmed, 1 armed).
 		if vs.linkTier != mavcodec.LinkTierSITLLocal {
 			return mavcodec.MAVResultDenied
 		}
-		switch int(math.Round(float64(msg.Param1))) {
-		case 1: // Simulated companion trunk blackout (default 350ms -> MCU failsafe).
-			durMs := float64(msg.Param2)
-			if durMs <= 0 {
-				durMs = 350
-			}
-			if durMs > 2000 {
-				durMs = 2000
-			}
+		blackoutMs, ok := exactHarnessU32Ms(msg.Param1)
+		if !ok {
+			return mavcodec.MAVResultDenied
+		}
+		crsfOn, hasCRSF, ok := harnessSITLSwitchParam(msg.Param2)
+		if !ok {
+			return mavcodec.MAVResultDenied
+		}
+		armHigh, hasArm, ok := harnessSITLSwitchParam(msg.Param5)
+		if !ok {
+			return mavcodec.MAVResultDenied
+		}
+
+		if blackoutMs > 0 {
 			vs.authority = mavcodec.AuthorityMCUFailsafe
 			vs.mode = mavcodec.ModeHoldPosition
 			vs.flags.CompanionTrunkHealthy = false
@@ -1342,39 +1366,56 @@ func (s *Stack) applyVehicleCommandLocked(vs *vehicleSimState, msg mavcodec.Comm
 			vs.teleopActive = false
 			vs.cmdVel = [3]float64{}
 			vs.yawRateDegS = 0
-			vs.blackoutUntil = now.Add(time.Duration(durMs) * time.Millisecond)
-			recomputeEffectiveVelLocked(vs)
-			return mavcodec.MAVResultAccepted
-
-		case 2: // Simulated P1 CRSF override set / restore / toggle.
-			enableCRSF := msg.Param2 >= 0.5 || (math.Abs(float64(msg.Param2)) < 0.5 && vs.authority != mavcodec.AuthorityDirectCRSFOverride)
-			if enableCRSF {
+			vs.blackoutUntil = now.Add(time.Duration(blackoutMs) * time.Millisecond)
+		}
+		if hasCRSF {
+			if crsfOn {
 				vs.authority = mavcodec.AuthorityDirectCRSFOverride
 				vs.mode = mavcodec.ModeHoldPosition
 				vs.flags.TeleopDeadmanClamped = true
+				vs.teleopControlled = true
 				vs.teleopActive = false
 				vs.cmdVel = [3]float64{}
 				vs.yawRateDegS = 0
-				if vs.teleopControlled {
-					recomputeEffectiveVelLocked(vs)
-				}
-			} else {
+			} else if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
+				if vs.armed {
+					vs.mode = mavcodec.ModeTeleopVelocity
+				} else {
+					vs.mode = mavcodec.ModeDisarmed
+				}
+				vs.flags.TeleopDeadmanClamped = false
+			}
+		}
+		if hasArm {
+			vs.armed = armHigh
+			if !armHigh {
+				vs.mode = mavcodec.ModeDisarmed
+				vs.teleopControlled = true
+				vs.teleopActive = false
+				vs.cmdVel = [3]float64{}
+				vs.yawRateDegS = 0
+				if !s.signingKey.IsZero() {
+					vs.verifiedDisarmCount++
+				}
+			} else if vs.mode == mavcodec.ModeDisarmed {
 				vs.mode = mavcodec.ModeTeleopVelocity
 				vs.flags.TeleopDeadmanClamped = false
 			}
-			return mavcodec.MAVResultAccepted
-
-		case 3: // Simulated cross-current vector (m/s North, m/s East).
-			vs.crossCurrentNED = [2]float64{float64(msg.Param2), float64(msg.Param3)}
-			vs.hasInjectedCurrent = true
-			vs.teleopControlled = true
-			recomputeEffectiveVelLocked(vs)
-			return mavcodec.MAVResultAccepted
-
-		default:
-			return mavcodec.MAVResultUnsupported
 		}
+		if vs.domain != mavcodec.DomainRover {
+			dN := cleanHarnessZero(float64(msg.Param3))
+			dE := cleanHarnessZero(float64(msg.Param4))
+			vs.crossCurrentNED = [2]float64{dN, dE}
+			vs.hasInjectedCurrent = dN != 0 || dE != 0
+			if blackoutMs == 0 && !hasCRSF && !hasArm {
+				vs.teleopControlled = true
+			}
+		}
+		if vs.teleopControlled {
+			recomputeEffectiveVelLocked(vs)
+		}
+		return mavcodec.MAVResultAccepted
 
 	default:
 		return mavcodec.MAVResultUnsupported

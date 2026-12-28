@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createGraphSearchClient } from "../cortex/search-client";
 import type { GraphQLClient } from "../graphql";
 import {
+  type FleetFreshnessContext,
   buildFilmstripItems,
   buildHealthStrip,
   extractAbnormalHealthChips,
@@ -35,6 +36,7 @@ import {
 } from "../video/whep.svelte";
 import {
   type ControlClient,
+  type ControlCommandRequest,
   createControlClient,
 } from "../control/actuation.svelte";
 import Page from "../../routes/+page.svelte";
@@ -9064,7 +9066,30 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       await flushMicro();
       expect(commandCalls).toHaveLength(beforeTargetReplaceInstant);
 
-      // Fresh single click on airborne direct-bench vehB fires immediately to vehB (:14562) because direct-bench wins over flight state!
+      // Clicking disabled Disarm on airborne direct-bench vehB fires ZERO requests and renders hardware-switch reason,
+      // whereas switching vehB to sitl-local Rover enables instant Disarm and fires immediately to vehB (:14562)!
+      expect(getDisarmBtn().disabled).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="control-arm-switch-reason"]')
+          ?.textContent,
+      ).toContain("Use RC hardware arm switch");
+      getDisarmBtn().click();
+      await flushMicro();
+      expect(commandCalls).toHaveLength(beforeTargetReplaceInstant);
+
+      putPeer("127.0.0.1:14562", 1, {
+        "dc.terms.title": "UXS-1",
+        "uxs.domain.kind": "rover",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      });
+      flushSync();
+      expect(getDisarmBtn().disabled).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="control-arm-switch-reason"]'),
+      ).toBeNull();
       getDisarmBtn().click();
       await flushMicro();
       expect(commandCalls).toHaveLength(beforeTargetReplaceInstant + 1);
@@ -12864,6 +12889,501 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       skgStore.disconnect();
       vi.useRealTimers();
       setViewport(prevWidth, prevHeight);
+    }
+  });
+
+  // spec: cop-ui / Guarded Vehicle ControlPanel, LinkTier supervisory collapse, sub-2ms hardware preemption release, and SITL fault lab
+  it("disables non-SITL Arm/Disarm with hardware-switch reason while keeping sitl-local link_lost distinct, cancels active holds on non-SITL tier transition, and sends explicit 1/0 on sitl-crsf-override (#150)", async () => {
+    vi.useFakeTimers();
+    let clockMs = Date.parse("2026-12-28T14:00:00.000Z");
+    vi.setSystemTime(clockMs);
+    const nowClock = () => clockMs;
+    const flushMicro = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    const ws1Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: nowClock,
+    });
+    telemetryStore.connect();
+    ws1Rig.latest.serverOpen();
+    const skgStore = createSkgStore({ now: nowClock });
+    skgStore.ingestRawFrame(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 1 }),
+    );
+
+    const commandCalls: ControlCommandRequest[] = [];
+    let nextCmdSeq = 0;
+    const controlClient: ControlClient = {
+      async submitCommand(req) {
+        commandCalls.push({ ...req });
+        nextCmdSeq += 1;
+        return {
+          ok: true,
+          result: {
+            command_id: `boxbotix.bbops.robotics.uxs.command.s${req.sysid}c${nextCmdSeq}`,
+            sysid: req.sysid,
+            ...(req.vehicle_id ? { vehicle_id: req.vehicle_id } : {}),
+            cmd_id: 31010,
+            action: req.action,
+            phase: "pending",
+            ack_result: -1,
+            detail: "Awaiting COMMAND_ACK",
+            issued_ms: clockMs,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            lease_active: !req.stop,
+            expires_ms: clockMs + 200,
+          },
+        };
+      },
+      async getStatus() {
+        return {
+          ok: true,
+          result: {
+            signing_active: false,
+            holdoff_ms: 5000,
+            server_now_ms: clockMs,
+            vehicles: [],
+          },
+        };
+      },
+    };
+
+    let rev = 2;
+    const entityId =
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14571-s1";
+    const putVehicle = (overrides: Record<string, unknown>) => {
+      const iso = new Date(clockMs).toISOString();
+      skgStore.ingestRawFrame(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: entityId,
+          revision: rev++,
+          payload: buildVehicleStoredPayload(
+            1,
+            {
+              "dc.terms.title": "Falcon",
+              "uxs.vehicle.key": "v4-127-0-0-1-p14571-s1",
+              "uxs.vehicle.endpoint": "127.0.0.1:14571",
+              "uxs.domain.kind": "quadcopter",
+              "uxs.authority.state": "companion-teleop",
+              "uxs.mode.companion": "disarmed",
+              "uxs.link.tier": "sitl-local",
+              "uxs.health.armed": false,
+              "uxs.kinematics.ned": [0, 0, -15],
+              "uxs.kinematics.vel_ned": [0, 0, 0],
+              "uxs.health.flags": {
+                clock_sync_locked: true,
+                teleop_deadman_clamped: false,
+                crsf_link_healthy: true,
+                companion_trunk_healthy: true,
+              },
+              ...overrides,
+            },
+            {
+              org: "boxbotix",
+              platform: "bbops",
+              endpoint: "127.0.0.1:14571",
+              observedAt: iso,
+              updatedAt: iso,
+            },
+          ),
+        }),
+      );
+    };
+
+    putVehicle({});
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const getVehicle = () =>
+      skgStore.getCommandableVehicle(
+        "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14571-s1",
+      )!;
+    const makeFreshCtx = (): FleetFreshnessContext => ({
+      telemetryStatus: "connected",
+      skgStatus: "connected",
+      skgSynced: true,
+      nowMs: clockMs,
+    });
+
+    let panelApp: ReturnType<typeof mount> | null = null;
+    const remountPanel = async () => {
+      if (panelApp) {
+        unmount(panelApp);
+      }
+      panelApp = mount(ControlPanel, {
+        target: hostEl,
+        props: {
+          vehicle: getVehicle(),
+          telemetryStore,
+          skgStore,
+          freshnessContext: makeFreshCtx(),
+          client: controlClient,
+          now: nowClock,
+        },
+      });
+      flushSync();
+      await flushMicro();
+      flushSync();
+    };
+
+    try {
+      // 1. Non-sitl-local link tiers disable Arm & Disarm with "Use RC hardware arm switch", title, aria-describedby,
+      //    aligned disarmed pad/supervisory notices, and no armed-P4 emergency Disarm promise.
+      for (const tier of [
+        "direct-bench",
+        "mesh-high-rate",
+        "mesh-supervisory",
+      ] as const) {
+        clockMs += 50;
+        vi.setSystemTime(clockMs);
+        putVehicle({
+          "uxs.link.tier": tier,
+          "uxs.health.armed": false,
+          "uxs.authority.state": "companion-teleop",
+        });
+        await remountPanel();
+
+        const armBtn = hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="cmd-arm"]',
+        )!;
+        const disarmBtn = hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="cmd-disarm"]',
+        )!;
+        const reasonEl = hostEl.querySelector<HTMLElement>(
+          '[data-testid="control-arm-switch-reason"]',
+        );
+        expect(armBtn.disabled).toBe(true);
+        expect(disarmBtn.disabled).toBe(true);
+        expect(armBtn.getAttribute("title")).toBe("Use RC hardware arm switch");
+        expect(disarmBtn.getAttribute("title")).toBe(
+          "Use RC hardware arm switch",
+        );
+        expect(armBtn.getAttribute("aria-describedby")).toBe(
+          "control-arm-switch-reason",
+        );
+        expect(disarmBtn.getAttribute("aria-describedby")).toBe(
+          "control-arm-switch-reason",
+        );
+        expect(reasonEl?.textContent?.trim()).toBe(
+          "Use RC hardware arm switch",
+        );
+        expect(
+          hostEl.querySelector('[data-testid="sitl-lab-section"]'),
+        ).toBeNull();
+
+        if (tier === "mesh-supervisory") {
+          const supText =
+            hostEl.querySelector('[data-testid="control-supervisory-only"]')
+              ?.textContent ?? "";
+          expect(supText).toContain("use RC hardware arm switch");
+          expect(supText).not.toContain("or Disarm commands");
+        } else {
+          expect(
+            hostEl.querySelector('[data-testid="teleop-pad-hint"]')
+              ?.textContent,
+          ).toContain("use RC hardware arm switch");
+        }
+
+        // Armed P4 on non-sitl-local hides Arm, keeps Disarm disabled, and omits "emergency Disarm remains available".
+        clockMs += 50;
+        vi.setSystemTime(clockMs);
+        putVehicle({
+          "uxs.link.tier": tier,
+          "uxs.health.armed": true,
+          "uxs.authority.state": "mcu-failsafe",
+          "uxs.mode.companion": "hold-position",
+        });
+        await remountPanel();
+        expect(hostEl.querySelector('[data-testid="cmd-arm"]')).toBeNull();
+        expect(
+          hostEl.querySelector<HTMLButtonElement>('[data-testid="cmd-disarm"]')
+            ?.disabled,
+        ).toBe(true);
+        expect(
+          hostEl.querySelector('[data-testid="control-preemption-banner"]')
+            ?.textContent ?? "",
+        ).not.toContain("emergency Disarm remains available");
+      }
+      expect(commandCalls).toHaveLength(0);
+
+      // 2. sitl-local in link_lost disables Arm & Disarm WITHOUT claiming a hardware RC switch tier!
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      putVehicle({
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": false,
+        "uxs.authority.state": "companion-teleop",
+      });
+      await remountPanel();
+      expect(
+        hostEl.querySelector('[data-testid="control-arm-switch-reason"]'),
+      ).toBeNull();
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14571-s1",
+          payload: {
+            sysid: 1,
+            vehicle_key: "v4-127-0-0-1-p14571-s1",
+            endpoint: "127.0.0.1:14571",
+            entity_id: getVehicle().id,
+            domain: "quadcopter",
+            seq: 1,
+            msg_id: 0,
+            kind: "link_lost",
+            reasons: ["link_timeout"],
+            armed: false,
+            authority: "companion-teleop",
+            companion_mode: "disarmed",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(
+        hostEl.querySelector<HTMLButtonElement>('[data-testid="cmd-arm"]')
+          ?.disabled,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLButtonElement>('[data-testid="cmd-disarm"]')
+          ?.disabled,
+      ).toBe(true);
+      expect(
+        hostEl.querySelector('[data-testid="control-arm-switch-reason"]'),
+      ).toBeNull();
+
+      // 3. Active 600ms Hold to Arm on sitl-local immediately cancels with 0 requests if LinkTier flips to direct-bench mid-hold!
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14571-s1",
+          payload: {
+            sysid: 1,
+            vehicle_key: "v4-127-0-0-1-p14571-s1",
+            endpoint: "127.0.0.1:14571",
+            entity_id: getVehicle().id,
+            domain: "quadcopter",
+            seq: 2,
+            msg_id: 0,
+            kind: "link_restored",
+            reasons: ["link_restored"],
+            armed: false,
+            authority: "companion-teleop",
+            companion_mode: "disarmed",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      putVehicle({
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": false,
+        "uxs.authority.state": "companion-teleop",
+      });
+      await remountPanel();
+      const liveArmBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="cmd-arm"]',
+      )!;
+      expect(liveArmBtn.disabled).toBe(false);
+      liveArmBtn.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 91,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(liveArmBtn.getAttribute("data-holding")).toBe("true");
+
+      clockMs += 200;
+      vi.setSystemTime(clockMs);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14571-s1",
+          payload: {
+            sysid: 1,
+            vehicle_key: "v4-127-0-0-1-p14571-s1",
+            endpoint: "127.0.0.1:14571",
+            entity_id: getVehicle().id,
+            domain: "quadcopter",
+            seq: 3,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["link_tier_changed"],
+            armed: false,
+            authority: "companion-teleop",
+            companion_mode: "disarmed",
+            link_tier: "direct-bench",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(liveArmBtn.getAttribute("data-holding")).toBe("false");
+      expect(liveArmBtn.disabled).toBe(true);
+      await vi.advanceTimersByTimeAsync(700);
+      window.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          isPrimary: true,
+          pointerId: 91,
+          bubbles: true,
+        }),
+      );
+      await flushMicro();
+      expect(commandCalls).toHaveLength(0);
+
+      // 4. SITL Fault Lab sitl-crsf-btn sends explicit param1: 1 to inject P1 and explicit param1: 0 (never -1) to restore P2!
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14571-s1",
+          payload: {
+            sysid: 1,
+            vehicle_key: "v4-127-0-0-1-p14571-s1",
+            endpoint: "127.0.0.1:14571",
+            entity_id: getVehicle().id,
+            domain: "quadcopter",
+            seq: 4,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["link_tier_changed"],
+            armed: true,
+            authority: "companion-teleop",
+            companion_mode: "teleop-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      putVehicle({
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+      });
+      await remountPanel();
+
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="sitl-lab-toggle"]')!
+        .click();
+      flushSync();
+      const crsfBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="sitl-crsf-btn"]',
+      )!;
+      expect(crsfBtn.textContent?.trim()).toBe("Inject P1 CRSF Override");
+      crsfBtn.click();
+      await flushMicro();
+      expect(commandCalls).toHaveLength(1);
+      expect(commandCalls[0]).toEqual({
+        sysid: 1,
+        vehicle_id: "v4-127-0-0-1-p14571-s1",
+        action: "sitl-crsf-override",
+        param1: 1,
+      });
+
+      // Transition to P1 direct-crsf-override -> button flips to "Restore P2 Teleop" and sends explicit param1: 0!
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: "bbops.telemetry.events.v4-127-0-0-1-p14571-s1",
+          payload: {
+            sysid: 1,
+            vehicle_key: "v4-127-0-0-1-p14571-s1",
+            endpoint: "127.0.0.1:14571",
+            entity_id: getVehicle().id,
+            domain: "quadcopter",
+            seq: 5,
+            msg_id: 0,
+            kind: "heartbeat_edge",
+            reasons: ["authority_changed"],
+            armed: true,
+            authority: "direct-crsf-override",
+            companion_mode: "hold-position",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: true,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            timestamp: clockMs,
+          },
+        }),
+      );
+      flushSync();
+      expect(crsfBtn.textContent?.trim()).toBe("Restore P2 Teleop");
+      crsfBtn.click();
+      await flushMicro();
+      expect(commandCalls).toHaveLength(2);
+      expect(commandCalls[1]).toEqual({
+        sysid: 1,
+        vehicle_id: "v4-127-0-0-1-p14571-s1",
+        action: "sitl-crsf-override",
+        param1: 0,
+      });
+    } finally {
+      if (panelApp) {
+        unmount(panelApp);
+      }
+      hostEl.remove();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
     }
   });
 });

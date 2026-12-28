@@ -118,7 +118,22 @@ func TestSigningHoldoffClockSyncAndImmediateEligibleStops(t *testing.T) {
 	}
 	targets.set(baseTarget)
 
-	// At t = 0 and t = 4999 ms: start/mode commands and non-zero #84 MUST fail with 409 signing_holdoff_active and zero packets.
+	// Non-sitl-local (direct-bench) arm and disarm MUST fail closed with 403 sitl_only_action naming "Use RC hardware arm switch" and zero packets.
+	for _, action := range []string{ActionArm, ActionDisarm} {
+		_, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+		var ce *ControlError
+		if !errors.As(err, &ce) || ce.Status != http.StatusForbidden || ce.Code != "sitl_only_action" {
+			t.Fatalf("direct-bench %s err=%v, want 403 sitl_only_action", action, err)
+		}
+	}
+	if len(sender.snapshot()) != 0 {
+		t.Fatalf("direct-bench arm/disarm transmitted %d packets, want 0", len(sender.snapshot()))
+	}
+
+	baseTarget.LinkTier = uxsvocab.LinkTierSITLLocal
+	targets.set(baseTarget)
+
+	// At t = 0 and t = 4999 ms on sitl-local: start/mode commands and non-zero #84 MUST fail with 409 signing_holdoff_active and zero packets.
 	for _, offset := range []time.Duration{0, 4999 * time.Millisecond} {
 		setNow(baseTime.Add(offset))
 		for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
@@ -313,7 +328,7 @@ func TestSigningHoldoffMonotonicClockImmunityAndTelemetryRestoreClockLock(t *tes
 		LinkConnectedAt: monoBase,
 		Authority:       uxsvocab.AuthorityCompanionTeleop,
 		CompanionMode:   uxsvocab.ModeHoldPosition,
-		LinkTier:        uxsvocab.LinkTierDirectBench,
+		LinkTier:        uxsvocab.LinkTierSITLLocal,
 	})
 	sender := &fakeFrameSender{}
 	svc, err := NewService(Options{
@@ -368,7 +383,9 @@ func TestSigningHoldoffMonotonicClockImmunityAndTelemetryRestoreClockLock(t *tes
 	}
 
 	// Telemetry-restored link without confirmed current-link heartbeat reports ClockSyncLocked=false:
-	// even after 5s elapsed, Arm/mode commands MUST be rejected while Disarm and Hold stay immediate.
+	// mode commands MUST fail with 409 clock_sync_unlocked, HoldPosition stays immediate, and sitl-local
+	// arm/disarm require a confirmed current-link sitl-local heartbeat (403 sitl_only_action while unconfirmed;
+	// once current-link heartbeat is confirmed with ClockSyncLocked=false, Arm fails 409 clock_sync_unlocked and Disarm stays immediate).
 	targets.set(mavlink.ActuationTarget{
 		SysID:                    1,
 		EntityID:                 "boxbotix.bbops.robotics.uxs.vehicle.1",
@@ -381,22 +398,51 @@ func TestSigningHoldoffMonotonicClockImmunityAndTelemetryRestoreClockLock(t *tes
 		LinkConnectedAt:          monoBase,
 		Authority:                uxsvocab.AuthorityCompanionTeleop,
 		CompanionMode:            uxsvocab.ModeHoldPosition,
-		LinkTier:                 uxsvocab.LinkTierDirectBench,
+		LinkTier:                 uxsvocab.LinkTierSITLLocal,
 	})
 	if st := svc.Status(nil); len(st.Vehicles) != 1 || st.Vehicles[0].ClockSyncLocked {
 		t.Fatalf("telemetry-restored status = %+v, want ClockSyncLocked=false", st.Vehicles)
 	}
-	for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
+	for _, action := range []string{ActionModeTeleop, ActionModeAutonomous} {
 		_, cmdErr := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
 		var ce *ControlError
 		if !errors.As(cmdErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "clock_sync_unlocked" {
 			t.Fatalf("telemetry-restored action=%s err=%v, want 409 clock_sync_unlocked", action, cmdErr)
 		}
 	}
+	for _, action := range []string{ActionArm, ActionDisarm} {
+		_, cmdErr := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+		var ce *ControlError
+		if !errors.As(cmdErr, &ce) || ce.Status != http.StatusForbidden || ce.Code != "sitl_only_action" {
+			t.Fatalf("unconfirmed-hb sitl-local action=%s err=%v, want 403 sitl_only_action", action, cmdErr)
+		}
+	}
 	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionHoldPosition}); err != nil {
 		t.Fatalf("telemetry-restored hold-position failed: %v", err)
 	}
+	targets.set(mavlink.ActuationTarget{
+		SysID:                    1,
+		EntityID:                 "boxbotix.bbops.robotics.uxs.vehicle.1",
+		Domain:                   uxsvocab.DomainRover,
+		PeerAddr:                 netip.MustParseAddrPort("127.0.0.1:14550"),
+		Armed:                    true,
+		SigningActive:            true,
+		ClockSyncLocked:          false,
+		CurrentLinkHbUnconfirmed: false,
+		LinkConnectedAt:          monoBase,
+		Authority:                uxsvocab.AuthorityCompanionTeleop,
+		CompanionMode:            uxsvocab.ModeHoldPosition,
+		LinkTier:                 uxsvocab.LinkTierSITLLocal,
+	})
+	if _, cmdErr := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionArm}); cmdErr == nil {
+		t.Fatal("expected sitl-local Arm with ClockSyncLocked=false to fail")
+	} else {
+		var ce *ControlError
+		if !errors.As(cmdErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "clock_sync_unlocked" {
+			t.Fatalf("confirmed-hb unlocked sitl-local Arm err=%v, want 409 clock_sync_unlocked", cmdErr)
+		}
+	}
 	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
-		t.Fatalf("telemetry-restored disarm failed: %v", err)
+		t.Fatalf("confirmed-hb unlocked sitl-local disarm failed: %v", err)
 	}
 }

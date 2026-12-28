@@ -347,8 +347,18 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		wsWg.Wait()
 	}()
 
+	hostUDPAddr, err := net.ResolveUDPAddr("udp", endpoints.MAVLinkUDPAddr)
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr(%q): %v", endpoints.MAVLinkUDPAddr, err)
+	}
+	swarmTapConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP swarmTapConn: %v", err)
+	}
+	defer func() { _ = swarmTapConn.Close() }()
+
 	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
-		TargetAddr:            endpoints.MAVLinkUDPAddr,
+		TargetAddr:            swarmTapConn.LocalAddr().String(),
 		Vehicles:              3,
 		KinematicsHz:          20,
 		HeartbeatHz:           2,
@@ -358,28 +368,122 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mocksitl.Start: %v", err)
 	}
-	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	type observedWireAck struct {
+		Peer     string
+		SwarmSrc string
+		SysID    uint8
+		Ack      mavcodec.CommandAck
+	}
+	type tapVehicleRelay struct {
+		conn    *net.UDPConn
+		relayAP string
+		swarmAP *net.UDPAddr
+	}
+	var (
+		ackMu        sync.Mutex
+		observedAcks []observedWireAck
+		relaysBySrc  = make(map[string]*tapVehicleRelay, 3)
+		relayConns   = make([]*net.UDPConn, 0, 3)
+		stopTap      = make(chan struct{})
+		tapWg        sync.WaitGroup
+	)
+	defer func() {
+		_ = swarm.Stop(context.Background())
+		close(stopTap)
+		_ = swarmTapConn.Close()
+		for _, c := range relayConns {
+			_ = c.Close()
+		}
+		tapWg.Wait()
+	}()
 
 	platform := rt.Platform()
 	wantIDs := make([]string, 3)
 	wantKeys := make([]string, 3)
 	for i := 0; i < 3; i++ {
 		sysid := uint8(i + 1)
-		ap, ok := swarm.VehicleLocalAddr(sysid)
+		swarmAP, ok := swarm.VehicleLocalAddr(sysid)
 		if !ok {
 			t.Fatalf("VehicleLocalAddr(%d) unavailable", sysid)
 		}
-		vkey, kErr := uxsvocab.FormatVehicleKey(ap, sysid)
+		relayConn, rErr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if rErr != nil {
+			t.Fatalf("ListenUDP relayConn(%d): %v", sysid, rErr)
+		}
+		relayConns = append(relayConns, relayConn)
+		relayAddrPort := relayConn.LocalAddr().(*net.UDPAddr).AddrPort()
+		vkey, kErr := uxsvocab.FormatVehicleKey(relayAddrPort, sysid)
 		if kErr != nil {
 			t.Fatalf("FormatVehicleKey(%d): %v", sysid, kErr)
 		}
-		id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, ap, sysid)
+		id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, relayAddrPort, sysid)
 		if idErr != nil {
 			t.Fatalf("VehicleEntityIDForEndpoint(%d): %v", sysid, idErr)
 		}
 		wantKeys[i] = vkey
 		wantIDs[i] = id
+		rv := &tapVehicleRelay{
+			conn:    relayConn,
+			relayAP: relayAddrPort.String(),
+			swarmAP: net.UDPAddrFromAddrPort(swarmAP),
+		}
+		relaysBySrc[swarmAP.String()] = rv
+
+		tapWg.Add(1)
+		go func(r *tapVehicleRelay) {
+			defer tapWg.Done()
+			buf := make([]byte, 1024)
+			for {
+				_ = r.conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+				n, _, readErr := r.conn.ReadFromUDP(buf)
+				if readErr != nil {
+					select {
+					case <-stopTap:
+						return
+					default:
+						continue
+					}
+				}
+				_, _ = swarmTapConn.WriteToUDP(buf[:n], r.swarmAP)
+			}
+		}(rv)
 	}
+
+	tapWg.Add(1)
+	go func() {
+		defer tapWg.Done()
+		buf := make([]byte, 1024)
+		for {
+			_ = swarmTapConn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, src, readErr := swarmTapConn.ReadFromUDP(buf)
+			if readErr != nil {
+				select {
+				case <-stopTap:
+					return
+				default:
+					continue
+				}
+			}
+			rv := relaysBySrc[src.AddrPort().String()]
+			if rv == nil {
+				continue
+			}
+			if frame, decErr := mavcodec.DecodeFrame(buf[:n]); decErr == nil {
+				if ack, isAck := frame.Message.(mavcodec.CommandAck); isAck {
+					ackMu.Lock()
+					observedAcks = append(observedAcks, observedWireAck{
+						Peer:     rv.relayAP,
+						SwarmSrc: src.AddrPort().String(),
+						SysID:    frame.SystemID,
+						Ack:      ack,
+					})
+					ackMu.Unlock()
+				}
+			}
+			_, _ = rv.conn.WriteToUDP(buf[:n], hostUDPAddr)
+		}
+	}()
 
 	// 1. Verify WS #1 telemetry + statustext and WS #2 ENTITY_STATES puts + synced.
 	waitForCondition(t, 10*time.Second, "WS #1 and WS #2 deliver all 3 mock-sitl vehicles", func() bool {
@@ -495,55 +599,158 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 	// 5. #76 NAV_LOITER_UNLIM (hold-position) confirmed on Rover (#2).
 	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionHoldPosition}, control.PhaseConfirmed)
 
-	// 6. Upstream bbstack@327a2f15 contract honesty:
-	// - ARM_DISARM is denied upstream (bbstack#90) -> rejected, armed state preserved.
-	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 1, Action: control.ActionDisarm}, control.PhaseRejected)
-	if st1, _ := swarm.VehicleState(1); !st1.Armed {
-		t.Fatal("denied ARM_DISARM mutated armed state")
-	}
-	// - Pre-existing bbops selector-based ActionSITLCompanionBlackout (param1=1, param2=350) is denied upstream.
-	submitCommandAndAwaitPhase(control.CommandRequest{
-		SysID: 1, Action: control.ActionSITLCompanionBlackout, Param1: 350,
-	}, control.PhaseRejected)
-
-	// 7. Direct upstream-pinned positional MAV_CMD_USER_1 fault frames flow through mocksitl -> bbops WS #1 & SKG.
+	// 6. Positional MAV_CMD_USER_1 (31010) Fault Lab + Option-B SITL Arm/Disarm parity through control.Service -> mocksitl,
+	// while raw wire MAV_CMD_COMPONENT_ARM_DISARM (400) returns an attributable #77 MAV_RESULT_DENIED upstream (bbstack#90).
 	peer1, ok := rt.MAVLinkIngest().PeerAddr(1)
 	if !ok {
 		t.Fatal("missing pinned peer for sysid 1")
 	}
+	swarmPeer1, ok := swarm.VehicleLocalAddr(1)
+	if !ok {
+		t.Fatal("missing mocksitl local addr for sysid 1")
+	}
+	ackMu.Lock()
+	acksBefore400 := len(observedAcks)
+	ackMu.Unlock()
+	gcsSysID := rt.MAVLinkIngest().GCSSysID()
 	if err := rt.MAVLinkIngest().SendFrame(mavcodec.Frame{
-		Sequence: 10, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Sequence: 10, SystemID: gcsSysID, ComponentID: mavcodec.CompIDMissionPlanner,
 		Message: mavcodec.CommandLong{
 			TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
-			Command: mavcodec.MAVCmdUser1,
-			Param1:  250, Param2: -1, Param5: -1,
+			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Param1:  0,
 		},
 	}, peer1); err != nil {
-		t.Fatalf("SendFrame positional blackout: %v", err)
+		t.Fatalf("SendFrame raw ARM_DISARM(400): %v", err)
 	}
-	waitForCondition(t, 3*time.Second, "WS #1 sees failsafe_increment + heartbeat_edge from positional USER_1 blackout", func() bool {
-		wsMu.Lock()
-		defer wsMu.Unlock()
-		return seenEventKinds["failsafe_increment"] > 0 && seenEventKinds["heartbeat_edge"] > 0
+	waitForCondition(t, 3*time.Second, "Quadcopter #1 emits attributable #77 COMMAND_ACK MAV_RESULT_DENIED for raw ARM_DISARM(400)", func() bool {
+		ackMu.Lock()
+		defer ackMu.Unlock()
+		for _, rec := range observedAcks[acksBefore400:] {
+			if rec.Peer == peer1.String() &&
+				rec.SwarmSrc == swarmPeer1.String() &&
+				rec.SysID == 1 &&
+				rec.Ack.Command == mavcodec.MAVCmdComponentArmDisarm &&
+				rec.Ack.Result == mavcodec.MAVResultDenied &&
+				rec.Ack.TargetSystem == gcsSysID &&
+				rec.Ack.TargetComponent == mavcodec.CompIDMissionPlanner {
+				return true
+			}
+		}
+		return false
 	})
+	if st1, _ := swarm.VehicleState(1); !st1.Armed {
+		t.Fatal("denied raw ARM_DISARM(400) mutated armed state")
+	}
 
-	peer3, ok := rt.MAVLinkIngest().PeerAddr(3)
-	if !ok {
-		t.Fatal("missing pinned peer for sysid 3")
+	submitCommandAndAwaitSettled31010 := func(req control.CommandRequest) string {
+		t.Helper()
+		status, body := postControl(control.CommandFrontDoorPath, req)
+		if status != http.StatusOK {
+			t.Fatalf("POST /control/command %+v status=%d body=%s", req, status, string(body))
+		}
+		var env control.Envelope[control.CommandResult]
+		if err := json.Unmarshal(body, &env); err != nil || !env.OK || env.Result == nil {
+			t.Fatalf("decode command envelope: err=%v body=%s", err, string(body))
+		}
+		cmdID := env.Result.CommandID
+		waitForCondition(t, 5*time.Second, fmt.Sprintf("command %s (%s) settled", cmdID, req.Action), func() bool {
+			triples, ok := queryEntityTriples(ctx, gqlURL, cmdID)
+			if !ok {
+				return false
+			}
+			ph := triples[control.PredicateCommandPhase]
+			return ph == control.PhaseConfirmed || ph == control.PhaseCommitUnknown
+		})
+		return cmdID
 	}
-	if err := rt.MAVLinkIngest().SendFrame(mavcodec.Frame{
-		Sequence: 11, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
-		Message: mavcodec.CommandLong{
-			TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
-			Command: mavcodec.MAVCmdUser1,
-			Param1:  0, Param2: -1, Param3: 2.8, Param4: 0.4, Param5: -1,
-		},
-	}, peer3); err != nil {
-		t.Fatalf("SendFrame positional drift: %v", err)
-	}
-	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 updates cross-current drift via positional USER_1", func() bool {
+
+	submitCommandAndAwaitPhase(control.CommandRequest{
+		SysID: 3, Action: control.ActionSITLCrossCurrent, Param1: 2.8, Param2: 0.4,
+	}, control.PhaseConfirmed)
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 updates cross-current drift via control.Service ActionSITLCrossCurrent", func() bool {
 		st, ok := swarm.VehicleState(3)
 		return ok && math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+
+	submitCommandAndAwaitSettled31010(control.CommandRequest{
+		SysID: 3, Action: control.ActionSITLCompanionBlackout, Param1: 200,
+	})
+	waitForCondition(t, 3*time.Second, "WS #1 sees failsafe_increment + heartbeat_edge and SurfaceBoat #3 preserves commanded drift", func() bool {
+		wsMu.Lock()
+		hasEvents := seenEventKinds["failsafe_increment"] > 0 && seenEventKinds["heartbeat_edge"] > 0
+		wsMu.Unlock()
+		st, ok := swarm.VehicleState(3)
+		return hasEvents && ok && st.Armed &&
+			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 recovers companion-teleop after 200ms blackout", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && st.Authority == mavcodec.AuthorityCompanionTeleop
+	})
+
+	postRawControl := func(path string, rawJSON string) (int, []byte) {
+		t.Helper()
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, strings.NewReader(rawJSON))
+		if rErr != nil {
+			t.Fatalf("NewRequest %s: %v", path, rErr)
+		}
+		req.Header.Set("Origin", baseURL)
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("POST %s: %v", path, dErr)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, respBody
+	}
+
+	// Raw JSON fractional rounding token (16777216.000000001) on sitl-companion-blackout MUST fail closed (HTTP 400).
+	badBlackoutStatus, badBlackoutBody := postRawControl(control.CommandFrontDoorPath, `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.000000001}`)
+	if badBlackoutStatus != http.StatusBadRequest || !strings.Contains(string(badBlackoutBody), "invalid_command_param") {
+		t.Fatalf("raw blackout 16777216.000000001 = (%d, %s), want 400 invalid_command_param", badBlackoutStatus, string(badBlackoutBody))
+	}
+	if st1, _ := swarm.VehicleState(1); st1.FailsafeCount != 0 || st1.Authority != mavcodec.AuthorityCompanionTeleop {
+		t.Fatalf("Quadcopter #1 mutated after refused 16777216.000000001 blackout: %+v", st1)
+	}
+
+	submitCommandAndAwaitSettled31010(control.CommandRequest{
+		SysID: 3, Action: control.ActionSITLCRSFOverride, Param1: 1,
+	})
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 enters direct-crsf-override via explicit Param1=1 while preserving drift", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && st.Authority == mavcodec.AuthorityDirectCRSFOverride &&
+			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+	// Raw JSON underflow token (1e-400) on sitl-crsf-override MUST fail closed (HTTP 400) without releasing P1.
+	badCRSFStatus, badCRSFBody := postRawControl(control.CommandFrontDoorPath, `{"sysid":3,"action":"sitl-crsf-override","param1":1e-400}`)
+	if badCRSFStatus != http.StatusBadRequest || !strings.Contains(string(badCRSFBody), "invalid_command_param") {
+		t.Fatalf("raw CRSF 1e-400 = (%d, %s), want 400 invalid_command_param", badCRSFStatus, string(badCRSFBody))
+	}
+	if st3, _ := swarm.VehicleState(3); st3.Authority != mavcodec.AuthorityDirectCRSFOverride {
+		t.Fatalf("SurfaceBoat #3 left P1 after refused CRSF 1e-400: %+v", st3)
+	}
+	submitCommandAndAwaitSettled31010(control.CommandRequest{
+		SysID: 3, Action: control.ActionSITLCRSFOverride, Param1: 0,
+	})
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 restores companion-teleop via explicit Param1=0 while preserving drift", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && st.Authority == mavcodec.AuthorityCompanionTeleop &&
+			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+
+	submitCommandAndAwaitSettled31010(control.CommandRequest{SysID: 3, Action: control.ActionDisarm})
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 disarms via Option-B MAV_CMD_USER_1 while preserving commanded drift", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && !st.Armed &&
+			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
+	})
+	submitCommandAndAwaitSettled31010(control.CommandRequest{SysID: 3, Action: control.ActionArm})
+	waitForCondition(t, 3*time.Second, "SurfaceBoat #3 re-arms via Option-B MAV_CMD_USER_1 while preserving commanded drift", func() bool {
+		st, ok := swarm.VehicleState(3)
+		return ok && st.Armed &&
+			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
 	})
 }
 

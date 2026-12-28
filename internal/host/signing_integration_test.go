@@ -270,7 +270,13 @@ func TestHostSignedLifecycleRedactionHoldoffAndRestartWatermarks(t *testing.T) {
 		if st := fetchStatus(rt1, "?sysid=1"); len(st.Vehicles) != 1 || st.Vehicles[0].HoldoffRemainingMs != 4000 {
 			t.Fatalf("wall=%v at 1s mono: status = %+v, want holdoff_remaining_ms=4000", jumpedWall, st.Vehicles)
 		}
-		for _, action := range []string{"arm", "mode-teleop", "mode-autonomous"} {
+		for _, sitlAct := range []string{"arm", "disarm"} {
+			code, body := postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": sitlAct})
+			if code != http.StatusForbidden || !strings.Contains(string(body), "sitl_only_action") || !strings.Contains(string(body), "Use RC hardware arm switch") {
+				t.Fatalf("wall=%v direct-bench %s = (%d, %s), want 403 sitl_only_action", jumpedWall, sitlAct, code, string(body))
+			}
+		}
+		for _, action := range []string{"mode-teleop", "mode-autonomous"} {
 			code, body := postControl(rt1, control.CommandFrontDoorPath, map[string]any{"sysid": 1, "action": action})
 			if code != http.StatusConflict || !strings.Contains(string(body), "signing_holdoff_active") {
 				t.Fatalf("wall=%v warmup %s = (%d, %s), want 409 signing_holdoff_active", jumpedWall, action, code, string(body))

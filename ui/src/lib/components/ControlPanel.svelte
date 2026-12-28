@@ -20,6 +20,7 @@
     type ActiveVehicleControlPanelState,
     type DisarmGuardMode,
     type FleetFreshnessContext,
+    HARDWARE_ARM_SWITCH_REASON,
     HOLD_CONFIRM_DURATION_MS,
     type P2ReadinessState,
     type VehicleCollisionIndex,
@@ -323,6 +324,7 @@
       controller.submittingAction !== null ||
       controller.latestCommand?.phase === "pending";
     const liveButtons = deriveControlButtonEnablement({
+      linkTier: liveSafety.linkTier,
       canIssueStandardCommand: liveSafety.canIssueStandardCommand,
       canEmergencyDisarm: liveSafety.canEmergencyDisarm,
       authorityPreempted: liveSafety.isHardwarePreempted,
@@ -992,6 +994,7 @@
 
   const buttonStates = $derived(
     deriveControlButtonEnablement({
+      linkTier: safety.linkTier,
       canIssueStandardCommand: safety.canIssueStandardCommand,
       canEmergencyDisarm: safety.canEmergencyDisarm,
       authorityPreempted: safety.isHardwarePreempted,
@@ -1001,6 +1004,8 @@
       signingMotionBlocked,
     }),
   );
+
+  const requiresHardwareArmSwitch = $derived(safety.linkTier !== "sitl-local");
 
   const isHoldingArm = $derived(
     activePress !== null &&
@@ -1093,7 +1098,9 @@
       return "RC pilot override · ground station locked";
     }
     if (!safety.armed) {
-      return "Arm vehicle to enable velocity teleop";
+      return requiresHardwareArmSwitch
+        ? "Vehicle disarmed · use RC hardware arm switch to enable velocity teleop"
+        : "Arm vehicle to enable velocity teleop";
     }
     if (safety.authority === "companion-autonomous") {
       return "Autonomous mode active · switch to Teleop Mode to engage";
@@ -1748,6 +1755,12 @@
         data-hold-mode="hold"
         data-holding={isHoldingArm ? "true" : "false"}
         disabled={!buttonStates.arm}
+        title={requiresHardwareArmSwitch
+          ? HARDWARE_ARM_SWITCH_REASON
+          : undefined}
+        aria-describedby={requiresHardwareArmSwitch
+          ? "control-arm-switch-reason"
+          : undefined}
         onpointerdown={(ev) => onActionPointerDown("arm", ev)}
         onpointerleave={(ev) => onActionPointerLeave("arm", ev)}
         onkeydown={(ev) => onActionKeyDown("arm", ev)}
@@ -1844,7 +1857,8 @@
         <strong>Supervisory Link (1 Hz)</strong>
         <span>
           Continuous velocity pad is unavailable on supervisory links; use Hold
-          Position, Flight Mode, or Disarm commands.
+          Position or Flight Mode commands (use RC hardware arm switch for
+          arm/disarm).
         </span>
       </div>
     {:else}
@@ -1988,6 +2002,10 @@
       data-hold-mode={safety.disarmGuard.mode}
       data-holding={isHoldingDisarm ? "true" : "false"}
       disabled={!buttonStates.disarm}
+      title={requiresHardwareArmSwitch ? HARDWARE_ARM_SWITCH_REASON : undefined}
+      aria-describedby={requiresHardwareArmSwitch
+        ? "control-arm-switch-reason"
+        : undefined}
       onpointerdown={(ev) => onActionPointerDown("disarm", ev)}
       onpointerleave={(ev) => onActionPointerLeave("disarm", ev)}
       onkeydown={(ev) => onActionKeyDown("disarm", ev)}
@@ -2006,6 +2024,15 @@
       {/key}
       <span class="hold-btn-label">{safety.disarmGuard.label}</span>
     </button>
+    {#if requiresHardwareArmSwitch}
+      <span
+        id="control-arm-switch-reason"
+        class="arm-switch-reason"
+        data-testid="control-arm-switch-reason"
+      >
+        {HARDWARE_ARM_SWITCH_REASON}
+      </span>
+    {/if}
   </div>
 
   {#if safety.isSitlLocal && !compactSafetyOnly}
@@ -2054,7 +2081,7 @@
               data-testid="sitl-crsf-btn"
               onclick={() =>
                 sendAction("sitl-crsf-override", {
-                  param1: safety.authority === "direct-crsf-override" ? -1 : 1,
+                  param1: safety.authority === "direct-crsf-override" ? 0 : 1,
                 })}
             >
               {safety.authority === "direct-crsf-override"
@@ -2397,6 +2424,14 @@
     letter-spacing: 0.01em;
     touch-action: none;
     user-select: none;
+  }
+
+  .arm-switch-reason {
+    margin-top: 4px;
+    text-align: center;
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
+    line-height: 1.3;
   }
 
   @media (pointer: coarse), (max-width: 480px) {

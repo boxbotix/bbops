@@ -111,6 +111,7 @@ export interface ActiveVehicleControlPanelState {
 }
 
 export const HOLD_CONFIRM_DURATION_MS = 600;
+export const HARDWARE_ARM_SWITCH_REASON = "Use RC hardware arm switch";
 export const QUADCOPTER_GROUNDED_MAX_ALT_M = 0.5;
 export const QUADCOPTER_GROUNDED_MAX_SPEED_MPS = 0.2;
 
@@ -130,6 +131,7 @@ export interface ResolveDisarmGuardOptions {
 }
 
 export interface ControlButtonEnablementInput {
+  readonly linkTier: LinkTier;
   readonly canIssueStandardCommand: boolean;
   readonly canEmergencyDisarm: boolean;
   readonly authorityPreempted: boolean;
@@ -648,7 +650,9 @@ export function formatHudVehicleLabel(
 export function deriveControlButtonEnablement(
   input: ControlButtonEnablementInput,
 ): ControlButtonEnablement {
+  const sitlArmDisarmAllowed = input.linkTier === "sitl-local";
   const arm =
+    sitlArmDisarmAllowed &&
     input.canIssueStandardCommand &&
     !input.authorityPreempted &&
     !input.armed &&
@@ -664,7 +668,9 @@ export function deriveControlButtonEnablement(
     !input.isCommandPending &&
     !input.signingMotionBlocked;
   const disarm =
-    input.canEmergencyDisarm && input.submittingAction !== "disarm";
+    sitlArmDisarmAllowed &&
+    input.canEmergencyDisarm &&
+    input.submittingAction !== "disarm";
 
   const enabledLabels: string[] = [];
   if (arm) enabledLabels.push("Arm");
@@ -690,7 +696,7 @@ export function resolveDisarmGuardState(
   options: ResolveDisarmGuardOptions = {},
 ): DisarmGuardState {
   if (
-    linkTier === "direct-bench" ||
+    linkTier !== "sitl-local" ||
     domain === "rover" ||
     domain === "surface-boat"
   ) {
