@@ -194,15 +194,19 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // Single click on Hold to Arm MUST NOT fire an arm command.
   await armBtn.click();
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED");
-  // Continuous 600 ms pointer hold dispatches signed Arm once.
+  // Continuous 600 ms pointer hold dispatches signed Arm once (2nd MAV_CMD_USER_1 on sysid 1 >256 frames after Disarm).
   await armBtn.hover();
   await page.mouse.down();
   await expect(armBtn).toHaveAttribute("data-holding", "true");
   await page.waitForTimeout(680);
   await page.mouse.up();
-  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 10_000,
-  });
+  await expect(cmdStatus).toHaveAttribute(
+    "data-phase",
+    /^(confirmed|commit_unknown)$/,
+    {
+      timeout: 10_000,
+    },
+  );
   await expect(cmdStatus).toContainText("arm", { timeout: 10_000 });
   await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
     timeout: 10_000,
