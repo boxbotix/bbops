@@ -388,6 +388,15 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		stopTap      = make(chan struct{})
 		tapWg        sync.WaitGroup
 	)
+	defer func() {
+		_ = swarm.Stop(context.Background())
+		close(stopTap)
+		_ = swarmTapConn.Close()
+		for _, c := range relayConns {
+			_ = c.Close()
+		}
+		tapWg.Wait()
+	}()
 
 	platform := rt.Platform()
 	wantIDs := make([]string, 3)
@@ -396,27 +405,20 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		sysid := uint8(i + 1)
 		swarmAP, ok := swarm.VehicleLocalAddr(sysid)
 		if !ok {
-			_ = swarm.Stop(context.Background())
 			t.Fatalf("VehicleLocalAddr(%d) unavailable", sysid)
 		}
 		relayConn, rErr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 		if rErr != nil {
-			_ = swarm.Stop(context.Background())
-			for _, c := range relayConns {
-				_ = c.Close()
-			}
 			t.Fatalf("ListenUDP relayConn(%d): %v", sysid, rErr)
 		}
 		relayConns = append(relayConns, relayConn)
 		relayAddrPort := relayConn.LocalAddr().(*net.UDPAddr).AddrPort()
 		vkey, kErr := uxsvocab.FormatVehicleKey(relayAddrPort, sysid)
 		if kErr != nil {
-			_ = swarm.Stop(context.Background())
 			t.Fatalf("FormatVehicleKey(%d): %v", sysid, kErr)
 		}
 		id, idErr := uxsvocab.VehicleEntityIDForEndpoint(platform.Org, platform.Platform, relayAddrPort, sysid)
 		if idErr != nil {
-			_ = swarm.Stop(context.Background())
 			t.Fatalf("VehicleEntityIDForEndpoint(%d): %v", sysid, idErr)
 		}
 		wantKeys[i] = vkey
@@ -481,15 +483,6 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 			}
 			_, _ = rv.conn.WriteToUDP(buf[:n], hostUDPAddr)
 		}
-	}()
-	defer func() {
-		_ = swarm.Stop(context.Background())
-		close(stopTap)
-		_ = swarmTapConn.Close()
-		for _, c := range relayConns {
-			_ = c.Close()
-		}
-		tapWg.Wait()
 	}()
 
 	// 1. Verify WS #1 telemetry + statustext and WS #2 ENTITY_STATES puts + synced.
@@ -696,6 +689,32 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		return ok && st.Authority == mavcodec.AuthorityCompanionTeleop
 	})
 
+	postRawControl := func(path string, rawJSON string) (int, []byte) {
+		t.Helper()
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, strings.NewReader(rawJSON))
+		if rErr != nil {
+			t.Fatalf("NewRequest %s: %v", path, rErr)
+		}
+		req.Header.Set("Origin", baseURL)
+		req.Header.Set("Content-Type", "application/json")
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("POST %s: %v", path, dErr)
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, respBody
+	}
+
+	// Raw JSON fractional rounding token (16777216.000000001) on sitl-companion-blackout MUST fail closed (HTTP 400).
+	badBlackoutStatus, badBlackoutBody := postRawControl(control.CommandFrontDoorPath, `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.000000001}`)
+	if badBlackoutStatus != http.StatusBadRequest || !strings.Contains(string(badBlackoutBody), "invalid_command_param") {
+		t.Fatalf("raw blackout 16777216.000000001 = (%d, %s), want 400 invalid_command_param", badBlackoutStatus, string(badBlackoutBody))
+	}
+	if st1, _ := swarm.VehicleState(1); st1.FailsafeCount != 0 || st1.Authority != mavcodec.AuthorityCompanionTeleop {
+		t.Fatalf("Quadcopter #1 mutated after refused 16777216.000000001 blackout: %+v", st1)
+	}
+
 	submitCommandAndAwaitSettled31010(control.CommandRequest{
 		SysID: 3, Action: control.ActionSITLCRSFOverride, Param1: 1,
 	})
@@ -704,6 +723,14 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		return ok && st.Authority == mavcodec.AuthorityDirectCRSFOverride &&
 			math.Abs(st.CrossCurrentNED[0]-2.8) < 1e-5 && math.Abs(st.CrossCurrentNED[1]-0.4) < 1e-5
 	})
+	// Raw JSON underflow token (1e-400) on sitl-crsf-override MUST fail closed (HTTP 400) without releasing P1.
+	badCRSFStatus, badCRSFBody := postRawControl(control.CommandFrontDoorPath, `{"sysid":3,"action":"sitl-crsf-override","param1":1e-400}`)
+	if badCRSFStatus != http.StatusBadRequest || !strings.Contains(string(badCRSFBody), "invalid_command_param") {
+		t.Fatalf("raw CRSF 1e-400 = (%d, %s), want 400 invalid_command_param", badCRSFStatus, string(badCRSFBody))
+	}
+	if st3, _ := swarm.VehicleState(3); st3.Authority != mavcodec.AuthorityDirectCRSFOverride {
+		t.Fatalf("SurfaceBoat #3 left P1 after refused CRSF 1e-400: %+v", st3)
+	}
 	submitCommandAndAwaitSettled31010(control.CommandRequest{
 		SysID: 3, Action: control.ActionSITLCRSFOverride, Param1: 0,
 	})

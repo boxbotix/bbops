@@ -295,6 +295,7 @@ type CommandRequest struct {
 
 	decodedFromJSON bool
 	hasParam1       bool
+	rawParam1       string
 }
 
 // CommandResult is returned synchronously by SubmitCommand once the single non-retrying
@@ -1497,14 +1498,26 @@ func encodeDoSetModeParam2(cm mavcodec.CustomMode) (float32, error) {
 }
 
 func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
-	p1, ok1 := narrowFiniteFloat32(req.Param1)
+	action := strings.ToLower(strings.TrimSpace(req.Action))
 	p2, ok2 := narrowFiniteFloat32(req.Param2)
 	p3, ok3 := narrowFiniteFloat32(req.Param3)
-	if !ok1 || !ok2 || !ok3 {
+	if !ok2 || !ok3 {
 		return resolvedCommandSpec{}, &ControlError{
 			Status:  http.StatusBadRequest,
 			Code:    "non_finite_value",
 			Message: "command parameters must be finite float32 numbers",
+		}
+	}
+	var p1 float32
+	if !req.decodedFromJSON || (action != ActionSITLCompanionBlackout && action != ActionSITLCRSFOverride) {
+		var ok1 bool
+		p1, ok1 = narrowFiniteFloat32(req.Param1)
+		if !ok1 {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "non_finite_value",
+				Message: "command parameters must be finite float32 numbers",
+			}
 		}
 	}
 	_ = p3
@@ -1513,7 +1526,7 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 		TargetComponent: mavcodec.CompIDAutopilot1,
 		Confirmation:    0,
 	}
-	switch strings.ToLower(strings.TrimSpace(req.Action)) {
+	switch action {
 	case ActionArm:
 		base.Command = mavcodec.MAVCmdUser1
 		base.Param1 = 0
@@ -1546,33 +1559,76 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 			targetMode: mavcodec.ModeAutonomousVelocity,
 		}, nil
 	case ActionSITLCompanionBlackout:
-		rawDur := req.Param1
-		if rawDur == 0 {
-			rawDur = 350
-		}
-		if rawDur < 1 || rawDur > maxExactSITLBlackoutMs || math.Trunc(rawDur) != rawDur {
-			return resolvedCommandSpec{}, &ControlError{
-				Status:  http.StatusBadRequest,
-				Code:    "invalid_command_param",
-				Message: fmt.Sprintf("sitl-companion-blackout param1 (%v) must be 0 (default 350 ms) or an exact integer millisecond duration in [1..16777216]", req.Param1),
+		var durMs uint32
+		if req.decodedFromJSON {
+			if !req.hasParam1 {
+				durMs = 350
+			} else {
+				exactDur, ok := parseExactJSONUint32Token(req.rawParam1, maxExactSITLBlackoutMs)
+				if !ok {
+					return resolvedCommandSpec{}, &ControlError{
+						Status:  http.StatusBadRequest,
+						Code:    "invalid_command_param",
+						Message: fmt.Sprintf("sitl-companion-blackout param1 (%s) must be 0 (default 350 ms) or an exact integer millisecond duration in [1..16777216]", req.rawParam1),
+					}
+				}
+				if exactDur == 0 {
+					durMs = 350
+				} else {
+					durMs = exactDur
+				}
 			}
+		} else {
+			rawDur := req.Param1
+			if rawDur == 0 {
+				rawDur = 350
+			}
+			if rawDur < 1 || rawDur > maxExactSITLBlackoutMs || math.Trunc(rawDur) != rawDur {
+				return resolvedCommandSpec{}, &ControlError{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_command_param",
+					Message: fmt.Sprintf("sitl-companion-blackout param1 (%v) must be 0 (default 350 ms) or an exact integer millisecond duration in [1..16777216]", req.Param1),
+				}
+			}
+			durMs = uint32(rawDur)
 		}
 		base.Command = mavcodec.MAVCmdUser1
-		base.Param1 = float32(uint32(rawDur))
+		base.Param1 = float32(durMs)
 		base.Param2 = -1
 		base.Param5 = -1
 		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCRSFOverride:
-		if (req.decodedFromJSON && !req.hasParam1) || (req.Param1 != 0 && req.Param1 != 1) || (p1 != 0 && p1 != 1) {
-			return resolvedCommandSpec{}, &ControlError{
-				Status:  http.StatusBadRequest,
-				Code:    "invalid_command_param",
-				Message: fmt.Sprintf("sitl-crsf-override param1 (%v) must be explicit 0 (off) or 1 (on)", req.Param1),
+		var crsfSwitch float32
+		if req.decodedFromJSON {
+			if !req.hasParam1 {
+				return resolvedCommandSpec{}, &ControlError{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_command_param",
+					Message: "sitl-crsf-override param1 must be explicit 0 (off) or 1 (on)",
+				}
 			}
+			exactSwitch, ok := parseExactJSONUint32Token(req.rawParam1, 1)
+			if !ok {
+				return resolvedCommandSpec{}, &ControlError{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_command_param",
+					Message: fmt.Sprintf("sitl-crsf-override param1 (%s) must be explicit 0 (off) or 1 (on)", req.rawParam1),
+				}
+			}
+			crsfSwitch = float32(exactSwitch)
+		} else {
+			if (req.Param1 != 0 && req.Param1 != 1) || (p1 != 0 && p1 != 1) {
+				return resolvedCommandSpec{}, &ControlError{
+					Status:  http.StatusBadRequest,
+					Code:    "invalid_command_param",
+					Message: fmt.Sprintf("sitl-crsf-override param1 (%v) must be explicit 0 (off) or 1 (on)", req.Param1),
+				}
+			}
+			crsfSwitch = cleanZero32(p1)
 		}
 		base.Command = mavcodec.MAVCmdUser1
 		base.Param1 = 0
-		base.Param2 = cleanZero32(p1)
+		base.Param2 = crsfSwitch
 		base.Param5 = -1
 		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCrossCurrent:

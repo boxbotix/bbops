@@ -1227,21 +1227,45 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 		return svc, sender, store
 	}
 
-	// 1. Omitted, JSON null, duplicate-trailing-null, normalized action names, and out-of-range
-	//    CRSF switch values MUST fail closed at ServeCommand with 400 invalid_command_param,
-	//    zero CommandEntity rows, and zero UDP frames (including zero GCS heartbeats).
+	// 1. Omitted, JSON null, duplicate-trailing-null, normalized action names, out-of-range
+	//    values, underflow/rounding tokens (1e-400, -1e-400, 0.99999999999999999,
+	//    16777216.000000001, 1e500), and quoted/boolean tokens MUST fail closed at
+	//    ServeCommand with 400, zero CommandEntity rows, and zero UDP frames.
 	refusedBodies := []struct {
-		name string
-		body string
+		name     string
+		body     string
+		wantCode string
 	}{
-		{name: "omitted_param1", body: `{"sysid":1,"action":"sitl-crsf-override"}`},
-		{name: "null_param1", body: `{"sysid":1,"action":"sitl-crsf-override","param1":null}`},
-		{name: "normalized_omitted_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE \n"}`},
-		{name: "normalized_null_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":null}`},
-		{name: "trailing_null_overwrites_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1,"param1":null}`},
-		{name: "param1_two", body: `{"sysid":1,"action":"sitl-crsf-override","param1":2}`},
-		{name: "param1_negative_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1}`},
-		{name: "param1_fractional_half", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.5}`},
+		{name: "omitted_param1", body: `{"sysid":1,"action":"sitl-crsf-override"}`, wantCode: "invalid_command_param"},
+		{name: "null_param1", body: `{"sysid":1,"action":"sitl-crsf-override","param1":null}`, wantCode: "invalid_command_param"},
+		{name: "normalized_omitted_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE \n"}`, wantCode: "invalid_command_param"},
+		{name: "normalized_null_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":null}`, wantCode: "invalid_command_param"},
+		{name: "trailing_null_overwrites_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1,"param1":null}`, wantCode: "invalid_command_param"},
+		{name: "param1_two", body: `{"sysid":1,"action":"sitl-crsf-override","param1":2}`, wantCode: "invalid_command_param"},
+		{name: "param1_negative_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1}`, wantCode: "invalid_command_param"},
+		{name: "param1_fractional_half", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.5}`, wantCode: "invalid_command_param"},
+		{name: "crsf_underflow_pos_1e_minus_400", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "crsf_underflow_neg_1e_minus_400", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1e-400}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_to_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.99999999999999999}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_above_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1.00000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "crsf_rounding_neg_near_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-0.000000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "crsf_overflow_1e500", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e500}`, wantCode: "invalid_command_param"},
+		{name: "crsf_normalized_underflow_1e_minus_400", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_underflow_pos_1e_minus_400", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_underflow_neg_1e_minus_400", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":-1e-400}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_to_one", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":0.99999999999999999}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_350_fraction", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":350.0000000000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_rounding_max_boundary", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_normalized_rounding_max", body: `{"sysid":1,"action":"  SITL-COMPANION-BLACKOUT  ","param1":16777216.000000001}`, wantCode: "invalid_command_param"},
+		{name: "blackout_above_max_16777217", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777217}`, wantCode: "invalid_command_param"},
+		{name: "blackout_negative_one", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":-1}`, wantCode: "invalid_command_param"},
+		{name: "blackout_overflow_1e500", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":1e500}`, wantCode: "invalid_command_param"},
+		{name: "crsf_quoted_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":"0"}`, wantCode: "invalid_json"},
+		{name: "crsf_quoted_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":"1"}`, wantCode: "invalid_json"},
+		{name: "blackout_quoted_350", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":"350"}`, wantCode: "invalid_json"},
+		{name: "crsf_boolean_true", body: `{"sysid":1,"action":"sitl-crsf-override","param1":true}`, wantCode: "invalid_json"},
+		{name: "crsf_boolean_false", body: `{"sysid":1,"action":"sitl-crsf-override","param1":false}`, wantCode: "invalid_json"},
+		{name: "cross_current_overflow_1e500", body: `{"sysid":1,"action":"sitl-cross-current","param1":1e500}`, wantCode: "non_finite_value"},
 	}
 	for _, tc := range refusedBodies {
 		t.Run("refused_"+tc.name, func(t *testing.T) {
@@ -1253,8 +1277,8 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 				t.Fatalf("%s: status = %d body=%s, want 400", tc.name, rec.Code, rec.Body.String())
 			}
 			var env Envelope[CommandResult]
-			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_command_param" {
-				t.Fatalf("%s: envelope = %+v err=%v, want ok=false code=invalid_command_param", tc.name, env, err)
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.OK || env.Error == nil || env.Error.Code != tc.wantCode {
+				t.Fatalf("%s: envelope = %+v err=%v, want ok=false code=%s", tc.name, env, err, tc.wantCode)
 			}
 			if gotFrames := sender.snapshot(); len(gotFrames) != 0 {
 				t.Fatalf("%s: sent %d UDP frames on 400 refusal, want 0", tc.name, len(gotFrames))
@@ -1268,9 +1292,10 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 		})
 	}
 
-	// 2. Explicit 0 and 1 (both raw JSON and Go CommandRequest json.Marshal round-trip, including
-	//    normalized action names) succeed with literal Param1=0, Param2=0|1, Param5=-1 on 31010,
-	//    while omitted/null sitl-companion-blackout preserves its 350 ms default.
+	// 2. Explicit 0 and 1 (raw JSON, exact numeric equivalents like 0.0/-0/1.0/1e0/0.1e1/10e-1,
+	//    and Go CommandRequest json.Marshal round-trip, including normalized action names) succeed
+	//    with literal Param1=0, Param2=0|1, Param5=-1 on 31010, while sitl-companion-blackout
+	//    preserves its omitted/null/0 -> 350 ms default and exact integer equivalents up to 16777216.
 	marshaledZero, err := json.Marshal(CommandRequest{
 		SysID:  1,
 		Action: ActionSITLCRSFOverride,
@@ -1297,6 +1322,18 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
 		{
+			name: "crsf_explicit_zero_decimal", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_neg_zero", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0e0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
 			name: "crsf_explicit_zero_normalized", body: `{"sysid":1,"action":" SITL-CRSF-OVERRIDE ","param1":0}`,
 			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
@@ -1309,6 +1346,22 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
 		{
+			name: "crsf_explicit_one_decimal", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1.0}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1e0}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_frac_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.1e1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_neg_exp", body: `{"sysid":1,"action":"sitl-crsf-override","param1":10e-1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
 			name: "blackout_omitted_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout"}`,
 			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
@@ -1317,7 +1370,27 @@ func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *te
 			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
 		{
+			name: "blackout_zero_decimal_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":0.0}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_exp_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":3.5e2}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_exact_max_16777216", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":16777216.0}`,
+			wantParam1: 16777216, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
 			name: "cross_current_omitted_zero_drift", body: `{"sysid":1,"action":"sitl-cross-current"}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "cross_current_float_drift", body: `{"sysid":1,"action":"sitl-cross-current","param1":2.25,"param2":-1.5}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 2.25, wantParam4: -1.5, wantParam5: -1,
+		},
+		{
+			name: "cross_current_subnormal_underflow_zero", body: `{"sysid":1,"action":"sitl-cross-current","param1":1e-400,"param2":0}`,
 			wantParam1: 0, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
 		},
 	}
