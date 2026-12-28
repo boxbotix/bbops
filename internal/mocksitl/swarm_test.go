@@ -229,7 +229,7 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 			t.Fatalf("USER_1 on direct-bench: res=%d failsafes=%d, want DENIED/0", res, bench.failsafeCount)
 		}
 
-		// Invalid blackout duration (-5) and invalid arm switch (2.0) MUST be DENIED without partial mutation.
+		// Invalid blackout duration (-5, 0.5) and invalid CRSF/arm switches (0.5, 2.0) MUST be DENIED without partial mutation.
 		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: -5, Param2: 1, Param5: -1,
@@ -239,10 +239,24 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 		}
 		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 200, Param2: 0.5, Param5: 0,
+		}, now)
+		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 || !boat.armed {
+			t.Fatalf("invalid param2=0.5 mutated state: res=%d failsafes=%d armed=%v", res, boat.failsafeCount, boat.armed)
+		}
+		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
+			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: 200, Param2: -1, Param5: 2.0,
 		}, now)
 		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 {
 			t.Fatalf("invalid param5=2.0 mutated failsafes: res=%d failsafes=%d", res, boat.failsafeCount)
+		}
+		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
+			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 200, Param2: 1, Param5: 0.5,
+		}, now)
+		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionTeleop {
+			t.Fatalf("invalid param5=0.5 mutated state: res=%d failsafes=%d auth=%v", res, boat.failsafeCount, boat.authority)
 		}
 
 		// Valid positional blackout (350ms), unchanged switches (-1), drift [2.5, -0.5] on SurfaceBoat.
@@ -524,6 +538,46 @@ func TestZeroVelocityAndTeleopModeDeadmanExpiryAndSubTickMotion(t *testing.T) {
 		})
 		awaitHeartbeatClamped(false, "DO_SET_MODE(TeleopVelocity) immediate clear")
 		awaitHeartbeatClamped(true, "DO_SET_MODE(TeleopVelocity) deadman expiry")
+
+		// 3. Raw MAV_CMD_COMPONENT_ARM_DISARM (400) over UDP emits attributable #77 COMMAND_ACK
+		//    with MAV_RESULT_DENIED from peerAddr/sysid=1 without mutating armed state.
+		send(mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1,
+			Command: mavcodec.MAVCmdComponentArmDisarm,
+			Param1:  0,
+		})
+		sawDenied400 := false
+		ackDeadline := time.Now().Add(900 * time.Millisecond)
+		for time.Now().Before(ackDeadline) {
+			_ = sink.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			if ack, ok := f.Message.(mavcodec.CommandAck); ok && ack.Command == mavcodec.MAVCmdComponentArmDisarm {
+				if from.AddrPort() != peerAddr.AddrPort() ||
+					f.SystemID != 1 ||
+					f.ComponentID != mavcodec.CompIDAutopilot1 ||
+					ack.Result != mavcodec.MAVResultDenied ||
+					ack.TargetSystem != mavcodec.GCSSystemID ||
+					ack.TargetComponent != mavcodec.CompIDMissionPlanner {
+					t.Fatalf("unexpected raw 400 COMMAND_ACK from=%s sysid=%d comp=%d ack=%+v",
+						from, f.SystemID, f.ComponentID, ack)
+				}
+				sawDenied400 = true
+				break
+			}
+		}
+		if !sawDenied400 {
+			t.Fatal("timed out waiting for wire #77 COMMAND_ACK (MAV_RESULT_DENIED) on raw ARM_DISARM(400)")
+		}
+		if st, ok := swarm.VehicleState(1); !ok || !st.Armed {
+			t.Fatalf("raw ARM_DISARM(400) mutated armed state: ok=%v st=%+v", ok, st)
+		}
 	})
 
 	t.Run("sub-tick pulse wholly between ticks and pulse straddling a tick integrate exact displacement", func(t *testing.T) {

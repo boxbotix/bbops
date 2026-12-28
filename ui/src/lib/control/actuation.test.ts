@@ -4881,7 +4881,9 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       ) {
         const action = "sitl-crsf-override";
         const id = "boxbotix.bbops.robotics.uxs.command.s1t1234nfeed1234c1";
-        const request = controller.sendDiscreteCommand(vehicle, action);
+        const request = controller.sendDiscreteCommand(vehicle, action, {
+          param1: 1,
+        });
         pendingDeferreds[0]!({
           ok: true,
           result: {

@@ -289,9 +289,12 @@ type CommandRequest struct {
 	VehicleID string  `json:"vehicle_id,omitempty"`
 	SysID     uint8   `json:"sysid,omitempty"`
 	Action    string  `json:"action"`
-	Param1    float64 `json:"param1,omitempty"`
+	Param1    float64 `json:"param1"`
 	Param2    float64 `json:"param2,omitempty"`
 	Param3    float64 `json:"param3,omitempty"`
+
+	decodedFromJSON bool
+	hasParam1       bool
 }
 
 // CommandResult is returned synchronously by SubmitCommand once the single non-retrying
@@ -1560,11 +1563,11 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 		base.Param5 = -1
 		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCRSFOverride:
-		if (req.Param1 != 0 && req.Param1 != 1) || (p1 != 0 && p1 != 1) {
+		if (req.decodedFromJSON && !req.hasParam1) || (req.Param1 != 0 && req.Param1 != 1) || (p1 != 0 && p1 != 1) {
 			return resolvedCommandSpec{}, &ControlError{
 				Status:  http.StatusBadRequest,
 				Code:    "invalid_command_param",
-				Message: fmt.Sprintf("sitl-crsf-override param1 (%v) must be 0 (off) or 1 (on)", req.Param1),
+				Message: fmt.Sprintf("sitl-crsf-override param1 (%v) must be explicit 0 (off) or 1 (on)", req.Param1),
 			}
 		}
 		base.Command = mavcodec.MAVCmdUser1

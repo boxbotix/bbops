@@ -1194,6 +1194,167 @@ func TestHTTPControlHandlersValidationAndEnvelopes(t *testing.T) {
 }
 
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServeCommandRequiresExplicitCRSFSwitchAndPreservesBlackoutDefault(t *testing.T) {
+	newP1BenchHarness := func(t *testing.T) (*Service, *fakeFrameSender, *fakeCommandStore) {
+		t.Helper()
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		now := time.Date(2026, 12, 28, 16, 30, 0, 0, time.UTC)
+
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  targets,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		targets.set(mavlink.ActuationTarget{
+			SysID:                   1,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+			Domain:                  uxsvocab.DomainQuadcopter,
+			Authority:               uxsvocab.AuthorityDirectCRSFOverride,
+			CompanionMode:           uxsvocab.ModeHoldPosition,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   true,
+			PeerAddr:                netip.MustParseAddrPort("127.0.0.1:19651"),
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		})
+		return svc, sender, store
+	}
+
+	// 1. Omitted, JSON null, duplicate-trailing-null, normalized action names, and out-of-range
+	//    CRSF switch values MUST fail closed at ServeCommand with 400 invalid_command_param,
+	//    zero CommandEntity rows, and zero UDP frames (including zero GCS heartbeats).
+	refusedBodies := []struct {
+		name string
+		body string
+	}{
+		{name: "omitted_param1", body: `{"sysid":1,"action":"sitl-crsf-override"}`},
+		{name: "null_param1", body: `{"sysid":1,"action":"sitl-crsf-override","param1":null}`},
+		{name: "normalized_omitted_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE \n"}`},
+		{name: "normalized_null_param1", body: `{"sysid":1,"action":"  SITL-CRSF-OVERRIDE  ","param1":null}`},
+		{name: "trailing_null_overwrites_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1,"param1":null}`},
+		{name: "param1_two", body: `{"sysid":1,"action":"sitl-crsf-override","param1":2}`},
+		{name: "param1_negative_one", body: `{"sysid":1,"action":"sitl-crsf-override","param1":-1}`},
+		{name: "param1_fractional_half", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0.5}`},
+	}
+	for _, tc := range refusedBodies {
+		t.Run("refused_"+tc.name, func(t *testing.T) {
+			svc, sender, store := newP1BenchHarness(t)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, CommandFrontDoorPath, strings.NewReader(tc.body))
+			svc.ServeCommand(rec, req, nil)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d body=%s, want 400", tc.name, rec.Code, rec.Body.String())
+			}
+			var env Envelope[CommandResult]
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_command_param" {
+				t.Fatalf("%s: envelope = %+v err=%v, want ok=false code=invalid_command_param", tc.name, env, err)
+			}
+			if gotFrames := sender.snapshot(); len(gotFrames) != 0 {
+				t.Fatalf("%s: sent %d UDP frames on 400 refusal, want 0", tc.name, len(gotFrames))
+			}
+			store.mu.Lock()
+			entCount := len(store.entities)
+			store.mu.Unlock()
+			if entCount != 0 {
+				t.Fatalf("%s: created %d CommandEntity rows on 400 refusal, want 0", tc.name, entCount)
+			}
+		})
+	}
+
+	// 2. Explicit 0 and 1 (both raw JSON and Go CommandRequest json.Marshal round-trip, including
+	//    normalized action names) succeed with literal Param1=0, Param2=0|1, Param5=-1 on 31010,
+	//    while omitted/null sitl-companion-blackout preserves its 350 ms default.
+	marshaledZero, err := json.Marshal(CommandRequest{
+		SysID:  1,
+		Action: ActionSITLCRSFOverride,
+		Param1: 0,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal explicit Param1=0 CommandRequest: %v", err)
+	}
+	if !strings.Contains(string(marshaledZero), `"param1":0`) {
+		t.Fatalf("json.Marshal(CommandRequest{Param1: 0}) = %s, want explicit \"param1\":0", string(marshaledZero))
+	}
+
+	acceptedBodies := []struct {
+		name       string
+		body       string
+		wantParam1 float32
+		wantParam2 float32
+		wantParam3 float32
+		wantParam4 float32
+		wantParam5 float32
+	}{
+		{
+			name: "crsf_explicit_zero_raw", body: `{"sysid":1,"action":"sitl-crsf-override","param1":0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_normalized", body: `{"sysid":1,"action":" SITL-CRSF-OVERRIDE ","param1":0}`,
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_zero_marshaled_struct", body: string(marshaledZero),
+			wantParam1: 0, wantParam2: 0, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "crsf_explicit_one_raw", body: `{"sysid":1,"action":"sitl-crsf-override","param1":1}`,
+			wantParam1: 0, wantParam2: 1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_omitted_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout"}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "blackout_null_default_350ms", body: `{"sysid":1,"action":"sitl-companion-blackout","param1":null}`,
+			wantParam1: 350, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+		{
+			name: "cross_current_omitted_zero_drift", body: `{"sysid":1,"action":"sitl-cross-current"}`,
+			wantParam1: 0, wantParam2: -1, wantParam3: 0, wantParam4: 0, wantParam5: -1,
+		},
+	}
+	for _, tc := range acceptedBodies {
+		t.Run("accepted_"+tc.name, func(t *testing.T) {
+			svc, sender, _ := newP1BenchHarness(t)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, CommandFrontDoorPath, strings.NewReader(tc.body))
+			svc.ServeCommand(rec, req, nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: status = %d body=%s, want 200", tc.name, rec.Code, rec.Body.String())
+			}
+			var cmdLongs []mavcodec.CommandLong
+			for _, sf := range sender.snapshot() {
+				if cl, ok := sf.frame.Message.(mavcodec.CommandLong); ok {
+					cmdLongs = append(cmdLongs, cl)
+				}
+			}
+			if len(cmdLongs) != 1 {
+				t.Fatalf("%s: sent %d COMMAND_LONG frames, want 1", tc.name, len(cmdLongs))
+			}
+			got := cmdLongs[0]
+			if got.Command != mavcodec.MAVCmdUser1 ||
+				got.Param1 != tc.wantParam1 ||
+				got.Param2 != tc.wantParam2 ||
+				got.Param3 != tc.wantParam3 ||
+				got.Param4 != tc.wantParam4 ||
+				got.Param5 != tc.wantParam5 {
+				t.Fatalf("%s: COMMAND_LONG = (cmd=%d p1=%v p2=%v p3=%v p4=%v p5=%v), want (31010 p1=%v p2=%v p3=%v p4=%v p5=%v)",
+					tc.name, got.Command, got.Param1, got.Param2, got.Param3, got.Param4, got.Param5,
+					tc.wantParam1, tc.wantParam2, tc.wantParam3, tc.wantParam4, tc.wantParam5)
+			}
+		})
+	}
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
 // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
 func TestServicePreemptionAndPeerChangeFenceBeforeTransmit(t *testing.T) {

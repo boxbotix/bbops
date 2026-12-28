@@ -41,6 +41,47 @@ type ErrorDetail struct {
 	Message string `json:"message"`
 }
 
+// UnmarshalJSON decodes a CommandRequest while tracking whether an explicit non-null
+// "param1" field was supplied so HTTP/JSON callers cannot silently release simulated
+// P1 CRSF override by omitting "param1" or sending "param1": null.
+func (r *CommandRequest) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("expected JSON object")
+	}
+	type wireCommandRequest struct {
+		VehicleID string   `json:"vehicle_id,omitempty"`
+		SysID     uint8    `json:"sysid,omitempty"`
+		Action    string   `json:"action"`
+		Param1    *float64 `json:"param1"`
+		Param2    float64  `json:"param2,omitempty"`
+		Param3    float64  `json:"param3,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var wire wireCommandRequest
+	if err := dec.Decode(&wire); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON content")
+	}
+	*r = CommandRequest{
+		VehicleID:       wire.VehicleID,
+		SysID:           wire.SysID,
+		Action:          wire.Action,
+		Param2:          wire.Param2,
+		Param3:          wire.Param3,
+		decodedFromJSON: true,
+		hasParam1:       wire.Param1 != nil,
+	}
+	if wire.Param1 != nil {
+		r.Param1 = *wire.Param1
+	}
+	return nil
+}
+
 // ServeCommand handles POST /control/command after host middleware validates
 // HTTP method, same-origin Origin header, and runtime readiness.
 func (s *Service) ServeCommand(w http.ResponseWriter, r *http.Request, shutdownCtx context.Context) {
