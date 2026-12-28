@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
-`internal/control` and `POST /control/command` SHALL send `#76` (`0xB1` `176`, `17`, and `sitl-local`-only positional `31010` for `arm`, `disarm`, and `sitl-*` preserving SITL drift and rejecting non-SITL calls before send; `Confirmation = 0`, zero retries), project `pending -> confirmed | rejected | commit_unknown | preempted` via `lifecycle.Manager` CAS (requiring attributable `#77`, never `#0`), fence continuity per key (`31010` vs `400`), and preempt operator commands on `P1`/`P4`.
+`internal/control` and `POST /control/command` SHALL send `#76` (`0xB1` `176`, `17`, and `sitl-local`-only positional `31010` for `arm`, `disarm`, and `sitl-*` preserving commanded SITL drift and rejecting non-SITL calls before send; `Confirmation = 0`, zero retries), project `pending -> confirmed | rejected | commit_unknown | preempted` via `lifecycle.Manager` CAS (requiring attributable `#77`, never `#0`), fence continuity per key (`31010` vs `400`), and preempt operator commands on `P1`/`P4`.
 
 #### Scenario: Dropped COMMAND_ACK transitions to commit_unknown with zero blind retries while HEARTBEAT updates vehicle state separately
 - **WHEN** an operator dispatches a `#76 COMMAND_LONG` (`sitl-local` `Arm`/`Disarm` or `HoldPosition`), the vehicle's `#77 COMMAND_ACK` is dropped in transit past the ACK timeout, and a subsequent `#0 HEARTBEAT` reports the updated vehicle state without any `#77 COMMAND_ACK`
@@ -11,10 +11,10 @@
 - **WHEN** a client requests `arm`, `disarm`, `sitl-companion-blackout`, `sitl-crsf-override`, or `sitl-cross-current` (`MAV_CMD_USER_1 (31010)`) against a vehicle whose `linkTier` is `"direct-bench"`, `"mesh-high-rate"`, or `"mesh-supervisory"` (or whose `sitl-local` heartbeat is unconfirmed or uncertain)
 - **THEN** `internal/control` rejects the command with `403 sitl_only_action` before UDP serialization (naming `"Use RC hardware arm switch"` for `arm` and `disarm`) and transmits zero `#76` packets
 
-#### Scenario: Positional MAV_CMD_USER_1 SITL Fault Lab and Option-B SITL Arm and Disarm preserve active drift and wire parity with mocksitl
-- **WHEN** `control.Service` dispatches `sitl-cross-current` (including explicit `[0, 0]`), `sitl-companion-blackout` (default `350 ms` or exact integer `1..=16_777_216`), `sitl-crsf-override` (`1` or `0`), `disarm` (`param5 = 0`), and `arm` (`param5 = 1`) to `sitl-local` `internal/mocksitl` peers, alongside invalid blackout/CRSF parameters and `P1`/`P4` preemption checks
+#### Scenario: Positional MAV_CMD_USER_1 SITL Fault Lab and Option-B SITL Arm and Disarm preserve commanded session drift and wire parity with mocksitl
+- **WHEN** `control.Service` dispatches `sitl-cross-current` (non-zero `[north, east]` and explicit `[0, 0]`), `sitl-companion-blackout` (default `350 ms` or exact integer `1..=16_777_216`), `sitl-crsf-override` (`1` or `0`), `disarm` (`param5 = 0`), and `arm` (`param5 = 1`) to `sitl-local` `internal/mocksitl` peers, alongside invalid blackout/CRSF parameters and `P1`/`P4` preemption checks
 - **THEN** invalid blackout or CRSF switch parameters fail closed locally (`400`) with zero UDP packets, while `P1` blocks `arm`/`disarm` and `P4` blocks `arm` (armed or disarmed) while keeping armed `P4` emergency `disarm` available
-- **AND** outbound `#76` frames use `bbstack`'s positional `MAV_CMD_USER_1 (31010)` layout (`-1` on untouched `param2`/`param5`, resending each vehicle's tracked `[param3, param4]` drift across blackout, CRSF, arm, and disarm) so `mocksitl` returns `MAV_RESULT_ACCEPTED` without unintended disarm or drift loss
+- **AND** outbound `#76` frames use `bbstack`'s positional `MAV_CMD_USER_1 (31010)` layout (`-1` on untouched `param2`/`param5`, resending each vehicle's `[0, 0]`-initialized post-send commanded `[param3, param4]` drift across blackout, CRSF, arm, and disarm within the session; `#160`) so `mocksitl` returns `MAV_RESULT_ACCEPTED` without unintended disarm or commanded-drift loss
 
 #### Scenario: Hardware CRSF override or MCU failsafe edge immediately preempts active teleop and pending commands
 - **WHEN** a vehicle has an active `#84` teleop lease and an in-flight `pending` operator `#76` command when `internal/mavlink` ingests a `#0 HEARTBEAT` edge transitioning `ControlAuthority` to `direct-crsf-override` or `mcu-failsafe`
