@@ -197,6 +197,7 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   // Continuous 600 ms pointer hold dispatches signed Arm once.
   await armBtn.hover();
   await page.mouse.down();
+  await expect(armBtn).toHaveAttribute("data-holding", "true");
   await page.waitForTimeout(680);
   await page.mouse.up();
   await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {

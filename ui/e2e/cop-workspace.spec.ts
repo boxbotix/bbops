@@ -3489,20 +3489,34 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "direct-crsf-override",
       { timeout: 5_000 },
     );
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
     await page.getByTestId("sitl-crsf-btn").click();
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
     await page.getByTestId("cmd-disarm").click();
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
     const boatArmBtn = page.getByTestId("cmd-arm");
+    await expect(boatArmBtn).toBeEnabled({ timeout: 5_000 });
     await boatArmBtn.hover();
     await page.mouse.down();
+    await expect(boatArmBtn).toHaveAttribute("data-holding", "true");
     await page.waitForTimeout(680);
     await page.mouse.up();
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
 
@@ -3661,6 +3675,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
     expect(commandPosts.length).toBe(cmdsBeforeP4PreemptHold + 1);
     expect(commandPosts.at(-1)).toMatchObject({
       sysid: 1,
@@ -3673,6 +3690,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     // verify switching to direct-bench disables Arm/Disarm with "Use RC hardware arm switch" and instant disarm guard!
     await copStack.restoreTrunkHealth(1);
     await expect(quadArmBtn).toBeVisible({ timeout: 5_000 });
+    await expect(quadArmBtn).toBeEnabled({ timeout: 5_000 });
     const cmdsBeforeArmEnterP4 = commandPosts.length;
     await quadArmBtn.focus();
     await expect(quadArmBtn).toBeFocused();
@@ -3688,6 +3706,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(commandPosts.length).toBe(cmdsBeforeArmEnterP4);
     await copStack.restoreTrunkHealth(1);
     await expect(quadArmBtn).toBeVisible({ timeout: 5_000 });
+    await expect(quadArmBtn).toBeEnabled({ timeout: 5_000 });
 
     const cmdsBeforeQuadRearm2 = commandPosts.length;
     await quadArmBtn.hover();
@@ -3696,6 +3715,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await page.waitForTimeout(680);
     await page.mouse.up();
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
       timeout: 5_000,
     });
     expect(commandPosts.length).toBe(cmdsBeforeQuadRearm2 + 1);
