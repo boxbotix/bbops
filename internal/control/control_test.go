@@ -16808,6 +16808,7 @@ func TestServicePositionalSITLFaultLabAndOptionBArmDisarmWireParityWithMockSITL(
 		t.Fatalf("NewService: %v", err)
 	}
 
+	boatFailsafeIncCh := make(chan struct{}, 4)
 	rxDone := make(chan struct{})
 	go func() {
 		defer close(rxDone)
@@ -16822,7 +16823,16 @@ func TestServicePositionalSITLFaultLabAndOptionBArmDisarmWireParityWithMockSITL(
 				continue
 			}
 			now := time.Now().UTC()
-			deliverTrackerOutcome(svc, tracker.IngestFrame(frame, addr, now), now)
+			out := tracker.IngestFrame(frame, addr, now)
+			deliverTrackerOutcome(svc, out, now)
+			for _, ev := range out.Events {
+				if ev.SysID == 3 && ev.Kind == mavlink.EventKindFailsafeIncrement {
+					select {
+					case boatFailsafeIncCh <- struct{}{}:
+					default:
+					}
+				}
+			}
 		}
 	}()
 
@@ -17015,24 +17025,41 @@ func TestServicePositionalSITLFaultLabAndOptionBArmDisarmWireParityWithMockSITL(
 	}
 
 	// Blackout, CRSF 1, CRSF 0, armed P4 emergency Disarm, and Arm ALL preserve [2.25, -1.5]!
+	for {
+		select {
+		case <-boatFailsafeIncCh:
+		default:
+			goto drainedBoatFailsafeInc
+		}
+	}
+drainedBoatFailsafeInc:
 	_, clBoatBlackout := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionSITLCompanionBlackout, Param1: 1400})
 	if clBoatBlackout.Param3 != 2.25 || clBoatBlackout.Param4 != -1.5 {
 		t.Fatalf("Boat blackout lost tracked drift: %+v", clBoatBlackout)
 	}
-	// Wait for tracker to observe armed P4 (mcu-failsafe): Arm MUST fail 409, while emergency Disarm MUST succeed and preserve drift!
-	p4Deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(p4Deadline) {
-		if tgt3, _ := tracker.ActuationTarget(3); tgt3.Authority == uxsvocab.AuthorityMCUFailsafe && tgt3.Armed {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	// Await post-deliverTrackerOutcome delivery of SurfaceBoat #3's blackout failsafe_increment
+	// (the P4 heartbeat was already sent right after the blackout ACK under the simulator lock),
+	// then assert armed P4 before checking Arm preemption and confirmed emergency Disarm.
+	select {
+	case <-boatFailsafeIncCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SurfaceBoat #3 failsafe_increment delivery before emergency Disarm")
 	}
-	if _, p4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm}); p4ArmErr == nil {
-		t.Fatal("expected armed P4 ActionArm to be preempted")
+	tgt3ArmedP4, okArmedP4 := tracker.ActuationTarget(3)
+	if !okArmedP4 || tgt3ArmedP4.Authority != uxsvocab.AuthorityMCUFailsafe || !tgt3ArmedP4.Armed {
+		t.Fatalf("SurfaceBoat #3 target after failsafe_increment = (%+v, %v), want armed mcu-failsafe", tgt3ArmedP4, okArmedP4)
+	}
+	var armedP4CE *ControlError
+	if _, p4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm}); !errors.As(p4ArmErr, &armedP4CE) ||
+		armedP4CE.Status != http.StatusConflict || armedP4CE.Code != "authority_preempted" {
+		t.Fatalf("armed P4 ActionArm err=%v, want 409 authority_preempted", p4ArmErr)
 	}
 	_, clBoatP4Disarm := submitAndAwaitConfirmed(CommandRequest{SysID: 3, Action: ActionDisarm})
 	if clBoatP4Disarm.Param3 != 2.25 || clBoatP4Disarm.Param4 != -1.5 || clBoatP4Disarm.Param5 != 0 {
 		t.Fatalf("Boat P4 emergency Disarm CommandLong = %+v", clBoatP4Disarm)
+	}
+	if st3, _ := swarm.VehicleState(3); st3.Armed || st3.CrossCurrentNED != [2]float64{2.25, -1.5} {
+		t.Fatalf("SurfaceBoat #3 after P4 emergency Disarm = %+v, want Armed=false CrossCurrent=[2.25 -1.5]", st3)
 	}
 	// While disarmed in P4 (before 1400ms blackout expires), ActionArm MUST STILL fail with 409 authority_preempted!
 	disarmedP4Deadline := time.Now().Add(time.Second)
@@ -17042,12 +17069,14 @@ func TestServicePositionalSITLFaultLabAndOptionBArmDisarmWireParityWithMockSITL(
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if tgt3, _ := tracker.ActuationTarget(3); tgt3.Authority == uxsvocab.AuthorityMCUFailsafe && !tgt3.Armed {
-		_, disarmedP4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm})
-		var ce *ControlError
-		if !errors.As(disarmedP4ArmErr, &ce) || ce.Status != http.StatusConflict || ce.Code != "authority_preempted" {
-			t.Fatalf("disarmed P4 ActionArm err=%v, want 409 authority_preempted", disarmedP4ArmErr)
-		}
+	tgt3DisarmedP4, okDisarmedP4 := tracker.ActuationTarget(3)
+	if !okDisarmedP4 || tgt3DisarmedP4.Authority != uxsvocab.AuthorityMCUFailsafe || tgt3DisarmedP4.Armed {
+		t.Fatalf("SurfaceBoat #3 target after P4 emergency Disarm = (%+v, %v), want disarmed mcu-failsafe", tgt3DisarmedP4, okDisarmedP4)
+	}
+	_, disarmedP4ArmErr := svc.SubmitCommand(ctx, CommandRequest{SysID: 3, Action: ActionArm})
+	var disarmedP4CE *ControlError
+	if !errors.As(disarmedP4ArmErr, &disarmedP4CE) || disarmedP4CE.Status != http.StatusConflict || disarmedP4CE.Code != "authority_preempted" {
+		t.Fatalf("disarmed P4 ActionArm err=%v, want 409 authority_preempted", disarmedP4ArmErr)
 	}
 	// Wait for 1400ms blackout to recover to companion-teleop, then re-arm and toggle CRSF 1 -> 0!
 	boatRecDeadline := time.Now().Add(3 * time.Second)

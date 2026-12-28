@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,7 +80,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	rawParam1 := bytes.TrimSpace(wire.Param1)
 	if len(rawParam1) > 0 && !bytes.Equal(rawParam1, []byte("null")) {
 		rawToken := string(rawParam1)
-		if !isValidJSONNumberToken(rawToken) {
+		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
 			return errors.New("param1 must be a JSON number")
 		}
 		parsed, _ := strconv.ParseFloat(rawToken, 64)
@@ -90,143 +91,14 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func isValidJSONNumberToken(s string) bool {
-	_, _, _, _, _, ok := parseJSONNumberParts(s)
-	return ok
-}
-
-func parseJSONNumberParts(s string) (neg bool, intDigits, fracDigits string, expSign int, expDigits string, ok bool) {
-	if len(s) == 0 {
-		return false, "", "", 0, "", false
-	}
-	i := 0
-	if s[i] == '-' {
-		neg = true
-		i++
-		if i >= len(s) {
-			return false, "", "", 0, "", false
-		}
-	}
-	intStart := i
-	if s[i] == '0' {
-		i++
-		if i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			return false, "", "", 0, "", false
-		}
-	} else if s[i] >= '1' && s[i] <= '9' {
-		i++
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-	} else {
-		return false, "", "", 0, "", false
-	}
-	intDigits = s[intStart:i]
-
-	if i < len(s) && s[i] == '.' {
-		i++
-		fracStart := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == fracStart {
-			return false, "", "", 0, "", false
-		}
-		fracDigits = s[fracStart:i]
-	}
-
-	expSign = 1
-	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
-		i++
-		if i < len(s) && (s[i] == '+' || s[i] == '-') {
-			if s[i] == '-' {
-				expSign = -1
-			}
-			i++
-		}
-		expStart := i
-		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			i++
-		}
-		if i == expStart {
-			return false, "", "", 0, "", false
-		}
-		expDigits = s[expStart:i]
-	}
-
-	if i != len(s) {
-		return false, "", "", 0, "", false
-	}
-	return neg, intDigits, fracDigits, expSign, expDigits, true
-}
-
 // parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
-// integer in [0..maxVal] without float64 rounding or underflow, accepting exact numeric
-// equivalents (such as 0.0, -0, 1.0, 1e0, 0.1e1, 3.5e2) and rejecting non-integers
-// (such as 1e-400, -1e-400, 0.99999999999999999, 16777216.000000001) and out-of-range values.
+// integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
 func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
-	neg, intDigits, fracDigits, expSign, expDigits, ok := parseJSONNumberParts(s)
-	if !ok {
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsUint64() || r.Num().Uint64() > uint64(maxVal) {
 		return 0, false
 	}
-
-	totalDigits := len(intDigits) + len(fracDigits)
-	digitAt := func(idx int) byte {
-		if idx < len(intDigits) {
-			return intDigits[idx]
-		}
-		return fracDigits[idx-len(intDigits)]
-	}
-
-	firstNZ := -1
-	lastNZ := -1
-	for idx := 0; idx < totalDigits; idx++ {
-		if digitAt(idx) != '0' {
-			if firstNZ < 0 {
-				firstNZ = idx
-			}
-			lastNZ = idx
-		}
-	}
-	if firstNZ < 0 {
-		return 0, true
-	}
-	if neg {
-		return 0, false
-	}
-
-	expLimit := totalDigits + 16
-	expMag := 0
-	for i := 0; i < len(expDigits); i++ {
-		expMag = expMag*10 + int(expDigits[i]-'0')
-		if expMag > expLimit {
-			expMag = expLimit
-			break
-		}
-	}
-	exp := expSign * expMag
-
-	trailingZeros := (totalDigits - 1) - lastNZ
-	shift := exp - len(fracDigits) + trailingZeros
-	if shift < 0 {
-		return 0, false
-	}
-
-	limit := uint64(maxVal)
-	var acc uint64
-	for idx := firstNZ; idx <= lastNZ; idx++ {
-		acc = acc*10 + uint64(digitAt(idx)-'0')
-		if acc > limit {
-			return 0, false
-		}
-	}
-	for z := 0; z < shift; z++ {
-		acc *= 10
-		if acc > limit {
-			return 0, false
-		}
-	}
-	return uint32(acc), true
+	return uint32(r.Num().Uint64()), true
 }
 
 // ServeCommand handles POST /control/command after host middleware validates
