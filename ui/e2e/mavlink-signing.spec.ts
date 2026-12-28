@@ -78,6 +78,47 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     { timeout: 10_000 },
   );
 
+  // 1. On initial signed direct-bench boot, Arm and Disarm MUST be disabled with "Use RC hardware arm switch"
+  //    and direct non-SITL POST /control/command arm/disarm MUST return 403 sitl_only_action with 0 peer disarms.
+  await expect(controlPanel.getByTestId("control-link-tier")).toHaveText(
+    "direct-bench",
+  );
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeDisabled();
+  await expect(controlPanel.getByTestId("cmd-disarm")).toBeDisabled();
+  await expect(
+    controlPanel.getByTestId("control-arm-switch-reason"),
+  ).toHaveText("Use RC hardware arm switch");
+  const benchBaselineStats = await signingStack.getPeerStats(1);
+  for (const sitlOnlyAction of ["arm", "disarm"] as const) {
+    const resp = await page.request.post(`${info.baseURL}/control/command`, {
+      headers: { Origin: info.baseURL },
+      data: { sysid: 1, action: sitlOnlyAction },
+    });
+    expect(resp.status()).toBe(403);
+    const body = (await resp.json()) as {
+      ok: boolean;
+      error?: { code?: string; message?: string };
+    };
+    expect(body.ok).toBe(false);
+    expect(body.error?.code).toBe("sitl_only_action");
+    expect(body.error?.message).toContain("Use RC hardware arm switch");
+  }
+  const afterBenchRefusalStats = await signingStack.getPeerStats(1);
+  expect(afterBenchRefusalStats.verified_disarm_count).toBe(
+    benchBaselineStats.verified_disarm_count,
+  );
+
+  // 2. Switch signed Rover #1 to sitl-local so Option-B positional MAV_CMD_USER_1 Disarm (immediate during warmup)
+  //    and 600 ms Hold to Arm (gated until warmup + clock lock clear) are qualified end-to-end over signed C2.
+  await signingStack.setLinkTier(1, "sitl-local");
+  await expect(controlPanel.getByTestId("control-link-tier")).toHaveText(
+    "sitl-local",
+    { timeout: 10_000 },
+  );
+  await expect(
+    controlPanel.getByTestId("control-arm-switch-reason"),
+  ).toHaveCount(0);
+
   // Trigger a live link_lost -> link_restored cycle while ControlPanel is mounted so the
   // 5-second post-restoration warmup is observed deterministically without browser-boot timing races.
   await signingStack.setPeriodicPaused(1, true);

@@ -718,6 +718,8 @@ type Service struct {
 	dispatchedInBoot        map[cmdKey]bool
 	pendingWrites           map[string]pendingCommandWrite
 	lastGCSHB               map[string]time.Time
+	// shortcut: initializes uncommanded/pre-restart SITL drift to [0, 0] because bbstack@327a2f15 MAV_CMD_USER_1 lacks an unchanged-drift wire sentinel, upgrade when #160 lands
+	sitlDrift map[string][2]float32
 
 	leaseWake   chan struct{}
 	persistWake chan struct{}
@@ -860,6 +862,7 @@ func NewService(opts Options) (*Service, error) {
 		dispatchedInBoot:        make(map[cmdKey]bool),
 		pendingWrites:           make(map[string]pendingCommandWrite),
 		lastGCSHB:               make(map[string]time.Time),
+		sitlDrift:               make(map[string][2]float32),
 		leaseWake:               make(chan struct{}, 1),
 		persistWake:             make(chan struct{}, 1),
 	}, nil
@@ -1370,6 +1373,7 @@ func (s *Service) retireTransientVehicleStateLocked(vkey string, maxGen uint64) 
 	delete(s.lastAckLinkEpoch, vkey)
 	delete(s.lastAckPeer, vkey)
 	delete(s.lastGCSHB, vkey)
+	delete(s.sitlDrift, vkey)
 }
 
 // OnSessionEvicted retires transient per-session control state when Tracker evicts
@@ -1409,7 +1413,20 @@ func narrowFiniteFloat32(v float64) (float32, bool) {
 	return f32, true
 }
 
-func isSITLOnlyAction(action string) bool {
+const maxExactSITLBlackoutMs = 16_777_216
+
+func cleanZero32(v float32) float32 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func isSITLOnlyCommandID(cmdID uint16) bool {
+	return cmdID == mavcodec.MAVCmdUser1
+}
+
+func isSITLFaultAction(action string) bool {
 	switch action {
 	case ActionSITLCompanionBlackout, ActionSITLCRSFOverride, ActionSITLCrossCurrent:
 		return true
@@ -1435,7 +1452,6 @@ func resolveCoordinateFrame(frame string) (uint8, error) {
 
 type resolvedCommandSpec struct {
 	msg        mavcodec.CommandLong
-	sitlOnly   bool
 	doSetMode  bool
 	targetMode mavcodec.CompanionMode
 }
@@ -1496,12 +1512,16 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 	}
 	switch strings.ToLower(strings.TrimSpace(req.Action)) {
 	case ActionArm:
-		base.Command = mavcodec.MAVCmdComponentArmDisarm
-		base.Param1 = 1
+		base.Command = mavcodec.MAVCmdUser1
+		base.Param1 = 0
+		base.Param2 = -1
+		base.Param5 = 1
 		return resolvedCommandSpec{msg: base}, nil
 	case ActionDisarm:
-		base.Command = mavcodec.MAVCmdComponentArmDisarm
+		base.Command = mavcodec.MAVCmdUser1
 		base.Param1 = 0
+		base.Param2 = -1
+		base.Param5 = 0
 		return resolvedCommandSpec{msg: base}, nil
 	case ActionHoldPosition:
 		base.Command = mavcodec.MAVCmdNavLoiterUnlim
@@ -1523,25 +1543,43 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 			targetMode: mavcodec.ModeAutonomousVelocity,
 		}, nil
 	case ActionSITLCompanionBlackout:
-		durMs := p1
-		if durMs <= 0 {
-			durMs = 350
+		rawDur := req.Param1
+		if rawDur == 0 {
+			rawDur = 350
+		}
+		if rawDur < 1 || rawDur > maxExactSITLBlackoutMs || math.Trunc(rawDur) != rawDur {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: fmt.Sprintf("sitl-companion-blackout param1 (%v) must be 0 (default 350 ms) or an exact integer millisecond duration in [1..16777216]", req.Param1),
+			}
 		}
 		base.Command = mavcodec.MAVCmdUser1
-		base.Param1 = 1
-		base.Param2 = durMs
-		return resolvedCommandSpec{msg: base, sitlOnly: true}, nil
+		base.Param1 = float32(uint32(rawDur))
+		base.Param2 = -1
+		base.Param5 = -1
+		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCRSFOverride:
+		if (req.Param1 != 0 && req.Param1 != 1) || (p1 != 0 && p1 != 1) {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: fmt.Sprintf("sitl-crsf-override param1 (%v) must be 0 (off) or 1 (on)", req.Param1),
+			}
+		}
 		base.Command = mavcodec.MAVCmdUser1
-		base.Param1 = 2
-		base.Param2 = p1
-		return resolvedCommandSpec{msg: base, sitlOnly: true}, nil
+		base.Param1 = 0
+		base.Param2 = cleanZero32(p1)
+		base.Param5 = -1
+		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCrossCurrent:
 		base.Command = mavcodec.MAVCmdUser1
-		base.Param1 = 3
-		base.Param2 = p1
-		base.Param3 = p2
-		return resolvedCommandSpec{msg: base, sitlOnly: true}, nil
+		base.Param1 = 0
+		base.Param2 = -1
+		base.Param3 = cleanZero32(p1)
+		base.Param4 = cleanZero32(p2)
+		base.Param5 = -1
+		return resolvedCommandSpec{msg: base}, nil
 	default:
 		return resolvedCommandSpec{}, &ControlError{
 			Status:  http.StatusBadRequest,
@@ -1777,7 +1815,7 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		}
 		recDomain := strings.TrimSpace(ce.Domain)
 		recLinkTier := strings.TrimSpace(ce.LinkTier)
-		sitlOnly := isSITLOnlyAction(ce.Action)
+		sitlOnly := isSITLOnlyCommandID(uint16(ce.CmdID))
 		recVKey := commandVehicleKey(uint8(ce.SysID), recPeer, ce.Target)
 		var (
 			recTarget mavlink.ActuationTarget
@@ -1791,6 +1829,7 @@ func (s *Service) ensureRecovered(ctx context.Context) {
 		if !hardDisplaced && recPeer.IsValid() && !isTerminal && recOK {
 			probe := inFlightCommand{
 				vkey:           recVKey,
+				cmdID:          uint16(ce.CmdID),
 				issuedPeer:     recPeer,
 				issuedTargetID: ce.Target,
 				issuedDomain:   recDomain,
@@ -2629,6 +2668,13 @@ func validateTeleopTargetAt(sysid uint8, coordFrame uint8, nonZeroVelocity bool,
 	return nil
 }
 
+func formatSITLOnlyMessage(actionSlug, detail string) string {
+	if actionSlug == ActionArm || actionSlug == ActionDisarm {
+		return fmt.Sprintf("action %q is restricted to sitl-local vehicles (%s): Use RC hardware arm switch", actionSlug, detail)
+	}
+	return fmt.Sprintf("action %q is restricted to sitl-local vehicles (%s)", actionSlug, detail)
+}
+
 func validateCommandTarget(sysid uint8, actionSlug string, sitlOnly bool, target mavlink.ActuationTarget, ok bool) error {
 	return validateCommandTargetAt(sysid, actionSlug, sitlOnly, target, ok, time.Now())
 }
@@ -2653,14 +2699,14 @@ func validateCommandTargetAt(sysid uint8, actionSlug string, sitlOnly bool, targ
 			return &ControlError{
 				Status:  http.StatusForbidden,
 				Code:    "sitl_only_action",
-				Message: fmt.Sprintf("action %q is restricted to sitl-local vehicles (current link_tier=%q)", actionSlug, target.LinkTier),
+				Message: formatSITLOnlyMessage(actionSlug, fmt.Sprintf("current link_tier=%q", target.LinkTier)),
 			}
 		}
 		if target.CurrentLinkHbUnconfirmed {
 			return &ControlError{
 				Status:  http.StatusForbidden,
 				Code:    "sitl_only_action",
-				Message: fmt.Sprintf("action %q is restricted to sitl-local vehicles (current-link heartbeat required)", actionSlug),
+				Message: formatSITLOnlyMessage(actionSlug, "current-link heartbeat required"),
 			}
 		}
 		if (target.UncertainLinkTier != "" && target.UncertainLinkTier != uxsvocab.LinkTierSITLLocal) ||
@@ -2674,11 +2720,11 @@ func validateCommandTargetAt(sysid uint8, actionSlug string, sitlOnly bool, targ
 			return &ControlError{
 				Status:  http.StatusForbidden,
 				Code:    "sitl_only_action",
-				Message: fmt.Sprintf("action %q is restricted to sitl-local vehicles (uncertain link_tier=%q)", actionSlug, effTier),
+				Message: formatSITLOnlyMessage(actionSlug, fmt.Sprintf("uncertain link_tier=%q", effTier)),
 			}
 		}
 	}
-	if !sitlOnly {
+	if !isSITLFaultAction(actionSlug) {
 		if target.Authority == uxsvocab.AuthorityDirectCRSFOverride ||
 			(target.TeleopUncertain && target.UncertainAuthority == uxsvocab.AuthorityDirectCRSFOverride) {
 			return &ControlError{
@@ -2687,7 +2733,7 @@ func validateCommandTargetAt(sysid uint8, actionSlug string, sitlOnly bool, targ
 				Message: "hardware RC pilot override (direct-crsf-override) holds actuator authority",
 			}
 		}
-		if target.Authority == uxsvocab.AuthorityMCUFailsafe && target.Armed && actionSlug != ActionDisarm {
+		if target.Authority == uxsvocab.AuthorityMCUFailsafe && (target.Armed || actionSlug == ActionArm) && actionSlug != ActionDisarm {
 			return &ControlError{
 				Status:  http.StatusConflict,
 				Code:    "authority_preempted",
@@ -2695,7 +2741,7 @@ func validateCommandTargetAt(sysid uint8, actionSlug string, sitlOnly bool, targ
 			}
 		}
 		if target.TeleopUncertain && target.UncertainAuthority == uxsvocab.AuthorityMCUFailsafe &&
-			(target.Armed || target.UncertainArmed) && actionSlug != ActionDisarm {
+			(target.Armed || target.UncertainArmed || actionSlug == ActionArm) && actionSlug != ActionDisarm {
 			return &ControlError{
 				Status:  http.StatusConflict,
 				Code:    "authority_preempted",
@@ -2798,6 +2844,7 @@ func (s *Service) syncObsIncarnationLocked(vkey string, inc string) {
 	}
 	prev := s.lastObsIncarnation[vkey]
 	if prev != "" && prev != inc {
+		delete(s.sitlDrift, vkey)
 		delete(s.minEngageObsRev, vkey)
 		delete(s.minEngageObsMs, vkey)
 		if st := s.preemptState[vkey]; st != nil {
@@ -3631,6 +3678,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	if err != nil {
 		return CommandResult{}, err
 	}
+	sitlOnly := isSITLOnlyCommandID(spec.msg.Command)
 
 	s.ensureRecovered(ctx)
 
@@ -3642,7 +3690,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	spec.msg.TargetSystem = sysid
 
 	initialMonoNow := s.monoNowFn()
-	if err := validateCommandTargetAt(sysid, actionSlug, spec.sitlOnly, initialTarget, ok, initialMonoNow); err != nil {
+	if err := validateCommandTargetAt(sysid, actionSlug, sitlOnly, initialTarget, ok, initialMonoNow); err != nil {
 		return CommandResult{}, err
 	}
 
@@ -3659,6 +3707,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		}
 		s.observeSessionGenLocked(vkey, initialTarget.SessionGen)
 	}
+	s.syncObsIncarnationLocked(vkey, initialTarget.AuthorityIncarnation)
 	lastHB, seenHB := s.lastGCSHB[vkey]
 	shouldSendGCSHB := !seenHB || now.Before(lastHB) || !now.Before(lastHB.Add(s.gcsHeartbeatInterval))
 	s.mu.Unlock()
@@ -3691,10 +3740,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			s.observeSessionGenLocked(vkey, curTarget.SessionGen)
 		}
 	}
-	if err := validateCommandTargetAt(sysid, actionSlug, spec.sitlOnly, curTarget, curOK, s.monoNowFn()); err != nil {
+	if err := validateCommandTargetAt(sysid, actionSlug, sitlOnly, curTarget, curOK, s.monoNowFn()); err != nil {
 		s.mu.Unlock()
 		return CommandResult{}, err
 	}
+	s.syncObsIncarnationLocked(vkey, curTarget.AuthorityIncarnation)
 	if normalizeControlPeer(curTarget.PeerAddr) != normalizeControlPeer(initialTarget.PeerAddr) ||
 		(initialTarget.SessionGen > 0 && curTarget.SessionGen != initialTarget.SessionGen) {
 		s.mu.Unlock()
@@ -3735,7 +3785,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			continue
 		}
 		if existing.dispatch == dispatchReserved || existing.phase == PhasePending {
-			// Emergency Disarm MUST remain available even if Arm (MAV_CMD 400) is reserved, sending, or pending.
+			// Emergency Disarm MUST remain available even if another non-Disarm command sharing
+			// this MAV_CMD (e.g., SITL Arm or a SITL fault on MAV_CMD 31010) is reserved, sending, or pending.
 			if actionSlug == ActionDisarm && existing.action != ActionDisarm {
 				if existing.dispatch == dispatchReserved {
 					existing.abortedNote = "superseded_before_send"
@@ -3774,7 +3825,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		issuedDomain:      curTarget.Domain,
 		issuedIncarnation: curTarget.AuthorityIncarnation,
 		issuedLinkTier:    curTarget.LinkTier,
-		sitlOnly:          spec.sitlOnly,
+		sitlOnly:          sitlOnly,
 		dispatch:          dispatchReserved,
 		phase:             PhasePending,
 		ackResult:         UnacknowledgedResult,
@@ -3835,7 +3886,10 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			s.observeSessionGenLocked(vkey, sendTarget.SessionGen)
 		}
 	}
-	targetErr := validateCommandTargetAt(sysid, actionSlug, spec.sitlOnly, sendTarget, sendOK, sendMonoNow)
+	targetErr := validateCommandTargetAt(sysid, actionSlug, sitlOnly, sendTarget, sendOK, sendMonoNow)
+	if sendOK {
+		s.syncObsIncarnationLocked(vkey, sendTarget.AuthorityIncarnation)
+	}
 	sendTargetEntityID := sendTarget.EntityID
 	if sendTargetEntityID == "" && sendTarget.PeerAddr.IsValid() {
 		if eid, eidErr := uxsvocab.VehicleEntityIDForEndpoint(s.org, s.platform, normalizeControlPeer(sendTarget.PeerAddr), sysid); eidErr == nil {
@@ -3846,7 +3900,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		(initialTarget.SessionGen > 0 && sendTarget.SessionGen != initialTarget.SessionGen) ||
 		(entity.Target != "" && sendTargetEntityID != "" && sendTargetEntityID != entity.Target) ||
 		(entity.Domain != "" && sendTarget.Domain != entity.Domain))
-	epochRevoked := !spec.sitlOnly && s.authEpoch[vkey] != startEpoch &&
+	epochRevoked := !isSITLFaultAction(actionSlug) && s.authEpoch[vkey] != startEpoch &&
 		(s.isPreemptLatchedLocked(vkey) || inflight.abortedNote != "")
 
 	if inflight.abortedNote == "" && targetErr == nil && !peerChanged && !epochRevoked {
@@ -3931,6 +3985,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		s.signalPersistWake()
 		return CommandResult{}, retErr
 	}
+	if spec.msg.Command == mavcodec.MAVCmdUser1 && actionSlug != ActionSITLCrossCurrent {
+		drift := s.sitlDrift[vkey]
+		spec.msg.Param3 = drift[0]
+		spec.msg.Param4 = drift[1]
+	}
 	inflight.issuedPeer = normPeer
 	inflight.issuedTargetID = sendTargetEntityID
 	inflight.issuedDomain = sendTarget.Domain
@@ -3978,6 +4037,15 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	dispatchNow := s.nowFn().UTC()
 	hasSupersededWrite := false
 	s.mu.Lock()
+	if actionSlug == ActionSITLCrossCurrent && !s.isRetiredSessionLocked(vkey, sendTarget.SessionGen) {
+		if sendTarget.AuthorityIncarnation == "" || s.lastObsIncarnation[vkey] == "" || s.lastObsIncarnation[vkey] == sendTarget.AuthorityIncarnation {
+			if spec.msg.Param3 == 0 && spec.msg.Param4 == 0 {
+				delete(s.sitlDrift, vkey)
+			} else {
+				s.sitlDrift[vkey] = [2]float32{spec.msg.Param3, spec.msg.Param4}
+			}
+		}
+	}
 	key := cmdKey{sysid: sysid, cmdID: spec.msg.Command, peer: normPeer}
 	legacyKey := cmdKey{sysid: sysid, cmdID: spec.msg.Command}
 	supersededWrapHeld := false
@@ -4844,7 +4912,7 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 			preemptDetail = "Preempted by vehicle link loss"
 		}
 		for id, cmd := range s.inFlight {
-			if cmd.sysid != ev.SysID || cmd.sitlOnly || cmd.targetDisplaced {
+			if cmd.sysid != ev.SysID || isSITLFaultAction(cmd.action) || cmd.targetDisplaced {
 				continue
 			}
 			if vkey != "" && cmd.vkey != "" && cmd.vkey != vkey {

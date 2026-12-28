@@ -9,6 +9,7 @@ import type {
   VehicleCollisionIndex,
 } from "../hud/view-model";
 import {
+  HARDWARE_ARM_SWITCH_REASON,
   buildVehicleCollisionIndex,
   deriveControlButtonEnablement,
   evaluateVehicleFreshness,
@@ -1173,6 +1174,7 @@ export function resolveLiveActuationSafety(
   const canEmergencyDisarm =
     !vehicle.poisoned &&
     !linkLost &&
+    linkTier === "sitl-local" &&
     armed &&
     authority !== "direct-crsf-override";
 
@@ -2569,6 +2571,7 @@ export function createActuationController(
     const liveSafety = resolveActiveSafety(resolvedKey);
     const enabledLabels = liveSafety
       ? deriveControlButtonEnablement({
+          linkTier: liveSafety.linkTier,
           canIssueStandardCommand: liveSafety.canIssueStandardCommand,
           canEmergencyDisarm: liveSafety.canEmergencyDisarm,
           authorityPreempted: liveSafety.isHardwarePreempted,
@@ -3578,6 +3581,24 @@ export function createActuationController(
 
     const vkey = resolveVehicleKey(vehicle);
     const liveSafety = reconcileVehicle(vehicle, freshnessContext);
+    const effectiveLinkTier = liveSafety?.linkTier ?? vehicle.linkTier;
+
+    if (
+      (action === "arm" || action === "disarm") &&
+      effectiveLinkTier !== "sitl-local"
+    ) {
+      const targetTag = formatControllerTargetTag(vehicle.sysid, vkey, vehicle);
+      const message = `${targetTag} ${action} is restricted to sitl-local vehicles (link_tier=${effectiveLinkTier}): ${HARDWARE_ARM_SWITCH_REASON}`;
+      lastError = message;
+      return {
+        ok: false,
+        error: {
+          code: "sitl_only_action",
+          message,
+          status: 403,
+        },
+      };
+    }
 
     if (action === "arm" && liveSafety?.isHardwarePreempted) {
       const targetTag = formatControllerTargetTag(vehicle.sysid, vkey, vehicle);

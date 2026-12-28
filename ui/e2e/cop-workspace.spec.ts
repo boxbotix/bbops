@@ -3424,6 +3424,39 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       { timeout: 10_000 },
     );
 
+    // Verify SITL CRSF toggle sends explicit param1: 1 to inject P1 and explicit param1: 0 (never -1) to restore P2!
+    const crsfBtn = page.getByTestId("sitl-crsf-btn");
+    await expect(crsfBtn).toContainText("Inject P1 CRSF Override");
+    const cmdsBeforeCrsfToggle = commandPosts.length;
+    await crsfBtn.click();
+    await expect(panel).toHaveAttribute(
+      "data-authority",
+      "direct-crsf-override",
+      { timeout: 5_000 },
+    );
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      action: "sitl-crsf-override",
+      param1: 1,
+    });
+    await expect(crsfBtn).toContainText("Restore P2 Teleop");
+    await crsfBtn.click();
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
+      timeout: 5_000,
+    });
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeCrsfToggle + 2);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 1,
+      action: "sitl-crsf-override",
+      param1: 0,
+    });
+
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.surfaceBoat}"]`,
@@ -3432,16 +3465,44 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await expect(panel).toHaveAttribute("data-sysid", "3");
     await expect(panel).toHaveAttribute("data-link-tier", "direct-bench");
     await expect(page.getByTestId("sitl-lab-toggle")).toHaveCount(0);
+    await expect(page.getByTestId("cmd-disarm")).toBeDisabled();
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveText(
+      "Use RC hardware arm switch",
+    );
 
     await copStack.setLinkTier(3, "sitl-local");
     await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
       timeout: 5_000,
     });
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveCount(0);
     await page.getByTestId("sitl-lab-toggle").click();
     await page.getByTestId("sitl-current-north").fill("1.8");
     await page.getByTestId("sitl-current-east").fill("-1.4");
     await page.getByTestId("sitl-current-apply-btn").click();
     await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 5_000,
+    });
+    // Verify session-commanded [1.8, -1.4] drift persists across CRSF 1 -> 0, Disarm, and 600 ms Hold to Arm on SurfaceBoat #3!
+    await page.getByTestId("sitl-crsf-btn").click();
+    await expect(panel).toHaveAttribute(
+      "data-authority",
+      "direct-crsf-override",
+      { timeout: 5_000 },
+    );
+    await page.getByTestId("sitl-crsf-btn").click();
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
+      timeout: 5_000,
+    });
+    await page.getByTestId("cmd-disarm").click();
+    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
+      timeout: 5_000,
+    });
+    const boatArmBtn = page.getByTestId("cmd-arm");
+    await boatArmBtn.hover();
+    await page.mouse.down();
+    await page.waitForTimeout(680);
+    await page.mouse.up();
+    await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
       timeout: 5_000,
     });
 
@@ -3607,9 +3668,27 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       action: "disarm",
     });
 
-    // Restore trunk health, re-arm airborne Quadcopter #1, and verify direct-bench wins over airborne flight state (instant single-click Disarm).
+    // Restore trunk health, verify disarmed P4 preemption during an active Enter hold on Hold to Arm cancels the hold,
+    // unmounts cmd-arm, and recovers focus to control-panel with 0 requests, then re-arm airborne Quadcopter #1 and
+    // verify switching to direct-bench disables Arm/Disarm with "Use RC hardware arm switch" and instant disarm guard!
     await copStack.restoreTrunkHealth(1);
     await expect(quadArmBtn).toBeVisible({ timeout: 5_000 });
+    const cmdsBeforeArmEnterP4 = commandPosts.length;
+    await quadArmBtn.focus();
+    await expect(quadArmBtn).toBeFocused();
+    await page.keyboard.down("Enter");
+    await expect(quadArmBtn).toHaveAttribute("data-holding", "true");
+    await copStack.triggerTrunkPull(1);
+    await expect(page.getByTestId("cmd-arm")).toHaveCount(0);
+    await expect(panel).toBeFocused();
+    await page.keyboard.down("Enter");
+    await page.waitForTimeout(680);
+    await page.keyboard.up("Enter");
+    await page.waitForTimeout(80);
+    expect(commandPosts.length).toBe(cmdsBeforeArmEnterP4);
+    await copStack.restoreTrunkHealth(1);
+    await expect(quadArmBtn).toBeVisible({ timeout: 5_000 });
+
     const cmdsBeforeQuadRearm2 = commandPosts.length;
     await quadArmBtn.hover();
     await page.mouse.down();
@@ -3631,21 +3710,15 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       timeout: 5_000,
     });
     await expect(quadDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
-    const cmdsBeforeBenchDisarm = commandPosts.length;
-    await quadDisarmBtn.click();
-    await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
-      timeout: 5_000,
-    });
-    expect(commandPosts.length).toBe(cmdsBeforeBenchDisarm + 1);
-    expect(commandPosts.at(-1)).toMatchObject({
-      sysid: 1,
-      vehicle_id: quadVehicleKey,
-      action: "disarm",
-    });
+    await expect(quadDisarmBtn).toBeDisabled();
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveText(
+      "Use RC hardware arm switch",
+    );
     await copStack.setLinkTier(1, "sitl-local");
     await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
       timeout: 5_000,
     });
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveCount(0);
 
     // 7. MeshSupervisory LinkTier collapses active 10-30 Hz velocity pad while keeping discrete 1 Hz supervisory commands operational.
     await page
@@ -3698,6 +3771,48 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
 
     const roverDisarmBtn = page.getByTestId("cmd-disarm");
     await expect(roverDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
+    await expect(roverDisarmBtn).toBeDisabled();
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveText(
+      "Use RC hardware arm switch",
+    );
+    await expect(page.getByTestId("control-supervisory-only")).toContainText(
+      "use RC hardware arm switch",
+    );
+    // Discrete 1 Hz supervisory Hold Position remains enabled and reaches COMMAND ACCEPTED!
+    const cmdsBeforeSupHold = commandPosts.length;
+    await page.getByTestId("cmd-hold-position").click();
+    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+      timeout: 10_000,
+    });
+    expect(commandPosts.length).toBe(cmdsBeforeSupHold + 1);
+    expect(commandPosts.at(-1)).toMatchObject({
+      sysid: 2,
+      vehicle_id: roverVehicleKey,
+      action: "hold-position",
+    });
+
+    // Verify 0 horizontal overflow on non-SITL supervisory Vehicle workspace (with hardware-switch reason visible) across viewports.
+    for (const vp of [
+      { width: 1024, height: 768 },
+      { width: 720, height: 450 },
+      { width: 512, height: 384 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(60);
+      const supOverflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(supOverflow).toBeLessThanOrEqual(0);
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Switch Rover #2 to sitl-local to qualify Option-B instant Rover Disarm, 600 ms Hold to Arm under reduced motion, and coarse-pointer touch slide-outside!
+    await copStack.setLinkTier(2, "sitl-local");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("control-arm-switch-reason")).toHaveCount(0);
+    await expect(roverDisarmBtn).toBeEnabled();
     const cmdsBeforeRoverDisarm = commandPosts.length;
     await roverDisarmBtn.click();
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
@@ -4507,6 +4622,22 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(mobilePage.getByTestId("vehicle-hud")).toBeVisible();
       await expect(mobilePage.getByTestId("control-panel")).toContainText(
         "Vehicle Commands",
+      );
+
+      // Select direct-bench SurfaceBoat (#3) at 390x844 and verify disabled Arm/Disarm + "Use RC hardware arm switch" fit with zero overflow!
+      await mobilePage.goto(
+        `${info.baseURL}/#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.surfaceBoat)}`,
+      );
+      await mobilePage.getByTestId("pilot-narrow-tab-controls").click();
+      await expect(
+        mobilePage.getByTestId("control-arm-switch-reason"),
+      ).toHaveText("Use RC hardware arm switch");
+      const mobileNonSitlOverflow = await mobilePage.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      expect(mobileNonSitlOverflow).toBeLessThanOrEqual(0);
+      await mobilePage.goto(
+        `${info.baseURL}/#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
       );
 
       await mobilePage.setViewportSize({ width: 1024, height: 768 });

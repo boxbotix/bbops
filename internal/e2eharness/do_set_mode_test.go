@@ -169,7 +169,7 @@ func TestPeerStatsCountsOnlySignedAcceptedDisarmAndRejectsUnsigned(t *testing.T)
 		armed:     true,
 		authority: mavcodec.AuthorityCompanionTeleop,
 		mode:      mavcodec.ModeTeleopVelocity,
-		linkTier:  mavcodec.LinkTierDirectBench,
+		linkTier:  mavcodec.LinkTierSITLLocal,
 	}
 
 	// Unsigned stack: PeerStats MUST fail closed and unsigned Disarm MUST NOT increment verified counters.
@@ -177,8 +177,10 @@ func TestPeerStatsCountsOnlySignedAcceptedDisarmAndRejectsUnsigned(t *testing.T)
 	unsignedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
 		TargetSystem:    1,
 		TargetComponent: 1,
-		Command:         mavcodec.MAVCmdComponentArmDisarm,
+		Command:         mavcodec.MAVCmdUser1,
 		Param1:          0,
+		Param2:          -1,
+		Param5:          0,
 	}, time.Now())
 	if vs.verifiedDisarmCount != 0 {
 		t.Fatalf("unsigned Disarm incremented verifiedDisarmCount to %d, want 0", vs.verifiedDisarmCount)
@@ -187,12 +189,22 @@ func TestPeerStatsCountsOnlySignedAcceptedDisarmAndRejectsUnsigned(t *testing.T)
 		t.Fatal("PeerStats on unsigned stack unexpectedly succeeded")
 	}
 
-	// Signed stack: Hold Position MUST NOT increment verifiedDisarmCount; Disarm MUST increment by +1.
+	// Signed stack: Hold Position and denied MAV_CMD_COMPONENT_ARM_DISARM (400) MUST NOT increment verifiedDisarmCount;
+	// sitl-local positional MAV_CMD_USER_1 (31010) Param5=0 Disarm MUST increment by +1.
 	vs.armed = true
 	vs.mode = mavcodec.ModeTeleopVelocity
 	signedStack := &Stack{
 		signingKey: key,
 		vehicles:   map[uint8]*vehicleSimState{1: vs},
+	}
+	resDenied400 := signedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
+		TargetSystem:    1,
+		TargetComponent: 1,
+		Command:         mavcodec.MAVCmdComponentArmDisarm,
+		Param1:          0,
+	}, time.Now())
+	if resDenied400 != mavcodec.MAVResultDenied || !vs.armed {
+		t.Fatalf("MAVCmdComponentArmDisarm(400) result=%d armed=%v, want MAVResultDenied and armed=true", resDenied400, vs.armed)
 	}
 	resHold := signedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
 		TargetSystem:    1,
@@ -207,14 +219,16 @@ func TestPeerStatsCountsOnlySignedAcceptedDisarmAndRejectsUnsigned(t *testing.T)
 		t.Fatalf("PeerStats(after Hold): %v", err)
 	}
 	if statsAfterHold.VerifiedDisarmCount != 0 {
-		t.Fatalf("Hold alone counted %d Disarms, want 0", statsAfterHold.VerifiedDisarmCount)
+		t.Fatalf("Hold/400 counted %d Disarms, want 0", statsAfterHold.VerifiedDisarmCount)
 	}
 
 	resDisarm := signedStack.applyVehicleCommandLocked(vs, mavcodec.CommandLong{
 		TargetSystem:    1,
 		TargetComponent: 1,
-		Command:         mavcodec.MAVCmdComponentArmDisarm,
+		Command:         mavcodec.MAVCmdUser1,
 		Param1:          0,
+		Param2:          -1,
+		Param5:          0,
 	}, time.Now())
 	if resDisarm != mavcodec.MAVResultAccepted {
 		t.Fatalf("Disarm result = %d, want MAVResultAccepted", resDisarm)

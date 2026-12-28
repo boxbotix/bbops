@@ -29,6 +29,7 @@ import {
   type CopPanelName,
   type CopPanelOverrides,
   HUD_READOUT_THROTTLE_MS,
+  HARDWARE_ARM_SWITCH_REASON,
   HOLD_CONFIRM_DURATION_MS,
   INITIAL_COP_PANEL_OVERRIDES,
   QUADCOPTER_GROUNDED_MAX_ALT_M,
@@ -5707,6 +5708,7 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       [62, false, false, false, false, false, NONE],
       [63, false, false, false, false, false, NONE],
     ];
+    expect(HARDWARE_ARM_SWITCH_REASON).toBe("Use RC hardware arm switch");
     expect(EXPECTED_64_BUTTON_MATRIX).toHaveLength(64);
     for (const [
       mask,
@@ -5718,6 +5720,7 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       expectedLabels,
     ] of EXPECTED_64_BUTTON_MATRIX) {
       const actual = deriveControlButtonEnablement({
+        linkTier: "sitl-local",
         canIssueStandardCommand: Boolean(mask & 1),
         canEmergencyDisarm: Boolean(mask & 2),
         authorityPreempted: false,
@@ -5736,6 +5739,7 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       });
 
       const preemptedActual = deriveControlButtonEnablement({
+        linkTier: "sitl-local",
         canIssueStandardCommand: Boolean(mask & 1),
         canEmergencyDisarm: Boolean(mask & 2),
         authorityPreempted: true,
@@ -5753,6 +5757,34 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
         disarm: expDisarm,
         enabledLabels: expectedPreemptedLabels,
       });
+
+      for (const nonSitlTier of [
+        "direct-bench",
+        "mesh-high-rate",
+        "mesh-supervisory",
+      ] as const) {
+        const nonSitlActual = deriveControlButtonEnablement({
+          linkTier: nonSitlTier,
+          canIssueStandardCommand: Boolean(mask & 1),
+          canEmergencyDisarm: Boolean(mask & 2),
+          authorityPreempted: false,
+          armed: Boolean(mask & 4),
+          isCommandPending: Boolean(mask & 8),
+          submittingAction: mask & 16 ? "disarm" : null,
+          signingMotionBlocked: Boolean(mask & 32),
+        });
+        const expectedNonSitlLabels = expectedLabels.filter(
+          (l) => l !== "Arm" && l !== "Disarm",
+        );
+        expect(nonSitlActual).toEqual({
+          arm: false,
+          holdPosition: expHold,
+          teleopMode: expTeleop,
+          autoMode: expAuto,
+          disarm: false,
+          enabledLabels: expectedNonSitlLabels,
+        });
+      }
 
       const copy = formatLiveVideoStaleCopy(6_000, actual.enabledLabels);
       if (expectedLabels.length === 0) {
@@ -6781,20 +6813,26 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       label: "Hold to Disarm (Cuts Motors)",
     } as const;
 
-    // 1. direct-bench wins over flight state across airborne, fast-moving, stale, and missing pose!
-    expect(
-      resolveDisarmGuardState(
-        "quadcopter",
-        "direct-bench",
-        mkPose({ ned: [0, 0, -30], vel: [5, 4, -2], stale: true }),
-        { poseObservationRefMs: t0, nowMs: t0 },
-      ),
-    ).toEqual(INSTANT);
-    expect(
-      resolveDisarmGuardState("quadcopter", "direct-bench", null, {
-        nowMs: t0,
-      }),
-    ).toEqual(INSTANT);
+    // 1. All non-sitl-local link tiers return instant "Disarm" across airborne, fast-moving, stale, and missing pose!
+    for (const nonSitlTier of [
+      "direct-bench",
+      "mesh-high-rate",
+      "mesh-supervisory",
+    ] as const) {
+      expect(
+        resolveDisarmGuardState(
+          "quadcopter",
+          nonSitlTier,
+          mkPose({ ned: [0, 0, -30], vel: [5, 4, -2], stale: true }),
+          { poseObservationRefMs: t0, nowMs: t0 },
+        ),
+      ).toEqual(INSTANT);
+      expect(
+        resolveDisarmGuardState("quadcopter", nonSitlTier, null, {
+          nowMs: t0,
+        }),
+      ).toEqual(INSTANT);
+    }
 
     // 2. Rover and SurfaceBoat are always instant across all tiers and pose states.
     for (const domain of ["rover", "surface-boat"] as const) {
@@ -6815,12 +6853,8 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       }
     }
 
-    // 3. Quadcopter on non-bench tiers: exact grounded boundaries (alt <= 0.5 m and 3D speed <= 0.2 m/s).
-    for (const tier of [
-      "sitl-local",
-      "mesh-high-rate",
-      "mesh-supervisory",
-    ] as const) {
+    // 3. Quadcopter on sitl-local: exact grounded boundaries (alt <= 0.5 m and 3D speed <= 0.2 m/s).
+    for (const tier of ["sitl-local"] as const) {
       expect(
         resolveDisarmGuardState("quadcopter", tier, mkPose(), {
           poseObservationRefMs: t0,

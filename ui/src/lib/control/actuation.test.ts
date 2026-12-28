@@ -6903,7 +6903,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         domain: "rover",
         authority: "companion-teleop",
         companionMode: "teleop-velocity",
-        linkTier: "direct-bench",
+        linkTier: "sitl-local",
         armed: true,
         healthFlags: {
           clock_sync_locked: true,
@@ -7371,7 +7371,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               "uxs.domain.kind": "rover",
               "uxs.authority.state": "companion-teleop",
               "uxs.mode.companion": "hold-position",
-              "uxs.link.tier": "direct-bench",
+              "uxs.link.tier": "sitl-local",
               "uxs.health.armed": true,
               "uxs.health.flags": {
                 clock_sync_locked: true,
@@ -7451,7 +7451,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             armed: true,
             authority: "companion-teleop",
             companion_mode: "hold-position",
-            link_tier: "direct-bench",
+            link_tier: "sitl-local",
             flags: {
               clock_sync_locked: true,
               teleop_deadman_clamped: false,
@@ -7467,7 +7467,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       await Promise.resolve();
       expect(controller.signingMotionGateReason).toBe("clock_sync_unlocked");
 
-      // Eligible Hold Position and Disarm remain immediately available while unconfirmed.
+      // Eligible Hold Position and sitl-local Disarm remain immediately available while unconfirmed.
       const holdRes = await controller.sendDiscreteCommand(
         v1,
         "hold-position",
@@ -7505,7 +7505,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             armed: true,
             authority: "companion-teleop",
             companion_mode: "hold-position",
-            link_tier: "direct-bench",
+            link_tier: "sitl-local",
             flags: {
               clock_sync_locked: false,
               teleop_deadman_clamped: false,
@@ -7539,7 +7539,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             armed: true,
             authority: "companion-teleop",
             companion_mode: "hold-position",
-            link_tier: "direct-bench",
+            link_tier: "sitl-local",
             flags: {
               clock_sync_locked: true,
               teleop_deadman_clamped: false,
@@ -8230,7 +8230,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               "uxs.domain.kind": "rover",
               "uxs.authority.state": "companion-teleop",
               "uxs.mode.companion": "hold-position",
-              "uxs.link.tier": "direct-bench",
+              "uxs.link.tier": "sitl-local",
               "uxs.health.armed": true,
               "uxs.health.flags": {
                 clock_sync_locked: true,
@@ -8318,7 +8318,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
               "uxs.domain.kind": "rover",
               "uxs.authority.state": "companion-teleop",
               "uxs.mode.companion": "hold-position",
-              "uxs.link.tier": "direct-bench",
+              "uxs.link.tier": "sitl-local",
               "uxs.health.armed": true,
               "uxs.health.flags": {
                 clock_sync_locked: true,
@@ -12048,7 +12048,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         expect(modeWarmupBlocked.error.message).not.toContain("Arm");
       }
 
-      // Causal WS #1 transition event changing link_tier to direct-bench wins over 30m airborne pose in disarmGuard!
+      // sitl-local P1 override refuses Arm with 409 authority_preempted (0 HTTP requests).
       clockMs += 20;
       telemetryStore.ingestRawFrame(
         buildTransitionFrame(1, {
@@ -12057,26 +12057,73 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           armed: true,
           authority: "direct-crsf-override",
           companionMode: "teleop-velocity",
-          linkTier: "direct-bench",
+          linkTier: "sitl-local",
           timestamp: clockMs,
         }),
       );
-      const safetyBenchP1 = resolveLiveActuationSafety(
-        vehP4,
-        telemetryStore,
-        skgStore,
-        undefined,
-        clockMs,
-      );
-      expect(safetyBenchP1.linkTier).toBe("direct-bench");
-      expect(safetyBenchP1.disarmGuard).toEqual({
-        mode: "instant",
-        label: "Disarm",
-      });
-      const armOnP1 = await controller.sendDiscreteCommand(vehP4, "arm");
-      expect(armOnP1.ok).toBe(false);
-      if (!armOnP1.ok) {
-        expect(armOnP1.error.code).toBe("authority_preempted");
+      const armOnSitlP1 = await controller.sendDiscreteCommand(vehP4, "arm");
+      expect(armOnSitlP1.ok).toBe(false);
+      if (!armOnSitlP1.ok) {
+        expect(armOnSitlP1.error.code).toBe("authority_preempted");
+        expect(armOnSitlP1.error.status).toBe(409);
+      }
+      expect(submittedActions).toEqual(["hold-position"]);
+
+      // Causal WS #1 transition events changing link_tier to any non-sitl-local tier force instant Disarm guard,
+      // clear canEmergencyDisarm, omit Arm/Disarm from signing availability copy, and locally refuse arm/disarm with 403 sitl_only_action!
+      for (const [idx, nonSitlTier] of (
+        ["direct-bench", "mesh-high-rate", "mesh-supervisory"] as const
+      ).entries()) {
+        clockMs += 20;
+        telemetryStore.ingestRawFrame(
+          buildTransitionFrame(1, {
+            seq: 3 + idx,
+            kind: "heartbeat_edge",
+            armed: true,
+            authority: "companion-teleop",
+            companionMode: "teleop-velocity",
+            linkTier: nonSitlTier,
+            timestamp: clockMs,
+          }),
+        );
+        const safetyNonSitl = resolveLiveActuationSafety(
+          vehP4,
+          telemetryStore,
+          skgStore,
+          undefined,
+          clockMs,
+        );
+        expect(safetyNonSitl.linkTier).toBe(nonSitlTier);
+        expect(safetyNonSitl.canEmergencyDisarm).toBe(false);
+        expect(safetyNonSitl.disarmGuard).toEqual({
+          mode: "instant",
+          label: "Disarm",
+        });
+        for (const sitlAction of ["arm", "disarm"] as const) {
+          const denied = await controller.sendDiscreteCommand(
+            vehP4,
+            sitlAction,
+          );
+          expect(denied.ok).toBe(false);
+          if (!denied.ok) {
+            expect(denied.error.status).toBe(403);
+            expect(denied.error.code).toBe("sitl_only_action");
+            expect(denied.error.message).toContain(
+              "Use RC hardware arm switch",
+            );
+          }
+        }
+        const modeOnWarmupNonSitl = await controller.sendDiscreteCommand(
+          vehP4,
+          "mode-teleop",
+        );
+        expect(modeOnWarmupNonSitl.ok).toBe(false);
+        if (!modeOnWarmupNonSitl.ok) {
+          expect(modeOnWarmupNonSitl.error.message).toContain(
+            "Hold Position remains available",
+          );
+          expect(modeOnWarmupNonSitl.error.message).not.toContain("Disarm");
+        }
       }
       expect(submittedActions).toEqual(["hold-position"]);
     } finally {

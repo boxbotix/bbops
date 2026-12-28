@@ -91,10 +91,39 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
   await expect(controlPanel.getByTestId("cmd-arm")).toContainText(
     "Hold to Arm UXS #1",
   );
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeDisabled();
+  await expect(controlPanel.getByTestId("cmd-arm")).toHaveAttribute(
+    "aria-describedby",
+    "control-arm-switch-reason",
+  );
   await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
     "data-hold-mode",
     "instant",
   );
+  await expect(controlPanel.getByTestId("cmd-disarm")).toBeDisabled();
+  await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
+    "aria-describedby",
+    "control-arm-switch-reason",
+  );
+  await expect(
+    controlPanel.getByTestId("control-arm-switch-reason"),
+  ).toHaveText("Use RC hardware arm switch");
+
+  // Direct non-SITL POST /control/command arm and disarm requests MUST fail closed with 403 sitl_only_action before UDP transmit.
+  for (const sitlOnlyAction of ["arm", "disarm"] as const) {
+    const resp = await page.request.post(`${info.baseURL}/control/command`, {
+      headers: { Origin: info.baseURL },
+      data: { sysid: 1, action: sitlOnlyAction },
+    });
+    expect(resp.status()).toBe(403);
+    const body = (await resp.json()) as {
+      ok: boolean;
+      error?: { code?: string; message?: string };
+    };
+    expect(body.ok).toBe(false);
+    expect(body.error?.code).toBe("sitl_only_action");
+    expect(body.error?.message).toContain("Use RC hardware arm switch");
+  }
 
   const frameSelect = controlPanel.getByTestId("teleop-frame-select");
   await expect(frameSelect).toHaveValue("local-ned");
@@ -127,32 +156,19 @@ test("Bench Gate 4 pre-EKF direct-bench qualification: pose-less health, instant
     { timeout: 2_000 },
   );
   await expect(controlPanel.getByTestId("cmd-arm")).toBeVisible();
-
-  // Start a live Enter hold on Hold to Arm before trunk-pull so P4 preemption verifies:
-  // (a) active hold cancellation, (b) cmd-arm unmounting, (c) focus recovering to the non-actuating
-  // control-panel container (never cmd-hold-position or document.body), and (d) continued Enter repeats
-  // past 600 ms emitting ZERO /control/* POSTs (never firing Hold Position).
-  const armBtnBeforeP4 = controlPanel.getByTestId("cmd-arm");
-  await armBtnBeforeP4.focus();
-  await expect(armBtnBeforeP4).toBeFocused();
-  await page.keyboard.down("Enter");
-  await expect(armBtnBeforeP4).toHaveAttribute("data-holding", "true");
+  await expect(controlPanel.getByTestId("cmd-arm")).toBeDisabled();
   expect(controlPosts).toHaveLength(0);
 
-  // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe while Telemetry stays Live.
+  // Trigger instant CM5-to-MCU trunk-pull transition burst and verify Trunk: FAULT + P4 McuFailsafe,
+  // cmd-arm unmounting during P4, disarmed Hold Position remaining enabled, and Telemetry staying Live.
   await benchGate4Stack.triggerTrunkPull(1);
   await expect(banner.getByTestId("authority-badge")).toHaveText(
     "Vehicle failsafe active · manual control unavailable",
     { timeout: 2_000 },
   );
   await expect(controlPanel.getByTestId("cmd-arm")).toHaveCount(0);
+  await expect(controlPanel.getByTestId("cmd-disarm")).toBeDisabled();
   await expect(controlPanel.getByTestId("cmd-hold-position")).toBeEnabled();
-  await expect(controlPanel).toBeFocused();
-  await page.keyboard.down("Enter");
-  await page.keyboard.down("Enter");
-  await page.waitForTimeout(680);
-  await page.keyboard.up("Enter");
-  await page.waitForTimeout(80);
   expect(controlPosts).toHaveLength(0);
   await expect(banner.getByTestId("authority-badge")).toHaveAttribute(
     "title",

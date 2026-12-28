@@ -758,10 +758,15 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await expect(controlPanel.getByTestId("cmd-arm")).toContainText(
       `Hold to Arm UXS #1 · ${peer2Endpoint}`,
     );
+    await expect(controlPanel.getByTestId("cmd-arm")).toBeDisabled();
     await expect(controlPanel.getByTestId("cmd-disarm")).toHaveAttribute(
       "data-hold-mode",
       "instant",
     );
+    await expect(controlPanel.getByTestId("cmd-disarm")).toBeDisabled();
+    await expect(
+      controlPanel.getByTestId("control-arm-switch-reason"),
+    ).toHaveText("Use RC hardware arm switch");
 
     await controlPanel.getByTestId("cmd-hold-position").click();
     const cmdStatus = controlPanel.getByTestId("control-command-status");
