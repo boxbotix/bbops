@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -605,23 +606,95 @@ func TestHarnessPositionalMAVCmdUser1ValidationAndZeroPartialEffects(t *testing.
 			t.Fatalf("negative sentinels + drift failed: res=%d st=%+v ps=%+v", res, st, ps)
 		}
 
-		// 2. Boundary duration 16_777_216 ms triggers MCUFailsafe + CompanionTrunkHealthy=false.
-		ts += 10
-		res = sendWireCommandAndAwaitAck(t, sink, ap, 3, mavcodec.CommandLong{
-			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
-			Param1: 16_777_216, Param2: -1, Param3: 2.25, Param4: -1.5, Param5: -1,
-		}, key, ts)
-		st, _ = sw.VehicleState(3)
-		if res != mavcodec.MAVResultAccepted ||
-			st.Authority != mavcodec.AuthorityMCUFailsafe ||
-			st.Mode != mavcodec.ModeHoldPosition ||
-			st.Flags.CompanionTrunkHealthy ||
-			!st.Flags.TeleopDeadmanClamped ||
-			st.FailsafeCount != 1 {
-			t.Fatalf("boundary blackout 16_777_216 ms failed: res=%d st=%+v", res, st)
-		}
-		if err := sw.RestoreTrunkHealth(3); err != nil {
-			t.Fatalf("RestoreTrunkHealth: %v", err)
+		// 2. Both boundary durations (1 ms and 16_777_216 ms) with untouched switches trigger MCUFailsafe +
+		//    CompanionTrunkHealthy=false on entry and recover cleanly at their exact deadlines.
+		var clockNs atomic.Int64
+		tFixed := time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+		clockNs.Store(tFixed.UnixNano())
+		bSink, bSw, bAP, bTs := func() (*net.UDPConn, *mocksitl.Swarm, netip.AddrPort, uint64) {
+			s2, lErr := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			if lErr != nil {
+				t.Fatalf("ListenUDP boundary: %v", lErr)
+			}
+			t.Cleanup(func() { _ = s2.Close() })
+			sw2, sErr := mocksitl.Start(context.Background(), mocksitl.Config{
+				TargetAddr:     s2.LocalAddr().String(),
+				SigningKey:     key,
+				KinematicsHz:   1.0,
+				HeartbeatHz:    0.2,
+				DeadmanTimeout: 5 * time.Second,
+				Now:            func() time.Time { return time.Unix(0, clockNs.Load()).UTC() },
+				Peers: []mocksitl.PeerSpec{{
+					SysID:    3,
+					Domain:   mavcodec.DomainSurfaceBoat,
+					LinkTier: mavcodec.LinkTierSITLLocal,
+					Mode:     mavcodec.ModeTeleopVelocity,
+					NED:      &[3]float64{0, 0, 0},
+				}},
+			})
+			if sErr != nil {
+				t.Fatalf("mocksitl.Start boundary: %v", sErr)
+			}
+			t.Cleanup(func() { _ = sw2.Stop(context.Background()) })
+			ap2, _ := sw2.VehicleLocalAddr(3)
+			ts0, _ := mavcodec.SigningTimestampFromTime(tFixed)
+			return s2, sw2, ap2, ts0 + 100
+		}()
+		for idx, durMs := range []uint32{1, 16_777_216} {
+			bTs += 10
+			cmdAt := time.Unix(0, clockNs.Load()).UTC()
+			bRes := sendWireCommandAndAwaitAck(t, bSink, bAP, uint8(10+idx*2), mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+				Param1: float32(durMs), Param2: -1, Param3: 2.25, Param4: -1.5, Param5: -1,
+			}, key, bTs)
+			bSt, _ := bSw.VehicleState(3)
+			if bRes != mavcodec.MAVResultAccepted ||
+				bSt.Authority != mavcodec.AuthorityMCUFailsafe ||
+				bSt.Mode != mavcodec.ModeHoldPosition ||
+				bSt.Flags.CompanionTrunkHealthy ||
+				!bSt.Flags.TeleopDeadmanClamped ||
+				bSt.FailsafeCount != uint16(idx+1) {
+				t.Fatalf("boundary blackout %d ms entry failed: res=%d st=%+v", durMs, bRes, bSt)
+			}
+			// 1 ns before exact deadline: trigger an inbound GCS heartbeat to reconcile deadlines and confirm P4 still holds.
+			clockNs.Store(cmdAt.Add(time.Duration(durMs)*time.Millisecond - time.Nanosecond).UnixNano())
+			bTs += 10
+			probeBefore, _ := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+				Sequence: uint8(11 + idx*2), SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: mavcodec.Heartbeat{Type: mavcodec.MAVTypeGCS},
+			}, key, 1, bTs)
+			_, _ = bSink.WriteToUDP(probeBefore, net.UDPAddrFromAddrPort(bAP))
+			probeWait := time.Now().Add(400 * time.Millisecond)
+			for time.Now().Before(probeWait) {
+				if curSt, _ := bSw.VehicleState(3); curSt.GCSHeartbeatCount >= idx*2+1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if preSt, _ := bSw.VehicleState(3); preSt.Authority != mavcodec.AuthorityMCUFailsafe || preSt.Flags.CompanionTrunkHealthy {
+				t.Fatalf("boundary blackout %d ms expired early before deadline: %+v", durMs, preSt)
+			}
+
+			// At exact deadline: reconciles back to CompanionTeleop + stationary HoldPosition + CompanionTrunkHealthy=true.
+			clockNs.Store(cmdAt.Add(time.Duration(durMs) * time.Millisecond).UnixNano())
+			bTs += 10
+			probeAt, _ := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+				Sequence: uint8(20 + idx*2), SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: mavcodec.Heartbeat{Type: mavcodec.MAVTypeGCS},
+			}, key, 1, bTs)
+			_, _ = bSink.WriteToUDP(probeAt, net.UDPAddrFromAddrPort(bAP))
+			probeWait = time.Now().Add(400 * time.Millisecond)
+			for time.Now().Before(probeWait) {
+				if curSt, _ := bSw.VehicleState(3); curSt.GCSHeartbeatCount >= idx*2+2 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if recSt, _ := bSw.VehicleState(3); recSt.Authority != mavcodec.AuthorityCompanionTeleop ||
+				recSt.Mode != mavcodec.ModeHoldPosition ||
+				!recSt.Flags.CompanionTrunkHealthy {
+				t.Fatalf("boundary blackout %d ms failed exact recovery at deadline: %+v", durMs, recSt)
+			}
 		}
 
 		// 3. Explicit CRSF 1 -> DirectCRSFOverride, [-0.0, -0.0] clears drift; Arm 0 -> Disarmed (+1 signed count); CRSF 0 -> CompanionTeleop; Arm 1 -> Armed.

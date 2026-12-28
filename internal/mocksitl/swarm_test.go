@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -234,13 +235,17 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 			t.Fatalf("USER_1 on direct-bench: res=%d failsafes=%d, want DENIED/0", res, bench.failsafeCount)
 		}
 
-		// Invalid blackout duration (-5, 0.5) and invalid CRSF/arm switches (0.5, 2.0) MUST be DENIED without partial mutation.
-		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
-			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
-			Param1: -5, Param2: 1, Param5: -1,
-		}, now)
-		if res != mavcodec.MAVResultDenied || boat.authority != mavcodec.AuthorityCompanionAutonomous {
-			t.Fatalf("negative blackout_ms mutated state: res=%d auth=%v", res, boat.authority)
+		// Invalid blackout durations (-5, 0.5, 350.25, 16_777_218) and invalid CRSF/arm switches (0.5, 2.0) MUST be DENIED without partial mutation.
+		for _, badDur := range []float32{-5, 0.5, 350.25, 16_777_218} {
+			res, wake = applyCommandLocked(boat, mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+				Param1: badDur, Param2: 1, Param5: -1,
+			}, now)
+			if res != mavcodec.MAVResultDenied || wake || boat.authority != mavcodec.AuthorityCompanionAutonomous ||
+				boat.failsafeCount != 0 || !boat.blackoutUntil.IsZero() {
+				t.Fatalf("invalid blackout_ms=%v mutated state: res=%d wake=%v auth=%v failsafes=%d until=%v",
+					badDur, res, wake, boat.authority, boat.failsafeCount, boat.blackoutUntil)
+			}
 		}
 		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
@@ -262,6 +267,63 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 		}, now)
 		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionAutonomous {
 			t.Fatalf("invalid param5=0.5 mutated state: res=%d failsafes=%d auth=%v", res, boat.failsafeCount, boat.authority)
+		}
+
+		// Zero blackout_ms (Param1=0) with untouched switches leaves trunk health and authority unchanged.
+		res, wake = applyCommandLocked(boat, mavcodec.CommandLong{
+			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param3: 1.8, Param4: 0, Param5: -1,
+		}, now)
+		if res != mavcodec.MAVResultAccepted || wake || boat.authority != mavcodec.AuthorityCompanionAutonomous ||
+			!boat.flags.CompanionTrunkHealthy || boat.failsafeCount != 0 || !boat.blackoutUntil.IsZero() {
+			t.Fatalf("zero blackout_ms unexpectedly triggered failsafe: res=%d wake=%v auth=%v healthy=%v failsafes=%d",
+				res, wake, boat.authority, boat.flags.CompanionTrunkHealthy, boat.failsafeCount)
+		}
+
+		// Both exact blackout boundary endpoints (1 ms and 16,777,216 ms) with untouched switches enter P4 on entry
+		// and recover to CompanionTeleop + HoldPosition strictly at their exact deadlines.
+		boundarySwarm := &Swarm{
+			cfg:       resolvedConfig{deadmanTimeout: DefaultDeadmanTimeout},
+			sysids:    []uint8{1},
+			vehicles:  make(map[uint8]*simVehicle, 1),
+			startedAt: now,
+		}
+		for idx, durMs := range []uint32{1, 16_777_216} {
+			quad := seedVehicle(0, 1, mavcodec.LinkTierSITLLocal)
+			quad.lastMotionAt = now
+			boundarySwarm.vehicles[1] = quad
+
+			bRes, bWake := applyCommandLocked(quad, mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+				Param1: float32(durMs), Param2: -1, Param5: -1,
+			}, now)
+			wantUntil := now.Add(time.Duration(durMs) * time.Millisecond)
+			if bRes != mavcodec.MAVResultAccepted || !bWake ||
+				quad.authority != mavcodec.AuthorityMCUFailsafe ||
+				quad.mode != mavcodec.ModeHoldPosition ||
+				quad.flags.CompanionTrunkHealthy ||
+				!quad.flags.TeleopDeadmanClamped ||
+				quad.failsafeCount != 1 ||
+				!quad.blackoutUntil.Equal(wantUntil) {
+				t.Fatalf("boundary blackout[%d] (%d ms) entry failed: res=%d wake=%v auth=%v mode=%v healthy=%v clamped=%v failsafes=%d until=%v",
+					idx, durMs, bRes, bWake, quad.authority, quad.mode, quad.flags.CompanionTrunkHealthy, quad.flags.TeleopDeadmanClamped, quad.failsafeCount, quad.blackoutUntil)
+			}
+			// 1 ns before exact deadline: remains in P4 MCUFailsafe.
+			boundarySwarm.checkDeadlinesLocked(wantUntil.Add(-time.Nanosecond))
+			if quad.authority != mavcodec.AuthorityMCUFailsafe || quad.flags.CompanionTrunkHealthy || quad.blackoutUntil.IsZero() {
+				t.Fatalf("boundary blackout[%d] (%d ms) expired 1ns early: auth=%v healthy=%v until=%v",
+					idx, durMs, quad.authority, quad.flags.CompanionTrunkHealthy, quad.blackoutUntil)
+			}
+			// At exact deadline: recovers to CompanionTeleop + stationary HoldPosition + CompanionTrunkHealthy=true.
+			boundarySwarm.checkDeadlinesLocked(wantUntil)
+			if quad.authority != mavcodec.AuthorityCompanionTeleop ||
+				quad.mode != mavcodec.ModeHoldPosition ||
+				!quad.flags.CompanionTrunkHealthy ||
+				!quad.blackoutUntil.IsZero() ||
+				quad.vel != ([3]float64{}) {
+				t.Fatalf("boundary blackout[%d] (%d ms) failed exact recovery at %v: auth=%v mode=%v healthy=%v until=%v vel=%v",
+					idx, durMs, wantUntil, quad.authority, quad.mode, quad.flags.CompanionTrunkHealthy, quad.blackoutUntil, quad.vel)
+			}
 		}
 
 		// Valid positional blackout (350ms), unchanged switches (-1), drift [2.5, -0.5] on SurfaceBoat.
@@ -2776,5 +2838,617 @@ func TestTestControlHooksPauseContinuityKinematicsAndHardwareBursts(t *testing.T
 	}
 	if st, _ := swarm.VehicleState(1); st.Vel != ([3]float64{}) || st.LinkTier != mavcodec.LinkTierMeshSupervisory {
 		t.Fatalf("MeshSupervisory failed to clear motion: %+v", st)
+	}
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestDroppedAckHoldoffAcrossOrdinaryBurstsAndHardwarePreemptionPrecedence(t *testing.T) {
+	newHoldoffFixture := func(t *testing.T, tier mavcodec.LinkTier) (*Swarm, *net.UDPConn, *net.UDPAddr, time.Time, func(time.Duration)) {
+		t.Helper()
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+
+		t0 := time.Date(2026, 12, 28, 19, 0, 0, 0, time.UTC)
+		cur := t0
+		var clockMu sync.Mutex
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return cur
+		}
+		setClock := func(d time.Duration) {
+			clockMu.Lock()
+			cur = t0.Add(d)
+			clockMu.Unlock()
+		}
+
+		sw, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 1.0,
+			HeartbeatHz:  0.2, // 5s real wall-clock ticker so tests control exact emission timing deterministically
+			Now:          nowFn,
+			Peers: []PeerSpec{{
+				SysID:    1,
+				Domain:   mavcodec.DomainQuadcopter,
+				LinkTier: tier,
+				Mode:     mavcodec.ModeAutonomousVelocity,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = sw.Stop(context.Background()) })
+
+		ap, ok := sw.VehicleLocalAddr(1)
+		if !ok {
+			t.Fatal("VehicleLocalAddr(1) missing")
+		}
+		// Drain initial startup burst.
+		buf := make([]byte, 512)
+		for {
+			_ = sink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			if _, _, rErr := sink.ReadFromUDP(buf); rErr != nil {
+				break
+			}
+		}
+		return sw, sink, net.UDPAddrFromAddrPort(ap), t0, setClock
+	}
+
+	readDecodedMessages := func(t *testing.T, sink *net.UDPConn) []mavcodec.Message {
+		t.Helper()
+		var msgs []mavcodec.Message
+		buf := make([]byte, 512)
+		for {
+			_ = sink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			n, _, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				return msgs
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr == nil && f.Message != nil {
+				msgs = append(msgs, f.Message)
+			}
+		}
+	}
+
+	sendCmd := func(t *testing.T, sink *net.UDPConn, peer *net.UDPAddr, seq uint8, cmd mavcodec.CommandLong) {
+		t.Helper()
+		raw, err := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence: seq, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner, Message: cmd,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame: %v", err)
+		}
+		if _, err := sink.WriteToUDP(raw, peer); err != nil {
+			t.Fatalf("WriteToUDP: %v", err)
+		}
+	}
+
+	t.Run("pause/unpause, later accepted #76, tier/clock changes, and mode-changing kinematics withhold #0 HEARTBEAT until deadline", func(t *testing.T) {
+		sw, sink, peer, t0, setClock := newHoldoffFixture(t, mavcodec.LinkTierSITLLocal)
+
+		// Drop ACK on Disarm at t=0 -> holdoff until t+1600ms.
+		if err := sw.SetDropCommandAck(1, 1); err != nil {
+			t.Fatalf("SetDropCommandAck: %v", err)
+		}
+		sendCmd(t, sink, peer, 1, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param5: 0,
+		})
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if st, _ := sw.VehicleState(1); !st.Armed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		hbBaseline := sw.Stats().SentHeartbeats
+
+		// 1. Pause at +50ms and unpause at +100ms: MUST NOT clear deadline or leak #0 HEARTBEAT!
+		setClock(50 * time.Millisecond)
+		if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+			t.Fatalf("pause: %v", err)
+		}
+		setClock(100 * time.Millisecond)
+		if err := sw.SetPeriodicTelemetryPaused(1, false); err != nil {
+			t.Fatalf("unpause: %v", err)
+		}
+
+		// 2. Subsequent accepted Hold (#76 NAV_LOITER_UNLIM) at +500ms: emits #77 COMMAND_ACK for Hold,
+		//    but withholds its accompanying #0 HEARTBEAT so the disarmed state is NOT revealed at +500ms!
+		setClock(500 * time.Millisecond)
+		acksBeforeHold := sw.Stats().SentAcks
+		sendCmd(t, sink, peer, 2, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
+		})
+		waitAck := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(waitAck) && sw.Stats().SentAcks == acksBeforeHold {
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// 3. Link-tier change, clock-sync toggle, and mode-changing local kinematics at +700..+1100ms:
+		//    all update internal state / #32/#33 position, while withholding #0 HEARTBEAT!
+		setClock(700 * time.Millisecond)
+		if err := sw.SetClockSyncLocked(1, false); err != nil {
+			t.Fatalf("SetClockSyncLocked: %v", err)
+		}
+		setClock(900 * time.Millisecond)
+		if err := sw.SetVehicleLinkTier(1, mavcodec.LinkTierDirectBench); err != nil {
+			t.Fatalf("SetVehicleLinkTier: %v", err)
+		}
+		// Re-arm via sitl-local before testing armed mode-changing SetVehicleLocalKinematics under active holdoff:
+		if err := sw.SetVehicleLinkTier(1, mavcodec.LinkTierSITLLocal); err != nil {
+			t.Fatalf("SetVehicleLinkTier sitl: %v", err)
+		}
+		acksBeforeArm := sw.Stats().SentAcks
+		sendCmd(t, sink, peer, 3, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param5: 1,
+		})
+		for time.Now().Before(time.Now().Add(500*time.Millisecond)) && sw.Stats().SentAcks == acksBeforeArm {
+			time.Sleep(5 * time.Millisecond)
+		}
+		acksBeforeAuto := sw.Stats().SentAcks
+		sendCmd(t, sink, peer, 4, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+			Param1: 1, Param2: float32(uint32(0xB1000200)),
+		})
+		for time.Now().Before(time.Now().Add(500*time.Millisecond)) && sw.Stats().SentAcks == acksBeforeAuto {
+			time.Sleep(5 * time.Millisecond)
+		}
+		setClock(1100 * time.Millisecond)
+		if err := sw.SetVehicleLocalKinematics(1, [3]float64{5, -5, -20}, [3]float64{}); err != nil {
+			t.Fatalf("SetVehicleLocalKinematics: %v", err)
+		}
+
+		// Verify zero #0 HEARTBEATs were emitted across all +50..+1599ms operations!
+		setClock(1599 * time.Millisecond)
+		sw.mu.Lock()
+		_ = sw.sendAllHeartbeatsLocked(t0.Add(1599 * time.Millisecond))
+		sw.mu.Unlock()
+		if sw.Stats().SentHeartbeats != hbBaseline {
+			t.Fatalf("leaked %d #0 HEARTBEAT(s) before 1600ms holdoff", sw.Stats().SentHeartbeats-hbBaseline)
+		}
+		for _, m := range readDecodedMessages(t, sink) {
+			if _, isHB := m.(mavcodec.Heartbeat); isHB {
+				t.Fatalf("decoded unexpected wire #0 HEARTBEAT during holdoff: %+v", m)
+			}
+		}
+
+		// At exact +1600ms deadline, periodic sendAllHeartbeatsLocked clears holdoff and emits the updated #0 HEARTBEAT!
+		setClock(1600 * time.Millisecond)
+		sw.mu.Lock()
+		_ = sw.sendAllHeartbeatsLocked(t0.Add(1600 * time.Millisecond))
+		sw.mu.Unlock()
+		if sw.Stats().SentHeartbeats != hbBaseline+1 {
+			t.Fatalf("SentHeartbeats at +1600ms = %d, want %d", sw.Stats().SentHeartbeats, hbBaseline+1)
+		}
+	})
+
+	t.Run("hardware preemption and hardware restores override active holdoff immediately and clear deadline", func(t *testing.T) {
+		hooks := []struct {
+			name string
+			call func(*Swarm) error
+			auth mavcodec.ControlAuthority
+		}{
+			{"PulseCRSFOverride", func(s *Swarm) error { return s.PulseCRSFOverride(1) }, mavcodec.AuthorityDirectCRSFOverride},
+			{"RestoreCompanionTeleop", func(s *Swarm) error { return s.RestoreCompanionTeleop(1) }, mavcodec.AuthorityCompanionTeleop},
+			{"TriggerTrunkPull", func(s *Swarm) error { return s.TriggerTrunkPull(1) }, mavcodec.AuthorityMCUFailsafe},
+			{"RestoreTrunkHealth", func(s *Swarm) error { return s.RestoreTrunkHealth(1) }, mavcodec.AuthorityCompanionTeleop},
+		}
+		for _, tc := range hooks {
+			t.Run(tc.name, func(t *testing.T) {
+				sw, sink, peer, _, setClock := newHoldoffFixture(t, mavcodec.LinkTierMeshSupervisory)
+				if err := sw.SetDropCommandAck(1, 1); err != nil {
+					t.Fatalf("SetDropCommandAck: %v", err)
+				}
+				sendCmd(t, sink, peer, 1, mavcodec.CommandLong{
+					TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
+				})
+				for time.Now().Before(time.Now().Add(500 * time.Millisecond)) {
+					if st, _ := sw.VehicleState(1); st.Mode == mavcodec.ModeHoldPosition {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				hbBefore := sw.Stats().SentHeartbeats
+				setClock(200 * time.Millisecond) // well inside 3600ms supervisory holdoff
+
+				if err := tc.call(sw); err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				if sw.Stats().SentHeartbeats != hbBefore+1 {
+					t.Fatalf("%s did not emit immediate hardware #0 HEARTBEAT during holdoff (%d -> %d)",
+						tc.name, hbBefore, sw.Stats().SentHeartbeats)
+				}
+				sawAuthHB := false
+				for _, m := range readDecodedMessages(t, sink) {
+					if hb, isHB := m.(mavcodec.Heartbeat); isHB {
+						if vh, hErr := mavcodec.DecodeHeartbeat(hb); hErr == nil && vh.Custom.ControlAuthority == tc.auth {
+							sawAuthHB = true
+						}
+					}
+				}
+				if !sawAuthHB {
+					t.Fatalf("%s: did not decode wire HEARTBEAT with authority %v", tc.name, tc.auth)
+				}
+				// Verify deadline was cleared so a subsequent ordinary burst at +300ms also emits a HEARTBEAT!
+				setClock(300 * time.Millisecond)
+				hbAfterPreempt := sw.Stats().SentHeartbeats
+				if err := sw.SetClockSyncLocked(1, false); err != nil {
+					t.Fatalf("SetClockSyncLocked after %s: %v", tc.name, err)
+				}
+				if sw.Stats().SentHeartbeats != hbAfterPreempt+1 {
+					t.Fatalf("%s failed to clear suppressHeartbeatUntil for subsequent updates", tc.name)
+				}
+			})
+		}
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestPausedVehicleRemainsStationaryAcrossBetweenTickControlChangesOrbitAndLinearMotion(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	t0 := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	cur := t0
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return cur
+	}
+	advanceClock := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		cur = cur.Add(d)
+		return cur
+	}
+
+	sw, err := Start(context.Background(), Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		KinematicsHz: 1.0,
+		HeartbeatHz:  1.0,
+		Now:          nowFn,
+		Peers: []PeerSpec{
+			{SysID: 1, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+			{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeTeleopVelocity, NED: &[3]float64{10, -5, 0}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sw.Stop(context.Background()) }()
+
+	// Put Rover #2 into linear motion [3.0, -1.5, 0] m/s before pausing both vehicles at t=0.
+	if err := sw.SetVehicleLocalKinematics(2, [3]float64{10, -5, 0}, [3]float64{3.0, -1.5, 0}); err != nil {
+		t.Fatalf("SetVehicleLocalKinematics(2): %v", err)
+	}
+	if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+		t.Fatalf("pause(1): %v", err)
+	}
+	if err := sw.SetPeriodicTelemetryPaused(2, true); err != nil {
+		t.Fatalf("pause(2): %v", err)
+	}
+
+	quadStart, _ := sw.VehicleState(1)
+	roverStart, _ := sw.VehicleState(2)
+	if quadStart.NED != ([3]float64{-70, -70, -30}) || roverStart.NED != ([3]float64{10, -5, 0}) {
+		t.Fatalf("unexpected initial NEDs: quad=%v rover=%v", quadStart.NED, roverStart.NED)
+	}
+
+	// Exercise every between-tick control & hardware hook across +500ms increments while paused:
+	// neither autonomous-orbit Quadcopter #1 nor linear-velocity Rover #2 may move!
+	steps := []struct {
+		name string
+		fn   func() error
+	}{
+		{"SetVehicleLinkTier(mesh-high-rate)", func() error {
+			if err := sw.SetVehicleLinkTier(1, mavcodec.LinkTierMeshHighRate); err != nil {
+				return err
+			}
+			return sw.SetVehicleLinkTier(2, mavcodec.LinkTierMeshHighRate)
+		}},
+		{"SetClockSyncLocked(false)", func() error {
+			if err := sw.SetClockSyncLocked(1, false); err != nil {
+				return err
+			}
+			return sw.SetClockSyncLocked(2, false)
+		}},
+		{"PulseCRSFOverride", func() error {
+			if err := sw.PulseCRSFOverride(1); err != nil {
+				return err
+			}
+			return sw.PulseCRSFOverride(2)
+		}},
+		{"RestoreCompanionTeleop", func() error {
+			if err := sw.RestoreCompanionTeleop(1); err != nil {
+				return err
+			}
+			return sw.RestoreCompanionTeleop(2)
+		}},
+		{"TriggerTrunkPull", func() error {
+			if err := sw.TriggerTrunkPull(1); err != nil {
+				return err
+			}
+			return sw.TriggerTrunkPull(2)
+		}},
+		{"RestoreTrunkHealth", func() error {
+			if err := sw.RestoreTrunkHealth(1); err != nil {
+				return err
+			}
+			return sw.RestoreTrunkHealth(2)
+		}},
+	}
+	for _, step := range steps {
+		advanceClock(500 * time.Millisecond)
+		if err := step.fn(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		qNow, _ := sw.VehicleState(1)
+		rNow, _ := sw.VehicleState(2)
+		if qNow.NED != quadStart.NED || rNow.NED != roverStart.NED {
+			t.Fatalf("paused vehicle moved during %s: quad %v->%v, rover %v->%v",
+				step.name, quadStart.NED, qNow.NED, roverStart.NED, rNow.NED)
+		}
+	}
+
+	// Re-enter autonomous orbit on #1 and linear motion [3.0, -1.5, 0] on #2 while STILL paused,
+	// advance +600ms while paused, then unpause and advance +200ms after unpause:
+	// displacement MUST equal strictly the +200ms post-unpause window!
+	sw.mu.Lock()
+	v1 := sw.vehicles[1]
+	_, _ = applyCommandLocked(v1, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+		Param1: 1, Param2: float32(uint32(0xB1000200)),
+	}, nowFn())
+	sw.mu.Unlock()
+	if err := sw.SetVehicleLocalKinematics(2, [3]float64{10, -5, 0}, [3]float64{3.0, -1.5, 0}); err != nil {
+		t.Fatalf("SetVehicleLocalKinematics(2, linear while paused): %v", err)
+	}
+	advanceClock(600 * time.Millisecond)
+	if err := sw.SetPeriodicTelemetryPaused(1, false); err != nil {
+		t.Fatalf("unpause(1): %v", err)
+	}
+	if err := sw.SetPeriodicTelemetryPaused(2, false); err != nil {
+		t.Fatalf("unpause(2): %v", err)
+	}
+	qAtUnpause, _ := sw.VehicleState(1)
+	rAtUnpause, _ := sw.VehicleState(2)
+	if qAtUnpause.NED != quadStart.NED || rAtUnpause.NED != roverStart.NED {
+		t.Fatalf("vehicle moved across paused window before unpause: quad=%v rover=%v", qAtUnpause.NED, rAtUnpause.NED)
+	}
+
+	// Advance +200ms while unpaused and integrate motion explicitly:
+	tAfter200 := advanceClock(200 * time.Millisecond)
+	sw.mu.Lock()
+	sw.advanceAllMotionLocked(tAfter200)
+	sw.mu.Unlock()
+
+	qResumed, _ := sw.VehicleState(1)
+	rResumed, _ := sw.VehicleState(2)
+	// Exact 200ms closed-form orbit step from phase=0: dN = 20*sin(0.05), dE = 20*(1-cos(0.05)).
+	wantQuadN := -70.0 + 20.0*math.Sin(0.25*0.2)
+	wantQuadE := -70.0 + 20.0*(1.0-math.Cos(0.25*0.2))
+	if math.Abs(qResumed.NED[0]-wantQuadN) > 1e-6 || math.Abs(qResumed.NED[1]-wantQuadE) > 1e-6 {
+		t.Fatalf("resumed orbit after 200ms = %v, want [%.6f %.6f -30]", qResumed.NED, wantQuadN, wantQuadE)
+	}
+	// Exact 200ms linear step at [3.0, -1.5, 0] m/s: [10 + 0.6, -5 - 0.3, 0] = [10.6, -5.3, 0].
+	if math.Abs(rResumed.NED[0]-10.6) > 1e-6 || math.Abs(rResumed.NED[1]+5.3) > 1e-6 || rResumed.NED[2] != 0 {
+		t.Fatalf("resumed linear motion after 200ms = %v, want [10.6 -5.3 0]", rResumed.NED)
+	}
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestWireProjectionBoundsAcrossStartAddPeerAndSetVehicleLocalKinematics(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	// 1. Start / resolveConfig rejects out-of-range OriginLLA altitude and PeerSpec float32 / int32 mm overflows,
+	//    and accepts exact boundary values on the valid side.
+	badStartConfigs := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "OriginLLA altitude > MaxInt32 mm",
+			cfg:  Config{TargetAddr: sink.LocalAddr().String(), HasOriginLLA: true, OriginLLA: [3]float64{37.7749, -122.4194, 2_147_483.648}},
+		},
+		{
+			name: "OriginLLA altitude + default Quadcopter +30m > MaxInt32 mm",
+			cfg:  Config{TargetAddr: sink.LocalAddr().String(), HasOriginLLA: true, OriginLLA: [3]float64{37.7749, -122.4194, 2_147_460.0}},
+		},
+		{
+			name: "PeerSpec down=-2,200,000m overflows int32 mm",
+			cfg: Config{TargetAddr: sink.LocalAddr().String(), Peers: []PeerSpec{{
+				SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_200_000},
+			}}},
+		},
+		{
+			name: "PeerSpec MSL alt 2,147,483.648m (down=-2,147,473.648m at +10m origin) overflows MaxInt32 mm",
+			cfg: Config{TargetAddr: sink.LocalAddr().String(), Peers: []PeerSpec{{
+				SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_147_473.648},
+			}}},
+		},
+		{
+			name: "PeerSpec RelativeAlt 2,147,483.648m at -20m origin overflows MaxInt32 mm",
+			cfg: Config{
+				TargetAddr: sink.LocalAddr().String(), HasOriginLLA: true, OriginLLA: [3]float64{37.7749, -122.4194, -20.0},
+				Peers: []PeerSpec{{SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_147_483.648}}},
+			},
+		},
+		{
+			name: "PeerSpec RelativeAlt -2,147,483.649m (down=+2,147,483.649m at +10m origin) overflows MinInt32 mm",
+			cfg: Config{TargetAddr: sink.LocalAddr().String(), Peers: []PeerSpec{{
+				SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, 2_147_483.649},
+			}}},
+		},
+		{
+			name: "PeerSpec north=1e39 overflows float32",
+			cfg: Config{TargetAddr: sink.LocalAddr().String(), Peers: []PeerSpec{{
+				SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{1e39, 0, 0},
+			}}},
+		},
+		{
+			name: "PeerSpec east=-1e39 overflows float32",
+			cfg: Config{TargetAddr: sink.LocalAddr().String(), Peers: []PeerSpec{{
+				SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, -1e39, 0},
+			}}},
+		},
+	}
+	for _, tc := range badStartConfigs {
+		if _, err := resolveConfig(tc.cfg); err == nil {
+			t.Fatalf("%s: expected resolveConfig error, got nil", tc.name)
+		}
+	}
+
+	// Valid adjacent boundaries in resolveConfig MUST succeed:
+	validStartBoundaries := []Config{
+		{
+			TargetAddr: sink.LocalAddr().String(),
+			Peers:      []PeerSpec{{SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_147_473.647}}},
+		},
+		{
+			TargetAddr: sink.LocalAddr().String(), HasOriginLLA: true, OriginLLA: [3]float64{37.7749, -122.4194, -20.0},
+			Peers: []PeerSpec{{SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_147_483.647}}},
+		},
+		{
+			TargetAddr: sink.LocalAddr().String(),
+			Peers:      []PeerSpec{{SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, 2_147_483.648}}},
+		},
+		{
+			TargetAddr: sink.LocalAddr().String(),
+			Peers:      []PeerSpec{{SysID: 1, Domain: mavcodec.DomainQuadcopter, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{math.MaxFloat32, -math.MaxFloat32, 0}}},
+		},
+	}
+	for i, cfg := range validStartBoundaries {
+		if _, err := resolveConfig(cfg); err != nil {
+			t.Fatalf("validStartBoundaries[%d] unexpectedly failed: %v", i, err)
+		}
+	}
+
+	// 2. Live Swarm: verify AddPeer and SetVehicleLocalKinematics reject out-of-range inputs with ZERO partial
+	//    datagrams and ZERO state mutation (even from ModeAutonomousVelocity where a valid call emits #0 + #32 + #33),
+	//    and accept adjacent in-range boundaries with matching #32 and #33 wire values!
+	sw, err := Start(context.Background(), Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		KinematicsHz: 1.0,
+		HeartbeatHz:  0.2,
+		Peers: []PeerSpec{{
+			SysID:    1,
+			Domain:   mavcodec.DomainQuadcopter,
+			LinkTier: mavcodec.LinkTierSITLLocal,
+			Mode:     mavcodec.ModeAutonomousVelocity,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sw.Stop(context.Background()) }()
+	if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+		t.Fatalf("pause(1): %v", err)
+	}
+
+	// Drain initial burst.
+	buf := make([]byte, 512)
+	for {
+		_ = sink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+		if _, _, rErr := sink.ReadFromUDP(buf); rErr != nil {
+			break
+		}
+	}
+
+	statsBefore := sw.Stats()
+	stateBefore, _ := sw.VehicleState(1)
+
+	for _, badAdd := range []PeerSpec{
+		{SysID: 2, Domain: mavcodec.DomainRover, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{1e39, 0, 0}},
+		{SysID: 2, Domain: mavcodec.DomainRover, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, 0, -2_200_000}},
+	} {
+		if _, err := sw.AddPeer(badAdd); err == nil {
+			t.Fatalf("expected AddPeer(%+v) to fail", badAdd)
+		}
+	}
+	for _, badKin := range []struct {
+		name string
+		ned  [3]float64
+		vel  [3]float64
+	}{
+		{"Vx=+327.68 (>MaxInt16 cm/s)", [3]float64{10, 20, -30}, [3]float64{327.68, 0, 0}},
+		{"Vy=-327.69 (<MinInt16 cm/s)", [3]float64{10, 20, -30}, [3]float64{0, -327.69, 0}},
+		{"Vz=+400 (>MaxInt16 cm/s)", [3]float64{10, 20, -30}, [3]float64{0, 0, 400}},
+		{"reviewer triple [327.68,-327.69,400]", [3]float64{10, 20, -30}, [3]float64{327.68, -327.69, 400}},
+		{"north=1e39 (>MaxFloat32)", [3]float64{1e39, 0, -30}, [3]float64{0, 0, 0}},
+		{"down=-2,200,000m (>MaxInt32 mm)", [3]float64{0, 0, -2_200_000}, [3]float64{0, 0, 0}},
+		{"down=+2,147,483.649m (<MinInt32 mm)", [3]float64{0, 0, 2_147_483.649}, [3]float64{0, 0, 0}},
+	} {
+		if err := sw.SetVehicleLocalKinematics(1, badKin.ned, badKin.vel); err == nil {
+			t.Fatalf("%s: expected SetVehicleLocalKinematics error, got nil", badKin.name)
+		}
+	}
+
+	// Confirm zero datagrams emitted and zero state mutation across all rejected AddPeer & SetVehicleLocalKinematics calls!
+	if sw.Stats() != statsBefore {
+		t.Fatalf("rejected inputs emitted partial packets: stats %+v -> %+v", statsBefore, sw.Stats())
+	}
+	if gotState, _ := sw.VehicleState(1); gotState != stateBefore {
+		t.Fatalf("rejected inputs mutated vehicle state: %+v -> %+v", stateBefore, gotState)
+	}
+
+	// Adjacent in-range boundary velocity [327.67, -327.68, -123.45] m/s and NED [125.5, -250.25, -450.75] m
+	// MUST succeed and emit agreeing #32 LOCAL_POSITION_NED and #33 GLOBAL_POSITION_INT frames!
+	if err := sw.SetVehicleLocalKinematics(1, [3]float64{125.5, -250.25, -450.75}, [3]float64{327.67, -327.68, -123.45}); err != nil {
+		t.Fatalf("valid boundary SetVehicleLocalKinematics failed: %v", err)
+	}
+	var (
+		gotLP *mavcodec.LocalPositionNED
+		gotGP *mavcodec.GlobalPositionInt
+	)
+	readDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(readDeadline) && (gotLP == nil || gotGP == nil) {
+		_ = sink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+		n, _, rErr := sink.ReadFromUDP(buf)
+		if rErr != nil {
+			continue
+		}
+		f, dErr := mavcodec.DecodeFrame(buf[:n])
+		if dErr != nil {
+			continue
+		}
+		switch m := f.Message.(type) {
+		case mavcodec.LocalPositionNED:
+			cp := m
+			gotLP = &cp
+		case mavcodec.GlobalPositionInt:
+			cp := m
+			gotGP = &cp
+		}
+	}
+	if gotLP == nil || gotGP == nil {
+		t.Fatalf("missing #32/#33 frames for valid boundary override: lp=%v gp=%v", gotLP, gotGP)
+	}
+	if gotGP.Vx != 32767 || gotGP.Vy != -32768 || gotGP.Vz != -12345 {
+		t.Fatalf("#33 GLOBAL_POSITION_INT velocities = [%d, %d, %d] cm/s, want [32767, -32768, -12345]",
+			gotGP.Vx, gotGP.Vy, gotGP.Vz)
+	}
+	if math.Abs(float64(gotLP.Vx)-float64(gotGP.Vx)/100.0) > 0.01 ||
+		math.Abs(float64(gotLP.Vy)-float64(gotGP.Vy)/100.0) > 0.01 ||
+		math.Abs(float64(gotLP.Vz)-float64(gotGP.Vz)/100.0) > 0.01 {
+		t.Fatalf("#32 vel [%v,%v,%v] disagrees with #33 vel [%d,%d,%d] cm/s",
+			gotLP.Vx, gotLP.Vy, gotLP.Vz, gotGP.Vx, gotGP.Vy, gotGP.Vz)
+	}
+	if gotGP.RelativeAlt != 450_750 || gotGP.Alt != 460_750 || math.Abs(float64(-gotLP.Z)*1000.0-float64(gotGP.RelativeAlt)) > 1.0 {
+		t.Fatalf("#32 Z=%v vs #33 Alt=%d RelativeAlt=%d mm", gotLP.Z, gotGP.Alt, gotGP.RelativeAlt)
 	}
 }
