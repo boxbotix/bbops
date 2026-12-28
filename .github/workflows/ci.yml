@@ -23,11 +23,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'ready_for_review' }}
 
 jobs:
-  required:
-    name: ${{ github.event.pull_request.draft && 'Required (draft, skipped)' || 'Required' }}
+  lint-and-specs:
+    name: ${{ github.event.pull_request.draft && 'Lint & Specs (draft, skipped)' || 'Lint & Specs' }}
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,10 +44,8 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install UI dependencies and Playwright Chromium
-        run: |
-          npm --prefix ui ci
-          npx --prefix ui playwright install --with-deps chromium
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
 
       - name: Install task, golangci-lint, ateam (pinned in .agents/ateam.json), and openspec
         run: |
@@ -62,8 +60,95 @@ jobs:
           PR_BASE_REF: ${{ github.base_ref }}
         run: ateam state spec-check --base "origin/$PR_BASE_REF"
 
-      - name: task verify
-        run: task verify
+      - name: Run formatting, lint, OpenSpec, test-spec, and doctor checks
+        run: |
+          before=$(git status --porcelain)
+          task fmt:check
+          task lint
+          task spec:check
+          task test:spec
+          task doctor
+          after=$(git status --porcelain)
+          if [ "$before" != "$after" ]; then
+            echo "verify check: working tree changed during lint-and-specs:"
+            echo "$after"
+            exit 1
+          fi
+
+  test:
+    name: ${{ github.event.pull_request.draft && 'Go & Vitest (draft, skipped)' || 'Go & Vitest' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies and task
+        run: |
+          npm --prefix ui ci
+          GOTOOLCHAIN=auto go install github.com/go-task/task/v3/cmd/task@v3.51.1
+
+      - name: Run Go (-race) and Vitest tests
+        run: |
+          before=$(git status --porcelain)
+          task test
+          after=$(git status --porcelain)
+          if [ "$before" != "$after" ]; then
+            echo "verify check: working tree changed during test:"
+            echo "$after"
+            exit 1
+          fi
+
+  e2e:
+    name: ${{ github.event.pull_request.draft && 'Playwright E2E (draft, skipped)' || 'Playwright E2E' }}
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies, Playwright Chromium, and task
+        run: |
+          npm --prefix ui ci
+          npx --prefix ui playwright install --with-deps chromium
+          GOTOOLCHAIN=auto go install github.com/go-task/task/v3/cmd/task@v3.51.1
+
+      - name: Run Playwright E2E suite
+        run: |
+          before=$(git status --porcelain)
+          task test:e2e
+          after=$(git status --porcelain)
+          if [ "$before" != "$after" ]; then
+            echo "verify check: working tree changed during test:e2e:"
+            echo "$after"
+            exit 1
+          fi
 
       - name: Upload Playwright failure traces and screenshots
         if: failure() || cancelled()
@@ -73,3 +158,22 @@ jobs:
           path: ui/test-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  required:
+    needs: [lint-and-specs, test, e2e]
+    name: ${{ github.event.pull_request.draft && 'Required (draft, skipped)' || 'Required' }}
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all parallel CI legs succeeded
+        env:
+          LINT_RESULT: ${{ needs.lint-and-specs.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          printf 'lint-and-specs=%s test=%s e2e=%s\n' "$LINT_RESULT" "$TEST_RESULT" "$E2E_RESULT"
+          if [ "$LINT_RESULT" != "success" ] || [ "$TEST_RESULT" != "success" ] || [ "$E2E_RESULT" != "success" ]; then
+            echo "One or more parallel CI legs did not succeed."
+            exit 1
+          fi

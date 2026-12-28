@@ -1977,6 +1977,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     const heldEmptyGraphSockets: WebSocketRoute[] = [];
     let activeGraphSocket: WebSocketRoute | null = null;
     let allowUpstream = false;
+    let saw25KmContactGraphPut = false;
 
     await page.routeWebSocket(/\/ws\/graph$/, (ws) => {
       if (!allowUpstream) {
@@ -1986,6 +1987,13 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       activeGraphSocket = ws;
       const server = ws.connectToServer();
       server.onMessage((msg) => {
+        const rawText = typeof msg === "string" ? msg : msg.toString("utf8");
+        if (
+          rawText.includes(info.externalContactId) &&
+          rawText.includes("37.9098")
+        ) {
+          saw25KmContactGraphPut = true;
+        }
         ws.send(msg);
       });
     });
@@ -2362,6 +2370,18 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       latitude: 37.9098,
       longitude: -122.1917,
     });
+    // Wait for WS2 (/ws/graph) to deliver the 25 km contact relocation to the browser before triggering one-shot Show fleet framing.
+    await expect
+      .poll(() => saw25KmContactGraphPut, { timeout: 10_000 })
+      .toBe(true);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() =>
+            window.requestAnimationFrame(() => resolve()),
+          ),
+        ),
+    );
     const measureEndpointPixelCentroids = async (targetPage = page) =>
       targetPage.evaluate(() => {
         const hud = document.querySelector(
@@ -2884,6 +2904,9 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "FLEET NOMINAL (3)",
       { timeout: 15_000 },
     );
+    await expect(page.locator(".stream-pill").nth(1)).toContainText("synced", {
+      timeout: 15_000,
+    });
     await expect(page.getByTestId("cop-inspector-toggle")).toHaveAttribute(
       "aria-expanded",
       "true",
