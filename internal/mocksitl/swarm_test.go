@@ -1975,3 +1975,806 @@ func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(
 		}
 	})
 }
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestPeerSpecValidationStartupDerivationAndCapacity(t *testing.T) {
+	nan := math.NaN()
+	posInf := math.Inf(1)
+
+	t.Run("rejects invalid PeerSpec IDs counts enums coordinates and non-disarmed PoseLess", func(t *testing.T) {
+		overMax := make([]PeerSpec, MaxVehicles+1)
+		for i := range overMax {
+			overMax[i] = PeerSpec{
+				SysID:    uint8(i + 1),
+				Domain:   mavcodec.DomainQuadcopter,
+				LinkTier: mavcodec.LinkTierSITLLocal,
+				Mode:     mavcodec.ModeAutonomousVelocity,
+			}
+		}
+		badConfigs := []struct {
+			name string
+			cfg  Config
+		}{
+			{"sysid 0", Config{Peers: []PeerSpec{{SysID: 0, Mode: mavcodec.ModeDisarmed}}}},
+			{"sysid 255", Config{Peers: []PeerSpec{{SysID: 255, Mode: mavcodec.ModeDisarmed}}}},
+			{"duplicate initial sysids", Config{Peers: []PeerSpec{
+				{SysID: 1, Mode: mavcodec.ModeDisarmed},
+				{SysID: 1, Mode: mavcodec.ModeAutonomousVelocity},
+			}}},
+			{"vehicles mismatch with peers len", Config{Vehicles: 2, Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeDisarmed}}}},
+			{"peers above MaxVehicles", Config{Peers: overMax}},
+			{"invalid domain", Config{Peers: []PeerSpec{{SysID: 1, Domain: mavcodec.VehicleDomain(9), Mode: mavcodec.ModeDisarmed}}}},
+			{"invalid link tier", Config{Peers: []PeerSpec{{SysID: 1, LinkTier: mavcodec.LinkTier(9), Mode: mavcodec.ModeDisarmed}}}},
+			{"invalid mode", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.CompanionMode(9)}}}},
+			{"PoseLess with ModeTeleopVelocity", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeTeleopVelocity, PoseLess: true}}}},
+			{"PoseLess with ModeAutonomousVelocity", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeAutonomousVelocity, PoseLess: true}}}},
+			{"PoseLess with ModeHoldPosition", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeHoldPosition, PoseLess: true}}}},
+			{"NaN NED", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{nan, 0, 0}}}}},
+			{"Inf NED", Config{Peers: []PeerSpec{{SysID: 1, Mode: mavcodec.ModeDisarmed, NED: &[3]float64{0, posInf, 0}}}}},
+		}
+		for _, tc := range badConfigs {
+			if _, err := resolveConfig(tc.cfg); err == nil {
+				t.Fatalf("%s: expected resolveConfig error, got nil", tc.name)
+			}
+		}
+	})
+
+	t.Run("derives startup Armed and Authority from Mode and enforces AddPeer capacity and post-Stop refusal", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		customNED := [3]float64{12.0, -8.0, 0.0}
+		peers := make([]PeerSpec, 0, MaxVehicles)
+		peers = append(peers,
+			PeerSpec{SysID: 1, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+			PeerSpec{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierDirectBench, Mode: mavcodec.ModeTeleopVelocity, NED: &customNED},
+			PeerSpec{SysID: 3, Domain: mavcodec.DomainSurfaceBoat, LinkTier: mavcodec.LinkTierMeshHighRate, Mode: mavcodec.ModeHoldPosition},
+			PeerSpec{SysID: 4, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierDirectBench, Mode: mavcodec.ModeDisarmed, PoseLess: true},
+		)
+		for id := uint8(5); id <= uint8(MaxVehicles-1); id++ {
+			peers = append(peers, PeerSpec{
+				SysID:    id,
+				Domain:   mavcodec.DomainRover,
+				LinkTier: mavcodec.LinkTierSITLLocal,
+				Mode:     mavcodec.ModeDisarmed,
+			})
+		}
+
+		swarm, err := Start(context.Background(), Config{
+			TargetAddr: sink.LocalAddr().String(),
+			Peers:      peers,
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = swarm.Stop(context.Background()) }()
+
+		// Verify caller mutation of customNED slice after Start does not alias internal state.
+		customNED[0] = 999.0
+
+		st1, ok := swarm.VehicleState(1)
+		if !ok || !st1.Armed || st1.Authority != mavcodec.AuthorityCompanionAutonomous || st1.Mode != mavcodec.ModeAutonomousVelocity || st1.PoseLess {
+			t.Fatalf("sysid 1 startup = %+v", st1)
+		}
+		st2, ok := swarm.VehicleState(2)
+		if !ok || !st2.Armed || st2.Authority != mavcodec.AuthorityCompanionTeleop || st2.Mode != mavcodec.ModeTeleopVelocity || st2.NED != ([3]float64{12, -8, 0}) {
+			t.Fatalf("sysid 2 startup = %+v", st2)
+		}
+		st3, ok := swarm.VehicleState(3)
+		if !ok || !st3.Armed || st3.Authority != mavcodec.AuthorityCompanionTeleop || st3.Mode != mavcodec.ModeHoldPosition || st3.Vel != ([3]float64{}) {
+			t.Fatalf("sysid 3 startup = %+v", st3)
+		}
+		st4, ok := swarm.VehicleState(4)
+		if !ok || st4.Armed || st4.Authority != mavcodec.AuthorityCompanionTeleop || st4.Mode != mavcodec.ModeDisarmed || !st4.PoseLess {
+			t.Fatalf("sysid 4 startup = %+v", st4)
+		}
+
+		// Invalid AddPeer spec fails closed without consuming the 25th capacity slot.
+		if _, err := swarm.AddPeer(PeerSpec{SysID: 1, Mode: mavcodec.ModeTeleopVelocity, PoseLess: true}); err == nil {
+			t.Fatal("expected AddPeer(PoseLess+Teleop) to fail")
+		}
+		// 25th peer (colliding sysid=1) succeeds; 26th peer fails capacity check.
+		ap, err := swarm.AddPeer(PeerSpec{
+			SysID:    1,
+			Domain:   mavcodec.DomainQuadcopter,
+			LinkTier: mavcodec.LinkTierDirectBench,
+			Mode:     mavcodec.ModeDisarmed,
+			NED:      &[3]float64{10, 14, -45},
+		})
+		if err != nil || !ap.IsValid() {
+			t.Fatalf("AddPeer(25th): ap=%v err=%v", ap, err)
+		}
+		if _, err := swarm.AddPeer(PeerSpec{
+			SysID:    1,
+			Domain:   mavcodec.DomainQuadcopter,
+			LinkTier: mavcodec.LinkTierDirectBench,
+			Mode:     mavcodec.ModeDisarmed,
+		}); err == nil {
+			t.Fatal("expected 26th AddPeer past MaxVehicles to fail")
+		}
+
+		if err := swarm.Stop(context.Background()); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, err := swarm.AddPeer(PeerSpec{SysID: 1, Mode: mavcodec.ModeDisarmed}); err == nil {
+			t.Fatal("expected AddPeer after Stop to fail")
+		}
+	})
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestPoseLessBenchDenialVersusDisarmedCollidingPeerModeAcceptance(t *testing.T) {
+	t.Run("PoseLess bench peer omits #31/#32/#33 pose frames and denies all #76 commands including valid 0xB1 mode words", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		swarm, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 20.0,
+			HeartbeatHz:  10.0,
+			Peers: []PeerSpec{{
+				SysID:    1,
+				Domain:   mavcodec.DomainQuadcopter,
+				LinkTier: mavcodec.LinkTierDirectBench,
+				Mode:     mavcodec.ModeDisarmed,
+				PoseLess: true,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = swarm.Stop(context.Background()) }()
+
+		peerAP, ok := swarm.VehicleLocalAddr(1)
+		if !ok {
+			t.Fatal("VehicleLocalAddr(1) missing")
+		}
+		peerUDP := net.UDPAddrFromAddrPort(peerAP)
+
+		if err := swarm.SetVehicleLocalKinematics(1, [3]float64{1, 2, -3}, [3]float64{}); err == nil {
+			t.Fatal("expected SetVehicleLocalKinematics to reject PoseLess peer")
+		}
+
+		// Observe 160 ms of periodic traffic: #0 HEARTBEAT and #1 SYS_STATUS arrive, zero #31/#32/#33 arrive.
+		buf := make([]byte, 512)
+		sawHB := false
+		sawSys := false
+		observeUntil := time.Now().Add(160 * time.Millisecond)
+		for time.Now().Before(observeUntil) {
+			_ = sink.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+			n, _, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			switch f.Message.(type) {
+			case mavcodec.Heartbeat:
+				sawHB = true
+			case mavcodec.SysStatus:
+				sawSys = true
+			case mavcodec.AttitudeQuaternion, mavcodec.LocalPositionNED, mavcodec.GlobalPositionInt:
+				t.Fatalf("PoseLess peer emitted unexpected pose message %T", f.Message)
+			}
+		}
+		if !sawHB || !sawSys || swarm.Stats().SentKinematics != 0 {
+			t.Fatalf("PoseLess telemetry: sawHB=%v sawSys=%v sentKinematics=%d", sawHB, sawSys, swarm.Stats().SentKinematics)
+		}
+
+		// Every targeted #76 command (including valid own-domain 0xB1 mode words and Hold Position)
+		// MUST return wire MAV_RESULT_DENIED without mutating vehicle state.
+		deniedCmds := []mavcodec.CommandLong{
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim},
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdComponentArmDisarm, Param1: 1},
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode, Param1: 1, Param2: float32(uint32(0xB1000100))},
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode, Param1: 1, Param2: float32(uint32(0xB1000200))},
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode, Param1: 1, Param2: float32(uint32(0xB1000300))},
+			{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 1},
+		}
+		for idx, cmd := range deniedCmds {
+			raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+				Sequence:    uint8(idx + 1),
+				SystemID:    mavcodec.GCSSystemID,
+				ComponentID: mavcodec.CompIDMissionPlanner,
+				Message:     cmd,
+			})
+			if encErr != nil {
+				t.Fatalf("EncodeFrame(%d): %v", idx, encErr)
+			}
+			if _, wErr := sink.WriteToUDP(raw, peerUDP); wErr != nil {
+				t.Fatalf("WriteToUDP(%d): %v", idx, wErr)
+			}
+			gotAck := false
+			deadline := time.Now().Add(600 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				_ = sink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+				n, from, rErr := sink.ReadFromUDP(buf)
+				if rErr != nil {
+					continue
+				}
+				f, dErr := mavcodec.DecodeFrame(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				if ack, isAck := f.Message.(mavcodec.CommandAck); isAck && ack.Command == cmd.Command {
+					if normalizeUDPAddrPort(from) != peerAP || ack.Result != mavcodec.MAVResultDenied {
+						t.Fatalf("cmd[%d] (%d) ack=%+v from=%v, want DENIED from %v", idx, cmd.Command, ack, from, peerAP)
+					}
+					gotAck = true
+					break
+				}
+			}
+			if !gotAck {
+				t.Fatalf("cmd[%d] (%d): timed out waiting for DENIED #77 COMMAND_ACK", idx, cmd.Command)
+			}
+			st, _ := swarm.VehicleState(1)
+			if st.Armed || st.Mode != mavcodec.ModeDisarmed || st.Authority != mavcodec.AuthorityCompanionTeleop {
+				t.Fatalf("PoseLess peer mutated after cmd[%d]: %+v", idx, st)
+			}
+		}
+	})
+
+	t.Run("ordinary disarmed PoseLess=false colliding peer emits pose frames and accepts Hold and valid own-domain 0xB1 mode words without mutating primary sysid", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		swarm, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			Vehicles:     1,
+			KinematicsHz: 10.0,
+			HeartbeatHz:  2.0,
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = swarm.Stop(context.Background()) }()
+
+		primaryAP, ok := swarm.VehicleLocalAddr(1)
+		if !ok {
+			t.Fatal("VehicleLocalAddr(1) missing")
+		}
+		collideAP, err := swarm.AddPeer(PeerSpec{
+			SysID:    1,
+			Domain:   mavcodec.DomainQuadcopter,
+			LinkTier: mavcodec.LinkTierDirectBench,
+			Mode:     mavcodec.ModeDisarmed,
+			NED:      &[3]float64{10.0, 14.0, -45.0},
+			PoseLess: false,
+		})
+		if err != nil {
+			t.Fatalf("AddPeer colliding sysid=1: %v", err)
+		}
+		if collideAP == primaryAP {
+			t.Fatalf("colliding peer reused primary UDP address %v", primaryAP)
+		}
+		collideUDP := net.UDPAddrFromAddrPort(collideAP)
+
+		// Confirm colliding peer emits #32 LOCAL_POSITION_NED at [10, 14, -45] from collideAP.
+		buf := make([]byte, 512)
+		sawCollidePose := false
+		poseDeadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(poseDeadline) && !sawCollidePose {
+			_ = sink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			if normalizeUDPAddrPort(from) != collideAP {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			if lp, isLP := f.Message.(mavcodec.LocalPositionNED); isLP {
+				if math.Abs(float64(lp.X)-10.0) < 1e-4 && math.Abs(float64(lp.Y)-14.0) < 1e-4 && math.Abs(float64(lp.Z)+45.0) < 1e-4 {
+					sawCollidePose = true
+				}
+			}
+		}
+		if !sawCollidePose {
+			t.Fatalf("did not observe #32 LOCAL_POSITION_NED from colliding peer %v", collideAP)
+		}
+
+		sendToCollidingAndAwait := func(seq uint8, cmd mavcodec.CommandLong, wantRes uint8, wantMode mavcodec.CompanionMode, hasWantMode bool) {
+			t.Helper()
+			raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+				Sequence:    seq,
+				SystemID:    mavcodec.GCSSystemID,
+				ComponentID: mavcodec.CompIDMissionPlanner,
+				Message:     cmd,
+			})
+			if encErr != nil {
+				t.Fatalf("EncodeFrame: %v", encErr)
+			}
+			if _, wErr := sink.WriteToUDP(raw, collideUDP); wErr != nil {
+				t.Fatalf("WriteToUDP collide: %v", wErr)
+			}
+			sawAck := false
+			sawModeHB := !hasWantMode
+			deadline := time.Now().Add(800 * time.Millisecond)
+			for time.Now().Before(deadline) && (!sawAck || !sawModeHB) {
+				_ = sink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+				n, from, rErr := sink.ReadFromUDP(buf)
+				if rErr != nil {
+					continue
+				}
+				if normalizeUDPAddrPort(from) != collideAP {
+					continue
+				}
+				f, dErr := mavcodec.DecodeFrame(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				switch m := f.Message.(type) {
+				case mavcodec.CommandAck:
+					if m.Command == cmd.Command {
+						if m.Result != wantRes {
+							t.Fatalf("colliding peer ack for cmd %d = %d, want %d", cmd.Command, m.Result, wantRes)
+						}
+						sawAck = true
+					}
+				case mavcodec.Heartbeat:
+					if vh, hErr := mavcodec.DecodeHeartbeat(m); hErr == nil && hasWantMode && vh.Custom.CompanionMode == wantMode && !vh.Armed {
+						sawModeHB = true
+					}
+				}
+			}
+			if !sawAck || !sawModeHB {
+				t.Fatalf("colliding cmd %d: sawAck=%v sawModeHB=%v", cmd.Command, sawAck, sawModeHB)
+			}
+		}
+
+		// Hold Position and valid own-domain non-disarmed 0xB1 mode words succeed on the colliding peer,
+		// while disarmed/wrong-domain mode words are denied, and primary sysid=1 stays armed in Autonomous mode!
+		sendToCollidingAndAwait(1, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
+		}, mavcodec.MAVResultAccepted, mavcodec.ModeHoldPosition, true)
+
+		sendToCollidingAndAwait(2, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+			Param1: 1, Param2: float32(uint32(0xB1000100)),
+		}, mavcodec.MAVResultAccepted, mavcodec.ModeTeleopVelocity, true)
+
+		sendToCollidingAndAwait(3, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+			Param1: 1, Param2: float32(uint32(0xB1000200)),
+		}, mavcodec.MAVResultAccepted, mavcodec.ModeAutonomousVelocity, true)
+
+		sendToCollidingAndAwait(4, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+			Param1: 1, Param2: float32(uint32(0xB1000000)),
+		}, mavcodec.MAVResultDenied, 0, false)
+
+		sendToCollidingAndAwait(5, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+			Param1: 1, Param2: float32(uint32(0xB1001100)),
+		}, mavcodec.MAVResultDenied, 0, false)
+
+		primaryState, ok := swarm.VehicleState(1)
+		if !ok || !primaryState.Armed || primaryState.Mode != mavcodec.ModeAutonomousVelocity || primaryState.Authority != mavcodec.AuthorityCompanionAutonomous {
+			t.Fatalf("primary sysid=1 mutated by colliding peer commands: %+v", primaryState)
+		}
+	})
+}
+
+// spec: cop-ui / ControlPanel signed warmup countdown, clock-sync gating, and live signed browser E2E qualification
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestSignedSwarmWireVerificationWatermarksPeerStatsAndInjection(t *testing.T) {
+	rawKey := make([]byte, mavcodec.SigningKeySize)
+	rawWrong := make([]byte, mavcodec.SigningKeySize)
+	for i := range rawKey {
+		rawKey[i] = byte(0x21 + i)
+		rawWrong[i] = byte(0x71 + i)
+	}
+	key, err := mavcodec.NewSigningKey(rawKey)
+	if err != nil {
+		t.Fatalf("NewSigningKey: %v", err)
+	}
+	wrongKey, err := mavcodec.NewSigningKey(rawWrong)
+	if err != nil {
+		t.Fatalf("NewSigningKey wrong: %v", err)
+	}
+
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	// 1. Unsigned Swarm refuses PeerStats and InjectForgedAndReplay.
+	unsignedSwarm, err := Start(context.Background(), Config{
+		TargetAddr: sink.LocalAddr().String(),
+		Vehicles:   1,
+	})
+	if err != nil {
+		t.Fatalf("Start unsigned: %v", err)
+	}
+	if _, err := unsignedSwarm.PeerStats(1); err == nil {
+		_ = unsignedSwarm.Stop(context.Background())
+		t.Fatal("expected unsigned PeerStats to fail")
+	}
+	if err := unsignedSwarm.InjectForgedAndReplay(1, wrongKey); err == nil {
+		_ = unsignedSwarm.Stop(context.Background())
+		t.Fatal("expected unsigned InjectForgedAndReplay to fail")
+	}
+	_ = unsignedSwarm.Stop(context.Background())
+
+	// 2. Signed Swarm verifies outbound frames, rejects unsigned/wrong-key/replayed inbound packets,
+	//    tracks per-(link_id, sysid, compid) watermarks, and counts only verified Disarm and non-zero #84.
+	sink2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP sink2: %v", err)
+	}
+	defer func() { _ = sink2.Close() }()
+
+	swarm, err := Start(context.Background(), Config{
+		TargetAddr:   sink2.LocalAddr().String(),
+		SigningKey:   key,
+		KinematicsHz: 5.0,
+		HeartbeatHz:  2.0,
+		Peers: []PeerSpec{{
+			SysID:    1,
+			Domain:   mavcodec.DomainRover,
+			LinkTier: mavcodec.LinkTierSITLLocal,
+			Mode:     mavcodec.ModeTeleopVelocity,
+			NED:      &[3]float64{12, -8, 0},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Start signed: %v", err)
+	}
+	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	peerAP, ok := swarm.VehicleLocalAddr(1)
+	if !ok {
+		t.Fatal("VehicleLocalAddr(1) missing")
+	}
+	peerUDP := net.UDPAddrFromAddrPort(peerAP)
+
+	// Verify initial outbound signed datagrams decode cleanly with monotonic timestamps.
+	buf := make([]byte, 512)
+	var lastOutTs uint64
+	verifiedOut := 0
+	outDeadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(outDeadline) && verifiedOut < 3 {
+		_ = sink2.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		n, _, rErr := sink2.ReadFromUDP(buf)
+		if rErr != nil {
+			continue
+		}
+		_, sig, dErr := mavcodec.DecodeVerifiedFrame(buf[:n], key)
+		if dErr != nil {
+			t.Fatalf("outbound frame failed signature verification: %v", dErr)
+		}
+		if sig.Timestamp <= lastOutTs {
+			t.Fatalf("non-monotonic outbound signing timestamp %d <= %d", sig.Timestamp, lastOutTs)
+		}
+		lastOutTs = sig.Timestamp
+		verifiedOut++
+	}
+	if verifiedOut < 3 {
+		t.Fatalf("verified only %d outbound signed frames, want >= 3", verifiedOut)
+	}
+
+	baseTs, err := mavcodec.SigningTimestampFromTime(time.Now().UTC())
+	if err != nil {
+		t.Fatalf("SigningTimestampFromTime: %v", err)
+	}
+
+	// Send unsigned disarm + wrong-key signed disarm: both must be dropped with 0 ReceivedFrames and Armed=true.
+	unsignedDisarm, _ := mavcodec.EncodeFrame(mavcodec.Frame{
+		Sequence: 1, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.CommandLong{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 0},
+	})
+	_, _ = sink2.WriteToUDP(unsignedDisarm, peerUDP)
+
+	wrongSignedDisarm, _ := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+		Sequence: 2, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+		Message: mavcodec.CommandLong{TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 0},
+	}, wrongKey, 1, baseTs+100)
+	_, _ = sink2.WriteToUDP(wrongSignedDisarm, peerUDP)
+
+	time.Sleep(80 * time.Millisecond)
+	if swarm.Stats().ReceivedFrames != 0 {
+		t.Fatalf("unsigned/wrong-key packets incremented ReceivedFrames to %d", swarm.Stats().ReceivedFrames)
+	}
+	if st, _ := swarm.VehicleState(1); !st.Armed {
+		t.Fatal("unsigned/wrong-key packet disarmed signed vehicle")
+	}
+
+	sendSigned := func(seq uint8, linkID uint8, ts uint64, msg mavcodec.Message) {
+		t.Helper()
+		raw, encErr := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+			Sequence: seq, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner, Message: msg,
+		}, key, linkID, ts)
+		if encErr != nil {
+			t.Fatalf("EncodeSignedFrame: %v", encErr)
+		}
+		if _, wErr := sink2.WriteToUDP(raw, peerUDP); wErr != nil {
+			t.Fatalf("WriteToUDP signed: %v", wErr)
+		}
+	}
+
+	awaitRxCount := func(want uint64, label string) {
+		t.Helper()
+		deadline := time.Now().Add(600 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if swarm.Stats().ReceivedFrames == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("%s: ReceivedFrames = %d, want %d", label, swarm.Stats().ReceivedFrames, want)
+	}
+
+	// Signed all-zero #84 + signed non-zero #84 on linkID=1:
+	sendSigned(3, 1, baseTs+200, mavcodec.SetPositionTargetLocalNED{
+		TargetSystem: 1, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+		TypeMask: PositionTargetVelocityYawRateMask, Vx: 0, Vy: 0, Vz: 0,
+	})
+	awaitRxCount(1, "signed zero #84")
+	ps, err := swarm.PeerStats(1)
+	if err != nil || ps.VerifiedNonZeroTeleopCount != 0 {
+		t.Fatalf("zero #84 PeerStats = %+v err=%v", ps, err)
+	}
+
+	sendSigned(4, 1, baseTs+300, mavcodec.SetPositionTargetLocalNED{
+		TargetSystem: 1, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+		TypeMask: PositionTargetVelocityYawRateMask, Vx: 2.25, Vy: -1.5, Vz: 0,
+	})
+	awaitRxCount(2, "signed non-zero #84")
+	ps, _ = swarm.PeerStats(1)
+	if ps.VerifiedNonZeroTeleopCount != 1 || ps.LastVerifiedNonZeroVel != ([3]float64{2.25, -1.5, 0}) {
+		t.Fatalf("non-zero #84 PeerStats = %+v", ps)
+	}
+
+	// Replayed/equal timestamp on linkID=1 MUST be dropped, whereas lower timestamp on distinct linkID=2 is accepted!
+	sendSigned(5, 1, baseTs+300, mavcodec.SetPositionTargetLocalNED{
+		TargetSystem: 1, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+		TypeMask: PositionTargetVelocityYawRateMask, Vx: 4.0,
+	})
+	time.Sleep(60 * time.Millisecond)
+	if swarm.Stats().ReceivedFrames != 2 {
+		t.Fatalf("replayed timestamp accepted: ReceivedFrames=%d", swarm.Stats().ReceivedFrames)
+	}
+	sendSigned(6, 2, baseTs+250, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
+	})
+	awaitRxCount(3, "distinct linkID=2 Hold Position")
+
+	// Signed ARM_DISARM(400) (DENIED) and signed USER_1(Param5=-1) (ACCEPTED without disarm) keep VerifiedDisarmCount == 0.
+	sendSigned(7, 1, baseTs+400, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdComponentArmDisarm, Param1: 0,
+	})
+	awaitRxCount(4, "signed ARM_DISARM(400)")
+	sendSigned(8, 1, baseTs+500, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: -1,
+	})
+	awaitRxCount(5, "signed USER_1(Param5=-1)")
+	ps, _ = swarm.PeerStats(1)
+	if ps.VerifiedDisarmCount != 0 {
+		t.Fatalf("non-disarm commands incremented VerifiedDisarmCount: %+v", ps)
+	}
+
+	// Signed USER_1(Param5=0) increments VerifiedDisarmCount by +1; signed re-arm (Param5=1) keeps it at 1.
+	sendSigned(9, 1, baseTs+600, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 0,
+	})
+	awaitRxCount(6, "signed USER_1(Param5=0) disarm")
+	ps, _ = swarm.PeerStats(1)
+	if st, _ := swarm.VehicleState(1); st.Armed || ps.VerifiedDisarmCount != 1 {
+		t.Fatalf("signed disarm failed: armed=%v ps=%+v", st.Armed, ps)
+	}
+	sendSigned(10, 1, baseTs+700, mavcodec.CommandLong{
+		TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 1,
+	})
+	awaitRxCount(7, "signed USER_1(Param5=1) arm")
+	ps, _ = swarm.PeerStats(1)
+	if st, _ := swarm.VehicleState(1); !st.Armed || ps.VerifiedDisarmCount != 1 {
+		t.Fatalf("signed re-arm unexpected state: armed=%v ps=%+v", st.Armed, ps)
+	}
+
+	// InjectForgedAndReplay validation + emission check:
+	if err := swarm.InjectForgedAndReplay(1, mavcodec.SigningKey{}); err == nil {
+		t.Fatal("expected InjectForgedAndReplay with zero wrongKey to fail")
+	}
+	if err := swarm.InjectForgedAndReplay(1, key); err == nil {
+		t.Fatal("expected InjectForgedAndReplay with identical key to fail")
+	}
+	if err := swarm.SetPeriodicTelemetryPaused(1, true); err != nil {
+		t.Fatalf("SetPeriodicTelemetryPaused: %v", err)
+	}
+	// Drain buffered outbound packets before injection.
+	for {
+		_ = sink2.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		if _, _, rErr := sink2.ReadFromUDP(buf); rErr != nil {
+			break
+		}
+	}
+	if err := swarm.InjectForgedAndReplay(1, wrongKey); err != nil {
+		t.Fatalf("InjectForgedAndReplay: %v", err)
+	}
+	sawWrongKeyP1 := false
+	sawReplayP4 := false
+	var replayTs uint64
+	for range 2 {
+		_ = sink2.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		n, _, rErr := sink2.ReadFromUDP(buf)
+		if rErr != nil {
+			t.Fatalf("read injected packet: %v", rErr)
+		}
+		if f, sig, dErr := mavcodec.DecodeVerifiedFrame(buf[:n], key); dErr == nil {
+			if hb, isHB := f.Message.(mavcodec.Heartbeat); isHB {
+				vh, _ := mavcodec.DecodeHeartbeat(hb)
+				if vh.Custom.ControlAuthority == mavcodec.AuthorityMCUFailsafe {
+					sawReplayP4 = true
+					replayTs = sig.Timestamp
+				}
+			}
+		} else if fWrong, _, wErr := mavcodec.DecodeVerifiedFrame(buf[:n], wrongKey); wErr == nil {
+			if hb, isHB := fWrong.Message.(mavcodec.Heartbeat); isHB {
+				vh, _ := mavcodec.DecodeHeartbeat(hb)
+				if vh.Custom.ControlAuthority == mavcodec.AuthorityDirectCRSFOverride {
+					sawWrongKeyP1 = true
+				}
+			}
+		}
+	}
+	if !sawWrongKeyP1 || !sawReplayP4 {
+		t.Fatalf("InjectForgedAndReplay packets: sawWrongKeyP1=%v sawReplayP4=%v", sawWrongKeyP1, sawReplayP4)
+	}
+	// Unpausing emits an immediate legitimate HEARTBEAT whose timestamp strictly exceeds replayTs.
+	if err := swarm.SetPeriodicTelemetryPaused(1, false); err != nil {
+		t.Fatalf("SetPeriodicTelemetryPaused(false): %v", err)
+	}
+	_ = sink2.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	n, _, rErr := sink2.ReadFromUDP(buf)
+	if rErr != nil {
+		t.Fatalf("read post-unpause signed heartbeat: %v", rErr)
+	}
+	if _, sig, dErr := mavcodec.DecodeVerifiedFrame(buf[:n], key); dErr != nil || sig.Timestamp <= replayTs {
+		t.Fatalf("post-injection legitimate heartbeat sig.Timestamp=%d replayTs=%d err=%v", sig.Timestamp, replayTs, dErr)
+	}
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestTestControlHooksPauseContinuityKinematicsAndHardwareBursts(t *testing.T) {
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	swarm, err := Start(context.Background(), Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		Vehicles:     3,
+		KinematicsHz: 20.0,
+		HeartbeatHz:  10.0,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	// Fail-closed hook validations:
+	if err := swarm.SetDropCommandAck(1, -1); err == nil {
+		t.Fatal("expected negative SetDropCommandAck to fail")
+	}
+	if err := swarm.SetVehicleLinkTier(1, mavcodec.LinkTier(9)); err == nil {
+		t.Fatal("expected invalid SetVehicleLinkTier to fail")
+	}
+	if err := swarm.SetVehicleLocalKinematics(1, [3]float64{math.NaN(), 0, 0}, [3]float64{}); err == nil {
+		t.Fatal("expected NaN NED in SetVehicleLocalKinematics to fail")
+	}
+	if err := swarm.SetVehicleLocalKinematics(1, [3]float64{}, [3]float64{math.Inf(1), 0, 0}); err == nil {
+		t.Fatal("expected Inf vel in SetVehicleLocalKinematics to fail")
+	}
+	if err := swarm.PulseCRSFOverride(99); err == nil {
+		t.Fatal("expected unknown sysid to fail")
+	}
+
+	// 1. SetPeriodicTelemetryPaused suppresses periodic emissions and prevents dt orbit jumps across pause/unpause.
+	if err := swarm.SetPeriodicTelemetryPaused(1, true); err != nil {
+		t.Fatalf("SetPeriodicTelemetryPaused(1, true): %v", err)
+	}
+	pausedState, _ := swarm.VehicleState(1)
+	time.Sleep(240 * time.Millisecond)
+	duringPauseState, _ := swarm.VehicleState(1)
+	if duringPauseState.NED != pausedState.NED {
+		t.Fatalf("paused vehicle moved from %v to %v", pausedState.NED, duringPauseState.NED)
+	}
+	hbBeforeUnpause := swarm.Stats().SentHeartbeats
+	if err := swarm.SetPeriodicTelemetryPaused(1, false); err != nil {
+		t.Fatalf("SetPeriodicTelemetryPaused(1, false): %v", err)
+	}
+	if swarm.Stats().SentHeartbeats <= hbBeforeUnpause {
+		t.Fatal("unpausing periodic telemetry did not emit immediate current-state #0 HEARTBEAT")
+	}
+	afterUnpauseImmediate, _ := swarm.VehicleState(1)
+	if math.Hypot(afterUnpauseImmediate.NED[0]-pausedState.NED[0], afterUnpauseImmediate.NED[1]-pausedState.NED[1]) > 0.35 {
+		t.Fatalf("unpause caused position jump: %v -> %v", pausedState.NED, afterUnpauseImmediate.NED)
+	}
+
+	// 2. PulseCRSFOverride on SurfaceBoat #3 (after switching link tier to direct-bench) preserves LinkTier and CrossCurrentNED while zeroing Vel!
+	if err := swarm.SetVehicleLinkTier(3, mavcodec.LinkTierDirectBench); err != nil {
+		t.Fatalf("SetVehicleLinkTier(3, DirectBench): %v", err)
+	}
+	if err := swarm.PulseCRSFOverride(3); err != nil {
+		t.Fatalf("PulseCRSFOverride(3): %v", err)
+	}
+	boatCRSF, _ := swarm.VehicleState(3)
+	if boatCRSF.Authority != mavcodec.AuthorityDirectCRSFOverride ||
+		boatCRSF.Mode != mavcodec.ModeHoldPosition ||
+		boatCRSF.LinkTier != mavcodec.LinkTierDirectBench ||
+		boatCRSF.Vel != ([3]float64{}) ||
+		boatCRSF.CrossCurrentNED != ([2]float64{1.8, 0}) {
+		t.Fatalf("PulseCRSFOverride(3) state = %+v", boatCRSF)
+	}
+	if err := swarm.RestoreCompanionTeleop(3); err != nil {
+		t.Fatalf("RestoreCompanionTeleop(3): %v", err)
+	}
+	boatRestored, _ := swarm.VehicleState(3)
+	if boatRestored.Authority != mavcodec.AuthorityCompanionTeleop ||
+		boatRestored.Mode != mavcodec.ModeTeleopVelocity ||
+		boatRestored.LinkTier != mavcodec.LinkTierDirectBench {
+		t.Fatalf("RestoreCompanionTeleop(3) state = %+v", boatRestored)
+	}
+
+	// 3. TriggerTrunkPull + RestoreTrunkHealth + SetClockSyncLocked:
+	sysBeforeTrunk := swarm.Stats().SentSysStatus
+	if err := swarm.TriggerTrunkPull(2); err != nil {
+		t.Fatalf("TriggerTrunkPull(2): %v", err)
+	}
+	roverFault, _ := swarm.VehicleState(2)
+	if roverFault.Authority != mavcodec.AuthorityMCUFailsafe ||
+		roverFault.Flags.CompanionTrunkHealthy ||
+		roverFault.FailsafeCount != 1 ||
+		swarm.Stats().SentSysStatus <= sysBeforeTrunk {
+		t.Fatalf("TriggerTrunkPull(2) state = %+v", roverFault)
+	}
+	if err := swarm.RestoreTrunkHealth(2); err != nil {
+		t.Fatalf("RestoreTrunkHealth(2): %v", err)
+	}
+	roverHealthy, _ := swarm.VehicleState(2)
+	if roverHealthy.Authority != mavcodec.AuthorityCompanionTeleop ||
+		roverHealthy.Mode != mavcodec.ModeHoldPosition ||
+		!roverHealthy.Flags.CompanionTrunkHealthy {
+		t.Fatalf("RestoreTrunkHealth(2) state = %+v", roverHealthy)
+	}
+	if err := swarm.SetClockSyncLocked(2, false); err != nil {
+		t.Fatalf("SetClockSyncLocked(2, false): %v", err)
+	}
+	if st, _ := swarm.VehicleState(2); st.Flags.ClockSyncLocked {
+		t.Fatal("SetClockSyncLocked(2, false) left ClockSyncLocked=true")
+	}
+
+	// 4. SetVehicleLocalKinematics exits autonomous orbit cleanly without arming 300ms teleop deadman,
+	//    and SetVehicleLinkTier(MeshSupervisory) clears commanded velocity.
+	if err := swarm.SetVehicleLocalKinematics(1, [3]float64{24, -14, -30}, [3]float64{2, 0, 0}); err != nil {
+		t.Fatalf("SetVehicleLocalKinematics(1, moving): %v", err)
+	}
+	time.Sleep(380 * time.Millisecond) // strictly past 300 ms DefaultDeadmanTimeout
+	quadMoving, _ := swarm.VehicleState(1)
+	if quadMoving.Vel != ([3]float64{2, 0, 0}) || quadMoving.Flags.TeleopDeadmanClamped || quadMoving.NED[0] <= 24.4 {
+		t.Fatalf("SetVehicleLocalKinematics moving clamped prematurely: %+v", quadMoving)
+	}
+	if err := swarm.SetVehicleLinkTier(1, mavcodec.LinkTierMeshSupervisory); err != nil {
+		t.Fatalf("SetVehicleLinkTier(1, MeshSupervisory): %v", err)
+	}
+	if st, _ := swarm.VehicleState(1); st.Vel != ([3]float64{}) || st.LinkTier != mavcodec.LinkTierMeshSupervisory {
+		t.Fatalf("MeshSupervisory failed to clear motion: %+v", st)
+	}
+}

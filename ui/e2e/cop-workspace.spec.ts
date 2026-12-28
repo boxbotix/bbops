@@ -253,6 +253,66 @@ async function locateSigmaNodeViaWebGLPicking(
   }, targetEntityId);
 }
 
+async function locateVehicleOnSafetyCanvas(
+  page: Page,
+  callsignPrefix: string,
+): Promise<{ x: number; y: number }> {
+  let found: { x: number; y: number } | null = null;
+  await expect
+    .poll(
+      async () => {
+        found = await page.evaluate(async (prefix) => {
+          const canvas =
+            document.querySelector<HTMLCanvasElement>(".safety-hud-canvas");
+          if (!canvas) {
+            return null;
+          }
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            return null;
+          }
+          const origTranslate = ctx.translate;
+          const origFillText = ctx.fillText;
+          let lastTranslate: { x: number; y: number } | null = null;
+          let hit: { x: number; y: number } | null = null;
+          ctx.translate = function (x: number, y: number) {
+            lastTranslate = { x, y };
+            return origTranslate.call(this, x, y);
+          };
+          ctx.fillText = function (
+            text: string,
+            x: number,
+            y: number,
+            maxWidth?: number,
+          ) {
+            if (lastTranslate && String(text).startsWith(prefix)) {
+              hit = { x: lastTranslate.x, y: lastTranslate.y };
+            }
+            return maxWidth === undefined
+              ? origFillText.call(this, text, x, y)
+              : origFillText.call(this, text, x, y, maxWidth);
+          };
+          try {
+            const deadline = performance.now() + 250;
+            while (!hit && performance.now() < deadline) {
+              await new Promise<void>((resolve) =>
+                requestAnimationFrame(() => resolve()),
+              );
+            }
+            return hit;
+          } finally {
+            ctx.translate = origTranslate;
+            ctx.fillText = origFillText;
+          }
+        }, callsignPrefix);
+        return found;
+      },
+      { timeout: 5_000 },
+    )
+    .not.toBeNull();
+  return found!;
+}
+
 test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification", () => {
   test.describe("DPR=2 Retina canvas backing-store qualification", () => {
     test.use({ deviceScaleFactor: 2 });
@@ -433,21 +493,19 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(toolbarClearance.glyphPixelsUnderToolbar).toBe(0);
       expect(toolbarClearance.eastAxisLabelPixels).toBeGreaterThan(20);
 
-      // 3. Initial auto-fit keeps empty URL hash "" clean while centering the 3-vehicle + 1-contact fleet (NED [-1, 4] at 4 px/m); hit-test Quadcopter #1 (NED [24, -14]).
+      // 3. Initial auto-fit keeps empty URL hash "" clean while centering the 3-vehicle + 1-contact fleet; hit-test live orbiting Quadcopter #1.
       expect(new URL(page.url()).hash).toBe("");
       await expect(page.getByTestId("workspace-title")).toHaveText("bbops");
       await expect(page.getByTestId("workspace-title")).toHaveAttribute(
         "title",
         /bbops COP\/GCS/,
       );
-      const initialCanvasSize = await page
-        .locator(".safety-hud-canvas")
-        .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+      const quadCanvasPos = await locateVehicleOnSafetyCanvas(
+        page,
+        "#1 quadcopter",
+      );
       await page.locator(".safety-hud-canvas").click({
-        position: {
-          x: initialCanvasSize.w * 0.5 + (-14 - 4) * 4,
-          y: initialCanvasSize.h * 0.5 - (24 - -1) * 4,
-        },
+        position: quadCanvasPos,
       });
       await expect
         .poll(() => new URL(page.url()).hash)
@@ -456,11 +514,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       const authBanner = page.getByTestId("vehicle-authority-banner");
       await expect(authBanner).toContainText("UXS #1 · quadcopter");
       await expect(page.getByTestId("authority-badge")).toHaveText(
-        "Manual mode selected",
+        "Autonomous mode active",
       );
       await expect(page.getByTestId("authority-badge")).toHaveAttribute(
         "title",
-        "P2 CompanionTeleop · companion-teleop",
+        "P3 CompanionAutonomous · companion-autonomous",
       );
       await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
       await expect(page.getByTestId("banner-link-tier")).toHaveText("SITL");
@@ -486,14 +544,12 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       // Exercise COP canvas double-click tether plus keyboard hotkeys T (Tether), C (Chase), H (Declutter inside Layers & View), and scoped Escape.
       const tetherBtn = page.getByRole("button", { name: "Tether [T]" });
       const chaseBtn = page.getByRole("button", { name: "Chase [C]" });
-      const liveCanvasSize = await page
-        .locator(".safety-hud-canvas")
-        .evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+      const roverCanvasPos = await locateVehicleOnSafetyCanvas(
+        page,
+        "#2 rover",
+      );
       await page.locator(".safety-hud-canvas").dblclick({
-        position: {
-          x: liveCanvasSize.w * 0.5 + (28 - 4) * 4,
-          y: liveCanvasSize.h * 0.5 - (-18 - -1) * 4,
-        },
+        position: roverCanvasPos,
       });
       await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
       await expect
@@ -570,10 +626,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(readoutStrip).toBeVisible();
       await expect(
         page.getByTestId("hud-readout-alt").locator("dd"),
-      ).toHaveText("128.5 m");
+      ).toHaveText("30.0 m");
       await expect(
         page.getByTestId("hud-readout-attitude").locator("dd"),
-      ).toHaveText("14° / -8° / 132°");
+      ).toHaveText(/^6° \/ -4° \/ -?\d+°$/);
       await expect(page.getByTestId("hud-readout-crab")).toHaveCount(0);
 
       await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
@@ -583,7 +639,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         page.getByTestId("hud-readout-attitude"),
       ]);
 
-      // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-30.1°) with zero overlap.
+      // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-29.4°) with zero overlap.
       await page.keyboard.press("m");
       await expect(page.getByTestId("pilot-split-view")).toBeVisible();
       await expect
@@ -594,7 +650,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(authBanner).toContainText("UXS #3 · surface-boat");
       const crabCell = page.getByTestId("hud-readout-crab");
       await expect(crabCell).toBeVisible();
-      await expect(crabCell.locator("dd")).toHaveText("-30.1°");
+      await expect(crabCell.locator("dd")).toHaveText("-29.4°");
 
       await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
         page.getByTestId("hud-readout-gs"),
@@ -2139,11 +2195,11 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       "UXS #1",
     );
     await expect(page.getByTestId("cop-summary-authority")).toHaveText(
-      "Manual mode selected",
+      "Autonomous mode active",
     );
     await expect(page.getByTestId("cop-summary-authority")).toHaveAttribute(
       "title",
-      "P2 CompanionTeleop · companion-teleop",
+      "P3 CompanionAutonomous · companion-autonomous",
     );
     await expect(page.getByTestId("cop-summary-propulsion")).toHaveCount(0);
     await expect(page.getByTestId("armed-badge")).toHaveText(
@@ -2925,6 +2981,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     await assertBoth25KmEndpointsInUsableBounds(page);
 
     await page.goto("about:blank");
+    await copStack.setLocalKinematics(1, [24, -14, -30], [0, 0, 0]);
     await page.goto(`${info.baseURL}#ned=0,0,4,0`);
     await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
       "FLEET NOMINAL (3)",
@@ -3072,17 +3129,46 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(commandPosts).toHaveLength(0);
     expect(teleopPosts).toHaveLength(0);
 
-    // 2. Open Vehicle [D] on Quadcopter (#1, sitl-local, armed, companion-teleop): unengaged pad ignores hold keys.
+    // 2. Open Vehicle [D] on Quadcopter (#1, sitl-local, armed, companion-autonomous on boot): unengaged pad ignores hold keys;
+    //    then transition #3 and #1 into Teleop Mode (companion-teleop) before exercising #84 manual teleop engagement.
     await page.getByTestId("workspace-tab-pilot").click();
     const panel = page.getByTestId("control-panel");
     await expect(panel).toBeVisible();
     await expect(panel).toHaveAttribute("data-sysid", "1");
     await expect(panel).toHaveAttribute("data-link-tier", "sitl-local");
-    await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+    await expect(panel).toHaveAttribute(
+      "data-authority",
+      "companion-autonomous",
+    );
     await expect(panel).toHaveAttribute("data-engaged", "false");
     await expect(page.getByTestId("sitl-lab-toggle")).toBeVisible();
 
     await page.keyboard.press("w");
+    expect(teleopPosts).toHaveLength(0);
+
+    await page.keyboard.press("3");
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await page.getByTestId("cmd-mode-teleop").click();
+    await expect(page.getByTestId("control-command-status")).toHaveAttribute(
+      "data-phase",
+      "confirmed",
+      { timeout: 5_000 },
+    );
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
+      timeout: 5_000,
+    });
+
+    await page.keyboard.press("1");
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    await page.getByTestId("cmd-mode-teleop").click();
+    await expect(page.getByTestId("control-command-status")).toHaveAttribute(
+      "data-phase",
+      "confirmed",
+      { timeout: 5_000 },
+    );
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
+      timeout: 5_000,
+    });
     expect(teleopPosts).toHaveLength(0);
 
     // An engage whose ACK is handled after its 240 ms lease fails closed (actuation.svelte.ts
@@ -3367,7 +3453,10 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(commandPosts.length).toBe(cmdCountBeforeDrop + 2);
 
     // 6. SITL Fault & Current Lab is omitted on mesh-high-rate/direct-bench and exposed strictly on sitl-local.
-    await expect(panel).toHaveAttribute("data-link-tier", "mesh-high-rate");
+    await copStack.setLinkTier(1, "mesh-high-rate");
+    await expect(panel).toHaveAttribute("data-link-tier", "mesh-high-rate", {
+      timeout: 5_000,
+    });
     await expect(page.getByTestId("sitl-lab-toggle")).toHaveCount(0);
     await copStack.setLinkTier(1, "sitl-local");
     await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {

@@ -402,7 +402,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
     expect(demEntry).toBeDefined();
     expect(demEntry!.kind).toBe("raster-dem");
 
-    // 1. Live Terrarium DEM loads over pmtiles:// and produces verified dem-agl clearance (138.5 m MSL - 18.5 m DEM = 120.0 m AGL).
+    // 1. Live Terrarium DEM loads over pmtiles:// and produces verified dem-agl clearance (40.0 m MSL - 18.5 m DEM = 21.5 m AGL).
     await page.goto(info.baseURL);
     await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
       "FLEET NOMINAL (3)",
@@ -427,7 +427,7 @@ test.describe("Offline MapLibre + PMTiles ViewportAdapter, camera choreography, 
       "dem-agl",
       { timeout: 15_000 },
     );
-    await expect(clearancePill).toHaveText(/AGL 120\.\dm/);
+    await expect(clearancePill).toHaveText(/AGL 21\.5m/);
 
     // Toggling local-dem off inside Layers & View immediately invalidates DEM clearance back to relative-only (AGL N/A).
     const layersViewToggle = page.getByTestId("layers-view-toggle");
