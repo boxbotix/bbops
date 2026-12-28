@@ -544,4 +544,155 @@ describe("viewport/reticle-lod — frustum culling, < 3 km / zoom LOD, and prior
       )?.showCallout,
     ).toBe(false);
   });
+
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("applies single rangeBearingLabel override for self 2-line height, prefixed AABB width, and tethered-reference secondary telemetry at reduced detail", () => {
+    const prefixedCollisionLabel = "from #1 (127.0.0.1:14561) · 74m 118°";
+    const candidates: OverlayCandidate[] = [
+      // Tethered, unselected reference ownship (rangeBearingLabel: ""):
+      // 2-line height 27 (y-14..y+13) and showSecondaryLine === true even at >=50% declutter.
+      {
+        entityId: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+        isOwnship: true,
+        safetyTone: "success",
+        isSelected: false,
+        isTethered: true,
+        isStale: false,
+        x: 200,
+        y: 200,
+        visible: true,
+        rangeM: 0,
+        bearingDeg: 0,
+        primaryLabel: "#1 quadcopter",
+        secondaryLabel: "0.0m/s · 30.0m",
+        rangeBearingLabel: "",
+      },
+      // Contact at y=234 (top y-12 = 222): previously occluded by 3-line height 40 (bottom+pad = 230),
+      // now unobstructed under 2-line self height 27 (186 + 27 + 4 = 217 < 222)!
+      {
+        entityId: "boxbotix.local.situational.cop.contact.below-self-two-line",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 200,
+        y: 234,
+        visible: true,
+        rangeM: 85,
+        bearingDeg: 90,
+        primaryLabel: "CLEAR-BELOW-SELF",
+        rangeBearingLabel: "from #1 (127.0.0.1:14561) · 85m 090°",
+      },
+      // Selected relative vehicle with wide colliding-endpoint prefix (36 chars -> width 260 px).
+      {
+        entityId: "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+        isOwnship: true,
+        safetyTone: "success",
+        isSelected: true,
+        isTethered: false,
+        isStale: false,
+        x: 100,
+        y: 360,
+        visible: true,
+        rangeM: 74,
+        bearingDeg: 118,
+        primaryLabel: "#2 rover",
+        secondaryLabel: "2.4m/s · 0.0m",
+        rangeBearingLabel: prefixedCollisionLabel,
+      },
+      // Contact 200px right of #2 rover: clear of "#2 rover" / "2.4m/s · 0.0m" (~100px),
+      // but occluded by the 260px prefixed separation line!
+      {
+        entityId: "boxbotix.local.situational.cop.contact.occluded-by-prefix",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 310,
+        y: 370,
+        visible: true,
+        rangeM: 210,
+        bearingDeg: 140,
+        primaryLabel: "RIGHT-OF-PREFIX",
+        rangeBearingLabel: "from #1 (127.0.0.1:14561) · 210m 140°",
+      },
+      // Unanchored fallback candidate omitting rangeBearingLabel -> uses default formatter.
+      {
+        entityId: "boxbotix.local.situational.cop.contact.unanchored",
+        isOwnship: false,
+        safetyTone: "contact-live",
+        isSelected: false,
+        isTethered: false,
+        isStale: false,
+        x: 520,
+        y: 120,
+        visible: true,
+        rangeM: 142.4,
+        bearingDeg: 45,
+        primaryLabel: "UNANCHORED",
+      },
+    ];
+
+    const plan1 = planScreenSpaceOverlays(candidates, {
+      declutterDensity: 1,
+      zoomPxPerM: 2,
+    });
+    const plan50 = planScreenSpaceOverlays(candidates, {
+      declutterDensity: 50,
+      zoomPxPerM: 2,
+    });
+    const plan100 = planScreenSpaceOverlays(candidates, {
+      declutterDensity: 100,
+      zoomPxPerM: 2,
+    });
+
+    const self50 = plan50.byEntityId.get(
+      "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+    )!;
+    const self100 = plan100.byEntityId.get(
+      "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1",
+    )!;
+    expect(self50.rangeBearingLabel).toBe("");
+    expect(self50.calloutRect.height).toBe(27);
+    expect(self50.showCallout).toBe(true);
+    expect(self50.showSecondaryLine).toBe(true);
+    expect(self100.showCallout).toBe(true);
+    expect(self100.showSecondaryLine).toBe(true);
+
+    // Contact sitting in the omitted 3rd-line space below 2-line self is unobstructed at 1% declutter.
+    expect(
+      plan1.byEntityId.get(
+        "boxbotix.local.situational.cop.contact.below-self-two-line",
+      )?.showCallout,
+    ).toBe(true);
+
+    // Wide prefixed separation label widens #2 rover's AABB and occludes the contact 210px to its right.
+    const veh2 = plan1.byEntityId.get(
+      "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+    )!;
+    expect(veh2.rangeBearingLabel).toBe(prefixedCollisionLabel);
+    expect(veh2.calloutRect.height).toBe(40);
+    expect(veh2.calloutRect.width).toBe(
+      Math.ceil(prefixedCollisionLabel.length * 7) + 8,
+    );
+    expect(
+      plan1.byEntityId.get(
+        "boxbotix.local.situational.cop.contact.occluded-by-prefix",
+      )?.showCallout,
+    ).toBe(false);
+
+    // Unanchored fallback candidate uses formatRangeBearingCallout(142.4, 45) -> "142m 045°" when shown, and suppresses at 100% density.
+    const unanchored1 = plan1.byEntityId.get(
+      "boxbotix.local.situational.cop.contact.unanchored",
+    )!;
+    expect(unanchored1.rangeBearingLabel).toBe("142m 045°");
+    expect(unanchored1.showCallout).toBe(true);
+    expect(
+      plan100.byEntityId.get(
+        "boxbotix.local.situational.cop.contact.unanchored",
+      )?.showCallout,
+    ).toBe(false);
+  });
 });

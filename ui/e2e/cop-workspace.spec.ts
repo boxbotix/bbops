@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
+import {
+  type ChildProcessWithoutNullStreams,
+  execFileSync,
+  spawn,
+} from "node:child_process";
+import dgram from "node:dgram";
+import fs from "node:fs";
+import net, { type AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { repoRoot, uiRoot } from "./paths";
 
 interface BoxRect {
   readonly x: number;
@@ -4721,5 +4732,794 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
     expect(mobileConsoleErrors).toEqual([]);
     expect(copStack.pageErrors).toEqual([]);
     expect(copStack.consoleErrors).toEqual([]);
+  });
+
+  // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  test("boots live bbops-mock-sitl peers in Auto Mode, holds stationary, resumes orbit without teleporting, and renders ownship-relative separation callouts", async ({
+    page,
+  }, testInfo) => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "bbops-e2e-mocksitl-"),
+    );
+    const configuredUiDir = process.env.BBOPS_E2E_UI_DIR?.trim();
+    const uiDir = configuredUiDir || path.join(uiRoot, "build");
+    if (!fs.existsSync(path.join(uiDir, "index.html"))) {
+      execFileSync("npm", ["run", "build"], { cwd: uiRoot, stdio: "inherit" });
+    }
+    const bbopsBin = path.join(tmpDir, "bbops");
+    const mockSitlBin = path.join(tmpDir, "bbops-mock-sitl");
+    execFileSync("go", ["build", "-o", bbopsBin, "./cmd/bbops"], {
+      cwd: repoRoot,
+      env: { ...process.env, GOTOOLCHAIN: "auto" },
+      stdio: "inherit",
+    });
+    execFileSync("go", ["build", "-o", mockSitlBin, "./cmd/bbops-mock-sitl"], {
+      cwd: repoRoot,
+      env: { ...process.env, GOTOOLCHAIN: "auto" },
+      stdio: "inherit",
+    });
+
+    const allocatePorts = async (): Promise<{
+      httpPort: number;
+      telWsPort: number;
+      graphWsPort: number;
+      mavUdpPort: number;
+    }> => {
+      const tcpServers = [
+        net.createServer(),
+        net.createServer(),
+        net.createServer(),
+      ];
+      for (const srv of tcpServers) {
+        await new Promise<void>((resolve, reject) => {
+          srv.once("error", reject);
+          srv.listen(0, "127.0.0.1", () => resolve());
+        });
+      }
+      const [httpPort, telWsPort, graphWsPort] = tcpServers.map(
+        (srv) => (srv.address() as AddressInfo).port,
+      ) as [number, number, number];
+      for (const srv of tcpServers) {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+      const udpSock = dgram.createSocket("udp4");
+      await new Promise<void>((resolve, reject) => {
+        udpSock.once("error", reject);
+        udpSock.bind(0, "127.0.0.1", () => resolve());
+      });
+      const mavUdpPort = udpSock.address().port;
+      await new Promise<void>((resolve) => udpSock.close(() => resolve()));
+      return { httpPort, telWsPort, graphWsPort, mavUdpPort };
+    };
+
+    const stopProc = async (
+      proc: ChildProcessWithoutNullStreams | null,
+    ): Promise<void> => {
+      if (!proc || proc.exitCode !== null || proc.killed) {
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (proc.exitCode === null) {
+            proc.kill("SIGKILL");
+          }
+          resolve();
+        }, 5_000);
+        proc.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        proc.kill("SIGTERM");
+      });
+    };
+
+    let bbopsProc: ChildProcessWithoutNullStreams | null = null;
+    let mockSitlProc: ChildProcessWithoutNullStreams | null = null;
+    let collidingSitlProc: ChildProcessWithoutNullStreams | null = null;
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.stack ?? err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+
+    try {
+      let ports = await allocatePorts();
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const dataDir = path.join(tmpDir, `data-${attempt}`);
+        const proc = spawn(
+          bbopsBin,
+          [
+            "-data-dir",
+            dataDir,
+            "-ui-dir",
+            uiDir,
+            "-http-port",
+            String(ports.httpPort),
+            "-telemetry-ws-port",
+            String(ports.telWsPort),
+            "-graph-ws-port",
+            String(ports.graphWsPort),
+            "-mavlink-udp-port",
+            String(ports.mavUdpPort),
+            "-metrics-port",
+            "-1",
+          ],
+          { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] },
+        );
+        let stderrText = "";
+        const started = await new Promise<boolean>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            proc.kill("SIGTERM");
+            reject(new Error(`Timed out waiting for bbops:\n${stderrText}`));
+          }, 25_000);
+          proc.stderr.setEncoding("utf8");
+          proc.stderr.on("data", (chunk: string) => {
+            stderrText += chunk;
+            if (stderrText.includes("bbops host ready")) {
+              clearTimeout(timer);
+              resolve(true);
+            }
+          });
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        });
+        if (started) {
+          bbopsProc = proc;
+          break;
+        }
+        await stopProc(proc);
+        if (attempt === 2) {
+          throw new Error(
+            `bbops failed to bind ephemeral ports:\n${stderrText}`,
+          );
+        }
+        ports = await allocatePorts();
+      }
+
+      const baseURL = `http://127.0.0.1:${ports.httpPort}`;
+      mockSitlProc = spawn(
+        mockSitlBin,
+        [
+          "-vehicles",
+          "3",
+          "-hz",
+          "20",
+          "-heartbeat-hz",
+          "4",
+          "-target",
+          `127.0.0.1:${ports.mavUdpPort}`,
+        ],
+        { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] },
+      );
+
+      await page.addInitScript(() => {
+        type HudFrame = {
+          texts: Array<{ text: string; x: number; y: number }>;
+          rects: Array<{ x: number; y: number; w: number; h: number }>;
+        };
+        const win = window as unknown as { __safetyHudFrame?: HudFrame };
+        win.__safetyHudFrame = { texts: [], rects: [] };
+        const origClear = CanvasRenderingContext2D.prototype.clearRect;
+        const origFillText = CanvasRenderingContext2D.prototype.fillText;
+        const origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+        CanvasRenderingContext2D.prototype.clearRect = function (
+          x,
+          y,
+          w,
+          h,
+        ): void {
+          if (
+            this.canvas instanceof HTMLCanvasElement &&
+            this.canvas.classList.contains("safety-hud-canvas") &&
+            x === 0 &&
+            y === 0
+          ) {
+            win.__safetyHudFrame = { texts: [], rects: [] };
+          }
+          origClear.call(this, x, y, w, h);
+        };
+        CanvasRenderingContext2D.prototype.fillText = function (
+          text,
+          x,
+          y,
+          maxWidth,
+        ): void {
+          if (
+            this.canvas instanceof HTMLCanvasElement &&
+            this.canvas.classList.contains("safety-hud-canvas")
+          ) {
+            win.__safetyHudFrame?.texts.push({ text: String(text), x, y });
+          }
+          if (maxWidth !== undefined) {
+            origFillText.call(this, text, x, y, maxWidth);
+          } else {
+            origFillText.call(this, text, x, y);
+          }
+        };
+        CanvasRenderingContext2D.prototype.fillRect = function (
+          x,
+          y,
+          w,
+          h,
+        ): void {
+          if (
+            this.canvas instanceof HTMLCanvasElement &&
+            this.canvas.classList.contains("safety-hud-canvas")
+          ) {
+            win.__safetyHudFrame?.rects.push({ x, y, w, h });
+          }
+          origFillRect.call(this, x, y, w, h);
+        };
+      });
+
+      const readHudFrame = async (): Promise<{
+        texts: Array<{ text: string; x: number; y: number }>;
+        rects: Array<{ x: number; y: number; w: number; h: number }>;
+      }> =>
+        await page.evaluate(() => {
+          const win = window as unknown as {
+            __safetyHudFrame?: {
+              texts: Array<{ text: string; x: number; y: number }>;
+              rects: Array<{ x: number; y: number; w: number; h: number }>;
+            };
+          };
+          return win.__safetyHudFrame ?? { texts: [], rects: [] };
+        });
+
+      const queryVehicleGql = async (
+        entityId: string,
+      ): Promise<{
+        ned: [number, number, number];
+        vel: [number, number, number];
+        mode: string;
+        authority: string;
+      } | null> => {
+        const resp = await fetch(`${baseURL}/graph-gateway/graphql`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query:
+              "query($id: String!) { entity(id: $id) { entity { triples { predicate object } } } }",
+            variables: { id: entityId },
+          }),
+        });
+        if (!resp.ok) {
+          return null;
+        }
+        const payload = (await resp.json()) as {
+          data?: {
+            entity?: {
+              entity?: {
+                triples?: Array<{ predicate: string; object: unknown }>;
+              };
+            } | null;
+          };
+        };
+        const triples = payload.data?.entity?.entity?.triples;
+        if (!triples) {
+          return null;
+        }
+        const byPred = new Map<string, unknown>();
+        for (const tr of triples) {
+          byPred.set(tr.predicate, tr.object);
+        }
+        const ned = byPred.get("uxs.kinematics.ned");
+        const vx = byPred.get("uxs.kinematics.vx");
+        const vy = byPred.get("uxs.kinematics.vy");
+        const vz = byPred.get("uxs.kinematics.vz");
+        const mode = byPred.get("uxs.mode.companion");
+        const authority = byPred.get("uxs.authority.state");
+        if (
+          !Array.isArray(ned) ||
+          ned.length !== 3 ||
+          typeof vx !== "number" ||
+          typeof vy !== "number" ||
+          typeof vz !== "number" ||
+          typeof mode !== "string" ||
+          typeof authority !== "string"
+        ) {
+          return null;
+        }
+        return {
+          ned: [Number(ned[0]), Number(ned[1]), Number(ned[2])],
+          vel: [vx, vy, vz],
+          mode,
+          authority,
+        };
+      };
+
+      const ws1QuadSamples: Array<{
+        ned: [number, number, number];
+        vel: [number, number, number];
+      }> = [];
+      let captureWs1Quad = false;
+      page.on("websocket", (ws) => {
+        if (!new URL(ws.url()).pathname.endsWith("/ws/telemetry")) {
+          return;
+        }
+        ws.on("framereceived", (frame) => {
+          if (!captureWs1Quad) {
+            return;
+          }
+          const raw =
+            typeof frame.payload === "string"
+              ? frame.payload
+              : frame.payload.toString("utf8");
+          if (!raw.includes('"msg_id":32')) {
+            return;
+          }
+          try {
+            const env = JSON.parse(raw) as {
+              payload?: {
+                sysid?: unknown;
+                msg_id?: unknown;
+                ned_xyz?: unknown;
+                ned_vel?: unknown;
+              };
+            };
+            const p = env.payload;
+            if (
+              p?.sysid === 1 &&
+              p.msg_id === 32 &&
+              Array.isArray(p.ned_xyz) &&
+              p.ned_xyz.length === 3 &&
+              Array.isArray(p.ned_vel) &&
+              p.ned_vel.length === 3
+            ) {
+              ws1QuadSamples.push({
+                ned: [
+                  Number(p.ned_xyz[0]),
+                  Number(p.ned_xyz[1]),
+                  Number(p.ned_xyz[2]),
+                ],
+                vel: [
+                  Number(p.ned_vel[0]),
+                  Number(p.ned_vel[1]),
+                  Number(p.ned_vel[2]),
+                ],
+              });
+            }
+          } catch {
+            // Ignore non-JSON frames.
+          }
+        });
+      });
+
+      const teleopPosts: Array<Record<string, unknown>> = [];
+      page.on("request", (req) => {
+        if (
+          req.method() === "POST" &&
+          new URL(req.url()).pathname === "/control/teleop"
+        ) {
+          teleopPosts.push(
+            (req.postDataJSON() ?? {}) as Record<string, unknown>,
+          );
+        }
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(`${baseURL}/#mode=pilot&pilot=split`);
+      await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+        "FLEET NOMINAL (3)",
+        { timeout: 20_000 },
+      );
+
+      const filmstripItems = page.getByTestId("filmstrip-item");
+      await expect(filmstripItems).toHaveCount(3);
+      const entityIds: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const id = await filmstripItems.nth(i).getAttribute("data-entity-id");
+        if (id) {
+          entityIds.push(id);
+        }
+      }
+      const quadId = entityIds.find((id) => id.endsWith("-s1"))!;
+      const roverId = entityIds.find((id) => id.endsWith("-s2"))!;
+      const boatId = entityIds.find((id) => id.endsWith("-s3"))!;
+      expect(quadId).toBeTruthy();
+      expect(roverId).toBeTruthy();
+      expect(boatId).toBeTruthy();
+
+      const panel = page.getByTestId("control-panel");
+      const cmdStatus = page.getByTestId("control-command-status");
+
+      // 1. Live autonomous boot: Quadcopter #1 boots armed in Auto Mode (companion-autonomous) while orbiting,
+      // omits self "0m 000°", and prefixes #2 and #3 separation callouts with "from #1 · ...".
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${quadId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "1");
+      await expect(panel).toHaveAttribute(
+        "data-authority",
+        "companion-autonomous",
+      );
+      await expect(page.getByTestId("cmd-mode-autonomous")).toHaveClass(
+        /\bmode-active\b/,
+      );
+      await expect(page.getByTestId("cmd-mode-teleop")).not.toHaveClass(
+        /\bmode-active\b/,
+      );
+      await expect(page.getByTestId("teleop-pad-hint")).toHaveText(
+        "Autonomous mode active · switch to Teleop Mode to engage",
+      );
+      await expect(page.getByTestId("teleop-engage-btn")).toBeDisabled();
+
+      // Fit fleet so all 3 vehicles project inside TacticalCanvas.
+      await page.getByTestId("show-fleet-btn").click();
+      await expect
+        .poll(async () => {
+          const frame = await readHudFrame();
+          const texts = frame.texts.map((t) => t.text);
+          const hasSelfZero = texts.some(
+            (t) => t === "0m 000°" || t.startsWith("from #1 · 0m"),
+          );
+          const from1Count = texts.filter((t) =>
+            /^from #1 · \d+m \d{3}°$/.test(t),
+          ).length;
+          return (
+            !hasSelfZero && texts.includes("#1 quadcopter") && from1Count === 2
+          );
+        })
+        .toBe(true);
+
+      // 2. Hold Position stops both SurfaceBoat #3 (with cross-current) and Quadcopter #1 cleanly at 0.0m/s.
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${boatId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "3");
+      await expect(page.getByTestId("cmd-mode-autonomous")).toHaveClass(
+        /\bmode-active\b/,
+      );
+      await page.getByTestId("cmd-hold-position").click();
+      await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+        timeout: 5_000,
+      });
+      await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+      await expect
+        .poll(async () => {
+          const st = await queryVehicleGql(boatId);
+          return (
+            st !== null &&
+            st.mode === "hold-position" &&
+            Math.hypot(st.vel[0], st.vel[1], st.vel[2]) < 1e-4
+          );
+        })
+        .toBe(true);
+
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${quadId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "1");
+      await page.getByTestId("cmd-hold-position").click();
+      await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+        timeout: 5_000,
+      });
+      await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+      await expect(page.getByTestId("cmd-mode-autonomous")).not.toHaveClass(
+        /\bmode-active\b/,
+      );
+      await expect(page.getByTestId("cmd-mode-teleop")).not.toHaveClass(
+        /\bmode-active\b/,
+      );
+
+      let quadInitialHoldNed: [number, number, number] = [0, 0, -30];
+      await expect
+        .poll(async () => {
+          const st = await queryVehicleGql(quadId);
+          if (
+            !st ||
+            st.mode !== "hold-position" ||
+            Math.hypot(st.vel[0], st.vel[1], st.vel[2]) >= 1e-4
+          ) {
+            return false;
+          }
+          quadInitialHoldNed = st.ned;
+          return true;
+        })
+        .toBe(true);
+      await page.waitForTimeout(400);
+      const quadHoldCheck = await queryVehicleGql(quadId);
+      expect(quadHoldCheck).not.toBeNull();
+      expect(
+        Math.hypot(
+          quadHoldCheck!.ned[0] - quadInitialHoldNed[0],
+          quadHoldCheck!.ned[1] - quadInitialHoldNed[1],
+        ),
+      ).toBeLessThan(0.05);
+
+      // Verify stopped #1 has 2 HUD backings, steady "0.0m/s · 30.0m", and zero "0m 000°".
+      await page.getByTestId("show-fleet-btn").click();
+      await expect
+        .poll(async () => {
+          const frame = await readHudFrame();
+          const callsignEntry = frame.texts.find(
+            (t) => t.text === "#1 quadcopter",
+          );
+          if (!callsignEntry) {
+            return false;
+          }
+          const backings = frame.rects.filter(
+            (r) => Math.abs(r.x - (callsignEntry.x - 3)) < 1.5,
+          );
+          const texts = frame.texts.map((t) => t.text);
+          return (
+            backings.length === 2 &&
+            texts.includes("0.0m/s · 30.0m") &&
+            !texts.includes("0m 000°")
+          );
+        })
+        .toBe(true);
+
+      // Select moving Rover #2: moving #2 omits "0m 000°", while stopped #1 keeps "0.0m/s · 30.0m" + "from #2 · <range> <brg>°".
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${roverId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "2");
+      await expect
+        .poll(async () => {
+          const frame = await readHudFrame();
+          const texts = frame.texts.map((t) => t.text);
+          const hasSelfZero = texts.some(
+            (t) => t === "0m 000°" || t.startsWith("from #2 · 0m"),
+          );
+          const from2Count = texts.filter((t) =>
+            /^from #2 · \d+m \d{3}°$/.test(t),
+          ).length;
+          return (
+            !hasSelfZero && texts.includes("0.0m/s · 30.0m") && from2Count === 2
+          );
+        })
+        .toBe(true);
+
+      // 3. Tether stopped #1 while moving #2 is selected at Minimal labels (100% tactical declutter):
+      // tethered unselected #1 keeps "#1 quadcopter" + "0.0m/s · 30.0m" with 2 backings and zero "0m 000°",
+      // while selected #2 renders "from #1 · <range> <brg>°".
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${quadId}"]`)
+        .click();
+      const tetherBtn = page.getByRole("button", { name: /^Tether/ });
+      await tetherBtn.click();
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "true");
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${roverId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "2");
+      await page.getByTestId("layers-view-toggle").click();
+      await page.locator('[data-declutter-level="tactical"]').click();
+
+      await expect
+        .poll(async () => {
+          const frame = await readHudFrame();
+          const texts = frame.texts.map((t) => t.text);
+          const callsignEntry = frame.texts.find(
+            (t) => t.text === "#1 quadcopter",
+          );
+          if (!callsignEntry) {
+            return false;
+          }
+          const backings = frame.rects.filter(
+            (r) => Math.abs(r.x - (callsignEntry.x - 3)) < 1.5,
+          );
+          const hasFrom1 = texts.some((t) => /^from #1 · \d+m \d{3}°$/.test(t));
+          return (
+            backings.length === 2 &&
+            texts.includes("0.0m/s · 30.0m") &&
+            hasFrom1 &&
+            !texts.includes("0m 000°")
+          );
+        })
+        .toBe(true);
+
+      await page.locator('[data-declutter-level="none"]').click();
+      await page.getByTestId("layers-view-close").click();
+      await tetherBtn.click();
+      await expect(tetherBtn).toHaveAttribute("aria-pressed", "false");
+
+      // 4. Teleop Mode / #84 displacement on Quadcopter #1 -> Hold Position -> Auto Mode resumes orbit smoothly without teleporting.
+      await page
+        .locator(`[data-testid="filmstrip-item"][data-entity-id="${quadId}"]`)
+        .click();
+      await expect(panel).toHaveAttribute("data-sysid", "1");
+      await page.getByTestId("cmd-mode-teleop").click();
+      await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+        timeout: 5_000,
+      });
+      await expect(page.getByTestId("cmd-mode-teleop")).toHaveClass(
+        /\bmode-active\b/,
+      );
+
+      await page.waitForTimeout(200);
+      const expiredBanner = page
+        .getByTestId("control-error-banner")
+        .filter({ hasText: "UXS #1 teleop lease expired" });
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        if (await expiredBanner.isVisible()) {
+          await expiredBanner.getByRole("button", { name: "Dismiss" }).click();
+        }
+        await page.getByTestId("teleop-engage-btn").click();
+        let outcome = "pending";
+        await expect
+          .poll(async () => {
+            if (await expiredBanner.isVisible()) {
+              outcome = "expired";
+            } else if ((await panel.getAttribute("data-engaged")) === "true") {
+              outcome = "engaged";
+            }
+            return outcome;
+          })
+          .not.toBe("pending");
+        if (outcome === "engaged") {
+          break;
+        }
+        expect(attempt).toBeLessThan(3);
+      }
+
+      await page.keyboard.down("w");
+      await expect
+        .poll(
+          async () => {
+            const st = await queryVehicleGql(quadId);
+            if (!st) {
+              return 0;
+            }
+            return Math.hypot(
+              st.ned[0] - quadInitialHoldNed[0],
+              st.ned[1] - quadInitialHoldNed[1],
+            );
+          },
+          { timeout: 10_000 },
+        )
+        .toBeGreaterThan(8.0);
+      await page.keyboard.up("w");
+      await page.keyboard.press("Escape");
+      await expect(panel).toHaveAttribute("data-engaged", "false");
+      expect(
+        teleopPosts.some(
+          (p) => p.sysid === 1 && typeof p.vx === "number" && p.vx > 0,
+        ),
+      ).toBe(true);
+
+      await page.getByTestId("cmd-hold-position").click();
+      await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+        timeout: 5_000,
+      });
+      let displacedHoldNed: [number, number, number] = [0, 0, -30];
+      await expect
+        .poll(async () => {
+          const st = await queryVehicleGql(quadId);
+          if (
+            !st ||
+            st.mode !== "hold-position" ||
+            Math.hypot(st.vel[0], st.vel[1], st.vel[2]) >= 1e-4
+          ) {
+            return false;
+          }
+          displacedHoldNed = st.ned;
+          return true;
+        })
+        .toBe(true);
+      expect(
+        Math.hypot(
+          displacedHoldNed[0] - quadInitialHoldNed[0],
+          displacedHoldNed[1] - quadInitialHoldNed[1],
+        ),
+      ).toBeGreaterThan(8.0);
+
+      ws1QuadSamples.length = 0;
+      captureWs1Quad = true;
+      await page.getByTestId("cmd-mode-autonomous").click();
+      await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+        timeout: 5_000,
+      });
+      await expect(panel).toHaveAttribute(
+        "data-authority",
+        "companion-autonomous",
+      );
+      await expect(page.getByTestId("cmd-mode-autonomous")).toHaveClass(
+        /\bmode-active\b/,
+      );
+
+      // First 20 Hz WS #1 #32 moving sample after Auto Mode entry is continuous with displacedHoldNed (< 1.5 m vs > 8 m displacement).
+      let firstWsMovingSample: {
+        ned: [number, number, number];
+        vel: [number, number, number];
+      } | null = null;
+      await expect
+        .poll(() => {
+          firstWsMovingSample =
+            ws1QuadSamples.find((s) => Math.hypot(s.vel[0], s.vel[1]) > 3.0) ??
+            null;
+          return firstWsMovingSample !== null;
+        })
+        .toBe(true);
+      captureWs1Quad = false;
+      expect(
+        Math.hypot(
+          firstWsMovingSample!.ned[0] - displacedHoldNed[0],
+          firstWsMovingSample!.ned[1] - displacedHoldNed[1],
+        ),
+      ).toBeLessThan(1.5);
+
+      let firstResumedNed: [number, number, number] | null = null;
+      await expect
+        .poll(async () => {
+          const st = await queryVehicleGql(quadId);
+          if (
+            !st ||
+            st.mode !== "autonomous-velocity" ||
+            st.authority !== "companion-autonomous" ||
+            Math.hypot(st.vel[0], st.vel[1]) < 3.0
+          ) {
+            return false;
+          }
+          firstResumedNed = st.ned;
+          return true;
+        })
+        .toBe(true);
+
+      // And over subsequent ticks, Quadcopter #1 actively progresses along its newly anchored orbit.
+      await expect
+        .poll(
+          async () => {
+            const st = await queryVehicleGql(quadId);
+            if (!st) {
+              return 0;
+            }
+            return Math.hypot(
+              st.ned[0] - firstResumedNed![0],
+              st.ned[1] - firstResumedNed![1],
+            );
+          },
+          { timeout: 6_000 },
+        )
+        .toBeGreaterThan(1.5);
+
+      // 5. Colliding sysid=1 peer disambiguates TacticalCanvas separation prefix with endpoint ("from #1 (127.0.0.1:<port>) · ...").
+      collidingSitlProc = spawn(
+        mockSitlBin,
+        [
+          "-vehicles",
+          "1",
+          "-start-sysid",
+          "1",
+          "-hz",
+          "20",
+          "-heartbeat-hz",
+          "4",
+          "-target",
+          `127.0.0.1:${ports.mavUdpPort}`,
+        ],
+        { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"] },
+      );
+      await expect(filmstripItems).toHaveCount(4, { timeout: 10_000 });
+      await page.getByTestId("show-fleet-btn").click();
+      await expect
+        .poll(async () => {
+          const frame = await readHudFrame();
+          return frame.texts.some((t) =>
+            /^from #1 \(127\.0\.0\.1:\d+\) · \d+m \d{3}°$/.test(t.text),
+          );
+        })
+        .toBe(true);
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      if (testInfo.status === testInfo.expectedStatus) {
+        await page
+          .goto("about:blank", { timeout: 5_000, waitUntil: "commit" })
+          .catch(() => undefined);
+      }
+      await stopProc(collidingSitlProc);
+      await stopProc(mockSitlProc);
+      await stopProc(bbopsProc);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -7048,4 +7048,373 @@ describe("HUD attitude extraction, P1-P4 badges, and external-contact isolation"
       ).toEqual(HOLD);
     }
   });
+
+  // spec: cop-ui / Screen-space contact reticle, range/bearing callouts, and scale-aware LOD/density declutter overlay
+  it("renders explicit ownship-relative TacticalCanvas separation callouts, omits self 0m 000° and empty backing, keeps tethered self telemetry at reduced detail, disambiguates colliding endpoints, and leaves camera/unanchored fallbacks unprefixed", () => {
+    const t0Iso = "2026-12-28T14:00:00.000Z";
+    const t0Ms = Date.parse(t0Iso);
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telStore = createTelemetryStore({
+      now: () => t0Ms,
+      createSocket: ws1Rig.createSocket,
+    });
+    const skgStore = createSkgStore({
+      now: () => t0Ms,
+      createSocket: ws2Rig.createSocket,
+    });
+    telStore.connect("ws://127.0.0.1:8081/ws/telemetry");
+    skgStore.connect("ws://127.0.0.1:8082/ws/graph");
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const veh1Id = "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14561-s1";
+    const veh2Id = "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2";
+    const veh1CollideId =
+      "boxbotix.bbops.robotics.uxs.vehicle.v4-127-0-0-1-p14563-s1";
+    const contactId = "boxbotix.bbops.situational.cop.contact.harbor-buoy";
+
+    const buildVehiclePut = (opts: {
+      id: string;
+      revision: number;
+      domain: "quadcopter" | "rover";
+      ned: readonly [number, number, number];
+      vel: readonly [number, number, number];
+      lla?: readonly [number, number, number];
+    }): string => {
+      const mk = (predicate: string, object: unknown): SkgTriple => ({
+        subject: opts.id,
+        predicate,
+        object,
+        source: "mavlink_0xb1",
+        timestamp: t0Iso,
+        confidence: 1,
+        context: "measured",
+      });
+      const triples: SkgTriple[] = [
+        mk("uxs.domain.kind", opts.domain),
+        mk("uxs.authority.state", "companion-autonomous"),
+        mk("uxs.mode.companion", "autonomous-velocity"),
+        mk("uxs.link.tier", "sitl-local"),
+        mk("uxs.health.armed", true),
+        mk("uxs.health.flags", {
+          clock_sync_locked: true,
+          teleop_deadman_clamped: false,
+          crsf_link_healthy: true,
+          companion_trunk_healthy: true,
+        }),
+        mk("uxs.health.failsafes", 0),
+        mk("uxs.health.crcerrors", 0),
+        mk("uxs.health.loopdtus", 1000),
+        mk("uxs.health.maxloopdtus", 1200),
+        mk("uxs.health.rttus", 400),
+        mk("uxs.attitude.quaternion", [1, 0, 0, 0]),
+        mk("uxs.attitude.rates", [0, 0, 0]),
+        mk("uxs.kinematics.ned", [...opts.ned]),
+        mk("uxs.kinematics.vx", opts.vel[0]),
+        mk("uxs.kinematics.vy", opts.vel[1]),
+        mk("uxs.kinematics.vz", opts.vel[2]),
+        mk("uxs.kinematics.headingdeg", 0),
+      ];
+      if (opts.lla) {
+        triples.push(
+          mk("geo.location.latitude", opts.lla[0]),
+          mk("geo.location.longitude", opts.lla[1]),
+          mk("geo.location.altitude", opts.lla[2]),
+        );
+      } else {
+        for (const pred of [
+          "geo.location.latitude",
+          "geo.location.longitude",
+          "geo.location.altitude",
+        ]) {
+          triples.push({
+            subject: opts.id,
+            predicate: pred,
+            object: 0,
+            source: "mavlink_0xb1",
+            timestamp: t0Iso,
+            confidence: 0,
+          });
+        }
+      }
+      return JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: opts.id,
+        revision: opts.revision,
+        payload: { id: opts.id, updated_at: t0Iso, triples },
+      });
+    };
+
+    // Start WITHOUT global LLA so cam.originLla === null (unanchored external contact case!).
+    ws2Rig.latest.serverMessage(
+      buildVehiclePut({
+        id: veh1Id,
+        revision: 1,
+        domain: "quadcopter",
+        ned: [0, 0, -30],
+        vel: [0, 0, 0],
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      buildVehiclePut({
+        id: veh2Id,
+        revision: 2,
+        domain: "rover",
+        ned: [30, 40, 0], // Exact 3-4-5 triangle: range 50m, bearing atan2(40,30)=53.13° -> 053° (reverse 233°).
+        vel: [2.4, 0, 0],
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: contactId,
+        revision: 3,
+        payload: {
+          id: contactId,
+          updated_at: t0Iso,
+          triples: [
+            {
+              subject: contactId,
+              predicate: "dc.terms.title",
+              object: "HARBOR-BUOY",
+              source: "cop-feeds",
+              timestamp: t0Iso,
+              confidence: 1,
+            },
+            {
+              subject: contactId,
+              predicate: "cop.contact.type",
+              object: "maritime-ais",
+              source: "cop-feeds",
+              timestamp: t0Iso,
+              confidence: 1,
+            },
+            {
+              subject: contactId,
+              predicate: "geo.location.latitude",
+              object: 37.7755,
+              source: "cop-feeds",
+              timestamp: t0Iso,
+              confidence: 1,
+            },
+            {
+              subject: contactId,
+              predicate: "geo.location.longitude",
+              object: -122.4188,
+              source: "cop-feeds",
+              timestamp: t0Iso,
+              confidence: 1,
+            },
+          ],
+        },
+      }),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({ type: "synced", bucket: "ENTITY_STATES", revision: 3 }),
+    );
+
+    const drawnTexts: { text: string; x: number; y: number }[] = [];
+    const filledRects: { x: number; y: number; w: number; h: number }[] = [];
+    const overlayCtx = {
+      canvas: null,
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      setTransform: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      clearRect: vi.fn(),
+      fillRect: vi.fn((x: number, y: number, w: number, h: number) => {
+        filledRects.push({ x, y, w, h });
+      }),
+      strokeRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      fillText: vi.fn((text: string, x: number, y: number) => {
+        drawnTexts.push({ text, x, y });
+      }),
+      measureText: (t: string) => ({ width: t.length * 7.2 }),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+      globalAlpha: 1,
+      font: "",
+      textAlign: "left",
+    } as unknown as CanvasRenderingContext2D;
+    const noopCtx = {
+      ...overlayCtx,
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(function (this: HTMLCanvasElement, id: string) {
+        if (id !== "2d") {
+          return null;
+        }
+        return this.classList.contains("safety-hud-canvas")
+          ? overlayCtx
+          : noopCtx;
+      } as typeof HTMLCanvasElement.prototype.getContext);
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => undefined);
+
+    const canvasHost = document.createElement("div");
+    document.body.appendChild(canvasHost);
+    const viewportStore = createViewportStore({ skgStore });
+    // Force unanchored contact projection visible alongside vehicles for unanchored test leg.
+    const adapter = new NedGridAdapter({
+      widthPx: 800,
+      heightPx: 600,
+      centerNed: [0, 0],
+      zoomPxPerM: 2,
+    });
+    const origProject = adapter.project.bind(adapter);
+    vi.spyOn(adapter, "project").mockImplementation((pt) => {
+      if (pt.lla && adapter.getCamera().originLla === null) {
+        return { x: 560, y: 140, visible: true, rangeM: 92 };
+      }
+      return origProject(pt);
+    });
+
+    const renderFrame = (): void => {
+      flushSync();
+      drawnTexts.length = 0;
+      filledRects.length = 0;
+      for (const cb of rafCallbacks.splice(0, rafCallbacks.length)) {
+        cb(t0Ms + 50);
+      }
+      flushSync();
+    };
+
+    const canvasApp = mount(TacticalCanvas, {
+      target: canvasHost,
+      props: {
+        telemetryStore: telStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        now: () => t0Ms + 50,
+      },
+    });
+    try {
+      // 1. No vehicle selected/tethered -> camera-center fallback remains unprefixed (zero "from #").
+      renderFrame();
+      expect(drawnTexts.some((t) => t.text.startsWith("from #"))).toBe(false);
+      expect(drawnTexts.some((t) => t.text === "92m 000°")).toBe(true);
+
+      // 2. Select stopped Vehicle #1 while originLla is still null:
+      //    - #1 omits "0m 000°" and draws strictly 2 HUD backing boxes (callsign + "0.0m/s · 30.0m"), zero empty backing!
+      //    - #2 renders "from #1 · 50m 053°".
+      //    - Unanchored HARBOR-BUOY (originLla === null) stays unprefixed "92m 000°", NEVER claiming "from #1"!
+      viewportStore.selectEntity(veh1Id);
+      renderFrame();
+      expect(drawnTexts.map((t) => t.text)).not.toContain("0m 000°");
+      expect(drawnTexts.some((t) => t.text.startsWith("from #1 · 0m"))).toBe(
+        false,
+      );
+      expect(drawnTexts.map((t) => t.text)).toContain("0.0m/s · 30.0m");
+      expect(drawnTexts.map((t) => t.text)).toContain("from #1 · 50m 053°");
+      expect(drawnTexts.map((t) => t.text)).toContain("92m 000°");
+      expect(drawnTexts.some((t) => t.text.startsWith("from #1 · 92m"))).toBe(
+        false,
+      );
+      const veh1Callsign = drawnTexts.find((t) => t.text === "#1 quadcopter")!;
+      const veh1Backings = filledRects.filter(
+        (r) => Math.abs(r.x - (veh1Callsign.x - 3)) < 1,
+      );
+      expect(veh1Backings).toHaveLength(2);
+
+      // 3. Anchor originLla and select moving Vehicle #2 while Vehicle #1 stays stationary (0.0m/s):
+      //    - #2 omits "0m 000°"; stopped #1 keeps "0.0m/s · 30.0m" and renders "from #2 · 50m 233°";
+      //    - anchored HARBOR-BUOY now renders "from #2 · <range> <brg>°".
+      ws2Rig.latest.serverMessage(
+        buildVehiclePut({
+          id: veh1Id,
+          revision: 4,
+          domain: "quadcopter",
+          ned: [0, 0, -30],
+          vel: [0, 0, 0],
+          lla: [37.7749, -122.4194, 40],
+        }),
+      );
+      viewportStore.selectEntity(veh2Id);
+      renderFrame();
+      expect(drawnTexts.map((t) => t.text)).not.toContain("0m 000°");
+      expect(drawnTexts.map((t) => t.text)).toContain("0.0m/s · 30.0m");
+      expect(drawnTexts.map((t) => t.text)).toContain("from #2 · 50m 233°");
+      expect(
+        drawnTexts.filter((t) => t.text.startsWith("from #2 · ")).length,
+      ).toBe(2);
+
+      // 4. Tether stopped Vehicle #1 while moving Vehicle #2 remains selected at reduced detail (100% tactical declutter):
+      //    - Tethered unselected #1 STILL renders "#1 quadcopter" + "0.0m/s · 30.0m" with 2 backings (no empty 3rd backing, no "0m 000°")!
+      //    - Selected #2 renders "from #1 · 50m 053°"; ordinary non-protected HARBOR-BUOY callout is suppressed at 100% density.
+      viewportStore.tetherEntity(veh1Id);
+      viewportStore.setDeclutter("tactical");
+      renderFrame();
+      expect(viewportStore.selectedEntityId).toBe(veh2Id);
+      expect(viewportStore.tetheredEntityId).toBe(veh1Id);
+      expect(drawnTexts.map((t) => t.text)).toContain("#1 quadcopter");
+      expect(drawnTexts.map((t) => t.text)).toContain("0.0m/s · 30.0m");
+      expect(drawnTexts.map((t) => t.text)).toContain("from #1 · 50m 053°");
+      expect(drawnTexts.map((t) => t.text)).not.toContain("HARBOR-BUOY");
+      expect(drawnTexts.map((t) => t.text)).not.toContain("0m 000°");
+      const tetheredCallsign = drawnTexts.find(
+        (t) => t.text === "#1 quadcopter",
+      )!;
+      const tetheredBackings = filledRects.filter(
+        (r) => Math.abs(r.x - (tetheredCallsign.x - 3)) < 1,
+      );
+      expect(tetheredBackings).toHaveLength(2);
+
+      // 5. Colliding sysid=1 peer disambiguates reference prefix with endpoint ("from #1 (127.0.0.1:14561) · ...").
+      viewportStore.setDeclutter("none");
+      ws2Rig.latest.serverMessage(
+        buildVehiclePut({
+          id: veh1CollideId,
+          revision: 5,
+          domain: "quadcopter",
+          ned: [-60, 0, -30],
+          vel: [0, 0, 0],
+          lla: [37.7744, -122.4194, 40],
+        }),
+      );
+      renderFrame();
+      expect(drawnTexts.map((t) => t.text)).toContain(
+        "from #1 (127.0.0.1:14561) · 50m 053°",
+      );
+      expect(drawnTexts.map((t) => t.text)).toContain(
+        "from #1 (127.0.0.1:14561) · 60m 180°",
+      );
+    } finally {
+      unmount(canvasApp);
+      canvasHost.remove();
+      getCtxSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      telStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

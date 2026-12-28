@@ -560,6 +560,8 @@ func TestHostTAKEvictionAndUXSControlIsolationUnderFlood(t *testing.T) {
 		return gErr == nil
 	})
 
+	switchMockSITLVehicleToTeleop(t, ctx, rt.Endpoints().HTTPBaseURL, swarm, 1)
+
 	// Unleash the >1,000 contact flood + oversized element + DOCTYPE bomb while verifying < 250ms /control/teleop.
 	close(floodTrigger)
 
@@ -1526,6 +1528,9 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 		}
 	}
 
+	// Switch sysid=1 from its default autonomous cruise state into CompanionTeleop before latency probes.
+	switchMockSITLVehicleToTeleop(t, ctx, rt.Endpoints().HTTPBaseURL, swarm, 1)
+
 	// Phase A: Active-load window (2.2s) — inbound TAK burst starts NOW while outbound
 	// sharing writes and echoes advance concurrently alongside 20 Hz telemetry + teleop.
 	stBeforeLoad := rt.TAKService().Stats()
@@ -1616,4 +1621,54 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 	if !saw1 || !saw2 {
 		t.Fatalf("expected both allowlisted vehicles to export: saw1=%v saw2=%v", saw1, saw2)
 	}
+}
+
+func switchMockSITLVehicleToTeleop(
+	t *testing.T,
+	ctx context.Context,
+	baseURL string,
+	swarm *mocksitl.Swarm,
+	sysid uint8,
+) {
+	t.Helper()
+	modePayload, _ := json.Marshal(control.CommandRequest{
+		SysID:  sysid,
+		Action: control.ActionModeTeleop,
+	})
+	modeReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.CommandFrontDoorPath, bytes.NewReader(modePayload))
+	if err != nil {
+		t.Fatalf("NewRequest mode-teleop: %v", err)
+	}
+	modeReq.Header.Set("Content-Type", "application/json")
+	modeReq.Header.Set("Origin", baseURL)
+	modeResp, err := http.DefaultClient.Do(modeReq)
+	if err != nil {
+		t.Fatalf("POST /control/command mode-teleop: %v", err)
+	}
+	_ = modeResp.Body.Close()
+	if modeResp.StatusCode != http.StatusOK {
+		t.Fatalf("mode-teleop status=%d, want 200", modeResp.StatusCode)
+	}
+	waitForCondition(t, 3*time.Second, fmt.Sprintf("sysid %d enters CompanionTeleop", sysid), func() bool {
+		st, ok := swarm.VehicleState(sysid)
+		if !ok || st.Authority != mavcodec.AuthorityCompanionTeleop {
+			return false
+		}
+		probePayload, _ := json.Marshal(map[string]any{
+			"sysid": sysid, "frame": control.FrameLocalNED,
+			"vx": 0.0, "vy": 0.0, "vz": 0.0, "yaw_rate": 0.0, "engage": true,
+		})
+		probeReq, pErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+control.TeleopFrontDoorPath, bytes.NewReader(probePayload))
+		if pErr != nil {
+			return false
+		}
+		probeReq.Header.Set("Content-Type", "application/json")
+		probeReq.Header.Set("Origin", baseURL)
+		probeResp, pErr := http.DefaultClient.Do(probeReq)
+		if pErr != nil {
+			return false
+		}
+		_ = probeResp.Body.Close()
+		return probeResp.StatusCode == http.StatusOK
+	})
 }
