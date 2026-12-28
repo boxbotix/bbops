@@ -559,7 +559,20 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		return cmdID
 	}
 
-	// 3. #84 velocity teleop on Quadcopter (#1) + server lease expiry / 300ms deadman clamp.
+	// 3. #84 velocity teleop on Quadcopter (#1) + server lease expiry / 300ms deadman clamp:
+	// Quadcopter #1 boots armed in ModeAutonomousVelocity (AuthorityCompanionAutonomous), rejecting
+	// #84 teleop with 409 authority_not_teleop until DO_SET_MODE (mode-teleop) enters CompanionTeleop.
+	if st1Boot, ok := swarm.VehicleState(1); !ok || st1Boot.Mode != mavcodec.ModeAutonomousVelocity || st1Boot.Authority != mavcodec.AuthorityCompanionAutonomous {
+		t.Fatalf("Quadcopter #1 boot state = (%+v, %v), want ModeAutonomousVelocity / AuthorityCompanionAutonomous", st1Boot, ok)
+	}
+	preModeStatus, preModeBody := postControl(control.TeleopFrontDoorPath, map[string]any{
+		"sysid": 1, "frame": control.FrameLocalNED,
+		"vx": 3.5, "vy": -1.0, "vz": 0.0, "yaw_rate": 0.15, "engage": true,
+	})
+	if preModeStatus != http.StatusConflict || !strings.Contains(string(preModeBody), "authority_not_teleop") {
+		t.Fatalf("pre-mode-teleop POST /control/teleop = (%d, %s), want 409 authority_not_teleop", preModeStatus, string(preModeBody))
+	}
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 1, Action: control.ActionModeTeleop}, control.PhaseConfirmed)
 	status, teleopBody := postControl(control.TeleopFrontDoorPath, map[string]any{
 		"sysid": 1, "frame": control.FrameLocalNED,
 		"vx": 3.5, "vy": -1.0, "vz": 0.0, "yaw_rate": 0.15, "engage": true,
@@ -576,28 +589,47 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		return ok && !st.TeleopActive && st.Vel == [3]float64{}
 	})
 
-	// 4. Active teleop -> #76 DO_SET_MODE (mode-autonomous) on Rover (#2) verifies f32-exact 0xB1 word and clears motion.
+	// 4. ModeTeleop -> #84 teleop displacement -> Hold Position (NAV_LOITER_UNLIM) -> Auto Mode (DO_SET_MODE) on Rover (#2)
+	// verifies f32-exact 0xB1 word, stationary hold, and jump-free autonomous orbit resumption from displaced NED.
+	roverBoot, _ := swarm.VehicleState(2)
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionModeTeleop}, control.PhaseConfirmed)
 	status, teleopBody = postControl(control.TeleopFrontDoorPath, map[string]any{
 		"sysid": 2, "frame": control.FrameLocalNED,
-		"vx": 2.0, "vy": 0.5, "vz": 0.0, "yaw_rate": 0.3, "engage": true,
+		"vx": 18.0, "vy": -14.0, "vz": 0.0, "yaw_rate": 0.3, "engage": true,
 	})
 	if status != http.StatusOK {
 		t.Fatalf("POST /control/teleop Rover #2 status=%d body=%s", status, string(teleopBody))
 	}
 	waitForCondition(t, 3*time.Second, "Rover #2 moving under #84 teleop", func() bool {
 		st, ok := swarm.VehicleState(2)
-		return ok && st.TeleopActive && math.Abs(st.CmdVel[0]-2.0) < 1e-3
-	})
-	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionModeAutonomous}, control.PhaseConfirmed)
-	waitForCondition(t, 3*time.Second, "Rover #2 switches to companion-autonomous and zeros stale motion", func() bool {
-		st, ok := swarm.VehicleState(2)
-		return ok && st.Mode == mavcodec.ModeAutonomousVelocity &&
-			st.Authority == mavcodec.AuthorityCompanionAutonomous &&
-			!st.TeleopActive && st.CmdVel == [3]float64{} && st.YawRateDegS == 0 && st.Vel == [3]float64{}
+		return ok && st.TeleopActive && math.Abs(st.CmdVel[0]-18.0) < 1e-3
 	})
 
-	// 5. #76 NAV_LOITER_UNLIM (hold-position) confirmed on Rover (#2).
+	// 5. #76 NAV_LOITER_UNLIM (hold-position) confirmed on Rover (#2) stops both commanded and cruise motion cleanly.
 	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionHoldPosition}, control.PhaseConfirmed)
+	var roverHeld mocksitl.VehicleSnapshot
+	waitForCondition(t, 3*time.Second, "Rover #2 holds stationary in ModeHoldPosition", func() bool {
+		st, ok := swarm.VehicleState(2)
+		if !ok || st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionTeleop ||
+			st.TeleopActive || st.CmdVel != [3]float64{} || st.Vel != [3]float64{} {
+			return false
+		}
+		roverHeld = st
+		return true
+	})
+
+	submitCommandAndAwaitPhase(control.CommandRequest{SysID: 2, Action: control.ActionModeAutonomous}, control.PhaseConfirmed)
+	waitForCondition(t, 3*time.Second, "Rover #2 resumes autonomous orbit smoothly from held NED without teleporting back to boot homeNED", func() bool {
+		st, ok := swarm.VehicleState(2)
+		if !ok || st.Mode != mavcodec.ModeAutonomousVelocity || st.Authority != mavcodec.AuthorityCompanionAutonomous ||
+			st.TeleopActive || st.CmdVel != [3]float64{} || st.YawRateDegS != 0 {
+			return false
+		}
+		speed := math.Hypot(st.Vel[0], st.Vel[1])
+		distFromHeld := math.Hypot(st.NED[0]-roverHeld.NED[0], st.NED[1]-roverHeld.NED[1])
+		_ = roverBoot
+		return speed > 1.5 && distFromHeld > 0.05 && distFromHeld < 6.0
+	})
 
 	// 6. Positional MAV_CMD_USER_1 (31010) Fault Lab + Option-B SITL Arm/Disarm parity through control.Service -> mocksitl,
 	// while raw wire MAV_CMD_COMPONENT_ARM_DISARM (400) returns an attributable #77 MAV_RESULT_DENIED upstream (bbstack#90).

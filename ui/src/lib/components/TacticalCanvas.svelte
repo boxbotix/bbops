@@ -25,9 +25,11 @@
   import {
     type ResolvedVehiclePose,
     buildVehicleCollisionIndex,
+    doesVehicleCollide,
     evaluateVehicleFreshness,
     overlayLatestTelemetryTransition,
     resolveLiveVehiclePose,
+    resolveVehicleEndpoint,
   } from "$lib/hud/view-model";
   import {
     type AnnotationEntityState,
@@ -94,6 +96,7 @@
   import {
     type OverlayCandidate,
     computeRangeAndBearing,
+    formatRangeBearingCallout,
     planScreenSpaceOverlays,
   } from "$lib/viewport/reticle-lod";
   import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
@@ -1471,16 +1474,31 @@
     const showAlerts = viewportStore.isLayerVisible("alerts");
     const cam = adapter.getCamera();
 
-    // Reference NED for screen-space range/bearing callouts (tethered/selected ownship else camera center).
-    let refNed: [number, number] = [cam.centerNed[0], cam.centerNed[1]];
+    // Reference NED and identity for screen-space range/bearing callouts (positioned tethered/selected ownship else camera center).
+    const canvasCollisionIndex = buildVehicleCollisionIndex(
+      skgStore.entities.values(),
+      (sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid),
+    );
     const refEntityId =
       viewportStore.tetheredEntityId ?? viewportStore.selectedEntityId;
-    if (refEntityId) {
-      const refPose = poses.get(refEntityId);
-      if (refPose?.hasLocalPos) {
-        refNed = [refPose.ned[0], refPose.ned[1]];
-      }
-    }
+    const refPose = refEntityId ? poses.get(refEntityId) : undefined;
+    const activeRefVehicle =
+      refEntityId && refPose?.hasLocalPos
+        ? (vehicles.find((v) => v.id === refEntityId) ?? null)
+        : null;
+    const refNed: [number, number] =
+      activeRefVehicle && refPose
+        ? [refPose.ned[0], refPose.ned[1]]
+        : [cam.centerNed[0], cam.centerNed[1]];
+    const activeRefEndpoint = activeRefVehicle
+      ? resolveVehicleEndpoint(activeRefVehicle)
+      : null;
+    const activeRefLabel = activeRefVehicle
+      ? activeRefEndpoint &&
+        doesVehicleCollide(activeRefVehicle, canvasCollisionIndex)
+        ? `#${activeRefVehicle.sysid} (${activeRefEndpoint})`
+        : `#${activeRefVehicle.sysid}`
+      : null;
 
     function drawViewshedRings(
       ctx2d: CanvasRenderingContext2D,
@@ -1666,6 +1684,10 @@
         const rb = contactNed
           ? computeRangeAndBearing(refNed, [contactNed[0], contactNed[1]])
           : { rangeM: proj.rangeM, bearingDeg: 0 };
+        const contactRangeBearingOverride =
+          activeRefLabel !== null && contactNed !== null
+            ? `from ${activeRefLabel} · ${formatRangeBearingCallout(rb.rangeM, rb.bearingDeg)}`
+            : undefined;
 
         contactRecords.push({
           contact,
@@ -1690,6 +1712,9 @@
           bearingDeg: rb.bearingDeg,
           physicalRadiusM: contact.uncertaintyMeters ?? 6,
           primaryLabel: label,
+          ...(contactRangeBearingOverride !== undefined
+            ? { rangeBearingLabel: contactRangeBearingOverride }
+            : {}),
         });
       }
     }
@@ -1700,10 +1725,6 @@
         skgStore.lastSyncedRevision !== null;
       const safetyEvents =
         telemetryStore.safetyEventsSnapshot?.() ?? telemetryStore.events;
-      const canvasCollisionIndex = buildVehicleCollisionIndex(
-        skgStore.entities.values(),
-        (sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid),
-      );
       for (const vehicle of vehicles) {
         if (!viewportStore.isDomainVisible(vehicle.domain)) {
           continue;
@@ -1751,6 +1772,12 @@
         );
         const telemetryLine = `${crab.groundspeedMps.toFixed(1)}m/s · ${(-snap.ned[2]).toFixed(1)}m`;
         const rb = computeRangeAndBearing(refNed, [snap.ned[0], snap.ned[1]]);
+        const isReferenceVehicle = activeRefVehicle?.id === vehicle.id;
+        const vehicleRangeBearingOverride = isReferenceVehicle
+          ? ""
+          : activeRefLabel !== null
+            ? `from ${activeRefLabel} · ${formatRangeBearingCallout(rb.rangeM, rb.bearingDeg)}`
+            : undefined;
 
         vehicleRecords.push({
           vehicle,
@@ -1778,6 +1805,9 @@
           physicalRadiusM: 4,
           primaryLabel: callsign,
           secondaryLabel: telemetryLine,
+          ...(vehicleRangeBearingOverride !== undefined
+            ? { rangeBearingLabel: vehicleRangeBearingOverride }
+            : {}),
         });
       }
     }
@@ -2060,7 +2090,10 @@
           ? themePalette.textMuted
           : themePalette.hudCalloutSecondaryText;
         ctx.fillText(label, labelX, proj.y - 2);
-        if (plan.showSecondaryLine || isSelected) {
+        if (
+          (plan.showSecondaryLine || isSelected) &&
+          plan.rangeBearingLabel !== ""
+        ) {
           drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 12);
           ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 12);
@@ -2233,10 +2266,17 @@
           drawHudTextBacking(ctx, telemetryLine, labelX, proj.y + 10);
           ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(telemetryLine, labelX, proj.y + 10);
-          drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 24);
-          ctx.fillStyle = themePalette.textMuted;
-          ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 24);
-        } else {
+          if (plan.rangeBearingLabel !== "") {
+            drawHudTextBacking(
+              ctx,
+              plan.rangeBearingLabel,
+              labelX,
+              proj.y + 24,
+            );
+            ctx.fillStyle = themePalette.textMuted;
+            ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 24);
+          }
+        } else if (plan.rangeBearingLabel !== "") {
           drawHudTextBacking(ctx, plan.rangeBearingLabel, labelX, proj.y + 10);
           ctx.fillStyle = themePalette.textMuted;
           ctx.fillText(plan.rangeBearingLabel, labelX, proj.y + 10);

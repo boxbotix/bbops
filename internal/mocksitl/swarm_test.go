@@ -86,7 +86,8 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 	t.Run("#84 velocity enforces type_mask 0x07C7, LOCAL/BODY_NED frame, target_component, and supervisory gate", func(t *testing.T) {
 		s := &Swarm{}
 		vs := seedVehicle(0, 1, mavcodec.LinkTierSITLLocal)
-		vs.teleopControlled = true
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{}
 		vs.vel = [3]float64{}
 
@@ -122,7 +123,10 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 
 		// Supervisory link tier ignores valid #84 frames.
 		vsSup := seedVehicle(0, 1, mavcodec.LinkTierMeshSupervisory)
+		vsSup.authority = mavcodec.AuthorityCompanionTeleop
+		vsSup.mode = mavcodec.ModeTeleopVelocity
 		vsSup.cmdVel = [3]float64{}
+		vsSup.vel = [3]float64{}
 		if s.handleInboundFrameLocked(vsSup, mavcodec.Frame{
 			SystemID: 255, ComponentID: 190,
 			Message: mavcodec.SetPositionTargetLocalNED{
@@ -149,7 +153,8 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 
 	t.Run("DO_SET_MODE enforces base_flags bit 0, literal 0xB1 word, and zeros stale motion", func(t *testing.T) {
 		vs := seedVehicle(1, 2, mavcodec.LinkTierSITLLocal) // Rover sysid 2
-		vs.teleopControlled = true
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.teleopActive = true
 		vs.cmdVel = [3]float64{2.5, -1.0, 0}
 		vs.yawRateDegS = 18.0
@@ -200,8 +205,8 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 		if vs.mode != mavcodec.ModeAutonomousVelocity || vs.authority != mavcodec.AuthorityCompanionAutonomous {
 			t.Fatalf("mode/auth = %v/%v, want autonomous", vs.mode, vs.authority)
 		}
-		if vs.teleopActive || vs.cmdVel != [3]float64{} || vs.yawRateDegS != 0 || vs.vel != [3]float64{} {
-			t.Fatalf("mode switch retained stale motion: active=%v cmdVel=%v yawRate=%v vel=%v", vs.teleopActive, vs.cmdVel, vs.yawRateDegS, vs.vel)
+		if vs.teleopActive || vs.cmdVel != [3]float64{} || vs.yawRateDegS != 0 || math.Hypot(vs.vel[0], vs.vel[1]) < 1.5 {
+			t.Fatalf("mode switch retained stale teleop or failed to restore cruise vel: active=%v cmdVel=%v yawRate=%v vel=%v", vs.teleopActive, vs.cmdVel, vs.yawRateDegS, vs.vel)
 		}
 	})
 
@@ -215,7 +220,7 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: 1, Param2: 350,
 		}, now)
-		if res != mavcodec.MAVResultDenied || wake || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionTeleop {
+		if res != mavcodec.MAVResultDenied || wake || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionAutonomous {
 			t.Fatalf("legacy selector payload (1,350): res=%d wake=%v failsafes=%d auth=%v, want DENIED/unchanged",
 				res, wake, boat.failsafeCount, boat.authority)
 		}
@@ -234,7 +239,7 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: -5, Param2: 1, Param5: -1,
 		}, now)
-		if res != mavcodec.MAVResultDenied || boat.authority != mavcodec.AuthorityCompanionTeleop {
+		if res != mavcodec.MAVResultDenied || boat.authority != mavcodec.AuthorityCompanionAutonomous {
 			t.Fatalf("negative blackout_ms mutated state: res=%d auth=%v", res, boat.authority)
 		}
 		res, _ = applyCommandLocked(boat, mavcodec.CommandLong{
@@ -255,7 +260,7 @@ func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
 			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: 200, Param2: 1, Param5: 0.5,
 		}, now)
-		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionTeleop {
+		if res != mavcodec.MAVResultDenied || boat.failsafeCount != 0 || boat.authority != mavcodec.AuthorityCompanionAutonomous {
 			t.Fatalf("invalid param5=0.5 mutated state: res=%d failsafes=%d auth=%v", res, boat.failsafeCount, boat.authority)
 		}
 
@@ -355,6 +360,19 @@ func TestIndependentHeartbeatDeadlinesAndNonDivisibleRates(t *testing.T) {
 			if _, wErr := sink.WriteToUDP(raw, peerAddr); wErr != nil {
 				t.Fatalf("WriteToUDP: %v", wErr)
 			}
+		}
+
+		// Transition from default CompanionAutonomous boot into CompanionTeleop via Hold Position before #84 intake.
+		send(mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1,
+			Command: mavcodec.MAVCmdNavLoiterUnlim,
+		})
+		holdWait := time.Now()
+		for time.Since(holdWait) < 500*time.Millisecond {
+			if st, ok := swarm.VehicleState(1); ok && st.Authority == mavcodec.AuthorityCompanionTeleop {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 
 		send(mavcodec.SetPositionTargetLocalNED{
@@ -520,6 +538,20 @@ func TestZeroVelocityAndTeleopModeDeadmanExpiryAndSubTickMotion(t *testing.T) {
 			t.Fatalf("%s: timed out waiting for HEARTBEAT TeleopDeadmanClamped=%v", label, want)
 		}
 
+		// Enter CompanionTeleop via Hold Position first, then verify all-zero #84 velocity transitions
+		// ModeHoldPosition -> ModeTeleopVelocity with immediate HEARTBEAT and clamps after 150ms silence.
+		send(mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1,
+			Command: mavcodec.MAVCmdNavLoiterUnlim,
+		})
+		holdWait := time.Now()
+		for time.Since(holdWait) < 500*time.Millisecond {
+			if st, ok := swarm.VehicleState(1); ok && st.Authority == mavcodec.AuthorityCompanionTeleop && st.Mode == mavcodec.ModeHoldPosition {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
 		// 1. All-zero #84 velocity setpoint clears TeleopDeadmanClamped, then clamps after 150ms silence.
 		send(mavcodec.SetPositionTargetLocalNED{
 			TargetSystem: 1, TargetComponent: 1,
@@ -605,7 +637,8 @@ func TestZeroVelocityAndTeleopModeDeadmanExpiryAndSubTickMotion(t *testing.T) {
 		}
 		vs := seedVehicle(0, 1, mavcodec.LinkTierSITLLocal)
 		vs.conn = peer
-		vs.teleopControlled = true
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{}
 		vs.vel = [3]float64{}
 		vs.ned = [3]float64{0, 0, -30}
@@ -752,7 +785,8 @@ func TestInboundEventReconcilesDeadlinesAndMotionBeforeInterpreting(t *testing.T
 		vs.conn = txConn
 		vs.ned = [3]float64{0, 0, 0}
 		vs.yawDeg = 0
-		vs.teleopControlled = true
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.vel = [3]float64{}
 		vs.lastMotionAt = base
 		s := &Swarm{
@@ -923,7 +957,14 @@ func TestInboundEventReconcilesDeadlinesAndMotionBeforeInterpreting(t *testing.T
 			if math.Abs(vs.ned[0]-0.300) > 1e-6 {
 				t.Errorf("%s: post-expiry displacement = %.6f m, want 0.300000 m", tc.name, vs.ned[0])
 			}
-			if vs.vel != [3]float64{} {
+			if vs.cmdVel != [3]float64{} {
+				t.Errorf("%s: cmdVel after transition = %v, want zero", tc.name, vs.cmdVel)
+			}
+			if tc.cmd.Command == mavcodec.MAVCmdDoSetMode {
+				if math.Hypot(vs.vel[0], vs.vel[1]) < 1.5 {
+					t.Errorf("%s: autonomous cruise vel = %v, want active Rover cruise", tc.name, vs.vel)
+				}
+			} else if vs.vel != [3]float64{} {
 				t.Errorf("%s: vel after transition = %v, want zero", tc.name, vs.vel)
 			}
 		}
@@ -1152,7 +1193,8 @@ func TestDualTimerChronologicalOrderingPunctualVsBatched(t *testing.T) {
 		vs.conn = txConn
 		vs.ned = [3]float64{0, 0, 0}
 		vs.yawDeg = 0
-		vs.teleopControlled = true
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.vel = [3]float64{}
 		vs.lastMotionAt = base
 		s := &Swarm{
@@ -1277,4 +1319,286 @@ func TestDualTimerChronologicalOrderingPunctualVsBatched(t *testing.T) {
 			})
 		}
 	}
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(t *testing.T) {
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+
+	newConnectedPeer := func(t *testing.T, index int, sysid uint8) (*Swarm, *simVehicle, *net.UDPConn) {
+		t.Helper()
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		txConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP tx: %v", err)
+		}
+		t.Cleanup(func() { _ = txConn.Close() })
+
+		vs := seedVehicle(index, sysid, mavcodec.LinkTierSITLLocal)
+		vs.conn = txConn
+		vs.lastMotionAt = base
+		s := &Swarm{
+			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
+				deadmanTimeout: 300 * time.Millisecond,
+				originLLA:      [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM},
+			},
+			sysids:    []uint8{sysid},
+			vehicles:  map[uint8]*simVehicle{sysid: vs},
+			startedAt: base,
+		}
+		return s, vs, sink
+	}
+
+	t.Run("all three domains boot armed in CompanionAutonomous without tick-1 position jump and ignore unauthorized #84", func(t *testing.T) {
+		for idx, wantDomain := range []mavcodec.VehicleDomain{
+			mavcodec.DomainQuadcopter,
+			mavcodec.DomainRover,
+			mavcodec.DomainSurfaceBoat,
+		} {
+			sysid := uint8(idx + 1)
+			s, vs, _ := newConnectedPeer(t, idx, sysid)
+			if !vs.armed || vs.domain != wantDomain || vs.mode != mavcodec.ModeAutonomousVelocity || vs.authority != mavcodec.AuthorityCompanionAutonomous {
+				t.Fatalf("seedVehicle(%d): armed=%v domain=%v mode=%v auth=%v", idx, vs.armed, vs.domain, vs.mode, vs.authority)
+			}
+			bootNED := vs.ned
+			// Unauthorized #84 while in CompanionAutonomous must be ignored with zero wake or mutation.
+			if wake := s.handleInboundFrameLocked(vs, mavcodec.Frame{
+				SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: mavcodec.SetPositionTargetLocalNED{
+					TargetSystem: sysid, TargetComponent: mavcodec.CompIDAutopilot1,
+					CoordinateFrame: mavcodec.MAVFrameLocalNED,
+					TypeMask:        PositionTargetVelocityYawRateMask,
+					Vx:              9.0, Vy: -9.0,
+				},
+			}, base); wake || vs.mode != mavcodec.ModeAutonomousVelocity || vs.authority != mavcodec.AuthorityCompanionAutonomous || vs.cmdVel != [3]float64{} {
+				t.Fatalf("domain %v accepted #84 in CompanionAutonomous: wake=%v mode=%v auth=%v cmdVel=%v",
+					wantDomain, wake, vs.mode, vs.authority, vs.cmdVel)
+			}
+			// First 50ms tick advances smoothly (< 0.35 m), never jumping 15..18 m to unanchored homeNED.
+			advanceVehicleMotionLocked(vs, base.Add(50*time.Millisecond))
+			stepM := math.Hypot(vs.ned[0]-bootNED[0], vs.ned[1]-bootNED[1])
+			if stepM <= 0.01 || stepM > 0.35 {
+				t.Fatalf("domain %v first 50ms orbit step = %.6f m (boot=%v -> %v), want smooth (0.01..0.35 m)",
+					wantDomain, stepM, bootNED, vs.ned)
+			}
+		}
+	})
+
+	t.Run("blackout with nonzero drift plus DO_SET_MODE(Teleop) during P4 recovers to stationary Hold with zero vel and retained drift", func(t *testing.T) {
+		s, boat, _ := newConnectedPeer(t, 2, 3) // SurfaceBoat #3
+		const boatTeleopWord uint32 = 0xB1002100
+		const boatAutoWord uint32 = 0xB1002200
+
+		// t=0ms: 300ms blackout with commanded drift [2.25, -0.75].
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdUser1,
+				Param1:  300, Param2: -1, Param3: 2.25, Param4: -0.75, Param5: -1,
+			},
+		}, base)
+		if boat.authority != mavcodec.AuthorityMCUFailsafe || boat.mode != mavcodec.ModeHoldPosition || boat.vel != [3]float64{} {
+			t.Fatalf("boat at P4 entry: auth=%v mode=%v vel=%v", boat.authority, boat.mode, boat.vel)
+		}
+
+		// t=100ms (during P4): direct wire DO_SET_MODE(ModeTeleopVelocity) arrives.
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatTeleopWord),
+			},
+		}, base.Add(100*time.Millisecond))
+		if boat.authority != mavcodec.AuthorityMCUFailsafe {
+			t.Fatalf("boat authority during P4 DO_SET_MODE = %v, want AuthorityMCUFailsafe", boat.authority)
+		}
+
+		// t=300ms: blackout expires into AuthorityCompanionTeleop + ModeHoldPosition.
+		s.checkDeadlinesLocked(base.Add(300 * time.Millisecond))
+		if boat.authority != mavcodec.AuthorityCompanionTeleop || boat.mode != mavcodec.ModeHoldPosition {
+			t.Fatalf("boat at P4 expiry: auth=%v mode=%v, want CompanionTeleop / ModeHoldPosition", boat.authority, boat.mode)
+		}
+		if boat.vel != [3]float64{} || boat.hasTeleopRx || boat.teleopActive {
+			t.Fatalf("boat at P4 expiry leaked motion: vel=%v hasTeleopRx=%v teleopActive=%v",
+				boat.vel, boat.hasTeleopRx, boat.teleopActive)
+		}
+		nedAtExpiry := boat.ned
+
+		// t=800ms: subsequent kinematics tick MUST keep NED unchanged and velocity zero while retaining configured drift [2.25, -0.75].
+		s.checkDeadlinesLocked(base.Add(800 * time.Millisecond))
+		s.advanceAllMotionLocked(base.Add(800 * time.Millisecond))
+		if boat.ned != nedAtExpiry || boat.vel != [3]float64{} {
+			t.Fatalf("boat moved in post-expiry Hold: ned %v -> %v, vel=%v", nedAtExpiry, boat.ned, boat.vel)
+		}
+		if boat.crossCurrentNED != [2]float64{2.25, -0.75} {
+			t.Fatalf("boat lost configured drift across Hold: got %v, want [2.25 -0.75]", boat.crossCurrentNED)
+		}
+
+		// Switching back to Teleop Mode re-applies retained [2.25, -0.75] drift; switching to Auto Mode applies surge [0, 3.2] + [2.25, -0.75].
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatTeleopWord),
+			},
+		}, base.Add(900*time.Millisecond))
+		if math.Abs(boat.vel[0]-2.25) > 1e-6 || math.Abs(boat.vel[1]+0.75) > 1e-6 {
+			t.Fatalf("boat Teleop vel after Hold = %v, want [2.25 -0.75 0]", boat.vel)
+		}
+		s.handleInboundFrameLocked(boat, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 3, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(boatAutoWord),
+			},
+		}, base.Add(1000*time.Millisecond))
+		if math.Abs(boat.vel[0]-2.25) > 1e-6 || math.Abs(boat.vel[1]-2.45) > 1e-5 {
+			t.Fatalf("boat Auto vel after Hold = %v, want [2.25 2.45 0]", boat.vel)
+		}
+	})
+
+	t.Run("connected peer emits immediate #0 HEARTBEAT on #84 mode and deadman-clamp edges without steady-state heartbeat spam and resumes orbit from arbitrary displaced NED", func(t *testing.T) {
+		s, quad, sink := newConnectedPeer(t, 0, 1) // Quadcopter #1
+		const quadAutoWord uint32 = 0xB1000200
+		bootHome := quad.homeNED
+
+		readHeartbeats := func() []mavcodec.VehicleHeartbeat {
+			t.Helper()
+			var out []mavcodec.VehicleHeartbeat
+			buf := make([]byte, 512)
+			for {
+				_ = sink.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+				n, _, err := sink.ReadFromUDP(buf)
+				if err != nil {
+					return out
+				}
+				f, dErr := mavcodec.DecodeFrame(buf[:n])
+				if dErr != nil {
+					continue
+				}
+				if hb, ok := f.Message.(mavcodec.Heartbeat); ok {
+					vh, hErr := mavcodec.DecodeHeartbeat(hb)
+					if hErr == nil {
+						out = append(out, vh)
+					}
+				}
+			}
+		}
+
+		// 1. NAV_LOITER_UNLIM stops autonomous cruise and enters CompanionTeleop + ModeHoldPosition.
+		s.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdNavLoiterUnlim,
+			},
+		}, base.Add(200*time.Millisecond))
+		_ = readHeartbeats() // drain command heartbeat
+
+		// 2. First authorized #84 frame from ModeHoldPosition transitions to ModeTeleopVelocity and emits 1 immediate HEARTBEAT.
+		hbBeforeFirst84 := s.sentHeartbeats.Load()
+		s.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              120.0, Vy: -95.0, Vz: -15.0,
+			},
+		}, base.Add(300*time.Millisecond))
+		hbsAfterFirst84 := readHeartbeats()
+		if s.sentHeartbeats.Load() != hbBeforeFirst84+1 || len(hbsAfterFirst84) != 1 ||
+			hbsAfterFirst84[0].Custom.CompanionMode != mavcodec.ModeTeleopVelocity ||
+			hbsAfterFirst84[0].Custom.ControlAuthority != mavcodec.AuthorityCompanionTeleop {
+			t.Fatalf("first #84 from Hold heartbeats = %+v (count delta=%d), want 1 ModeTeleopVelocity HEARTBEAT",
+				hbsAfterFirst84, s.sentHeartbeats.Load()-hbBeforeFirst84)
+		}
+
+		// Steady-state #84 stream every 100ms (< 300ms deadman) emits ZERO extra heartbeats while displacing >180m from startup homeNED.
+		hbBeforeSteady84 := s.sentHeartbeats.Load()
+		for stepMs := 400; stepMs <= 1300; stepMs += 100 {
+			s.handleInboundFrameLocked(quad, mavcodec.Frame{
+				SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+				Message: mavcodec.SetPositionTargetLocalNED{
+					TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+					CoordinateFrame: mavcodec.MAVFrameLocalNED,
+					TypeMask:        PositionTargetVelocityYawRateMask,
+					Vx:              120.0, Vy: -95.0, Vz: -15.0,
+				},
+			}, base.Add(time.Duration(stepMs)*time.Millisecond))
+		}
+		if s.sentHeartbeats.Load() != hbBeforeSteady84 {
+			t.Fatalf("steady-state #84 emitted unexpected heartbeat (%d -> %d)", hbBeforeSteady84, s.sentHeartbeats.Load())
+		}
+
+		// Let deadman clamp at t=1600ms, then send #84 at t=1700ms and confirm 1 immediate clamp-clear HEARTBEAT.
+		s.checkDeadlinesLocked(base.Add(1600 * time.Millisecond))
+		_ = readHeartbeats()
+		hbBeforeUnclamp := s.sentHeartbeats.Load()
+		s.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask:        PositionTargetVelocityYawRateMask,
+				Vx:              10.0,
+			},
+		}, base.Add(1700*time.Millisecond))
+		hbsAfterUnclamp := readHeartbeats()
+		if s.sentHeartbeats.Load() != hbBeforeUnclamp+1 || len(hbsAfterUnclamp) != 1 || hbsAfterUnclamp[0].Custom.HealthFlags.TeleopDeadmanClamped {
+			t.Fatalf("post-clamp #84 heartbeats = %+v (delta=%d), want 1 unclamped HEARTBEAT",
+				hbsAfterUnclamp, s.sentHeartbeats.Load()-hbBeforeUnclamp)
+		}
+
+		// 3. Hold Position at t=1900ms far outside initial 20m orbit radius, then DO_SET_MODE(ModeAutonomousVelocity) at t=2000ms.
+		s.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdNavLoiterUnlim,
+			},
+		}, base.Add(1900*time.Millisecond))
+		displacedNED := quad.ned
+		if math.Hypot(displacedNED[0]-bootHome[0], displacedNED[1]-bootHome[1]) < 150.0 || math.Abs(displacedNED[2]-(-49.5)) > 1.0 {
+			t.Fatalf("expected large 3D displacement from bootHome=%v, got %v", bootHome, displacedNED)
+		}
+
+		s.handleInboundFrameLocked(quad, mavcodec.Frame{
+			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 1, TargetComponent: mavcodec.CompIDAutopilot1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(quadAutoWord),
+			},
+		}, base.Add(2000*time.Millisecond))
+		phaseAtResume := quad.phaseRad
+		if quad.ned != displacedNED {
+			t.Fatalf("DO_SET_MODE(Autonomous) jumped at resume: got %v, want %v", quad.ned, displacedNED)
+		}
+
+		// Independent closed-form parametric orbit oracle:
+		// ned(dt) = displacedNED + [20*(sin(p0 + 0.25*dt) - sin(p0)), 20*(cos(p0) - cos(p0 + 0.25*dt)), 0].
+		tResume := base.Add(2000 * time.Millisecond)
+		for _, dtSec := range []float64{0.05, 1.0, (2.0 * math.Pi) / 0.25} {
+			at := tResume.Add(time.Duration(math.Round(dtSec * float64(time.Second))))
+			effDt := at.Sub(tResume).Seconds()
+			advanceVehicleMotionLocked(quad, at)
+			p := phaseAtResume + 0.25*effDt
+			wantN := displacedNED[0] + 20.0*(math.Sin(p)-math.Sin(phaseAtResume))
+			wantE := displacedNED[1] + 20.0*(math.Cos(phaseAtResume)-math.Cos(p))
+			if math.Abs(quad.ned[0]-wantN) > 1e-4 || math.Abs(quad.ned[1]-wantE) > 1e-4 || math.Abs(quad.ned[2]-displacedNED[2]) > 1e-6 {
+				t.Fatalf("orbit at dt=%.4fs: got %v, want [%.6f %.6f %.6f]",
+					effDt, quad.ned, wantN, wantE, displacedNED[2])
+			}
+		}
+	})
 }

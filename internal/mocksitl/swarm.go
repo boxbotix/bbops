@@ -248,7 +248,6 @@ type simVehicle struct {
 	rollDeg           float64
 	pitchDeg          float64
 	yawDeg            float64
-	teleopControlled  bool
 	teleopActive      bool
 	hasTeleopRx       bool
 	lastTeleopAt      time.Time
@@ -369,60 +368,53 @@ func seedVehicle(index int, sysid uint8, tier mavcodec.LinkTier) *simVehicle {
 	baseE := (col - 2.0) * 35.0
 	phase := float64(index) * 0.45
 
+	var vs *simVehicle
 	switch index % 3 {
 	case 0: // Quadcopter
 		altDown := -(30.0 + float64(index/3)*6.0)
 		vel := [3]float64{3.2, 1.4, 0.0}
-		return &simVehicle{
+		vs = &simVehicle{
 			sysid:     sysid,
 			domain:    mavcodec.DomainQuadcopter,
 			armed:     true,
-			authority: mavcodec.AuthorityCompanionTeleop,
-			mode:      mavcodec.ModeTeleopVelocity,
+			authority: mavcodec.AuthorityCompanionAutonomous,
+			mode:      mavcodec.ModeAutonomousVelocity,
 			linkTier:  tier,
 			flags:     healthy,
-			homeNED:   [3]float64{baseN, baseE, altDown},
 			ned:       [3]float64{baseN, baseE, altDown},
-			vel:       vel,
 			cruiseVel: vel,
 			rollDeg:   6.0,
 			pitchDeg:  -4.0,
-			yawDeg:    math.Mod(float64(index)*37.0, 360.0),
 			phaseRad:  phase,
 		}
 	case 1: // Rover
 		vel := [3]float64{1.8, 0.9, 0.0}
-		return &simVehicle{
+		vs = &simVehicle{
 			sysid:     sysid,
 			domain:    mavcodec.DomainRover,
 			armed:     true,
-			authority: mavcodec.AuthorityCompanionTeleop,
-			mode:      mavcodec.ModeTeleopVelocity,
+			authority: mavcodec.AuthorityCompanionAutonomous,
+			mode:      mavcodec.ModeAutonomousVelocity,
 			linkTier:  tier,
 			flags:     healthy,
-			homeNED:   [3]float64{baseN, baseE, 0.0},
 			ned:       [3]float64{baseN, baseE, 0.0},
-			vel:       vel,
 			cruiseVel: vel,
 			rollDeg:   0.0,
 			pitchDeg:  1.5,
-			yawDeg:    math.Mod(25.0+float64(index)*29.0, 360.0),
 			phaseRad:  phase,
 		}
 	default: // SurfaceBoat with deterministic cross-current crab angle
 		surge := [3]float64{0.0, 3.2, 0.0}
 		current := [2]float64{1.8, 0.0}
-		return &simVehicle{
+		vs = &simVehicle{
 			sysid:           sysid,
 			domain:          mavcodec.DomainSurfaceBoat,
 			armed:           true,
-			authority:       mavcodec.AuthorityCompanionTeleop,
-			mode:            mavcodec.ModeTeleopVelocity,
+			authority:       mavcodec.AuthorityCompanionAutonomous,
+			mode:            mavcodec.ModeAutonomousVelocity,
 			linkTier:        tier,
 			flags:           healthy,
-			homeNED:         [3]float64{baseN, baseE, 0.0},
 			ned:             [3]float64{baseN, baseE, 0.0},
-			vel:             [3]float64{surge[0] + current[0], surge[1] + current[1], 0.0},
 			cruiseVel:       surge,
 			crossCurrentNED: current,
 			rollDeg:         2.5,
@@ -431,6 +423,9 @@ func seedVehicle(index int, sysid uint8, tier mavcodec.LinkTier) *simVehicle {
 			phaseRad:        phase,
 		}
 	}
+	reanchorOrbitLocked(vs)
+	recomputeEffectiveVelLocked(vs)
+	return vs
 }
 
 func (s *Swarm) emitInitialBurstLocked() error {
@@ -734,6 +729,7 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 			if vs.authority == mavcodec.AuthorityMCUFailsafe {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
 				vs.mode = mavcodec.ModeHoldPosition
+				clearCommandedMotionLocked(vs)
 			}
 		case 2:
 			vs.teleopActive = false
@@ -763,6 +759,29 @@ func (s *Swarm) advanceAllMotionLocked(now time.Time) {
 	}
 }
 
+func isAutonomousCruiseLocked(vs *simVehicle) bool {
+	return vs != nil &&
+		vs.armed &&
+		vs.mode == mavcodec.ModeAutonomousVelocity &&
+		vs.authority == mavcodec.AuthorityCompanionAutonomous
+}
+
+func orbitOffsetNED(domain mavcodec.VehicleDomain, phaseRad float64) (float64, float64) {
+	if domain == mavcodec.DomainSurfaceBoat {
+		return 12.0 * math.Sin(phaseRad), 18.0 * math.Cos(phaseRad)
+	}
+	return 20.0 * math.Sin(phaseRad), 20.0 * (1.0 - math.Cos(phaseRad))
+}
+
+func reanchorOrbitLocked(vs *simVehicle) {
+	offN, offE := orbitOffsetNED(vs.domain, vs.phaseRad)
+	vs.homeNED = [3]float64{
+		vs.ned[0] - offN,
+		vs.ned[1] - offE,
+		vs.ned[2],
+	}
+}
+
 func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
 	if vs == nil || until.IsZero() {
 		return
@@ -779,7 +798,7 @@ func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
 	if dt <= 0 || !vs.armed {
 		return
 	}
-	if vs.teleopControlled {
+	if !isAutonomousCruiseLocked(vs) {
 		vs.ned[0] += vs.vel[0] * dt
 		vs.ned[1] += vs.vel[1] * dt
 		vs.ned[2] += vs.vel[2] * dt
@@ -787,28 +806,35 @@ func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
 		return
 	}
 	vs.phaseRad += dt * 0.25
-	if vs.domain == mavcodec.DomainSurfaceBoat {
-		vs.yawDeg = 90.0
-		vs.vel = [3]float64{
-			vs.cruiseVel[0] + vs.crossCurrentNED[0],
-			vs.cruiseVel[1] + vs.crossCurrentNED[1],
-			0.0,
-		}
-		vs.ned[0] = vs.homeNED[0] + 12.0*math.Sin(vs.phaseRad)
-		vs.ned[1] = vs.homeNED[1] + 18.0*math.Cos(vs.phaseRad)
-		return
-	}
-	vx := vs.cruiseVel[0]*math.Cos(vs.phaseRad) - vs.cruiseVel[1]*math.Sin(vs.phaseRad)
-	vy := vs.cruiseVel[0]*math.Sin(vs.phaseRad) + vs.cruiseVel[1]*math.Cos(vs.phaseRad)
-	vs.vel = [3]float64{vx + vs.crossCurrentNED[0], vy + vs.crossCurrentNED[1], 0.0}
-	vs.ned[0] = vs.homeNED[0] + 20.0*math.Sin(vs.phaseRad)
-	vs.ned[1] = vs.homeNED[1] + 20.0*(1.0-math.Cos(vs.phaseRad))
-	vs.yawDeg = normalizeDeg360(math.Atan2(vy, vx) * 180.0 / math.Pi)
+	offN, offE := orbitOffsetNED(vs.domain, vs.phaseRad)
+	vs.ned[0] = vs.homeNED[0] + offN
+	vs.ned[1] = vs.homeNED[1] + offE
+	recomputeEffectiveVelLocked(vs)
 }
 
 func recomputeEffectiveVelLocked(vs *simVehicle) {
-	if !vs.armed {
+	if !vs.armed || vs.mode == mavcodec.ModeHoldPosition {
 		vs.vel = [3]float64{}
+		return
+	}
+	if isAutonomousCruiseLocked(vs) {
+		if vs.domain == mavcodec.DomainSurfaceBoat {
+			vs.yawDeg = 90.0
+			vs.vel = [3]float64{
+				cleanZero(vs.cruiseVel[0] + vs.crossCurrentNED[0]),
+				cleanZero(vs.cruiseVel[1] + vs.crossCurrentNED[1]),
+				0.0,
+			}
+			return
+		}
+		vx := vs.cruiseVel[0]*math.Cos(vs.phaseRad) - vs.cruiseVel[1]*math.Sin(vs.phaseRad)
+		vy := vs.cruiseVel[0]*math.Sin(vs.phaseRad) + vs.cruiseVel[1]*math.Cos(vs.phaseRad)
+		vs.vel = [3]float64{
+			cleanZero(vx + vs.crossCurrentNED[0]),
+			cleanZero(vy + vs.crossCurrentNED[1]),
+			0.0,
+		}
+		vs.yawDeg = normalizeDeg360(math.Atan2(vy, vx) * 180.0 / math.Pi)
 		return
 	}
 	v := vs.cmdVel
@@ -910,7 +936,9 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 		vz = cleanZero(vz)
 		yawRate = cleanZero(yawRate)
 
-		vs.teleopControlled = true
+		prevMode := vs.mode
+		prevClamped := vs.flags.TeleopDeadmanClamped
+
 		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{vN, vE, vz}
 		vs.yawRateDegS = cleanZero(yawRate * 180.0 / math.Pi)
@@ -919,6 +947,9 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 		vs.lastTeleopAt = now
 		vs.teleopActive = vN != 0 || vE != 0 || vz != 0 || yawRate != 0
 		recomputeEffectiveVelLocked(vs)
+		if vs.mode != prevMode || vs.flags.TeleopDeadmanClamped != prevClamped {
+			_ = s.sendVehicleHeartbeatLocked(vs)
+		}
 		return true
 
 	case mavcodec.CommandLong:
@@ -986,7 +1017,6 @@ func sitlSwitchParam(val float32) (value bool, present bool, ok bool) {
 }
 
 func clearCommandedMotionLocked(vs *simVehicle) {
-	vs.teleopControlled = true
 	vs.teleopActive = false
 	vs.hasTeleopRx = false
 	vs.lastTeleopAt = time.Time{}
@@ -1008,6 +1038,9 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 	case mavcodec.MAVCmdNavLoiterUnlim:
 		advanceVehicleMotionLocked(vs, now)
 		vs.mode = mavcodec.ModeHoldPosition
+		if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+			vs.authority = mavcodec.AuthorityCompanionTeleop
+		}
 		vs.flags.TeleopDeadmanClamped = false
 		clearCommandedMotionLocked(vs)
 		return mavcodec.MAVResultAccepted, false
@@ -1031,24 +1064,30 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 		}
 		advanceVehicleMotionLocked(vs, now)
 		vs.flags.TeleopDeadmanClamped = false
-		clearCommandedMotionLocked(vs)
 		switch cm.CompanionMode {
 		case mavcodec.ModeTeleopVelocity:
 			vs.mode = mavcodec.ModeTeleopVelocity
-			vs.hasTeleopRx = true
-			vs.lastTeleopAt = now
 			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
 			}
+			clearCommandedMotionLocked(vs)
+			vs.hasTeleopRx = true
+			vs.lastTeleopAt = now
 			return mavcodec.MAVResultAccepted, true
 		case mavcodec.ModeAutonomousVelocity:
 			vs.mode = mavcodec.ModeAutonomousVelocity
 			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
 				vs.authority = mavcodec.AuthorityCompanionAutonomous
 			}
+			reanchorOrbitLocked(vs)
+			clearCommandedMotionLocked(vs)
 			return mavcodec.MAVResultAccepted, false
 		case mavcodec.ModeHoldPosition:
 			vs.mode = mavcodec.ModeHoldPosition
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionTeleop
+			}
+			clearCommandedMotionLocked(vs)
 			return mavcodec.MAVResultAccepted, false
 		default:
 			return mavcodec.MAVResultDenied, false
@@ -1097,8 +1136,13 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 				clearCommandedMotionLocked(vs)
 			} else if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
-				vs.mode = mavcodec.ModeTeleopVelocity
+				if vs.armed {
+					vs.mode = mavcodec.ModeTeleopVelocity
+				} else {
+					vs.mode = mavcodec.ModeDisarmed
+				}
 				vs.flags.TeleopDeadmanClamped = false
+				recomputeEffectiveVelLocked(vs)
 			}
 		}
 		if hasArm {
@@ -1108,13 +1152,20 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 				clearCommandedMotionLocked(vs)
 			} else if vs.mode == mavcodec.ModeDisarmed {
 				vs.mode = mavcodec.ModeTeleopVelocity
+				if vs.authority == mavcodec.AuthorityCompanionAutonomous {
+					vs.authority = mavcodec.AuthorityCompanionTeleop
+				}
+				recomputeEffectiveVelLocked(vs)
+			} else {
+				if vs.mode == mavcodec.ModeAutonomousVelocity {
+					reanchorOrbitLocked(vs)
+				}
+				recomputeEffectiveVelLocked(vs)
 			}
 		}
 		if vs.domain != mavcodec.DomainRover {
 			vs.crossCurrentNED = [2]float64{cleanZero(float64(msg.Param3)), cleanZero(float64(msg.Param4))}
-			if vs.teleopControlled {
-				recomputeEffectiveVelLocked(vs)
-			}
+			recomputeEffectiveVelLocked(vs)
 		}
 		return mavcodec.MAVResultAccepted, wake
 

@@ -1526,6 +1526,45 @@ func TestHostTAKSharingTelemetryAndControlIsolationUnderLoadAndOutage(t *testing
 		}
 	}
 
+	// Switch sysid=1 from its default autonomous cruise state into CompanionTeleop before latency probes.
+	modePayload, _ := json.Marshal(control.CommandRequest{SysID: 1, Action: control.ActionModeTeleop})
+	modeReq, modeReqErr := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.CommandFrontDoorPath, bytes.NewReader(modePayload))
+	if modeReqErr != nil {
+		t.Fatalf("NewRequest mode-teleop: %v", modeReqErr)
+	}
+	modeReq.Header.Set("Content-Type", "application/json")
+	modeReq.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+	modeResp, modeDoErr := http.DefaultClient.Do(modeReq)
+	if modeDoErr != nil {
+		t.Fatalf("POST /control/command mode-teleop: %v", modeDoErr)
+	}
+	_ = modeResp.Body.Close()
+	if modeResp.StatusCode != http.StatusOK {
+		t.Fatalf("mode-teleop status=%d, want 200", modeResp.StatusCode)
+	}
+	waitForCondition(t, 3*time.Second, "sysid 1 enters CompanionTeleop for teleop latency check", func() bool {
+		st, ok := swarm.VehicleState(1)
+		if !ok || st.Authority != mavcodec.AuthorityCompanionTeleop {
+			return false
+		}
+		probePayload, _ := json.Marshal(map[string]any{
+			"sysid": 1, "frame": control.FrameLocalNED,
+			"vx": 0.0, "vy": 0.0, "vz": 0.0, "yaw_rate": 0.0, "engage": true,
+		})
+		probeReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rt.Endpoints().HTTPBaseURL+control.TeleopFrontDoorPath, bytes.NewReader(probePayload))
+		if err != nil {
+			return false
+		}
+		probeReq.Header.Set("Content-Type", "application/json")
+		probeReq.Header.Set("Origin", rt.Endpoints().HTTPBaseURL)
+		probeResp, err := http.DefaultClient.Do(probeReq)
+		if err != nil {
+			return false
+		}
+		_ = probeResp.Body.Close()
+		return probeResp.StatusCode == http.StatusOK
+	})
+
 	// Phase A: Active-load window (2.2s) — inbound TAK burst starts NOW while outbound
 	// sharing writes and echoes advance concurrently alongside 20 Hz telemetry + teleop.
 	stBeforeLoad := rt.TAKService().Stats()

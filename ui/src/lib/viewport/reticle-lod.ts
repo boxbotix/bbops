@@ -191,6 +191,7 @@ export interface OverlayCandidate {
   readonly physicalRadiusM?: number;
   readonly primaryLabel: string;
   readonly secondaryLabel?: string;
+  readonly rangeBearingLabel?: string;
 }
 
 export interface PlannedOverlayItem {
@@ -258,14 +259,14 @@ function estimateCalloutRect(
   const width = Math.max(64, Math.ceil(maxChars * 7) + 8);
   // shortcut: width estimates 7 px per UTF-16 code unit (11 px monospace Latin advance), so wide glyphs (e.g. CJK) can paint past this rect; measure with the canvas font when issue #102 lands.
   // Heights are density-invariant so Pass 1 AABB occlusion preserves strict monotonicity across 0..100 declutter:
-  // - Vehicles paint up to 3 lines: y-4 (ascender y-14), y+10, y+23 (descender y+26) -> height 40.
+  // - Vehicles paint up to 3 lines: y-4 (ascender y-14), y+10, y+23 (descender y+26) -> height 40 (or 2 lines -> height 27 when self omits separation).
   // - Contacts paint up to 2 lines: y-2 (ascender y-12), y+11 (descender y+14) -> height 26.
   if (isOwnship) {
     return {
       x: x + boxHalfPx + 5,
       y: y - 14,
       width,
-      height: 40,
+      height: rangeBearingLabel === "" ? 27 : 40,
     };
   }
   return {
@@ -330,10 +331,9 @@ export function planScreenSpaceOverlays(
       candidate.physicalRadiusM ?? (candidate.isOwnship ? 4 : 6),
       options.zoomPxPerM,
     );
-    const rangeBearingLabel = formatRangeBearingCallout(
-      candidate.rangeM,
-      candidate.bearingDeg,
-    );
+    const rangeBearingLabel =
+      candidate.rangeBearingLabel ??
+      formatRangeBearingCallout(candidate.rangeM, candidate.bearingDeg);
     const calloutRect = estimateCalloutRect(
       candidate.x,
       candidate.y,
@@ -413,8 +413,11 @@ export function planScreenSpaceOverlays(
     const showReticleBox =
       item.isProtected || (item.lod === "articulated" && showCallout);
     const showVectors = item.lod === "articulated" || item.isProtected;
+    const isSelfReference =
+      item.candidate.isOwnship && item.rangeBearingLabel === "";
     const showSecondaryLine =
-      showCallout && (showSecondaryDefault || item.candidate.isSelected);
+      showCallout &&
+      (showSecondaryDefault || item.candidate.isSelected || isSelfReference);
 
     const plannedItem: PlannedOverlayItem = {
       entityId: item.candidate.entityId,
