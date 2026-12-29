@@ -70,8 +70,8 @@ Defines the `bbops` non-retrying operator actuation and velocity teleop capabili
 - **AND** on an unknown domain or lossy word, `internal/control` returns an error before creating that command or sending its `#76 COMMAND_LONG`
 
 #### Scenario: Simulated harness enforces authority gate and 0xB1 custom-mode word validation on DO_SET_MODE
-- **WHEN** `internal/e2eharness` receives `MAV_CMD_DO_SET_MODE` carrying an own-domain non-disarmed `0xB1` word (both when permitted and under direct CRSF override or MCU failsafe), bare `1.0`/`2.0`/`3.0`, a wrong-domain word, or a `Disarmed` word
-- **THEN** the harness keeps its CRSF override and MCU failsafe `MAV_RESULT_TEMPORARILY_REJECTED` gate, accepts decoded own-domain non-disarmed `0xB1` words when that gate permits a mode change, and returns `MAV_RESULT_DENIED` while preserving the current mode for invalid inputs
+- **WHEN** a command-capable (`!PoseLess`) `internal/mocksitl` peer (including disarmed colliding peers) versus a `PoseLess` bench peer receives `MAV_CMD_DO_SET_MODE` carrying `Param1` (`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`) and an own-domain non-disarmed `0xB1` word (under companion authority and under `P1`/`P4`), missing `Param1` flag, bare `1.0`/`2.0`/`3.0`, a wrong-domain word, or a `Disarmed` word
+- **THEN** command-capable (`!PoseLess`) peers enforce `bbstack @ 327a2f15` `Param1` custom-mode flag and f32-exact own-domain non-disarmed `0xB1` word validation, accepting valid words while preserving `P1`/`P4` hardware authority and denying invalid inputs without mutation, whereas `PoseLess` bench peers return `MAV_RESULT_DENIED` on every targeted `#76` without state change
 
 #### Scenario: Silent or post-restart open commands remain isolated from same-sysid activity and ACKs on other vehicle keys
 - **WHEN** vehicle `A` (`sysid = 1`) has an open `pending` or `commit_unknown` command and either goes silent (`link_lost`) or the host restarts (`Recover`), vehicle `B != A` (`sysid = 1`) sends `#0 HEARTBEAT` and `#77 COMMAND_ACK` first, and `A` subsequently returns (alongside session eviction and re-admission checks)

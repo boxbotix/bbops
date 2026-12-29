@@ -551,6 +551,13 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     const banner = page.getByTestId("vehicle-authority-banner").first();
     const controlPanel = page.getByTestId("control-panel");
     const engageBtn = controlPanel.getByTestId("teleop-engage-btn");
+    await expect(banner.getByTestId("authority-badge")).toHaveText(
+      "Autonomous mode active",
+    );
+    await controlPanel.getByTestId("cmd-mode-teleop").click();
+    await expect(
+      controlPanel.getByTestId("control-command-status"),
+    ).toHaveAttribute("data-phase", "confirmed", { timeout: 10_000 });
     await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
     await expect(banner.getByTestId("authority-badge")).toHaveText(
       "Manual control ready",

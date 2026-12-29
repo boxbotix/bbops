@@ -15,6 +15,7 @@ import (
 
 	"github.com/boxbotix/bbops/internal/e2eharness"
 	"github.com/boxbotix/bbops/internal/mavlink"
+	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/gorilla/websocket"
 )
 
@@ -38,7 +39,7 @@ func TestEulerAndGeodesyOraclesAndValidation(t *testing.T) {
 		wantDown := -math.Sin(pitchRad)
 		_ = rollRad
 
-		q := e2eharness.EulerZYXDegToQuaternion(tc[0], tc[1], tc[2])
+		q := mocksitl.EulerZYXDegToQuaternion(tc[0], tc[1], tc[2])
 		w, x, y, z := float64(q[0]), float64(q[1]), float64(q[2]), float64(q[3])
 		norm := math.Sqrt(w*w + x*x + y*y + z*z)
 		if math.Abs(norm-1.0) > 1e-5 {
@@ -73,17 +74,17 @@ func TestEulerAndGeodesyOraclesAndValidation(t *testing.T) {
 	}
 
 	origin := [3]float64{37.7749, -122.4194, 10.0}
-	lla, err := e2eharness.LocalNEDToLLA([3]float64{100.0, 200.0, -50.0}, origin)
+	lla, err := mocksitl.LocalNEDToLLA([3]float64{100.0, 200.0, -50.0}, origin)
 	if err != nil {
 		t.Fatalf("LocalNEDToLLA valid: %v", err)
 	}
 	if lla[0] <= origin[0] || lla[1] <= origin[1] || math.Abs(lla[2]-60.0) > 1e-6 {
 		t.Fatalf("LocalNEDToLLA([100,200,-50]) = %v, expected NE offset and alt=60m", lla)
 	}
-	if _, badErr := e2eharness.LocalNEDToLLA([3]float64{0, 0, 0}, [3]float64{95.0, 0, 0}); badErr == nil {
+	if _, badErr := mocksitl.LocalNEDToLLA([3]float64{0, 0, 0}, [3]float64{95.0, 0, 0}); badErr == nil {
 		t.Fatal("expected LocalNEDToLLA to reject out-of-bounds origin latitude")
 	}
-	if _, badNedErr := e2eharness.LocalNEDToLLA([3]float64{math.NaN(), 0, 0}, origin); badNedErr == nil {
+	if _, badNedErr := mocksitl.LocalNEDToLLA([3]float64{math.NaN(), 0, 0}, origin); badNedErr == nil {
 		t.Fatal("expected LocalNEDToLLA to reject NaN NED component")
 	}
 
@@ -371,7 +372,46 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 		return resp.StatusCode, raw
 	}
 
-	// 1. Engage #84 velocity teleop on Quadcopter (#1) and verify GCS #0 HEARTBEAT + NED motion.
+	// 1. Switch Quadcopter (#1) from startup CompanionAutonomous into CompanionTeleop via Hold Position,
+	//    observe stationary baseline NED North, then engage #84 velocity teleop and verify GCS #0 HEARTBEAT + NED motion.
+	holdStatus, holdRaw := postJSON("/control/command", `{"sysid":1,"action":"hold-position"}`)
+	if holdStatus != http.StatusOK {
+		t.Fatalf("POST hold-position = %d %s", holdStatus, string(holdRaw))
+	}
+	sawTeleopAuthority := false
+	baselineNorth := 0.0
+	haveBaselineNorth := false
+	prepDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(prepDeadline) && (!sawTeleopAuthority || !haveBaselineNorth) {
+		_ = telConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, raw, readErr := telConn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read /ws/telemetry prep: %v", readErr)
+		}
+		var env struct {
+			Subject string          `json:"subject"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(raw, &env) != nil {
+			continue
+		}
+		if strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
+			var ev mavlink.TransitionEvent
+			if json.Unmarshal(env.Payload, &ev) == nil && ev.SysID == 1 && ev.Authority == "companion-teleop" && ev.CompanionMode == "hold-position" {
+				sawTeleopAuthority = true
+			}
+		} else if sawTeleopAuthority && strings.HasPrefix(env.Subject, "bbops.telemetry.") {
+			var tf mavlink.TelemetryFrame
+			if json.Unmarshal(env.Payload, &tf) == nil && tf.SysID == 1 && tf.HasLocalPos {
+				baselineNorth = tf.NEDXYZ[0]
+				haveBaselineNorth = true
+			}
+		}
+	}
+	if !sawTeleopAuthority || !haveBaselineNorth {
+		t.Fatalf("hold-position prep before teleop: sawTeleopAuthority=%v haveBaselineNorth=%v", sawTeleopAuthority, haveBaselineNorth)
+	}
+
 	for range 4 {
 		status, raw := postJSON("/control/teleop", `{"sysid":1,"frame":"local-ned","vx":4.0,"vy":0,"vz":0,"yaw_rate":0,"engage":true}`)
 		if status != http.StatusOK {
@@ -397,13 +437,13 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 		}
 		if json.Unmarshal(raw, &env) == nil && strings.HasPrefix(env.Subject, "bbops.telemetry.") && !strings.HasPrefix(env.Subject, "bbops.telemetry.events.") {
 			var tf mavlink.TelemetryFrame
-			if json.Unmarshal(env.Payload, &tf) == nil && tf.SysID == 1 && tf.HasLocalPos && tf.NEDXYZ[0] > 24.4 {
+			if json.Unmarshal(env.Payload, &tf) == nil && tf.SysID == 1 && tf.HasLocalPos && tf.NEDXYZ[0] > baselineNorth+0.4 {
 				movedNorth = true
 			}
 		}
 	}
 	if !movedNorth {
-		t.Fatal("expected Quadcopter (#1) NED North position to advance under #84 velocity teleop")
+		t.Fatalf("expected Quadcopter (#1) NED North position to advance > +0.4 m beyond baseline %.3f under #84 velocity teleop", baselineNorth)
 	}
 
 	// 2. Inject MAV_CMD_USER_1 350ms companion blackout on sitl-local Quadcopter (#1) -> mcu-failsafe -> restored companion-teleop.
