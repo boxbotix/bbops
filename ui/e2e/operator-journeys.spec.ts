@@ -533,7 +533,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorQuadHoldCmdId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     await expect(page.getByTestId("hud-readout-gs").locator("dd")).toHaveText(
       "0.0 m/s",
@@ -877,7 +877,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorQuadTeleopId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     await expect(page.getByTestId("cmd-mode-teleop")).toHaveClass(
       /\bmode-active\b/,
@@ -1011,7 +1011,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorDisplacedHoldId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     let displacedHoldNed: readonly [number, number, number] = [0, 0, -30];
     await expect
@@ -1046,7 +1046,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorAutoResumeId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     await expect(panel).toHaveAttribute(
       "data-authority",
@@ -1638,7 +1638,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorCurrentApplyId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(2);
     expect(commandPosts[1]).toMatchObject({
@@ -1749,7 +1749,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorPostBlackoutTeleopId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(4);
     await expect(gsReadout).toHaveText("3.0 m/s", { timeout: 5_000 });
