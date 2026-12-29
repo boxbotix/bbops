@@ -29,9 +29,9 @@
     summarizeAnalysisProvenance,
   } from "$lib/cortex/view-model";
   import type { GraphQLClient } from "$lib/graphql";
+  import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
   import {
     type VehicleCollisionIndex,
-    buildVehicleCollisionIndex,
     stepTablistIndex,
   } from "$lib/hud/view-model";
   import {
@@ -51,6 +51,7 @@
     isSigmaContainerMeasurable,
   } from "$lib/skg/sigma-layout";
   import type { SkgStore } from "$lib/stores/skg.svelte";
+  import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import type { ViewportStore } from "$lib/stores/viewport.svelte";
   import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
 
@@ -73,6 +74,7 @@
 
   interface Props {
     skgStore: SkgStore;
+    telemetryStore?: TelemetryStore;
     viewportStore: ViewportStore;
     collisionIndex?: VehicleCollisionIndex | null;
     graphqlClient: GraphQLClient;
@@ -108,6 +110,7 @@
 
   let {
     skgStore,
+    telemetryStore,
     viewportStore,
     collisionIndex: externalCollisionIndex = null,
     graphqlClient,
@@ -197,7 +200,7 @@
   const lookupEntity = (id: string) => skgStore.getEntity(id);
   const collisionIndex = $derived(
     externalCollisionIndex ??
-      buildVehicleCollisionIndex(skgStore.entities.values()),
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore),
   );
 
   const rankedHits = $derived(

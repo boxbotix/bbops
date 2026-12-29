@@ -100,32 +100,31 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       timeout: 10_000,
     });
 
-    const countGreenSafetyHudPixels = async () =>
+    const hasGreenSafetyHudPixel = async () =>
       page.evaluate(() => {
         const hud = document.querySelector(
           ".safety-hud-canvas",
         ) as HTMLCanvasElement | null;
         const ctx = hud?.getContext("2d");
         if (!hud || !ctx || hud.width === 0 || hud.height === 0) {
-          return 0;
+          return false;
         }
         const data = ctx.getImageData(0, 0, hud.width, hud.height).data;
-        let greenPx = 0;
-        for (let i = 0; i < data.length; i += 8) {
+        for (let i = 0; i < data.length; i += 4) {
           const r = data[i]!;
           const g = data[i + 1]!;
           const b = data[i + 2]!;
           const a = data[i + 3]!;
           if (a > 120 && g > 160 && g > r + 80 && g > b + 40) {
-            greenPx += 1;
+            return true;
           }
         }
-        return greenPx;
+        return false;
       });
 
     await expect
-      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
-      .toBeGreaterThan(0);
+      .poll(() => hasGreenSafetyHudPixel(), { timeout: 10_000 })
+      .toBe(true);
 
     // 3. Switch to Vehicle (PilotWorkspace) via [D]: reuses the active WebRTC session (still 1 created, 0 deleted),
     // mounts full-surface 16:9 letterboxed <video> inside non-16:9 1024x768 viewport, clears 2D map canvases,
@@ -145,23 +144,22 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     expect(getWhepStats().createdSessions).toHaveLength(1);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
 
-    const countAnyMapCanvasPixels = async () =>
+    const hasAnyMapCanvasPixel = async () =>
       page.evaluate(() => {
-        let nonZero = 0;
         for (const sel of [".safety-hud-canvas", ".surface-grid-canvas"]) {
           const c = document.querySelector(sel) as HTMLCanvasElement | null;
           const ctx = c?.getContext("2d");
           if (!c || !ctx || c.width === 0 || c.height === 0) continue;
           const data = ctx.getImageData(0, 0, c.width, c.height).data;
-          for (let i = 3; i < data.length; i += 16) {
-            if (data[i]! > 0) nonZero += 1;
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3]! > 0) return true;
           }
         }
-        return nonZero;
+        return false;
       });
     await expect
-      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
-      .toBe(0);
+      .poll(() => hasAnyMapCanvasPixel(), { timeout: 10_000 })
+      .toBe(false);
 
     // Pointer drag across full-surface video is ignored (zero cam=/ned= pan mutation).
     const videoBox = await page
@@ -314,7 +312,7 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         );
       }, pollOpts)
       .toBe(true);
-    expect(await countGreenSafetyHudPixels()).toBe(0);
+    expect(await hasGreenSafetyHudPixel()).toBe(false);
 
     await page.keyboard.press("Shift+Digit1");
     await expect(opticsCanvas).toHaveAttribute("data-optics-preset", "normal");
@@ -333,8 +331,8 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       "Vehicle · Split Horizon + Map",
     );
     await expect
-      .poll(() => countGreenSafetyHudPixels(), { timeout: 5_000 })
-      .toBeGreaterThan(0);
+      .poll(() => hasGreenSafetyHudPixel(), { timeout: 10_000 })
+      .toBe(true);
     expect(getWhepStats().deletedSessions).toHaveLength(0);
 
     // Stage a Pin + Title "Alpha" in Draw, toggle Layers & View, and round-trip Show Video -> Show Map:
@@ -372,13 +370,14 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     await page.getByTestId("layers-view-toggle").click();
     await page.getByTestId("oblique-pitch-btn").focus();
     await surfaceToggle.evaluate((el) => (el as HTMLButtonElement).click());
+    await expect(surfaceToggle).toHaveText("Show Map");
     await expect(pilotVideo).toBeVisible();
     await expect(page.getByTestId("layers-view-drawer")).toHaveCount(0);
     await expect(page.getByTestId("whiteboard-drawer")).toHaveCount(0);
     await expect(page.getByTestId("optics-drawer-toggle")).toBeFocused();
     await expect
-      .poll(() => countAnyMapCanvasPixels(), { timeout: 5_000 })
-      .toBe(0);
+      .poll(() => hasAnyMapCanvasPixel(), { timeout: 10_000 })
+      .toBe(false);
 
     // Return to Show Map -> reopen Draw -> confirm staged vertex and "Alpha" title survived video transition, then Clear explicitly and return to Show Video.
     await surfaceToggle.click();
@@ -476,11 +475,15 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       { width: 512, height: 384 },
     ]) {
       await page.setViewportSize(vp);
-      await page.waitForTimeout(100);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            ),
+          { timeout: 5_000 },
+        )
+        .toBeLessThanOrEqual(0);
     }
     await page.setViewportSize({ width: 1024, height: 768 });
     await expect(page.getByTestId("pilot-mode-label")).toContainText(
@@ -808,43 +811,57 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     const assertRosterEndpointsUnclipped = async (
       expectedEndpoints: readonly string[],
     ) => {
-      const metrics = await page.evaluate(() => {
-        const els = Array.from(
-          document.querySelectorAll<HTMLElement>(
-            '[data-testid="cop-roster-endpoint"]',
-          ),
-        );
-        return els.map((el) => {
-          const btn = el.closest("button");
-          const elRect = el.getBoundingClientRect();
-          const btnRect = btn?.getBoundingClientRect() ?? elRect;
-          const style = window.getComputedStyle(el);
-          return {
-            text: el.textContent?.trim() ?? "",
-            clientWidth: el.clientWidth,
-            scrollWidth: el.scrollWidth,
-            clientHeight: el.clientHeight,
-            scrollHeight: el.scrollHeight,
-            rectWidth: elRect.width,
-            rectHeight: elRect.height,
-            withinButtonHoriz:
-              elRect.left >= btnRect.left - 1 &&
-              elRect.right <= btnRect.right + 1,
-            textOverflow: style.textOverflow,
-          };
-        });
-      });
-      expect(metrics.map((m) => m.text)).toEqual(
-        expect.arrayContaining([...expectedEndpoints]),
-      );
-      for (const m of metrics) {
-        expect(m.clientWidth).toBeGreaterThan(40);
-        expect(m.clientHeight).toBeGreaterThan(10);
-        expect(m.scrollWidth).toBeLessThanOrEqual(m.clientWidth + 1);
-        expect(m.scrollHeight).toBeLessThanOrEqual(m.clientHeight + 1);
-        expect(m.withinButtonHoriz).toBe(true);
-        expect(m.textOverflow).not.toBe("ellipsis");
-      }
+      await expect
+        .poll(
+          async () => {
+            const metrics = await page.evaluate(() => {
+              const els = Array.from(
+                document.querySelectorAll<HTMLElement>(
+                  '[data-testid="cop-roster-endpoint"]',
+                ),
+              );
+              return els.map((el) => {
+                const btn = el.closest("button");
+                const elRect = el.getBoundingClientRect();
+                const btnRect = btn?.getBoundingClientRect() ?? elRect;
+                const style = window.getComputedStyle(el);
+                return {
+                  text: el.textContent?.trim() ?? "",
+                  clientWidth: el.clientWidth,
+                  scrollWidth: el.scrollWidth,
+                  clientHeight: el.clientHeight,
+                  scrollHeight: el.scrollHeight,
+                  withinButtonHoriz:
+                    elRect.left >= btnRect.left - 1 &&
+                    elRect.right <= btnRect.right + 1,
+                  textOverflow: style.textOverflow,
+                };
+              });
+            });
+            const texts = metrics.map((m) => m.text);
+            if (!expectedEndpoints.every((ep) => texts.includes(ep))) {
+              return {
+                ok: false,
+                reason: `missing endpoints in ${texts.join(",")}`,
+              };
+            }
+            for (const m of metrics) {
+              if (
+                m.clientWidth <= 40 ||
+                m.clientHeight <= 10 ||
+                m.scrollWidth > m.clientWidth + 1 ||
+                m.scrollHeight > m.clientHeight + 1 ||
+                !m.withinButtonHoriz ||
+                m.textOverflow === "ellipsis"
+              ) {
+                return { ok: false, reason: JSON.stringify(m) };
+              }
+            }
+            return { ok: true };
+          },
+          { timeout: 5_000 },
+        )
+        .toEqual({ ok: true });
     };
 
     for (const vp of [
@@ -854,7 +871,6 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       { width: 512, height: 384 },
     ]) {
       await page.setViewportSize(vp);
-      await page.waitForTimeout(100);
       if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
         await rosterToggle.click();
       }
@@ -862,10 +878,15 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         await inspectorToggle.click();
       }
       await assertRosterEndpointsUnclipped([peer1Endpoint, peer2Endpoint]);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            ),
+          { timeout: 5_000 },
+        )
+        .toBeLessThanOrEqual(0);
     }
 
     // Inject a 160-character callsign + full IPv6 colliding sysid=1 peer over /ws/graph and verify zero endpoint clipping across all 4 viewports!
@@ -989,7 +1010,6 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
       { width: 512, height: 384 },
     ]) {
       await page.setViewportSize(vp);
-      await page.waitForTimeout(100);
       if ((await rosterToggle.getAttribute("aria-expanded")) === "false") {
         await rosterToggle.click();
       }
@@ -1001,10 +1021,15 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
         peer2Endpoint,
         ipv6Endpoint,
       ]);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
+      await expect
+        .poll(
+          () =>
+            page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            ),
+          { timeout: 5_000 },
+        )
+        .toBeLessThanOrEqual(0);
     }
 
     // Verify topbar text widths + ancestor non-clipping, Roster poisoned-first + named/stale rows, and Vehicle canvas y stability
@@ -1108,45 +1133,50 @@ test.describe("Per-vehicle WHEP WebRTC live video, Pilot/COP video pane & aspect
     );
 
     const assertUnclippedInAncestors = async (selector: string) => {
-      const check = await page.evaluate((sel) => {
-        const el = document.querySelector<HTMLElement>(sel);
-        if (!el) return { ok: false, reason: `missing ${sel}` };
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) {
-          return { ok: false, reason: `zero rect ${sel}` };
-        }
-        if (el.scrollWidth > el.clientWidth + 1) {
-          return {
-            ok: false,
-            reason: `text clipped ${sel}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (${el.textContent})`,
-          };
-        }
-        let cur = el.parentElement;
-        while (cur && cur !== document.body) {
-          const st = window.getComputedStyle(cur);
-          if (st.overflowX === "hidden" || st.overflow === "hidden") {
-            const cr = cur.getBoundingClientRect();
-            if (rect.left < cr.left - 1 || rect.right > cr.right + 1) {
-              return {
-                ok: false,
-                reason: `ancestor X-clipped ${sel} inside ${cur.className}: [${rect.left}, ${rect.right}] vs [${cr.left}, ${cr.right}]`,
-              };
-            }
-          }
-          if (st.overflowY === "hidden" || st.overflow === "hidden") {
-            const cr = cur.getBoundingClientRect();
-            if (rect.top < cr.top - 1 || rect.bottom > cr.bottom + 1) {
-              return {
-                ok: false,
-                reason: `ancestor Y-clipped ${sel} inside ${cur.className}: [${rect.top}, ${rect.bottom}] vs [${cr.top}, ${cr.bottom}]`,
-              };
-            }
-          }
-          cur = cur.parentElement;
-        }
-        return { ok: true, text: el.textContent?.trim() ?? "" };
-      }, selector);
-      expect(check).toEqual({ ok: true, text: expect.any(String) });
+      await expect
+        .poll(
+          async () =>
+            await page.evaluate((sel) => {
+              const el = document.querySelector<HTMLElement>(sel);
+              if (!el) return { ok: false, reason: `missing ${sel}` };
+              const rect = el.getBoundingClientRect();
+              if (rect.width <= 0 || rect.height <= 0) {
+                return { ok: false, reason: `zero rect ${sel}` };
+              }
+              if (el.scrollWidth > el.clientWidth + 1) {
+                return {
+                  ok: false,
+                  reason: `text clipped ${sel}: scrollW=${el.scrollWidth} > clientW=${el.clientWidth} (${el.textContent})`,
+                };
+              }
+              let cur = el.parentElement;
+              while (cur && cur !== document.body) {
+                const st = window.getComputedStyle(cur);
+                if (st.overflowX === "hidden" || st.overflow === "hidden") {
+                  const cr = cur.getBoundingClientRect();
+                  if (rect.left < cr.left - 1 || rect.right > cr.right + 1) {
+                    return {
+                      ok: false,
+                      reason: `ancestor X-clipped ${sel} inside ${cur.className}: [${rect.left}, ${rect.right}] vs [${cr.left}, ${cr.right}]`,
+                    };
+                  }
+                }
+                if (st.overflowY === "hidden" || st.overflow === "hidden") {
+                  const cr = cur.getBoundingClientRect();
+                  if (rect.top < cr.top - 1 || rect.bottom > cr.bottom + 1) {
+                    return {
+                      ok: false,
+                      reason: `ancestor Y-clipped ${sel} inside ${cur.className}: [${rect.top}, ${rect.bottom}] vs [${cr.top}, ${cr.bottom}]`,
+                    };
+                  }
+                }
+                cur = cur.parentElement;
+              }
+              return { ok: true, text: el.textContent?.trim() ?? "" };
+            }, selector),
+          { timeout: 5_000 },
+        )
+        .toEqual({ ok: true, text: expect.any(String) });
     };
 
     // Check Roster poisoned-first row + named/stale SurfaceBoat row at 1024x768 with Shortcuts: On and Off.

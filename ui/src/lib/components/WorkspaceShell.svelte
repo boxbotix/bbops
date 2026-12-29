@@ -30,6 +30,10 @@
   } from "$lib/cortex/session.svelte";
   import { type GraphQLClient, createGraphQLClient } from "$lib/graphql";
   import {
+    buildStoreVehicleCollisionIndex,
+    getTelemetryVehicleKeysForSysId,
+  } from "$lib/hud/store-bindings";
+  import {
     type ActiveVehicleControlPanelState,
     type CopPanelOverrides,
     type CopSoloSection,
@@ -40,7 +44,6 @@
     type FleetFreshnessContext,
     INITIAL_COP_PANEL_OVERRIDES,
     type VehicleCollisionIndex,
-    buildVehicleCollisionIndex,
     measureDistinctTelemetryFreshness,
     resolveCopPanelLayout,
     revealCopInspectorOnSelect,
@@ -229,20 +232,6 @@
     };
   });
 
-  function collectFallbackTelemetryKeysForSysId(
-    store: TelemetryStore,
-    sysid: number,
-  ): ReadonlySet<string> {
-    // eslint-disable-next-line svelte/prefer-svelte-reactivity
-    const keys = new Set<string>();
-    for (const [k, snap] of store.kinematicsByKeyEntries?.() ?? []) {
-      if (snap.sysid === sysid) {
-        keys.add(k);
-      }
-    }
-    return keys;
-  }
-
   $effect(() => {
     const activeStage =
       viewportStore.workspace === "cop" || viewportStore.workspace === "pilot";
@@ -250,8 +239,7 @@
     const vehicles = skgStore.vehicles;
     const telemetryKeysForSelectedSysId =
       isVehicleEntity(selected) && !selected.poisoned
-        ? (telemetryStore.getVehicleKeysForSysId?.(selected.sysid) ??
-          collectFallbackTelemetryKeysForSysId(telemetryStore, selected.sysid))
+        ? getTelemetryVehicleKeysForSysId(telemetryStore, selected.sysid)
         : undefined;
     untrack(() => {
       resolvedVideoStore.setSurfaceActive(activeStage);
@@ -308,17 +296,11 @@
     resolveCopPanelLayout(viewportWidth, viewportHeight, copPanelOverrides),
   );
   let activeControlState = $state<ActiveVehicleControlPanelState | null>(null);
-  const getTelemetryKeysForSysId = (sysid: number): ReadonlySet<string> =>
-    telemetryStore.getVehicleKeysForSysId?.(sysid) ??
-    collectFallbackTelemetryKeysForSysId(telemetryStore, sysid);
   let cachedCollisionSig = "";
   let cachedCollisionIndex: VehicleCollisionIndex =
     EMPTY_VEHICLE_COLLISION_INDEX;
   const collisionIndex = $derived.by<VehicleCollisionIndex>(() => {
-    const next = buildVehicleCollisionIndex(
-      skgStore.entities.values(),
-      getTelemetryKeysForSysId,
-    );
+    const next = buildStoreVehicleCollisionIndex(skgStore, telemetryStore);
     const sig = vehicleCollisionIndexSignature(next);
     if (sig === cachedCollisionSig) {
       return cachedCollisionIndex;
@@ -358,7 +340,8 @@
     getTelemetryLink: (sysid) => telemetryStore.getLinkState(sysid),
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
-    getTelemetryKeysForSysId,
+    getTelemetryKeysForSysId: (sysid) =>
+      getTelemetryVehicleKeysForSysId(telemetryStore, sysid),
     collisionIndex,
     skgStatus: skgStore.status,
     skgSynced: skgStore.synced,

@@ -6,6 +6,11 @@
   import { onMount, tick } from "svelte";
   import TacticalCanvas from "$lib/components/TacticalCanvas.svelte";
   import {
+    buildStoreVehicleCollisionIndex,
+    getTelemetryVehicleKeysForSysId,
+    resolveStoreVehiclePose,
+  } from "$lib/hud/store-bindings";
+  import {
     COP_SOLO_SECTIONS,
     type CopPanelName,
     type CopPanelOverrides,
@@ -16,7 +21,6 @@
     buildExternalContactSummary,
     buildFaultedOwnshipEntries,
     buildVehicleBannerView,
-    buildVehicleCollisionIndex,
     closeCopPanelOnEscape,
     computeFlightMetrics,
     doesVehicleCollide,
@@ -27,7 +31,6 @@
     formatRosterVehicleLabel,
     overlayLatestTelemetryTransition,
     resolveCopPanelLayout,
-    resolveLiveVehiclePose,
     resolveVehicleEndpoint,
     revealCopInspectorOnSelect,
     selectBannerPresentation,
@@ -52,7 +55,6 @@
   import {
     parseVehicleEntityId,
     resolveVehicleKey,
-    telemetryLookupKey,
     telemetryLookupKeyFromParts,
   } from "$lib/uxs";
   import type {
@@ -244,9 +246,7 @@
 
   const collisionIndex = $derived(
     freshnessContext?.collisionIndex ??
-      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
-        telemetryStore.getVehicleKeysForSysId?.(sysid),
-      ),
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore),
   );
 
   const resolvedTelemetryEvents = $derived(
@@ -299,7 +299,7 @@
                 )),
           getTelemetryKeysForSysId:
             freshnessContext.getTelemetryKeysForSysId ??
-            ((sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid)),
+            ((sysid) => getTelemetryVehicleKeysForSysId(telemetryStore, sysid)),
           collisionIndex,
           selectedVideoLive:
             freshnessContext.selectedVideoLive ??
@@ -387,19 +387,9 @@
     if (!selectedVehicle) {
       return null;
     }
-    const lookupKey = telemetryLookupKey(selectedVehicle);
-    const fast = telemetryStore.getKinematics(lookupKey);
-    return resolveLiveVehiclePose(selectedVehicle, {
-      fast,
-      telemetryLink: telemetryStore.getLinkState(lookupKey),
-      telemetryStatus: telemetryStore.status,
-      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetryKinematicsSessionFresh:
-        telemetryStore.hasCurrentSessionKinematics
-          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
-          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
+    return resolveStoreVehiclePose(selectedVehicle, telemetryStore, {
       skgStatus: skgStore.status,
-      nowMs: freshnessContext?.nowMs,
+      freshnessContext,
     });
   });
 
@@ -433,7 +423,7 @@
     getTelemetryLinkByKey: (vkey, sysid) =>
       telemetryStore.getLinkState(telemetryLookupKeyFromParts(vkey, sysid)),
     getTelemetryKeysForSysId: (sysid) =>
-      telemetryStore.getVehicleKeysForSysId?.(sysid),
+      getTelemetryVehicleKeysForSysId(telemetryStore, sysid),
     collisionIndex,
     skgStatus: skgStore.status,
     skgSynced: skgStore.synced,

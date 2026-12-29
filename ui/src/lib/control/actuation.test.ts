@@ -474,6 +474,11 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         '[data-testid="control-panel"]',
       ) as HTMLElement;
       expect(controlPanelEl.dataset.engaged).toBe("true");
+      // Movement key remains actively held with nonzero axes immediately before the independent P1 WS #1 edge.
+      expect(
+        hostEl.querySelector('[data-testid="teleop-axes-readout"]')
+          ?.textContent,
+      ).toContain("vy: 4.0 m/s");
       const timersBeforePreempt = vi.getTimerCount();
       const preemptFrame = buildTransitionFrame(1, {
         seq: 2,

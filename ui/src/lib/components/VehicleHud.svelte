@@ -4,6 +4,7 @@
 -->
 <script lang="ts">
   import { onMount } from "svelte";
+  import { resolveStoreVehiclePose } from "$lib/hud/store-bindings";
   import {
     type ResolvedVehiclePose,
     type VehicleCollisionIndex,
@@ -13,13 +14,11 @@
     formatVehicleHudReadouts,
     overlayLatestTelemetryTransition,
     quaternionToEulerDeg,
-    resolveLiveVehiclePose,
     resolveVehicleEndpoint,
     shouldRefreshHudReadout,
   } from "$lib/hud/view-model";
   import type { VehicleEntityState } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
-  import { telemetryLookupKey } from "$lib/uxs";
   import {
     type UiTheme,
     resolveCanvasThemePalette,
@@ -134,14 +133,7 @@
     currentVehicle: VehicleEntityState,
     nowMs: number,
   ): ResolvedVehiclePose {
-    const lookupKey = telemetryLookupKey(currentVehicle);
-    return resolveLiveVehiclePose(currentVehicle, {
-      fast: telemetryStore.getKinematics(lookupKey),
-      telemetryLink: telemetryStore.getLinkState(lookupKey),
-      telemetryStatus: telemetryStore.status,
-      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetryKinematicsSessionFresh:
-        telemetryStore.hasCurrentSessionKinematics?.(lookupKey),
+    return resolveStoreVehiclePose(currentVehicle, telemetryStore, {
       skgStatus,
       nowMs,
     });
