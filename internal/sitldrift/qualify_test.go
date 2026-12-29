@@ -14,6 +14,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -21,6 +24,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,8 +32,10 @@ import (
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/host"
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/mavlink"
 	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/boxbotix/bbops/internal/sitldrift"
+	"github.com/boxbotix/bbops/internal/uxsvocab"
 )
 
 const testHelperRoleEnv = "BBOPS_SITLDRIFT_TEST_ROLE"
@@ -39,6 +45,7 @@ type passiveSITLOptions struct {
 	keepTrunkHealthyDuringBlackout   bool
 	disableBlackoutFailsafeIncrement bool
 	disableDeadmanClamp              bool
+	transientDisarmDuringBlackout    bool
 }
 
 type liveVehicleContractOverlay struct {
@@ -445,6 +452,11 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 										vhb.Custom.CompanionMode = mavcodec.ModeTeleopVelocity
 										mutated = true
 									}
+									if opts.transientDisarmDuringBlackout &&
+										(vhb.Custom.ControlAuthority == mavcodec.AuthorityMCUFailsafe || !vhb.Custom.HealthFlags.CompanionTrunkHealthy) {
+										vhb.Armed = false
+										mutated = true
+									}
 									if opts.disableBlackoutP4 && vhb.Custom.ControlAuthority == mavcodec.AuthorityMCUFailsafe {
 										vhb.Custom.ControlAuthority = mavcodec.AuthorityCompanionTeleop
 										if opts.keepTrunkHealthyDuringBlackout {
@@ -828,6 +840,23 @@ func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
 			},
 			wantErrSubstr: "ordered post-blackout fault-onset",
 		},
+		{
+			name: "interim disarm then uncommanded re-arm on direct-p4 blackout path fails permanently",
+			opts: passiveSITLOptions{
+				transientDisarmDuringBlackout: true,
+			},
+			requireDirectP4: true,
+			wantErrSubstr:   "unexpectedly disarmed",
+		},
+		{
+			name: "interim disarm then uncommanded re-arm on inferred-trunk-blackout path fails permanently",
+			opts: passiveSITLOptions{
+				disableBlackoutP4:             true,
+				transientDisarmDuringBlackout: true,
+			},
+			requireDirectP4: false,
+			wantErrSubstr:   "unexpectedly disarmed",
+		},
 	}
 
 	for _, tc := range cases {
@@ -846,6 +875,466 @@ func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
 			}
 		})
 	}
+
+	// Positive control for inferred-trunk-blackout without interim disarm: confirms the inferred
+	// negative case above fails specifically because of the interim disarm rather than P4 masking.
+	t.Run("armed inferred-trunk-blackout without interim disarm succeeds when direct-p4 is not required", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		baseURL := startInProcessBridgedStack(t, ctx, 3, passiveSITLOptions{
+			disableBlackoutP4: true,
+		})
+		rep, err := sitldrift.QualifyHTTPStack(ctx, baseURL, sitldrift.QualifyOptions{
+			StageTimeout:            6 * time.Second,
+			PhysicsTimeout:          2500 * time.Millisecond,
+			PollInterval:            25 * time.Millisecond,
+			RequireDirectBlackoutP4: false,
+		})
+		if err != nil {
+			t.Fatalf("QualifyHTTPStack(inferred-trunk-blackout armed) failed: %v", err)
+		}
+		if rep.BoatBlackoutEvidence != sitldrift.BlackoutEvidenceInferredTrunkDrop {
+			t.Fatalf("BoatBlackoutEvidence = %q, want %q", rep.BoatBlackoutEvidence, sitldrift.BlackoutEvidenceInferredTrunkDrop)
+		}
+	})
+
+	// GraphQL-only single-poll transient disarm followed by armed P2 recovery (while WS events stay armed):
+	// proves the GraphQL disarm failure is retained permanently across polls rather than treated as retryable.
+	t.Run("single disarmed GraphQL sample during blackout fails permanently even when WS events stay armed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		upstreamBaseURL := startInProcessBridgedStack(t, ctx, 3, passiveSITLOptions{})
+		targetURL, err := url.Parse(upstreamBaseURL)
+		if err != nil {
+			t.Fatalf("url.Parse(%s): %v", upstreamBaseURL, err)
+		}
+
+		var (
+			blackoutSent     atomic.Bool
+			injectedGQLFalse atomic.Bool
+		)
+		proxy := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(targetURL)
+				pr.Out.Header.Set("Origin", upstreamBaseURL)
+				pr.Out.Header.Del("Accept-Encoding")
+				if pr.Out.Method == http.MethodPost && pr.Out.URL.Path == control.CommandFrontDoorPath && pr.Out.Body != nil {
+					raw, rErr := io.ReadAll(pr.Out.Body)
+					_ = pr.Out.Body.Close()
+					if rErr == nil {
+						if bytes.Contains(raw, []byte(control.ActionSITLCompanionBlackout)) {
+							blackoutSent.Store(true)
+						}
+						pr.Out.Body = io.NopCloser(bytes.NewReader(raw))
+						pr.Out.ContentLength = int64(len(raw))
+					}
+				}
+			},
+		}
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if !blackoutSent.Load() || injectedGQLFalse.Load() || resp.Request == nil || resp.Request.URL.Path != "/graph-gateway/graphql" {
+				return nil
+			}
+			raw, rErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if rErr != nil {
+				return rErr
+			}
+			var payload map[string]any
+			if json.Unmarshal(raw, &payload) == nil {
+				dataMap, _ := payload["data"].(map[string]any)
+				entOuter, _ := dataMap["entity"].(map[string]any)
+				entInner, _ := entOuter["entity"].(map[string]any)
+				triplesList, _ := entInner["triples"].([]any)
+				isBoat := false
+				armedIdx := -1
+				for idx, item := range triplesList {
+					tr, _ := item.(map[string]any)
+					if tr["predicate"] == uxsvocab.PredicateDomainKind && tr["object"] == uxsvocab.DomainSurfaceBoat {
+						isBoat = true
+					}
+					if tr["predicate"] == uxsvocab.PredicateHealthArmed && tr["object"] == true {
+						armedIdx = idx
+					}
+				}
+				if isBoat && armedIdx >= 0 && injectedGQLFalse.CompareAndSwap(false, true) {
+					if tr, ok := triplesList[armedIdx].(map[string]any); ok {
+						tr["object"] = false
+					}
+					if rewritten, mErr := json.Marshal(payload); mErr == nil {
+						raw = rewritten
+					}
+				}
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			resp.ContentLength = int64(len(raw))
+			resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+			return nil
+		}
+		srv := httptest.NewServer(proxy)
+		defer srv.Close()
+
+		_, qErr := sitldrift.QualifyHTTPStack(ctx, srv.URL, sitldrift.QualifyOptions{
+			StageTimeout:            6 * time.Second,
+			PhysicsTimeout:          2500 * time.Millisecond,
+			PollInterval:            25 * time.Millisecond,
+			RequireDirectBlackoutP4: true,
+		})
+		if !injectedGQLFalse.Load() {
+			t.Fatal("reverse proxy never intercepted a post-blackout SurfaceBoat GraphQL armed=true response")
+		}
+		if qErr == nil || !strings.Contains(qErr.Error(), "unexpectedly disarmed in GraphQL ENTITY_STATES") {
+			t.Fatalf("QualifyHTTPStack(transient GraphQL disarm) err = %v, want permanent GraphQL disarm error", qErr)
+		}
+	})
+}
+
+func makeBlackoutEvent(rev uint64, armed bool, authority string, trunkHealthy bool, kind string) mavlink.TransitionEvent {
+	if kind == "" {
+		kind = mavlink.EventKindHeartbeatEdge
+	}
+	return mavlink.TransitionEvent{
+		SysID:          3,
+		Kind:           kind,
+		Armed:          armed,
+		Authority:      authority,
+		ObservationRev: rev,
+		Flags: uxsvocab.HealthFlags{
+			CompanionTrunkHealthy: trunkHealthy,
+		},
+	}
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func TestOrderedBlackoutHistoryEvaluator(t *testing.T) {
+	cases := []struct {
+		name         string
+		cutoffRev    uint64
+		events       []mavlink.TransitionEvent
+		wantKind     string
+		wantComplete bool
+		wantErr      bool
+	}{
+		{
+			name:      "ordered direct-p4 followed by newer armed healthy P2 succeeds",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     sitldrift.BlackoutEvidenceDirectP4,
+			wantComplete: true,
+		},
+		{
+			name:      "ordered inferred-trunk-blackout followed by newer armed healthy P2 succeeds",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     sitldrift.BlackoutEvidenceInferredTrunkDrop,
+			wantComplete: true,
+		},
+		{
+			name:      "late P4 at rev 13 after inferred recovery at rev 12 without subsequent P2 does not complete or claim direct-p4",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+				makeBlackoutEvent(13, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+			},
+			wantKind:     "",
+			wantComplete: false,
+		},
+		{
+			name:      "late trunk-unhealthy P2 at rev 13 after recovery at rev 12 clears recovery until healthy P2 returns",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+				makeBlackoutEvent(13, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+			},
+			wantKind:     "",
+			wantComplete: false,
+		},
+		{
+			name:      "late P4 at rev 13 followed by newer armed healthy P2 recovery at rev 14 recovers as direct-p4",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+				makeBlackoutEvent(13, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(14, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     sitldrift.BlackoutEvidenceDirectP4,
+			wantComplete: true,
+		},
+		{
+			name:      "stale P4 at rev 9 at-or-below cutoff 10 between rev 11 and rev 12 does not upgrade inferred recovery to direct-p4",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(9, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     sitldrift.BlackoutEvidenceInferredTrunkDrop,
+			wantComplete: true,
+		},
+		{
+			name:      "out-of-order stale P4 above cutoff (rev 9 after rev 11 with cutoff 8) does not upgrade inferred recovery to direct-p4",
+			cutoffRev: 8,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(9, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     sitldrift.BlackoutEvidenceInferredTrunkDrop,
+			wantComplete: true,
+		},
+		{
+			name:      "fault at cutoff revision 10 followed by healthy P2 at 11 requires post-cutoff fault",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(10, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     "",
+			wantComplete: false,
+		},
+		{
+			name:      "same-revision fault and healthy P2 requires recovery strictly after qualifying fault revision",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantKind:     "",
+			wantComplete: false,
+		},
+		{
+			name:      "disarmed direct-p4 followed by failsafe increment and armed P2 recovery fails permanently",
+			cutoffRev: 112,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(113, false, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(114, false, uxsvocab.AuthorityMCUFailsafe, false, mavlink.EventKindFailsafeIncrement),
+				makeBlackoutEvent(118, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantErr: true,
+		},
+		{
+			name:      "disarmed inferred-trunk-blackout followed by armed P2 recovery fails permanently",
+			cutoffRev: 112,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(113, false, uxsvocab.AuthorityCompanionTeleop, false, ""),
+				makeBlackoutEvent(118, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantErr: true,
+		},
+		{
+			name:      "disarm after recovery within blackout window fails permanently",
+			cutoffRev: 10,
+			events: []mavlink.TransitionEvent{
+				makeBlackoutEvent(11, true, uxsvocab.AuthorityMCUFailsafe, false, ""),
+				makeBlackoutEvent(12, true, uxsvocab.AuthorityCompanionTeleop, true, ""),
+				makeBlackoutEvent(13, false, uxsvocab.AuthorityCompanionTeleop, true, ""),
+			},
+			wantErr: true,
+		},
+	}
+
+	var (
+		reachedFatal    bool
+		reachedDirect   bool
+		reachedInferred bool
+		reachedPending  bool
+	)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKind, gotComplete, err := sitldrift.EvaluateOrderedBlackoutHistory(tc.events, tc.cutoffRev)
+			refKind, refComplete, refFatal := referenceBlackoutOracle(tc.events, tc.cutoffRev)
+			if (err != nil) != refFatal || gotKind != refKind || gotComplete != refComplete {
+				t.Fatalf(
+					"EvaluateOrderedBlackoutHistory(%s) = (%q, %v, %v) disagreed with reference oracle (%q, %v, fatal=%v)",
+					tc.name,
+					gotKind,
+					gotComplete,
+					err,
+					refKind,
+					refComplete,
+					refFatal,
+				)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("EvaluateOrderedBlackoutHistory(%s) = (%q, %v, nil), want fatal disarm error", tc.name, gotKind, gotComplete)
+				}
+				reachedFatal = true
+				return
+			}
+			if err != nil || gotKind != tc.wantKind || gotComplete != tc.wantComplete {
+				t.Fatalf(
+					"EvaluateOrderedBlackoutHistory(%s) = (%q, %v, %v), want (%q, %v, nil)",
+					tc.name,
+					gotKind,
+					gotComplete,
+					err,
+					tc.wantKind,
+					tc.wantComplete,
+				)
+			}
+			switch {
+			case !gotComplete:
+				reachedPending = true
+			case gotKind == sitldrift.BlackoutEvidenceDirectP4:
+				reachedDirect = true
+			case gotKind == sitldrift.BlackoutEvidenceInferredTrunkDrop:
+				reachedInferred = true
+			}
+		})
+	}
+	if !reachedFatal || !reachedDirect || !reachedInferred || !reachedPending {
+		t.Fatalf(
+			"incomplete boundary reach across blackout history partitions: fatal=%v direct=%v inferred=%v pending=%v",
+			reachedFatal,
+			reachedDirect,
+			reachedInferred,
+			reachedPending,
+		)
+	}
+}
+
+func referenceBlackoutOracle(events []mavlink.TransitionEvent, cutoff uint64) (string, bool, bool) {
+	// Independent two-stage reference model over filtered monotonic post-cutoff stream:
+	// 1. Any post-cutoff event (!Armed && ObservationRev > cutoff) is a fatal disarm.
+	// 2. Project strictly post-cutoff, monotonic-nondecreasing revisions into canonical observations.
+	// 3. Walk canonical observations to locate the final state: complete iff currently recovered
+	//    from a preceding fault window at strictly lower revision with no trailing fault or non-P2 state.
+	var filtered []mavlink.TransitionEvent
+	var highWater uint64
+	for _, ev := range events {
+		if ev.ObservationRev <= cutoff {
+			continue
+		}
+		if !ev.Armed {
+			return "", false, true
+		}
+		if ev.ObservationRev < highWater {
+			continue
+		}
+		highWater = ev.ObservationRev
+		filtered = append(filtered, ev)
+	}
+
+	type segment struct {
+		hasP4   bool
+		lastRev uint64
+	}
+	var (
+		curFault *segment
+		doneKind string
+	)
+	for _, ev := range filtered {
+		p4 := ev.Authority == uxsvocab.AuthorityMCUFailsafe
+		unhealthy := !ev.Flags.CompanionTrunkHealthy
+		if p4 || unhealthy {
+			if curFault == nil {
+				curFault = &segment{}
+				doneKind = ""
+			}
+			if p4 {
+				curFault.hasP4 = true
+			}
+			curFault.lastRev = ev.ObservationRev
+			continue
+		}
+		if curFault != nil {
+			if ev.ObservationRev > curFault.lastRev && ev.Authority == uxsvocab.AuthorityCompanionTeleop {
+				if curFault.hasP4 {
+					doneKind = sitldrift.BlackoutEvidenceDirectP4
+				} else {
+					doneKind = sitldrift.BlackoutEvidenceInferredTrunkDrop
+				}
+				curFault = nil
+			}
+			continue
+		}
+		if doneKind != "" && ev.Authority != uxsvocab.AuthorityCompanionTeleop {
+			doneKind = ""
+		}
+	}
+	if doneKind == "" {
+		return "", false, false
+	}
+	return doneKind, true, false
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func FuzzEvaluateOrderedBlackoutHistory(f *testing.F) {
+	// Each 2-byte pair encodes one TransitionEvent:
+	//   byte 0: ObservationRev (0..31)
+	//   byte 1: bit0=Armed, bits1..2=Authority (0=P2, 1=P4, 2=autonomous, 3=crsf), bit3=TrunkHealthy
+	f.Add(uint8(10), []byte{11, 0x03, 12, 0x09})           // direct-p4 -> armed healthy P2
+	f.Add(uint8(10), []byte{11, 0x01, 12, 0x09})           // inferred -> armed healthy P2
+	f.Add(uint8(10), []byte{11, 0x01, 12, 0x09, 13, 0x03}) // late P4 at 13 after recovery at 12
+	f.Add(uint8(10), []byte{11, 0x01, 9, 0x03, 12, 0x09})  // stale P4 at 9
+	f.Add(uint8(10), []byte{11, 0x02, 12, 0x09})           // disarmed P4 -> armed healthy P2
+	f.Add(uint8(10), []byte{11, 0x00, 12, 0x09})           // disarmed unhealthy P2 -> armed healthy P2
+
+	authorities := [4]string{
+		uxsvocab.AuthorityCompanionTeleop,
+		uxsvocab.AuthorityMCUFailsafe,
+		uxsvocab.AuthorityCompanionAutonomous,
+		uxsvocab.AuthorityDirectCRSFOverride,
+	}
+
+	var (
+		sawFatal    bool
+		sawDirect   bool
+		sawInferred bool
+		sawPending  bool
+	)
+	f.Fuzz(func(t *testing.T, cutoffRaw uint8, packed []byte) {
+		cutoff := uint64(cutoffRaw & 0x1f)
+		events := make([]mavlink.TransitionEvent, 0, len(packed)/2)
+		for i := 0; i+1 < len(packed) && len(events) < 32; i += 2 {
+			rev := uint64(packed[i] & 0x1f)
+			flagsByte := packed[i+1]
+			armed := (flagsByte & 0x01) != 0
+			auth := authorities[(flagsByte>>1)&0x03]
+			trunkHealthy := (flagsByte & 0x08) != 0
+			events = append(events, makeBlackoutEvent(rev, armed, auth, trunkHealthy, ""))
+		}
+
+		gotKind, gotOK, gotErr := sitldrift.EvaluateOrderedBlackoutHistory(events, cutoff)
+		wantKind, wantOK, wantFatal := referenceBlackoutOracle(events, cutoff)
+		if (gotErr != nil) != wantFatal || gotKind != wantKind || gotOK != wantOK {
+			t.Fatalf(
+				"cutoff=%d events=%+v: got=(%q, %v, err=%v), want=(%q, %v, fatal=%v)",
+				cutoff,
+				events,
+				gotKind,
+				gotOK,
+				gotErr,
+				wantKind,
+				wantOK,
+				wantFatal,
+			)
+		}
+		switch {
+		case gotErr != nil:
+			sawFatal = true
+		case gotOK && gotKind == sitldrift.BlackoutEvidenceDirectP4:
+			sawDirect = true
+		case gotOK && gotKind == sitldrift.BlackoutEvidenceInferredTrunkDrop:
+			sawInferred = true
+		default:
+			sawPending = true
+		}
+	})
+	_ = sawFatal
+	_ = sawDirect
+	_ = sawInferred
+	_ = sawPending
 }
 
 func extractWorkflowStepScript(t *testing.T, workflowText, stepID string) string {
@@ -988,137 +1477,328 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		t.Fatalf("UpstreamBBStackCommit extraction = %v, want %q", pinMatch, mocksitl.UpstreamBBStackCommit)
 	}
 
-	// 2. Execute extracted leg-summary and compare-drift shell scripts across:
-	//    (a) both-fail (qualify-test failing on both legs -> neither leg nor comparison claims upstream-only drift),
-	//    (b) main-only failure (pinned=success, main=failure -> comparison reports upstream-main-drift),
-	//    (c) build failure (if: always() leg-summary runs when build fails and qualify-test is skipped, both for
-	//        both-fail build errors and main-only build errors),
-	//    (d) all-pass (pinned=success, main=success -> exit 0, no-drift).
+	// 2. Execute extracted leg-summary and compare-drift shell scripts across all stage outcomes,
+	//    missing/cancelled/skipped outputs, one-sided setup/build/qualify failures, both-fail, and all-pass.
 	legSummaryScript := extractWorkflowStepScript(t, text, "leg-summary")
 	compareScript := extractWorkflowStepScript(t, text, "compare-drift")
 
-	// (a) Build failure on a leg (qualify-test skipped): leg-summary records failed_stage=build without guessing drift.
-	legBuildCode, legBuildOut, legBuildSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
-		"MATRIX_TARGET":            "main",
-		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
-		"BBSTACK_SHA_OVERRIDE":     "2222222222222222222222222222222222222222",
-		"PREFLIGHT_OUTCOME":        "success",
-		"RESOLVE_OUTCOME":          "success",
-		"CHECKOUT_BBSTACK_OUTCOME": "success",
-		"SETUP_GO_OUTCOME":         "success",
-		"RUST_OUTCOME":             "success",
-		"BUILD_OUTCOME":            "failure",
-		"QUALIFY_OUTCOME":          "skipped",
-	})
-	if legBuildCode != 0 || legBuildOut["leg_result"] != "failure" || legBuildOut["failed_stage"] != "build" {
-		t.Fatalf("build-failure leg-summary = (code=%d, out=%v, sum=%s)", legBuildCode, legBuildOut, legBuildSum)
-	}
-	if !strings.Contains(legBuildSum, "`build`") || strings.Contains(strings.ToLower(legBuildSum), "upstream main drift") {
-		t.Fatalf("per-leg build failure summary guessed cross-leg drift or omitted stage:\n%s", legBuildSum)
+	allSuccessLegEnv := func(target, bbstackSHA string) map[string]string {
+		return map[string]string{
+			"MATRIX_TARGET":            target,
+			"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
+			"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
+			"BBSTACK_SHA_OVERRIDE":     bbstackSHA,
+			"CHECKOUT_BBOPS_OUTCOME":   "success",
+			"PREFLIGHT_OUTCOME":        "success",
+			"RESOLVE_OUTCOME":          "success",
+			"CHECKOUT_BBSTACK_OUTCOME": "success",
+			"SETUP_GO_OUTCOME":         "success",
+			"RUST_OUTCOME":             "success",
+			"BUILD_OUTCOME":            "success",
+			"QUALIFY_OUTCOME":          "success",
+		}
 	}
 
-	// (b) Both-fail at qualify-test: comparison exits 1 with both-legs-failed and NEVER claims upstream-main-drift.
-	_, pinnedFailOut, pinnedFailSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
-		"MATRIX_TARGET":            "pinned",
-		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
-		"BBSTACK_SHA_OVERRIDE":     mocksitl.UpstreamBBStackCommit,
-		"PREFLIGHT_OUTCOME":        "success",
-		"RESOLVE_OUTCOME":          "success",
-		"CHECKOUT_BBSTACK_OUTCOME": "success",
-		"SETUP_GO_OUTCOME":         "success",
-		"RUST_OUTCOME":             "success",
-		"BUILD_OUTCOME":            "success",
-		"QUALIFY_OUTCOME":          "failure",
-	})
-	_, mainFailOut, mainFailSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
-		"MATRIX_TARGET":            "main",
-		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
-		"BBSTACK_SHA_OVERRIDE":     "2222222222222222222222222222222222222222",
-		"PREFLIGHT_OUTCOME":        "success",
-		"RESOLVE_OUTCOME":          "success",
-		"CHECKOUT_BBSTACK_OUTCOME": "success",
-		"SETUP_GO_OUTCOME":         "success",
-		"RUST_OUTCOME":             "success",
-		"BUILD_OUTCOME":            "success",
-		"QUALIFY_OUTCOME":          "failure",
-	})
-	if strings.Contains(strings.ToLower(pinnedFailSum), "upstream main drift") || strings.Contains(strings.ToLower(mainFailSum), "upstream main drift") {
-		t.Fatalf("per-leg failure summaries must not guess cross-leg cause:\npinned=%s\nmain=%s", pinnedFailSum, mainFailSum)
+	legCases := []struct {
+		name       string
+		target     string
+		overrides  map[string]string
+		wantResult string
+		wantStage  string
+	}{
+		{
+			name:   "checkout-bbops failure with skipped preflight records checkout-bbops instead of preflight-secret",
+			target: "main",
+			overrides: map[string]string{
+				"CHECKOUT_BBOPS_OUTCOME":   "failure",
+				"PREFLIGHT_OUTCOME":        "skipped",
+				"RESOLVE_OUTCOME":          "skipped",
+				"CHECKOUT_BBSTACK_OUTCOME": "skipped",
+				"SETUP_GO_OUTCOME":         "skipped",
+				"RUST_OUTCOME":             "skipped",
+				"BUILD_OUTCOME":            "skipped",
+				"QUALIFY_OUTCOME":          "skipped",
+			},
+			wantResult: "failure",
+			wantStage:  "checkout-bbops",
+		},
+		{
+			name:   "cancelled checkout-bbops with skipped preflight records cancelled result at checkout-bbops",
+			target: "pinned",
+			overrides: map[string]string{
+				"CHECKOUT_BBOPS_OUTCOME":   "cancelled",
+				"PREFLIGHT_OUTCOME":        "skipped",
+				"RESOLVE_OUTCOME":          "skipped",
+				"CHECKOUT_BBSTACK_OUTCOME": "skipped",
+				"SETUP_GO_OUTCOME":         "skipped",
+				"RUST_OUTCOME":             "skipped",
+				"BUILD_OUTCOME":            "skipped",
+				"QUALIFY_OUTCOME":          "skipped",
+			},
+			wantResult: "cancelled",
+			wantStage:  "checkout-bbops",
+		},
+		{
+			name:   "missing checkout-bbops outcome fails closed as missing rather than success",
+			target: "main",
+			overrides: map[string]string{
+				"CHECKOUT_BBOPS_OUTCOME": "",
+			},
+			wantResult: "missing",
+			wantStage:  "checkout-bbops",
+		},
+		{
+			name:   "skipped qualify-test without prior failure records skipped rather than explicit failure",
+			target: "main",
+			overrides: map[string]string{
+				"QUALIFY_OUTCOME": "skipped",
+			},
+			wantResult: "skipped",
+			wantStage:  "qualify-test",
+		},
+		{
+			name:   "setup-go failure with skipped downstream steps records setup-go",
+			target: "main",
+			overrides: map[string]string{
+				"SETUP_GO_OUTCOME": "failure",
+				"RUST_OUTCOME":     "skipped",
+				"BUILD_OUTCOME":    "skipped",
+				"QUALIFY_OUTCOME":  "skipped",
+			},
+			wantResult: "failure",
+			wantStage:  "setup-go",
+		},
+		{
+			name:   "build failure with skipped qualify-test records build",
+			target: "main",
+			overrides: map[string]string{
+				"BUILD_OUTCOME":   "failure",
+				"QUALIFY_OUTCOME": "skipped",
+			},
+			wantResult: "failure",
+			wantStage:  "build",
+		},
+		{
+			name:   "qualify-test failure records qualify-test",
+			target: "main",
+			overrides: map[string]string{
+				"QUALIFY_OUTCOME": "failure",
+			},
+			wantResult: "failure",
+			wantStage:  "qualify-test",
+		},
+		{
+			name:       "all stages success records success and none",
+			target:     "pinned",
+			overrides:  nil,
+			wantResult: "success",
+			wantStage:  "none",
+		},
 	}
 
-	bothFailCode, bothFailOut, bothFailSum := runWorkflowShellStep(t, compareScript, map[string]string{
-		"PINNED_RESULT":      pinnedFailOut["leg_result"],
-		"PINNED_STAGE":       pinnedFailOut["failed_stage"],
-		"PINNED_BBSTACK_SHA": pinnedFailOut["bbstack_sha"],
-		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
-		"MAIN_RESULT":        mainFailOut["leg_result"],
-		"MAIN_STAGE":         mainFailOut["failed_stage"],
-		"MAIN_BBSTACK_SHA":   mainFailOut["bbstack_sha"],
-	})
-	if bothFailCode == 0 || bothFailOut["classification"] != "both-legs-failed" || strings.Contains(bothFailSum, "`upstream-main-drift`") {
-		t.Fatalf("both-fail compare = (code=%d, out=%v, sum=%s), want exit!=0 both-legs-failed without upstream-main-drift", bothFailCode, bothFailOut, bothFailSum)
+	for _, lc := range legCases {
+		env := allSuccessLegEnv(lc.target, "2222222222222222222222222222222222222222")
+		for k, v := range lc.overrides {
+			env[k] = v
+		}
+		code, out, sum := runWorkflowShellStep(t, legSummaryScript, env)
+		if code != 0 || out["leg_result"] != lc.wantResult || out["failed_stage"] != lc.wantStage {
+			t.Fatalf("%s: leg-summary = (code=%d, out=%v, sum=%s), want (%s, %s)", lc.name, code, out, sum, lc.wantResult, lc.wantStage)
+		}
+		if strings.Contains(strings.ToLower(sum), "upstream main drift") || strings.Contains(strings.ToLower(sum), "upstream-main-drift") {
+			t.Fatalf("%s: per-leg summary must never guess cross-leg drift:\n%s", lc.name, sum)
+		}
 	}
 
-	// (c) Both-fail at build: comparison exits 1 with both-legs-failed naming build stage.
-	bothBuildCode, bothBuildOut, bothBuildSum := runWorkflowShellStep(t, compareScript, map[string]string{
-		"PINNED_RESULT":      "failure",
-		"PINNED_STAGE":       "build",
-		"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
-		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
-		"MAIN_RESULT":        legBuildOut["leg_result"],
-		"MAIN_STAGE":         legBuildOut["failed_stage"],
-		"MAIN_BBSTACK_SHA":   legBuildOut["bbstack_sha"],
-	})
-	if bothBuildCode == 0 || bothBuildOut["classification"] != "both-legs-failed" || !strings.Contains(bothBuildSum, "`build`") {
-		t.Fatalf("both-build-fail compare = (code=%d, out=%v, sum=%s)", bothBuildCode, bothBuildOut, bothBuildSum)
+	compareCases := []struct {
+		name               string
+		pinnedResult       string
+		pinnedStage        string
+		mainResult         string
+		mainStage          string
+		wantExitZero       bool
+		wantClassification string
+	}{
+		{
+			name:               "all-pass succeeds with no-drift",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       true,
+			wantClassification: "no-drift",
+		},
+		{
+			name:               "pinned success + main qualify-test failure attributes upstream-main-drift",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "failure",
+			mainStage:          "qualify-test",
+			wantExitZero:       false,
+			wantClassification: "upstream-main-drift",
+		},
+		{
+			name:               "pinned success + main build failure retains main-build-failed without claiming upstream-main-drift",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "failure",
+			mainStage:          "build",
+			wantExitZero:       false,
+			wantClassification: "main-build-failed",
+		},
+		{
+			name:               "pinned build failure + main success retains pinned-build-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "build",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       false,
+			wantClassification: "pinned-build-failed",
+		},
+		{
+			name:               "pinned qualify-test failure + main success reports pinned-only-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "qualify-test",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       false,
+			wantClassification: "pinned-only-failed",
+		},
+		{
+			name:               "both legs failing qualify-test reports both-legs-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "qualify-test",
+			mainResult:         "failure",
+			mainStage:          "qualify-test",
+			wantExitZero:       false,
+			wantClassification: "both-legs-failed",
+		},
+		{
+			name:               "both legs failing build reports both-legs-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "build",
+			mainResult:         "failure",
+			mainStage:          "build",
+			wantExitZero:       false,
+			wantClassification: "both-legs-failed",
+		},
+		{
+			name:               "pinned success + main checkout-bbops failure reports neutral setup-failed",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "failure",
+			mainStage:          "checkout-bbops",
+			wantExitZero:       false,
+			wantClassification: "setup-failed",
+		},
+		{
+			name:               "pinned success + main checkout-bbstack failure reports neutral setup-failed",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "failure",
+			mainStage:          "checkout-bbstack",
+			wantExitZero:       false,
+			wantClassification: "setup-failed",
+		},
+		{
+			name:               "pinned success + main setup-go failure reports neutral setup-failed",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "failure",
+			mainStage:          "setup-go",
+			wantExitZero:       false,
+			wantClassification: "setup-failed",
+		},
+		{
+			name:               "pinned setup-go failure + main success reports neutral setup-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "setup-go",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       false,
+			wantClassification: "setup-failed",
+		},
+		{
+			name:               "both legs preflight-secret failure reports neutral setup-failed",
+			pinnedResult:       "failure",
+			pinnedStage:        "preflight-secret",
+			mainResult:         "failure",
+			mainStage:          "preflight-secret",
+			wantExitZero:       false,
+			wantClassification: "setup-failed",
+		},
+		{
+			name:               "pinned success + missing main outputs reports neutral incomplete-evidence",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "",
+			mainStage:          "",
+			wantExitZero:       false,
+			wantClassification: "incomplete-evidence",
+		},
+		{
+			name:               "missing pinned outputs + main success reports neutral incomplete-evidence",
+			pinnedResult:       "",
+			pinnedStage:        "",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       false,
+			wantClassification: "incomplete-evidence",
+		},
+		{
+			name:               "missing pinned outputs + main qualify-test failure reports neutral incomplete-evidence",
+			pinnedResult:       "",
+			pinnedStage:        "",
+			mainResult:         "failure",
+			mainStage:          "qualify-test",
+			wantExitZero:       false,
+			wantClassification: "incomplete-evidence",
+		},
+		{
+			name:               "pinned success + cancelled main leg reports neutral incomplete-evidence",
+			pinnedResult:       "success",
+			pinnedStage:        "none",
+			mainResult:         "cancelled",
+			mainStage:          "build",
+			wantExitZero:       false,
+			wantClassification: "incomplete-evidence",
+		},
+		{
+			name:               "skipped pinned leg + main success reports neutral incomplete-evidence",
+			pinnedResult:       "skipped",
+			pinnedStage:        "qualify-test",
+			mainResult:         "success",
+			mainStage:          "none",
+			wantExitZero:       false,
+			wantClassification: "incomplete-evidence",
+		},
 	}
 
-	// (d) Main-only failure (pinned=success, main=failure): comparison exits 1 and attributes upstream-main-drift.
-	_, pinnedPassOut, _ := runWorkflowShellStep(t, legSummaryScript, map[string]string{
-		"MATRIX_TARGET":            "pinned",
-		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
-		"BBSTACK_SHA_OVERRIDE":     mocksitl.UpstreamBBStackCommit,
-		"PREFLIGHT_OUTCOME":        "success",
-		"RESOLVE_OUTCOME":          "success",
-		"CHECKOUT_BBSTACK_OUTCOME": "success",
-		"SETUP_GO_OUTCOME":         "success",
-		"RUST_OUTCOME":             "success",
-		"BUILD_OUTCOME":            "success",
-		"QUALIFY_OUTCOME":          "success",
-	})
-	driftCode, driftOut, driftSum := runWorkflowShellStep(t, compareScript, map[string]string{
-		"PINNED_RESULT":      pinnedPassOut["leg_result"],
-		"PINNED_STAGE":       pinnedPassOut["failed_stage"],
-		"PINNED_BBSTACK_SHA": pinnedPassOut["bbstack_sha"],
-		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
-		"MAIN_RESULT":        mainFailOut["leg_result"],
-		"MAIN_STAGE":         mainFailOut["failed_stage"],
-		"MAIN_BBSTACK_SHA":   mainFailOut["bbstack_sha"],
-	})
-	if driftCode == 0 || driftOut["classification"] != "upstream-main-drift" || !strings.Contains(driftSum, "`upstream-main-drift`") {
-		t.Fatalf("main-only-fail compare = (code=%d, out=%v, sum=%s), want exit!=0 upstream-main-drift", driftCode, driftOut, driftSum)
-	}
-
-	// (e) All-pass: comparison exits 0 with no-drift.
-	passCode, passOut, passSum := runWorkflowShellStep(t, compareScript, map[string]string{
-		"PINNED_RESULT":      "success",
-		"PINNED_STAGE":       "none",
-		"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
-		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
-		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
-		"MAIN_RESULT":        "success",
-		"MAIN_STAGE":         "none",
-		"MAIN_BBSTACK_SHA":   "2222222222222222222222222222222222222222",
-	})
-	if passCode != 0 || passOut["classification"] != "no-drift" || !strings.Contains(passSum, "`no-drift`") {
-		t.Fatalf("all-pass compare = (code=%d, out=%v, sum=%s), want exit 0 no-drift", passCode, passOut, passSum)
+	for _, cc := range compareCases {
+		code, out, sum := runWorkflowShellStep(t, compareScript, map[string]string{
+			"PINNED_RESULT":      cc.pinnedResult,
+			"PINNED_STAGE":       cc.pinnedStage,
+			"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
+			"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+			"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+			"MAIN_RESULT":        cc.mainResult,
+			"MAIN_STAGE":         cc.mainStage,
+			"MAIN_BBSTACK_SHA":   "2222222222222222222222222222222222222222",
+		})
+		if (code == 0) != cc.wantExitZero || out["classification"] != cc.wantClassification {
+			t.Fatalf(
+				"%s: compare-drift = (code=%d, out=%v, sum=%s), want (exitZero=%v, classification=%s)",
+				cc.name,
+				code,
+				out,
+				sum,
+				cc.wantExitZero,
+				cc.wantClassification,
+			)
+		}
+		if cc.wantClassification != "upstream-main-drift" && strings.Contains(sum, "`upstream-main-drift`") {
+			t.Fatalf("%s: summary unexpectedly claimed upstream-main-drift:\n%s", cc.name, sum)
+		}
 	}
 }
 

@@ -546,16 +546,23 @@ func (o *wsStreamObserver) events(vkey string) []mavlink.TransitionEvent {
 	return out
 }
 
-func (o *wsStreamObserver) latestObservationRev(vkey string) uint64 {
+func (o *wsStreamObserver) blackoutWatermark(vkey string) (int, uint64) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	evs := o.eventsByKey[vkey]
+	var latestRev uint64
 	for i := len(evs) - 1; i >= 0; i-- {
 		if evs[i].ObservationRev > 0 {
-			return evs[i].ObservationRev
+			latestRev = evs[i].ObservationRev
+			break
 		}
 	}
-	return 0
+	return len(evs), latestRev
+}
+
+func (o *wsStreamObserver) latestObservationRev(vkey string) uint64 {
+	_, rev := o.blackoutWatermark(vkey)
+	return rev
 }
 
 func (o *wsStreamObserver) latestCompanionTeleopObs(vkey string, minExclusiveRev uint64) (teleopEngageObservation, bool) {
@@ -564,9 +571,13 @@ func (o *wsStreamObserver) latestCompanionTeleopObs(vkey string, minExclusiveRev
 	evs := o.eventsByKey[vkey]
 	for i := len(evs) - 1; i >= 0; i-- {
 		ev := evs[i]
-		if ev.Authority == uxsvocab.AuthorityCompanionTeleop &&
-			ev.Armed &&
-			ev.ObservationRev > minExclusiveRev {
+		if ev.ObservationRev == 0 {
+			continue
+		}
+		if !ev.Armed || ev.Authority != uxsvocab.AuthorityCompanionTeleop {
+			return teleopEngageObservation{}, false
+		}
+		if ev.ObservationRev > minExclusiveRev {
 			return teleopEngageObservation{
 				ObservationRev:       ev.ObservationRev,
 				AuthorityEpoch:       ev.AuthorityEpoch,
@@ -1257,18 +1268,31 @@ func qualifyQuadTeleopAndDeadman(
 
 	// Record event watermark strictly at stream termination while unclamped so any earlier
 	// mode-selection clamp before or at stream start cannot satisfy the post-stream clamp check.
-	postStreamEventIdx := len(obs.events(quad.VehicleID))
+	postStreamEventIdx, postStreamObsRev := obs.blackoutWatermark(quad.VehicleID)
 
 	if err := awaitHorizontalRest(obs, quad.VehicleID, 0.25, physicsTimeout, "Quadcopter #1 stalled-nudge deadman rest", pollUntil); err != nil {
 		return [3]float64{}, 0, false, err
 	}
-	if err := pollUntil(physicsTimeout, "Quadcopter #1 post-stream unclamped-to-clamped teleop_deadman_clamped transition", func() (bool, error) {
+	var permanentQuadErr error
+	quadPollErr := pollUntil(physicsTimeout, "Quadcopter #1 post-stream unclamped-to-clamped teleop_deadman_clamped transition", func() (bool, error) {
+		if permanentQuadErr != nil {
+			return true, nil
+		}
 		postEvents := obs.events(quad.VehicleID)[postStreamEventIdx:]
 		sawPostClampEvent := false
 		for _, ev := range postEvents {
+			if ev.ObservationRev <= postStreamObsRev {
+				continue
+			}
+			if !ev.Armed {
+				permanentQuadErr = fmt.Errorf(
+					"sitldrift: Quadcopter #1 unexpectedly disarmed during deadman clamp window at observation_rev=%d",
+					ev.ObservationRev,
+				)
+				return true, nil
+			}
 			if ev.Flags.TeleopDeadmanClamped {
 				sawPostClampEvent = true
-				break
 			}
 		}
 		if !sawPostClampEvent {
@@ -1278,13 +1302,25 @@ func qualifyQuadTeleopAndDeadman(
 		if gErr != nil {
 			return false, gErr
 		}
+		if armed, armedOK := triples[uxsvocab.PredicateHealthArmed].(bool); !armedOK || !armed {
+			permanentQuadErr = fmt.Errorf(
+				"sitldrift: Quadcopter #1 unexpectedly disarmed in GraphQL ENTITY_STATES during deadman clamp (armed=%v present=%v)",
+				armed,
+				armedOK,
+			)
+			return true, nil
+		}
 		clamped, ok := extractDeadmanClampedFlag(triples[uxsvocab.PredicateHealthFlags])
 		if !ok || !clamped {
 			return false, fmt.Errorf("GraphQL uxs.health.flags teleop_deadman_clamped = (%v, %v), want true", clamped, ok)
 		}
 		return true, nil
-	}); err != nil {
-		return [3]float64{}, 0, false, err
+	})
+	if permanentQuadErr != nil {
+		return [3]float64{}, 0, false, permanentQuadErr
+	}
+	if quadPollErr != nil {
+		return [3]float64{}, 0, false, quadPollErr
 	}
 
 	restFrames := obs.latestFrames(quad.VehicleID)
@@ -1416,13 +1452,15 @@ func qualifyBoatFaultsAndArmLifecycle(
 	if err != nil {
 		return boatQualificationResult{}, err
 	}
+	if preArmed, ok := preTriples[uxsvocab.PredicateHealthArmed].(bool); !ok || !preArmed {
+		return boatQualificationResult{}, fmt.Errorf("sitldrift: SurfaceBoat #3 not armed prior to companion blackout (armed=%v present=%v)", preArmed, ok)
+	}
 	preFailsafes := asInt(preTriples[uxsvocab.PredicateHealthFailsafes])
-	preEventIdx := len(obs.events(boat.VehicleID))
-	preObsRev := obs.latestObservationRev(boat.VehicleID)
+	preEventIdx, preObsRev := obs.blackoutWatermark(boat.VehicleID)
 
 	// 3. 350 ms companion blackout: require real measured failsafe counter increase (fsNow > preFailsafes),
 	// ordered post-command fault onset (direct P4 or trunk-unhealthy) -> fresh P2 companion-teleop recovery,
-	// and ARMED preserved throughout.
+	// and ARMED preserved throughout (permanently rejecting any interim WS or GraphQL disarm across polls).
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
@@ -1433,17 +1471,32 @@ func qualifyBoatFaultsAndArmLifecycle(
 	}
 
 	var (
-		measuredFailsafes int
-		evidenceKind      string
+		measuredFailsafes    int
+		evidenceKind         string
+		permanentBlackoutErr error
 	)
-	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 350 ms blackout counter increase and ordered P2 recovery", func() (bool, error) {
+	blackoutPollErr := pollUntil(physicsTimeout, "SurfaceBoat #3 350 ms blackout counter increase and ordered P2 recovery", func() (bool, error) {
+		if permanentBlackoutErr != nil {
+			return true, nil
+		}
+		postEvents := obs.events(boat.VehicleID)[preEventIdx:]
+		_, orderedOK, fatalEvErr := EvaluateOrderedBlackoutHistory(postEvents, preObsRev)
+		if fatalEvErr != nil {
+			permanentBlackoutErr = fatalEvErr
+			return true, nil
+		}
+
 		triples, gErr := queryEntityTriples(ctx, httpClient, gqlURL, boat.EntityID)
 		if gErr != nil {
 			return false, gErr
 		}
-		armed, _ := triples[uxsvocab.PredicateHealthArmed].(bool)
-		if !armed {
-			return false, errors.New("SurfaceBoat #3 unexpectedly disarmed during companion blackout")
+		if armed, armedOK := triples[uxsvocab.PredicateHealthArmed].(bool); !armedOK || !armed {
+			permanentBlackoutErr = fmt.Errorf(
+				"sitldrift: SurfaceBoat #3 unexpectedly disarmed in GraphQL ENTITY_STATES during companion blackout (armed=%v present=%v)",
+				armed,
+				armedOK,
+			)
+			return true, nil
 		}
 		fsNow := asInt(triples[uxsvocab.PredicateHealthFailsafes])
 		if fsNow <= preFailsafes {
@@ -1456,17 +1509,28 @@ func qualifyBoatFaultsAndArmLifecycle(
 		if !trunkOK || !trunkHealthy {
 			return false, fmt.Errorf("companion_trunk_healthy = (%v, %v), want true after recovery", trunkHealthy, trunkOK)
 		}
-
-		postEvents := obs.events(boat.VehicleID)[preEventIdx:]
-		evKind, orderedOK := evaluateOrderedBlackoutEvents(postEvents, preObsRev)
 		if !orderedOK {
 			return false, errors.New("waiting for ordered post-blackout fault-onset -> companion-teleop recovery events")
 		}
+
+		latestPostEvents := obs.events(boat.VehicleID)[preEventIdx:]
+		evKindFinal, orderedFinalOK, fatalFinalErr := EvaluateOrderedBlackoutHistory(latestPostEvents, preObsRev)
+		if fatalFinalErr != nil {
+			permanentBlackoutErr = fatalFinalErr
+			return true, nil
+		}
+		if !orderedFinalOK {
+			return false, errors.New("waiting for ordered post-blackout fault-onset -> companion-teleop recovery events")
+		}
 		measuredFailsafes = fsNow
-		evidenceKind = evKind
+		evidenceKind = evKindFinal
 		return true, nil
-	}); err != nil {
-		return boatQualificationResult{}, err
+	})
+	if permanentBlackoutErr != nil {
+		return boatQualificationResult{}, permanentBlackoutErr
+	}
+	if blackoutPollErr != nil {
+		return boatQualificationResult{}, blackoutPollErr
 	}
 	if requireDirectP4 && evidenceKind != BlackoutEvidenceDirectP4 {
 		return boatQualificationResult{}, fmt.Errorf(
@@ -1613,44 +1677,83 @@ func qualifyBoatFaultsAndArmLifecycle(
 	}, nil
 }
 
-func evaluateOrderedBlackoutEvents(events []mavlink.TransitionEvent, preObsRev uint64) (string, bool) {
-	faultIdx := -1
-	var faultRev uint64
-	sawDirectP4 := false
-	for i, ev := range events {
-		if ev.ObservationRev > 0 && ev.ObservationRev <= preObsRev {
+// EvaluateOrderedBlackoutHistory scans post-command WS #1 TransitionEvents in arrival
+// order against cutoffRev:
+//   - ignores observations at or older than cutoffRev (ObservationRev <= cutoffRev);
+//   - permanently rejects any post-cutoff observation (ObservationRev > cutoffRev) reporting !Armed;
+//   - skips out-of-order stale revisions (ObservationRev < maxSeenRev) so stale P4 observations
+//     cannot upgrade an inferred recovery to direct-p4;
+//   - requires recovery (Armed && Authority == companion-teleop && CompanionTrunkHealthy)
+//     at an ObservationRev strictly greater than the latest preceding qualifying fault
+//     (Authority == mcu-failsafe || !CompanionTrunkHealthy);
+//   - reports BlackoutEvidenceDirectP4 strictly when Authority == mcu-failsafe preceded its
+//     recovery in that fault window, and clears recovery if a later fault or non-P2 authority
+//     follows without a newer recovery after it.
+func EvaluateOrderedBlackoutHistory(events []mavlink.TransitionEvent, cutoffRev uint64) (string, bool, error) {
+	var (
+		maxSeenRev       uint64
+		inFault          bool
+		lastFaultRev     uint64
+		faultHasDirectP4 bool
+		recovered        bool
+		evidenceKind     string
+	)
+	for _, ev := range events {
+		if ev.ObservationRev <= cutoffRev {
 			continue
 		}
-		if ev.Authority == uxsvocab.AuthorityMCUFailsafe || !ev.Flags.CompanionTrunkHealthy {
-			if faultIdx == -1 {
-				faultIdx = i
-				faultRev = ev.ObservationRev
-			}
-			if ev.Authority == uxsvocab.AuthorityMCUFailsafe {
-				sawDirectP4 = true
-			}
+		if !ev.Armed {
+			return "", false, fmt.Errorf(
+				"sitldrift: SurfaceBoat #3 unexpectedly disarmed during companion blackout at observation_rev=%d (authority=%q kind=%q)",
+				ev.ObservationRev,
+				ev.Authority,
+				ev.Kind,
+			)
 		}
-	}
-	if faultIdx < 0 {
-		return "", false
-	}
-	for j := faultIdx + 1; j < len(events); j++ {
-		ev := events[j]
-		if ev.Authority == uxsvocab.AuthorityMCUFailsafe {
-			sawDirectP4 = true
+		if ev.ObservationRev < maxSeenRev {
 			continue
 		}
-		if faultRev > 0 && ev.ObservationRev > 0 && ev.ObservationRev <= faultRev {
+		maxSeenRev = ev.ObservationRev
+
+		isDirectP4 := ev.Authority == uxsvocab.AuthorityMCUFailsafe
+		isTrunkDrop := !ev.Flags.CompanionTrunkHealthy
+		if isDirectP4 || isTrunkDrop {
+			if !inFault {
+				inFault = true
+				recovered = false
+				evidenceKind = ""
+				faultHasDirectP4 = isDirectP4
+			} else if isDirectP4 {
+				faultHasDirectP4 = true
+			}
+			lastFaultRev = ev.ObservationRev
 			continue
 		}
-		if ev.Armed && ev.Authority == uxsvocab.AuthorityCompanionTeleop && ev.Flags.CompanionTrunkHealthy {
-			if sawDirectP4 {
-				return BlackoutEvidenceDirectP4, true
+
+		if inFault {
+			if ev.ObservationRev > lastFaultRev &&
+				ev.Authority == uxsvocab.AuthorityCompanionTeleop &&
+				ev.Flags.CompanionTrunkHealthy {
+				inFault = false
+				recovered = true
+				if faultHasDirectP4 {
+					evidenceKind = BlackoutEvidenceDirectP4
+				} else {
+					evidenceKind = BlackoutEvidenceInferredTrunkDrop
+				}
 			}
-			return BlackoutEvidenceInferredTrunkDrop, true
+			continue
+		}
+
+		if recovered && ev.Authority != uxsvocab.AuthorityCompanionTeleop {
+			recovered = false
+			evidenceKind = ""
 		}
 	}
-	return "", false
+	if !recovered {
+		return "", false, nil
+	}
+	return evidenceKind, true, nil
 }
 
 func extractDeadmanClampedFlag(raw any) (bool, bool) {

@@ -73,7 +73,7 @@ BBOPS_REQUIRE_LIVE_SITL=1 \
   GOTOOLCHAIN=auto go test -v -count=1 -timeout 5m -run '^TestLiveBBStackSITLContractQualification$' ./internal/sitldrift
 ```
 
-In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualification on daily `schedule` and manual `workflow_dispatch` (never `pull_request` or `push`, and never gating PR merges) across independent `fail-fast: false` legs for `pinned` (`mocksitl.UpstreamBBStackCommit`) and `boxbotix/bbstack` `main`, authenticated via a fine-grained repository secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`), with `if: ${{ always() }}` per-leg stage summaries and a cross-leg `compare` job that attributes upstream-only `main` drift strictly when `pinned` passes and `main` fails.
+In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualification on daily `schedule` and manual `workflow_dispatch` (never `pull_request` or `push`, and never gating PR merges) across independent `fail-fast: false` legs for `pinned` (`mocksitl.UpstreamBBStackCommit`) and `boxbotix/bbstack` `main`, authenticated via a fine-grained repository secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`), with `if: ${{ always() }}` per-leg stage summaries (recording `checkout-bbops` through `qualify-test` and distinguishing explicit failures from `cancelled`/`skipped`/`missing` outcomes) and a cross-leg `compare` job that attributes `upstream-main-drift` strictly when `pinned` passes and `main` fails `qualify-test` (keeping build failures, neutral setup failures, and incomplete leg outputs distinct).
 
 ---
 
