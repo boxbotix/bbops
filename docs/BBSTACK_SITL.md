@@ -58,7 +58,7 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
 
 ### Option C — Automated Headless Closed-Loop Qualification & Scheduled CI Drift Workflow (`#157`)
 
-`internal/sitldrift` (`TestLiveBBStackSITLContractQualification`) launches compiled `bbnav sitl`, `bbops-mock-sitl -bridge-sitl`, and `bbops` subprocesses on dynamically allocated loopback ports and verifies cold-start 3-domain (`Quadcopter`, `Rover`, `SurfaceBoat`) `0xB1` telemetry/SKG admission, Option-B positional `MAV_CMD_USER_1 (31010)` arming/disarming and `SurfaceBoat` cross-current/blackout/CRSF directives, `#84` velocity teleop + stalled-nudge deadman clamp, and `#76` `DO_SET_MODE` / `NAV_LOITER_UNLIM` transitions:
+`internal/sitldrift` (`TestLiveBBStackSITLContractQualification`) launches compiled `bbnav sitl`, `bbops-mock-sitl -bridge-sitl`, and `bbops` subprocesses on dynamically allocated loopback ports and verifies cold-start 3-domain (`Quadcopter`, `Rover`, `SurfaceBoat`) `0xB1` telemetry/SKG admission, neutral `hold-position` (`hold-position / companion-autonomous`) pre-arm and re-arm staging out of cold-start `P4` (`mcu-failsafe`), Option-B positional `MAV_CMD_USER_1 (31010)` arming/disarming, post-recovery `observation_rev` teleop engagement, `SurfaceBoat` launch-dwell motion + `[1.8, -2.4]` cross-current + `350 ms` companion blackout (real failsafe counter increase and ordered recovery preserving drift) + `P1`/`P2` CRSF directives, `#84` `Quadcopter` velocity teleop + post-stream unclamped-to-clamped `teleop_deadman_clamped` transition, and `#76` `DO_SET_MODE` / `NAV_LOITER_UNLIM` transitions:
 
 ```sh
 (cd "$BBSTACK_DIR" && cargo build --release -p bbnav)
@@ -73,7 +73,7 @@ BBOPS_REQUIRE_LIVE_SITL=1 \
   GOTOOLCHAIN=auto go test -v -count=1 -timeout 5m -run '^TestLiveBBStackSITLContractQualification$' ./internal/sitldrift
 ```
 
-In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualification on daily `schedule` and manual `workflow_dispatch` (never `pull_request` or `push`, and never gating PR merges) across independent `fail-fast: false` legs for `pinned` (`mocksitl.UpstreamBBStackCommit`) and `boxbotix/bbstack` `main`, authenticated via a fine-grained repository secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`).
+In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualification on daily `schedule` and manual `workflow_dispatch` (never `pull_request` or `push`, and never gating PR merges) across independent `fail-fast: false` legs for `pinned` (`mocksitl.UpstreamBBStackCommit`) and `boxbotix/bbstack` `main`, authenticated via a fine-grained repository secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`), with `if: ${{ always() }}` per-leg stage summaries and a cross-leg `compare` job that attributes upstream-only `main` drift strictly when `pinned` passes and `main` fails.
 
 ---
 

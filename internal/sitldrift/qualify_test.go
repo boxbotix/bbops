@@ -4,13 +4,18 @@
 package sitldrift_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
+	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -20,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/host"
 	"github.com/boxbotix/bbops/internal/mavcodec"
 	"github.com/boxbotix/bbops/internal/mocksitl"
@@ -27,6 +33,23 @@ import (
 )
 
 const testHelperRoleEnv = "BBOPS_SITLDRIFT_TEST_ROLE"
+
+type passiveSITLOptions struct {
+	disableBlackoutP4                bool
+	keepTrunkHealthyDuringBlackout   bool
+	disableBlackoutFailsafeIncrement bool
+	disableDeadmanClamp              bool
+}
+
+type liveVehicleContractOverlay struct {
+	domain                     mavcodec.VehicleDomain
+	coldStartP4                bool
+	holdActive                 bool
+	stagedAfterDisarmNeedsHold bool
+	lastStagedMode             mavcodec.CompanionMode
+	hasLaunched                bool
+	teleopMotionTicks          int
+}
 
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
 func TestHelperSubprocessEntrypoint(t *testing.T) {
@@ -82,7 +105,7 @@ func runHelperPassiveSITL(ctx context.Context, args []string, stderr io.Writer) 
 		_, _ = fmt.Fprintf(stderr, "unexpected sitl flags: vehicles=%q sysid-base=%d mavlink-udp=%q\n", *vehicles, *sysidBase, *mavUDP)
 		return 2
 	}
-	cleanup, err := startPassiveMockSITL(ctx, *mavUDP, 3)
+	cleanup, err := startPassiveMockSITL(ctx, *mavUDP, 3, passiveSITLOptions{})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "startPassiveMockSITL: %v\n", err)
 		return 1
@@ -157,11 +180,15 @@ func runHelperBBops(ctx context.Context, args []string, stderr io.Writer) int {
 	return 0
 }
 
-// startPassiveMockSITL wraps internal/mocksitl.Swarm behind one passive UDP listener matching
-// boxbotix/bbstack bbnav sitl: zero packets are emitted until a valid inbound MAVLink v2 frame
-// discovers the GCS/bridge peer address, after which all vehicle telemetry and #76/#77/#84 C2
-// multiplex through that single passive UDP socket.
-func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int) (func(), error) {
+// startPassiveMockSITL wraps internal/mocksitl.Swarm behind one passive UDP listener modeling
+// live boxbotix/bbstack bbnav sitl wire behavior:
+//   - cold-start disarmed vehicles report AuthorityMCUFailsafe (P4) until NAV_LOITER_UNLIM stages
+//     neutral hold (hold-position / companion-autonomous), latching preemption in control.Service;
+//   - NAV_LOITER_UNLIM reports hold-position / companion-autonomous (including stopping a moving Rover);
+//   - pre-launch SurfaceBoat disarms on P4 companion blackout unless sustained #84 teleop establishes launch dwell;
+//   - explicit MAV_CMD_USER_1 disarm clears armed=false while retaining staged teleop-velocity mode and
+//     requiring neutral NAV_LOITER_UNLIM hold before re-arming.
+func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, opts passiveSITLOptions) (func(), error) {
 	passiveAddr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
 		return nil, err
@@ -182,19 +209,27 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int) 
 		mavcodec.DomainRover,
 		mavcodec.DomainSurfaceBoat,
 	}
+	overlays := make(map[uint8]*liveVehicleContractOverlay, vehicles)
 	for i := 0; i < vehicles; i++ {
+		dom := domains[i%len(domains)]
+		sysid := uint8(i + 1)
 		ned := [3]float64{float64(i) * 15.0, float64(i) * -10.0, 0}
-		if domains[i%len(domains)] == mavcodec.DomainQuadcopter {
+		if dom == mavcodec.DomainQuadcopter {
 			ned[2] = -25.0
 		}
 		nedCopy := ned
 		peers = append(peers, mocksitl.PeerSpec{
-			SysID:    uint8(i + 1),
-			Domain:   domains[i%len(domains)],
+			SysID:    sysid,
+			Domain:   dom,
 			LinkTier: mavcodec.LinkTierSITLLocal,
 			Mode:     mavcodec.ModeDisarmed,
 			NED:      &nedCopy,
 		})
+		overlays[sysid] = &liveVehicleContractOverlay{
+			domain:         dom,
+			coldStartP4:    true,
+			lastStagedMode: mavcodec.ModeDisarmed,
+		}
 	}
 
 	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
@@ -225,8 +260,9 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int) 
 	}
 
 	var (
-		peerMu      sync.Mutex
+		stateMu     sync.Mutex
 		learnedPeer *net.UDPAddr
+		ackSeq      uint8
 		stopCh      = make(chan struct{})
 		wg          sync.WaitGroup
 		closeOnce   sync.Once
@@ -250,32 +286,124 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int) 
 			if decErr != nil {
 				continue
 			}
-			peerMu.Lock()
+
+			stateMu.Lock()
 			learnedPeer = src
-			peerMu.Unlock()
 
 			switch msg := frame.Message.(type) {
 			case mavcodec.CommandLong:
+				targetIDs := make([]uint8, 0, vehicles)
 				if msg.TargetSystem == 0 {
-					for _, dst := range swarmPeers {
-						_, _ = internalConn.WriteToUDP(buf[:n], dst)
+					for sysid := range swarmPeers {
+						targetIDs = append(targetIDs, sysid)
 					}
-				} else if dst := swarmPeers[msg.TargetSystem]; dst != nil {
-					_, _ = internalConn.WriteToUDP(buf[:n], dst)
+				} else if _, ok := swarmPeers[msg.TargetSystem]; ok {
+					targetIDs = append(targetIDs, msg.TargetSystem)
 				}
+				for _, sysid := range targetIDs {
+					ov := overlays[sysid]
+					dst := swarmPeers[sysid]
+					if ov == nil || dst == nil {
+						continue
+					}
+					forwardBytes := buf[:n]
+					switch msg.Command {
+					case mavcodec.MAVCmdNavLoiterUnlim:
+						ov.coldStartP4 = false
+						ov.stagedAfterDisarmNeedsHold = false
+						ov.holdActive = true
+						ov.lastStagedMode = mavcodec.ModeHoldPosition
+					case mavcodec.MAVCmdDoSetMode:
+						cm, decCMErr := mavcodec.DecodeCustomMode(uint32(msg.Param2))
+						if decCMErr == nil {
+							ov.coldStartP4 = false
+							ov.lastStagedMode = cm.CompanionMode
+							ov.holdActive = cm.CompanionMode == mavcodec.ModeHoldPosition
+							if cm.CompanionMode == mavcodec.ModeHoldPosition {
+								ov.stagedAfterDisarmNeedsHold = false
+							}
+						}
+					case mavcodec.MAVCmdUser1:
+						// Live CommandMux requires neutral HoldPosition staged before arm or re-arm.
+						if msg.Param5 == 1 && (ov.coldStartP4 || ov.stagedAfterDisarmNeedsHold) {
+							ackSeq++
+							if rawAck, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    ackSeq,
+								SystemID:    sysid,
+								ComponentID: mavcodec.CompIDAutopilot1,
+								Message: mavcodec.CommandAck{
+									Command:         msg.Command,
+									Result:          mavcodec.MAVResultAccepted,
+									TargetSystem:    frame.SystemID,
+									TargetComponent: frame.ComponentID,
+								},
+							}); eErr == nil {
+								_, _ = passiveConn.WriteToUDP(rawAck, src)
+							}
+							continue
+						}
+						if msg.Param5 == 1 {
+							ov.holdActive = false
+							if ov.lastStagedMode == mavcodec.ModeDisarmed {
+								ov.lastStagedMode = mavcodec.ModeHoldPosition
+							}
+						}
+						if msg.Param5 == 0 {
+							ov.stagedAfterDisarmNeedsHold = ov.lastStagedMode != mavcodec.ModeHoldPosition
+							ov.holdActive = false
+							ov.hasLaunched = false
+							ov.teleopMotionTicks = 0
+						}
+						// Pre-launch P4 blackout disarms the vehicle just like live bbnav CommandMux.
+						if msg.Param1 > 0 && !ov.hasLaunched {
+							mutMsg := msg
+							mutMsg.Param5 = 0
+							ov.stagedAfterDisarmNeedsHold = true
+							ov.holdActive = false
+							if rewritten, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    frame.Sequence,
+								SystemID:    frame.SystemID,
+								ComponentID: frame.ComponentID,
+								Message:     mutMsg,
+							}); eErr == nil {
+								forwardBytes = rewritten
+							}
+						}
+					}
+					_, _ = internalConn.WriteToUDP(forwardBytes, dst)
+				}
+
 			case mavcodec.SetPositionTargetLocalNED:
+				targetIDs := make([]uint8, 0, vehicles)
 				if msg.TargetSystem == 0 {
-					for _, dst := range swarmPeers {
+					for sysid := range swarmPeers {
+						targetIDs = append(targetIDs, sysid)
+					}
+				} else if _, ok := swarmPeers[msg.TargetSystem]; ok {
+					targetIDs = append(targetIDs, msg.TargetSystem)
+				}
+				for _, sysid := range targetIDs {
+					if ov := overlays[sysid]; ov != nil {
+						ov.holdActive = false
+						ov.lastStagedMode = mavcodec.ModeTeleopVelocity
+						if math.Hypot(float64(msg.Vx), float64(msg.Vy)) > 0.5 {
+							ov.teleopMotionTicks++
+							if ov.teleopMotionTicks >= 12 {
+								ov.hasLaunched = true
+							}
+						}
+					}
+					if dst := swarmPeers[sysid]; dst != nil {
 						_, _ = internalConn.WriteToUDP(buf[:n], dst)
 					}
-				} else if dst := swarmPeers[msg.TargetSystem]; dst != nil {
-					_, _ = internalConn.WriteToUDP(buf[:n], dst)
 				}
+
 			default:
 				for _, dst := range swarmPeers {
 					_, _ = internalConn.WriteToUDP(buf[:n], dst)
 				}
 			}
+			stateMu.Unlock()
 		}
 	}()
 
@@ -292,13 +420,77 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int) 
 					continue
 				}
 			}
-			peerMu.Lock()
+			outBytes := buf[:n]
+			stateMu.Lock()
 			dst := learnedPeer
-			peerMu.Unlock()
+			if dst != nil {
+				if frame, decErr := mavcodec.DecodeFrame(outBytes); decErr == nil {
+					ov := overlays[frame.SystemID]
+					switch msg := frame.Message.(type) {
+					case mavcodec.Heartbeat:
+						if ov != nil {
+							if vhb, hErr := mavcodec.DecodeHeartbeat(msg); hErr == nil {
+								mutated := false
+								if ov.coldStartP4 {
+									vhb.Custom.ControlAuthority = mavcodec.AuthorityMCUFailsafe
+									mutated = true
+								} else {
+									if ov.holdActive &&
+										vhb.Custom.CompanionMode == mavcodec.ModeHoldPosition &&
+										vhb.Custom.ControlAuthority == mavcodec.AuthorityCompanionTeleop {
+										vhb.Custom.ControlAuthority = mavcodec.AuthorityCompanionAutonomous
+										mutated = true
+									}
+									if !vhb.Armed && ov.stagedAfterDisarmNeedsHold && ov.lastStagedMode == mavcodec.ModeTeleopVelocity {
+										vhb.Custom.CompanionMode = mavcodec.ModeTeleopVelocity
+										mutated = true
+									}
+									if opts.disableBlackoutP4 && vhb.Custom.ControlAuthority == mavcodec.AuthorityMCUFailsafe {
+										vhb.Custom.ControlAuthority = mavcodec.AuthorityCompanionTeleop
+										if opts.keepTrunkHealthyDuringBlackout {
+											vhb.Custom.HealthFlags.CompanionTrunkHealthy = true
+										}
+										mutated = true
+									}
+								}
+								if opts.disableDeadmanClamp && vhb.Custom.HealthFlags.TeleopDeadmanClamped {
+									vhb.Custom.HealthFlags.TeleopDeadmanClamped = false
+									mutated = true
+								}
+								if mutated {
+									if newHB, encHBErr := mavcodec.EncodeVehicleHeartbeat(vhb); encHBErr == nil {
+										if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+											Sequence:    frame.Sequence,
+											SystemID:    frame.SystemID,
+											ComponentID: frame.ComponentID,
+											Message:     newHB,
+										}); encErr == nil {
+											outBytes = raw
+										}
+									}
+								}
+							}
+						}
+					case mavcodec.SysStatus:
+						if opts.disableBlackoutFailsafeIncrement && msg.ErrorsCount1 > 0 {
+							msg.ErrorsCount1 = 0
+							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    frame.Sequence,
+								SystemID:    frame.SystemID,
+								ComponentID: frame.ComponentID,
+								Message:     msg,
+							}); encErr == nil {
+								outBytes = raw
+							}
+						}
+					}
+				}
+			}
+			stateMu.Unlock()
 			if dst == nil {
 				continue
 			}
-			_, _ = passiveConn.WriteToUDP(buf[:n], dst)
+			_, _ = passiveConn.WriteToUDP(outBytes, dst)
 		}
 	}()
 
@@ -333,6 +525,49 @@ func writeHelperScript(t *testing.T, dir, name, role string) string {
 	return scriptPath
 }
 
+func startInProcessBridgedStack(t *testing.T, ctx context.Context, vehicles int, opts passiveSITLOptions) string {
+	t.Helper()
+	rt, err := host.StartEphemeral(ctx, host.Options{
+		DataDir:   t.TempDir(),
+		UIDir:     t.TempDir(),
+		Logger:    slog.New(slog.DiscardHandler),
+		Overrides: host.PortOverrides{MetricsPort: -1},
+		Version:   "test-sitldrift-bridged",
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	})
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+	udpPorts, err := host.AllocateLoopbackUDPPorts(1)
+	if err != nil {
+		t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
+	}
+	sitlAddr := fmt.Sprintf("127.0.0.1:%d", udpPorts[0])
+	cleanupSITL, err := startPassiveMockSITL(ctx, sitlAddr, vehicles, opts)
+	if err != nil {
+		t.Fatalf("startPassiveMockSITL: %v", err)
+	}
+	t.Cleanup(cleanupSITL)
+
+	bridge, err := mocksitl.StartBridge(ctx, mocksitl.BridgeConfig{
+		SITLAddr:      sitlAddr,
+		BBopsAddr:     rt.Endpoints().MAVLinkUDPAddr,
+		ProbeInterval: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartBridge: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Stop(context.Background()) })
+	return rt.Endpoints().HTTPBaseURL
+}
+
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
 func TestResolveLiveEnvConfigAndFailClosedGuards(t *testing.T) {
 	tmp := t.TempDir()
@@ -345,13 +580,11 @@ func TestResolveLiveEnvConfigAndFailClosedGuards(t *testing.T) {
 		t.Fatalf("write nonExecFile: %v", err)
 	}
 
-	// Default verify mode (neither BBOPS_REQUIRE_LIVE_SITL nor BBNAV_BIN set) reports unconfigured with nil error.
 	cfg, required, configured, err := sitldrift.ResolveLiveEnvConfig(func(string) string { return "" })
 	if err != nil || required || configured || cfg.BBNavBin != "" {
 		t.Fatalf("empty env = (cfg=%+v, required=%v, configured=%v, err=%v), want unconfigured nil error", cfg, required, configured, err)
 	}
 
-	// Invalid BBOPS_REQUIRE_LIVE_SITL token fails closed rather than silently disabling live checks.
 	if _, _, _, err := sitldrift.ResolveLiveEnvConfig(func(k string) string {
 		if k == sitldrift.EnvRequireLiveSITL {
 			return "maybe"
@@ -361,7 +594,6 @@ func TestResolveLiveEnvConfigAndFailClosedGuards(t *testing.T) {
 		t.Fatal("invalid BBOPS_REQUIRE_LIVE_SITL=maybe succeeded, want error")
 	}
 
-	// BBOPS_REQUIRE_LIVE_SITL=1 with missing, directory, or non-executable binaries MUST fail closed.
 	failureCases := []struct {
 		name string
 		env  map[string]string
@@ -430,7 +662,6 @@ func TestResolveLiveEnvConfigAndFailClosedGuards(t *testing.T) {
 		}
 	}
 
-	// Valid pinned configuration matching mocksitl.UpstreamBBStackCommit succeeds.
 	validEnv := map[string]string{
 		sitldrift.EnvRequireLiveSITL: "1",
 		sitldrift.EnvBBNavBin:        execFile,
@@ -447,50 +678,58 @@ func TestResolveLiveEnvConfigAndFailClosedGuards(t *testing.T) {
 
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
 func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// 1. Negative contract-drift check: a stack admitting only 2 domains (missing SurfaceBoat #3)
-	// MUST fail closed with a 2/3 domain admission diagnostic rather than passing silently.
-	rt2, err := host.StartEphemeral(ctx, host.Options{
-		DataDir:   t.TempDir(),
-		UIDir:     t.TempDir(),
-		Logger:    slog.New(slog.DiscardHandler),
-		Overrides: host.PortOverrides{MetricsPort: -1},
-		Version:   "test-sitldrift-missing-domain",
-	}, 4)
-	if err != nil {
-		t.Fatalf("StartEphemeral(2-domain): %v", err)
+	// 1. Verify live cold-start P4 arm refusal and post-preemption observation_rev engage latch on the fixture.
+	guardBaseURL := startInProcessBridgedStack(t, ctx, 3, passiveSITLOptions{})
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	var vkey1 string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, guardBaseURL+control.StatusFrontDoorPath, nil)
+		req.Header.Set("Origin", guardBaseURL)
+		resp, err := httpClient.Do(req)
+		if err == nil {
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			var env control.Envelope[control.StatusResult]
+			if json.Unmarshal(raw, &env) == nil && env.OK && env.Result != nil {
+				for _, v := range env.Result.Vehicles {
+					if v.SysID == 1 && !v.LinkLost {
+						vkey1 = v.VehicleID
+						break
+					}
+				}
+			}
+		}
+		if vkey1 != "" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	t.Cleanup(func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stopCancel()
-		_ = rt2.Stop(stopCtx)
-	})
-	if err := rt2.WaitReady(ctx); err != nil {
-		t.Fatalf("WaitReady(2-domain): %v", err)
+	if vkey1 == "" {
+		t.Fatal("vehicle #1 failed to admit in cold-start guard check")
 	}
-	udpPorts, err := host.AllocateLoopbackUDPPorts(1)
-	if err != nil {
-		t.Fatalf("AllocateLoopbackUDPPorts: %v", err)
-	}
-	sitl2Addr := fmt.Sprintf("127.0.0.1:%d", udpPorts[0])
-	cleanup2, err := startPassiveMockSITL(ctx, sitl2Addr, 2)
-	if err != nil {
-		t.Fatalf("startPassiveMockSITL(2): %v", err)
-	}
-	defer cleanup2()
-	bridge2, err := mocksitl.StartBridge(ctx, mocksitl.BridgeConfig{
-		SITLAddr:      sitl2Addr,
-		BBopsAddr:     rt2.Endpoints().MAVLinkUDPAddr,
-		ProbeInterval: 40 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("StartBridge(2): %v", err)
-	}
-	defer func() { _ = bridge2.Stop(context.Background()) }()
 
-	if _, err := sitldrift.QualifyHTTPStack(ctx, rt2.Endpoints().HTTPBaseURL, sitldrift.QualifyOptions{
+	// Direct arm before neutral hold MUST fail with 409 authority_preempted on cold-start P4.
+	armBody, _ := json.Marshal(control.CommandRequest{VehicleID: vkey1, SysID: 1, Action: control.ActionArm})
+	armReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, guardBaseURL+control.CommandFrontDoorPath, bytes.NewReader(armBody))
+	armReq.Header.Set("Origin", guardBaseURL)
+	armReq.Header.Set("Content-Type", "application/json")
+	armResp, err := httpClient.Do(armReq)
+	if err != nil {
+		t.Fatalf("cold-start POST /control/command arm: %v", err)
+	}
+	armRespBytes, _ := io.ReadAll(armResp.Body)
+	_ = armResp.Body.Close()
+	if armResp.StatusCode != http.StatusConflict || !strings.Contains(string(armRespBytes), "authority_preempted") {
+		t.Fatalf("cold-start arm before neutral hold = (%d, %s), want 409 authority_preempted", armResp.StatusCode, string(armRespBytes))
+	}
+
+	// 2. Negative 2-domain contract-drift check: missing SurfaceBoat #3 fails closed with 2/3 admission diagnostic.
+	twoDomainBaseURL := startInProcessBridgedStack(t, ctx, 2, passiveSITLOptions{})
+	if _, err := sitldrift.QualifyHTTPStack(ctx, twoDomainBaseURL, sitldrift.QualifyOptions{
 		StageTimeout:   600 * time.Millisecond,
 		PhysicsTimeout: 600 * time.Millisecond,
 		PollInterval:   25 * time.Millisecond,
@@ -498,7 +737,7 @@ func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
 		t.Fatalf("2-domain stack QualifyHTTPStack err = %v, want 2/3 admission failure", err)
 	}
 
-	// 2. Negative subprocess crash check: early bbnav sitl exit aborts immediately with captured stderr log.
+	// 3. Negative subprocess crash check: early bbnav sitl exit aborts immediately with captured stderr log.
 	helperDir := t.TempDir()
 	crashSITL := writeHelperScript(t, helperDir, "bbnav-crash", "crash-sitl")
 	bridgeScript := writeHelperScript(t, helperDir, "bbops-bridge", "bridge")
@@ -512,14 +751,16 @@ func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
 		t.Fatalf("crashed sitl subprocess err = %v, want captured startup crash error", err)
 	}
 
-	// 3. Full 3-process closed-loop qualification across passive SITL + -bridge-sitl + bbops.
+	// 4. Full 3-process closed-loop qualification across live-contract passive SITL + -bridge-sitl + bbops.
 	sitlScript := writeHelperScript(t, helperDir, "bbnav-sitl", "sitl")
-	report, err := sitldrift.RunSubprocessQualification(ctx, sitldrift.SubprocessConfig{
+	report, err := sitldrift.RunSubprocessQualificationWithOptions(ctx, sitldrift.SubprocessConfig{
 		BBNavBin:      sitlScript,
 		BBopsBin:      bbopsScript,
 		BridgeBin:     bridgeScript,
 		BBStackTarget: "pinned",
 		BBStackCommit: mocksitl.UpstreamBBStackCommit,
+	}, sitldrift.QualifyOptions{
+		RequireDirectBlackoutP4: true,
 	})
 	if err != nil {
 		t.Fatalf("RunSubprocessQualification(3-domain): %v", err)
@@ -530,15 +771,152 @@ func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
 	if report.Vehicles[1].Domain != "quadcopter" || report.Vehicles[2].Domain != "rover" || report.Vehicles[3].Domain != "surface-boat" {
 		t.Fatalf("unexpected domain summary: %+v", report.Vehicles)
 	}
-	if report.QuadPeakVelNED[0] <= 0.8 || report.QuadPeakVelNED[1] >= -0.4 || report.QuadRestSpeedMPS > 0.25 {
-		t.Fatalf("unexpected Quadcopter teleop/deadman metrics: peak=%v rest=%.3f", report.QuadPeakVelNED, report.QuadRestSpeedMPS)
+	if report.QuadPeakVelNED[0] <= 0.8 || report.QuadPeakVelNED[1] >= -0.4 || report.QuadRestSpeedMPS > 0.25 || !report.QuadDeadmanClampObserved {
+		t.Fatalf("unexpected Quadcopter teleop/deadman metrics: peak=%v rest=%.3f clamp=%v", report.QuadPeakVelNED, report.QuadRestSpeedMPS, report.QuadDeadmanClampObserved)
 	}
 	if report.RoverPeakSpeedMPS <= 0.6 {
 		t.Fatalf("unexpected Rover peak speed %.3f, want > 0.6 m/s", report.RoverPeakSpeedMPS)
 	}
-	if report.BoatDriftVelNED[0] <= 0.7 || report.BoatDriftVelNED[1] >= -0.9 || report.BoatBlackoutFailsafe < 1 {
-		t.Fatalf("unexpected SurfaceBoat drift/blackout metrics: drift=%v failsafes=%d", report.BoatDriftVelNED, report.BoatBlackoutFailsafe)
+	if report.BoatDriftVelNED[0] <= 0.45 || report.BoatDriftVelNED[1] >= -0.60 ||
+		report.BoatBlackoutFailsafe <= report.BoatPreBlackoutFailsafe ||
+		report.BoatBlackoutEvidence != sitldrift.BlackoutEvidenceDirectP4 {
+		t.Fatalf(
+			"unexpected SurfaceBoat drift/blackout metrics: drift=%v pre_fs=%d post_fs=%d evidence=%q",
+			report.BoatDriftVelNED,
+			report.BoatPreBlackoutFailsafe,
+			report.BoatBlackoutFailsafe,
+			report.BoatBlackoutEvidence,
+		)
 	}
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
+	cases := []struct {
+		name            string
+		opts            passiveSITLOptions
+		requireDirectP4 bool
+		wantErrSubstr   string
+	}{
+		{
+			name: "missing simulator 300ms teleop_deadman_clamped transition fails despite host zero-frame rest",
+			opts: passiveSITLOptions{
+				disableDeadmanClamp: true,
+			},
+			wantErrSubstr: "teleop_deadman_clamped",
+		},
+		{
+			name: "missing failsafe counter increase on companion blackout fails even when P4 edge occurs",
+			opts: passiveSITLOptions{
+				disableBlackoutFailsafeIncrement: true,
+			},
+			wantErrSubstr: "failsafe counter did not increment",
+		},
+		{
+			name: "missing P4 authority edge fails direct-p4 requirement even when trunk drops and counter increments",
+			opts: passiveSITLOptions{
+				disableBlackoutP4: true,
+			},
+			requireDirectP4: true,
+			wantErrSubstr:   "required direct-p4 observation",
+		},
+		{
+			name: "missing both P4 authority edge and trunk-unhealthy edge fails ordered blackout check",
+			opts: passiveSITLOptions{
+				disableBlackoutP4:              true,
+				keepTrunkHealthyDuringBlackout: true,
+			},
+			wantErrSubstr: "ordered post-blackout fault-onset",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer cancel()
+			baseURL := startInProcessBridgedStack(t, ctx, 3, tc.opts)
+			_, err := sitldrift.QualifyHTTPStack(ctx, baseURL, sitldrift.QualifyOptions{
+				StageTimeout:            6 * time.Second,
+				PhysicsTimeout:          1800 * time.Millisecond,
+				PollInterval:            25 * time.Millisecond,
+				RequireDirectBlackoutP4: tc.requireDirectP4,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("QualifyHTTPStack err = %v, want error containing %q", err, tc.wantErrSubstr)
+			}
+		})
+	}
+}
+
+func extractWorkflowStepScript(t *testing.T, workflowText, stepID string) string {
+	t.Helper()
+	pattern := fmt.Sprintf(`(?ms)^\s*-\s+name:[^\n]+\n\s+id:\s*%s\b.*?\n(\s+)run:\s*\|\n(.*?)(?:^\s*-\s+name:|^  [a-z_-]+:|^[a-z_]+:|\z)`, regexp.QuoteMeta(stepID))
+	re := regexp.MustCompile(pattern)
+	m := re.FindStringSubmatch(workflowText)
+	if len(m) != 3 {
+		t.Fatalf("failed to extract run: script for step id %q", stepID)
+	}
+	indent := m[1] + "  "
+	var lines []string
+	for _, line := range strings.Split(m[2], "\n") {
+		if strings.TrimSpace(line) == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, strings.TrimPrefix(line, indent))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func runWorkflowShellStep(t *testing.T, script string, env map[string]string) (exitCode int, outputs map[string]string, summary string) {
+	t.Helper()
+	tmp := t.TempDir()
+	outFile := filepath.Join(tmp, "github_output.txt")
+	sumFile := filepath.Join(tmp, "github_summary.md")
+	if err := os.WriteFile(outFile, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile(outFile): %v", err)
+	}
+	if err := os.WriteFile(sumFile, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile(sumFile): %v", err)
+	}
+
+	cmd := exec.Command("/bin/sh", "-e", "-c", script) //nolint:noctx
+	cmd.Dir = tmp
+	cmdEnv := append(os.Environ(),
+		"GITHUB_OUTPUT="+outFile,
+		"GITHUB_STEP_SUMMARY="+sumFile,
+	)
+	for k, v := range env {
+		cmdEnv = append(cmdEnv, k+"="+v)
+	}
+	cmd.Env = cmdEnv
+	_, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if ok := errorAsExitError(err, &exitErr); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			t.Fatalf("exec shell step: %v", err)
+		}
+	}
+
+	outputs = make(map[string]string)
+	rawOut, _ := os.ReadFile(outFile)
+	for _, line := range strings.Split(string(rawOut), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k != "" {
+			outputs[k] = v
+		}
+	}
+	rawSum, _ := os.ReadFile(sumFile)
+	return exitCode, outputs, string(rawSum)
+}
+
+func errorAsExitError(err error, target **exec.ExitError) bool {
+	ee, ok := err.(*exec.ExitError)
+	if ok {
+		*target = ee
+	}
+	return ok
 }
 
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
@@ -550,7 +928,7 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 	}
 	text := string(raw)
 
-	// Must trigger strictly on schedule + workflow_dispatch, never pull_request, pull_request_target, or push.
+	// 1. Trigger isolation: strictly schedule + workflow_dispatch, never pull_request, pull_request_target, or push.
 	onSectionRe := regexp.MustCompile(`(?ms)^on:\n(.*?)^[a-z_]+:`)
 	m := onSectionRe.FindStringSubmatch(text)
 	if len(m) != 2 {
@@ -568,8 +946,6 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		}
 	}
 
-	// Must declare read-only permissions, non-required job naming, secret-safe preflight,
-	// persist-credentials: false, fail-fast: false [pinned, main] matrix, and BBOPS_REQUIRE_LIVE_SITL=1.
 	requiredSnippets := []string{
 		"contents: read",
 		"fail-fast: false",
@@ -583,7 +959,8 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		"cargo build --release -p bbnav",
 		"BBOPS_REQUIRE_LIVE_SITL=1",
 		"TestLiveBBStackSITLContractQualification",
-		"GITHUB_STEP_SUMMARY",
+		"if: ${{ always() }}",
+		"needs: [qualify]",
 	}
 	for _, snippet := range requiredSnippets {
 		if !strings.Contains(text, snippet) {
@@ -591,7 +968,6 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		}
 	}
 
-	// Job and workflow names must remain disjoint from required merge gates ("Required" and "Merge check").
 	for _, line := range strings.Split(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "name:") {
@@ -602,7 +978,6 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		}
 	}
 
-	// Verify dynamic sed pattern extracts mocksitl.UpstreamBBStackCommit from internal/mocksitl/swarm.go.
 	swarmRaw, err := os.ReadFile(filepath.Join("..", "mocksitl", "swarm.go"))
 	if err != nil {
 		t.Fatalf("ReadFile(internal/mocksitl/swarm.go): %v", err)
@@ -611,6 +986,139 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 	pinMatch := pinRe.FindStringSubmatch(string(swarmRaw))
 	if len(pinMatch) != 2 || pinMatch[1] != mocksitl.UpstreamBBStackCommit {
 		t.Fatalf("UpstreamBBStackCommit extraction = %v, want %q", pinMatch, mocksitl.UpstreamBBStackCommit)
+	}
+
+	// 2. Execute extracted leg-summary and compare-drift shell scripts across:
+	//    (a) both-fail (qualify-test failing on both legs -> neither leg nor comparison claims upstream-only drift),
+	//    (b) main-only failure (pinned=success, main=failure -> comparison reports upstream-main-drift),
+	//    (c) build failure (if: always() leg-summary runs when build fails and qualify-test is skipped, both for
+	//        both-fail build errors and main-only build errors),
+	//    (d) all-pass (pinned=success, main=success -> exit 0, no-drift).
+	legSummaryScript := extractWorkflowStepScript(t, text, "leg-summary")
+	compareScript := extractWorkflowStepScript(t, text, "compare-drift")
+
+	// (a) Build failure on a leg (qualify-test skipped): leg-summary records failed_stage=build without guessing drift.
+	legBuildCode, legBuildOut, legBuildSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
+		"MATRIX_TARGET":            "main",
+		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
+		"BBSTACK_SHA_OVERRIDE":     "2222222222222222222222222222222222222222",
+		"PREFLIGHT_OUTCOME":        "success",
+		"RESOLVE_OUTCOME":          "success",
+		"CHECKOUT_BBSTACK_OUTCOME": "success",
+		"SETUP_GO_OUTCOME":         "success",
+		"RUST_OUTCOME":             "success",
+		"BUILD_OUTCOME":            "failure",
+		"QUALIFY_OUTCOME":          "skipped",
+	})
+	if legBuildCode != 0 || legBuildOut["leg_result"] != "failure" || legBuildOut["failed_stage"] != "build" {
+		t.Fatalf("build-failure leg-summary = (code=%d, out=%v, sum=%s)", legBuildCode, legBuildOut, legBuildSum)
+	}
+	if !strings.Contains(legBuildSum, "`build`") || strings.Contains(strings.ToLower(legBuildSum), "upstream main drift") {
+		t.Fatalf("per-leg build failure summary guessed cross-leg drift or omitted stage:\n%s", legBuildSum)
+	}
+
+	// (b) Both-fail at qualify-test: comparison exits 1 with both-legs-failed and NEVER claims upstream-main-drift.
+	_, pinnedFailOut, pinnedFailSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
+		"MATRIX_TARGET":            "pinned",
+		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
+		"BBSTACK_SHA_OVERRIDE":     mocksitl.UpstreamBBStackCommit,
+		"PREFLIGHT_OUTCOME":        "success",
+		"RESOLVE_OUTCOME":          "success",
+		"CHECKOUT_BBSTACK_OUTCOME": "success",
+		"SETUP_GO_OUTCOME":         "success",
+		"RUST_OUTCOME":             "success",
+		"BUILD_OUTCOME":            "success",
+		"QUALIFY_OUTCOME":          "failure",
+	})
+	_, mainFailOut, mainFailSum := runWorkflowShellStep(t, legSummaryScript, map[string]string{
+		"MATRIX_TARGET":            "main",
+		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
+		"BBSTACK_SHA_OVERRIDE":     "2222222222222222222222222222222222222222",
+		"PREFLIGHT_OUTCOME":        "success",
+		"RESOLVE_OUTCOME":          "success",
+		"CHECKOUT_BBSTACK_OUTCOME": "success",
+		"SETUP_GO_OUTCOME":         "success",
+		"RUST_OUTCOME":             "success",
+		"BUILD_OUTCOME":            "success",
+		"QUALIFY_OUTCOME":          "failure",
+	})
+	if strings.Contains(strings.ToLower(pinnedFailSum), "upstream main drift") || strings.Contains(strings.ToLower(mainFailSum), "upstream main drift") {
+		t.Fatalf("per-leg failure summaries must not guess cross-leg cause:\npinned=%s\nmain=%s", pinnedFailSum, mainFailSum)
+	}
+
+	bothFailCode, bothFailOut, bothFailSum := runWorkflowShellStep(t, compareScript, map[string]string{
+		"PINNED_RESULT":      pinnedFailOut["leg_result"],
+		"PINNED_STAGE":       pinnedFailOut["failed_stage"],
+		"PINNED_BBSTACK_SHA": pinnedFailOut["bbstack_sha"],
+		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+		"MAIN_RESULT":        mainFailOut["leg_result"],
+		"MAIN_STAGE":         mainFailOut["failed_stage"],
+		"MAIN_BBSTACK_SHA":   mainFailOut["bbstack_sha"],
+	})
+	if bothFailCode == 0 || bothFailOut["classification"] != "both-legs-failed" || strings.Contains(bothFailSum, "`upstream-main-drift`") {
+		t.Fatalf("both-fail compare = (code=%d, out=%v, sum=%s), want exit!=0 both-legs-failed without upstream-main-drift", bothFailCode, bothFailOut, bothFailSum)
+	}
+
+	// (c) Both-fail at build: comparison exits 1 with both-legs-failed naming build stage.
+	bothBuildCode, bothBuildOut, bothBuildSum := runWorkflowShellStep(t, compareScript, map[string]string{
+		"PINNED_RESULT":      "failure",
+		"PINNED_STAGE":       "build",
+		"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
+		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+		"MAIN_RESULT":        legBuildOut["leg_result"],
+		"MAIN_STAGE":         legBuildOut["failed_stage"],
+		"MAIN_BBSTACK_SHA":   legBuildOut["bbstack_sha"],
+	})
+	if bothBuildCode == 0 || bothBuildOut["classification"] != "both-legs-failed" || !strings.Contains(bothBuildSum, "`build`") {
+		t.Fatalf("both-build-fail compare = (code=%d, out=%v, sum=%s)", bothBuildCode, bothBuildOut, bothBuildSum)
+	}
+
+	// (d) Main-only failure (pinned=success, main=failure): comparison exits 1 and attributes upstream-main-drift.
+	_, pinnedPassOut, _ := runWorkflowShellStep(t, legSummaryScript, map[string]string{
+		"MATRIX_TARGET":            "pinned",
+		"PINNED_SHA":               mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
+		"BBSTACK_SHA_OVERRIDE":     mocksitl.UpstreamBBStackCommit,
+		"PREFLIGHT_OUTCOME":        "success",
+		"RESOLVE_OUTCOME":          "success",
+		"CHECKOUT_BBSTACK_OUTCOME": "success",
+		"SETUP_GO_OUTCOME":         "success",
+		"RUST_OUTCOME":             "success",
+		"BUILD_OUTCOME":            "success",
+		"QUALIFY_OUTCOME":          "success",
+	})
+	driftCode, driftOut, driftSum := runWorkflowShellStep(t, compareScript, map[string]string{
+		"PINNED_RESULT":      pinnedPassOut["leg_result"],
+		"PINNED_STAGE":       pinnedPassOut["failed_stage"],
+		"PINNED_BBSTACK_SHA": pinnedPassOut["bbstack_sha"],
+		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+		"MAIN_RESULT":        mainFailOut["leg_result"],
+		"MAIN_STAGE":         mainFailOut["failed_stage"],
+		"MAIN_BBSTACK_SHA":   mainFailOut["bbstack_sha"],
+	})
+	if driftCode == 0 || driftOut["classification"] != "upstream-main-drift" || !strings.Contains(driftSum, "`upstream-main-drift`") {
+		t.Fatalf("main-only-fail compare = (code=%d, out=%v, sum=%s), want exit!=0 upstream-main-drift", driftCode, driftOut, driftSum)
+	}
+
+	// (e) All-pass: comparison exits 0 with no-drift.
+	passCode, passOut, passSum := runWorkflowShellStep(t, compareScript, map[string]string{
+		"PINNED_RESULT":      "success",
+		"PINNED_STAGE":       "none",
+		"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
+		"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+		"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+		"MAIN_RESULT":        "success",
+		"MAIN_STAGE":         "none",
+		"MAIN_BBSTACK_SHA":   "2222222222222222222222222222222222222222",
+	})
+	if passCode != 0 || passOut["classification"] != "no-drift" || !strings.Contains(passSum, "`no-drift`") {
+		t.Fatalf("all-pass compare = (code=%d, out=%v, sum=%s), want exit 0 no-drift", passCode, passOut, passSum)
 	}
 }
 
@@ -635,13 +1143,16 @@ func TestLiveBBStackSITLContractQualification(t *testing.T) {
 		t.Fatalf("live bbnav sitl closed-loop contract qualification failed (target=%q commit=%q): %v", cfg.BBStackTarget, cfg.BBStackCommit, err)
 	}
 	t.Logf(
-		"live bbnav sitl qualified (target=%q commit=%q): quad_peak_vel=%v quad_rest=%.3fm/s rover_peak=%.3fm/s boat_drift=%v boat_failsafes=%d",
+		"live bbnav sitl qualified (target=%q commit=%q): quad_peak_vel=%v quad_rest=%.3fm/s quad_clamp=%v rover_peak=%.3fm/s boat_drift=%v boat_failsafes=%d->%d (%s)",
 		cfg.BBStackTarget,
 		cfg.BBStackCommit,
 		report.QuadPeakVelNED,
 		report.QuadRestSpeedMPS,
+		report.QuadDeadmanClampObserved,
 		report.RoverPeakSpeedMPS,
 		report.BoatDriftVelNED,
+		report.BoatPreBlackoutFailsafe,
 		report.BoatBlackoutFailsafe,
+		report.BoatBlackoutEvidence,
 	)
 }

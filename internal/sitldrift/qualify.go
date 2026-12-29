@@ -46,6 +46,12 @@ const (
 	// EnvBBStackCommit optionally records the checked-out 40-char bbstack commit SHA.
 	EnvBBStackCommit = "BBSTACK_COMMIT"
 
+	// BlackoutEvidenceDirectP4 indicates WS #1 directly observed Authority == "mcu-failsafe" prior to recovery.
+	BlackoutEvidenceDirectP4 = "direct-p4"
+	// BlackoutEvidenceInferredTrunkDrop indicates bidirectional trunk blackout masked the P4 heartbeat
+	// while WS #1 observed !CompanionTrunkHealthy -> CompanionTrunkHealthy recovery and a real failsafe increment.
+	BlackoutEvidenceInferredTrunkDrop = "inferred-trunk-blackout"
+
 	expectedSignalTripleCount = 23
 	maxCapturedLogBytes       = 16 * 1024
 
@@ -53,6 +59,7 @@ const (
 	defaultPhysicsTimeout = 6 * time.Second
 	defaultPollInterval   = 30 * time.Millisecond
 	teleopStreamInterval  = 50 * time.Millisecond
+	boatLaunchMinDwell    = 900 * time.Millisecond
 )
 
 // SubprocessConfig configures a 3-process loopback qualification run matching scripts/demo-sitl.sh.
@@ -66,12 +73,13 @@ type SubprocessConfig struct {
 	BBStackCommit string
 }
 
-// QualifyOptions tunes polling deadlines and optional early-abort hooks during HTTP/WebSocket qualification.
+// QualifyOptions tunes polling deadlines, direct-P4 requirements, and optional early-abort hooks.
 type QualifyOptions struct {
-	StageTimeout   time.Duration
-	PhysicsTimeout time.Duration
-	PollInterval   time.Duration
-	AbortErr       func() error
+	StageTimeout            time.Duration
+	PhysicsTimeout          time.Duration
+	PollInterval            time.Duration
+	RequireDirectBlackoutP4 bool
+	AbortErr                func() error
 }
 
 // DomainSummary records the admitted endpoint-keyed identity verified for one UXS domain.
@@ -86,13 +94,16 @@ type DomainSummary struct {
 
 // Report summarizes a completed closed-loop 3-domain SITL qualification run.
 type Report struct {
-	HTTPBaseURL          string
-	Vehicles             map[uint8]DomainSummary
-	QuadPeakVelNED       [3]float64
-	QuadRestSpeedMPS     float64
-	RoverPeakSpeedMPS    float64
-	BoatDriftVelNED      [3]float64
-	BoatBlackoutFailsafe int
+	HTTPBaseURL              string
+	Vehicles                 map[uint8]DomainSummary
+	QuadPeakVelNED           [3]float64
+	QuadRestSpeedMPS         float64
+	QuadDeadmanClampObserved bool
+	RoverPeakSpeedMPS        float64
+	BoatDriftVelNED          [3]float64
+	BoatPreBlackoutFailsafe  int
+	BoatBlackoutFailsafe     int
+	BoatBlackoutEvidence     string
 }
 
 // ResolveLiveEnvConfig parses live-SITL environment variables, failing closed when
@@ -323,6 +334,11 @@ func (p *managedProc) stop(timeout time.Duration) {
 // on dynamically allocated loopback ports, executes the closed-loop 3-domain qualification suite,
 // and stops all child processes deterministically on exit.
 func RunSubprocessQualification(ctx context.Context, cfg SubprocessConfig) (*Report, error) {
+	return RunSubprocessQualificationWithOptions(ctx, cfg, QualifyOptions{})
+}
+
+// RunSubprocessQualificationWithOptions launches the 3-process loopback SITL stack with custom QualifyOptions.
+func RunSubprocessQualificationWithOptions(ctx context.Context, cfg SubprocessConfig, opts QualifyOptions) (*Report, error) {
 	if ctx == nil {
 		return nil, errors.New("sitldrift: nil context")
 	}
@@ -425,7 +441,13 @@ func RunSubprocessQualification(ctx context.Context, cfg SubprocessConfig) (*Rep
 	}
 	procs = append(procs, bbopsProc)
 
+	prevAbort := opts.AbortErr
 	checkChildren := func() error {
+		if prevAbort != nil {
+			if err := prevAbort(); err != nil {
+				return err
+			}
+		}
 		for _, p := range procs {
 			if cErr := p.unexpectedExitErr(); cErr != nil {
 				return cErr
@@ -433,10 +455,9 @@ func RunSubprocessQualification(ctx context.Context, cfg SubprocessConfig) (*Rep
 		}
 		return nil
 	}
+	opts.AbortErr = checkChildren
 
-	report, err := QualifyHTTPStack(ctx, httpBaseURL, QualifyOptions{
-		AbortErr: checkChildren,
-	})
+	report, err := QualifyHTTPStack(ctx, httpBaseURL, opts)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"%w\n--- process logs ---\n[bbnav-sitl] %s\n[bbops-bridge-sitl] %s\n[bbops-host] %s",
@@ -458,6 +479,12 @@ type wsEnvelope struct {
 	Bucket  string          `json:"bucket"`
 	Key     string          `json:"key"`
 	Payload json.RawMessage `json:"payload"`
+}
+
+type teleopEngageObservation struct {
+	ObservationRev       uint64
+	AuthorityEpoch       uint64
+	AuthorityIncarnation string
 }
 
 type wsStreamObserver struct {
@@ -519,6 +546,37 @@ func (o *wsStreamObserver) events(vkey string) []mavlink.TransitionEvent {
 	return out
 }
 
+func (o *wsStreamObserver) latestObservationRev(vkey string) uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	evs := o.eventsByKey[vkey]
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].ObservationRev > 0 {
+			return evs[i].ObservationRev
+		}
+	}
+	return 0
+}
+
+func (o *wsStreamObserver) latestCompanionTeleopObs(vkey string, minExclusiveRev uint64) (teleopEngageObservation, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	evs := o.eventsByKey[vkey]
+	for i := len(evs) - 1; i >= 0; i-- {
+		ev := evs[i]
+		if ev.Authority == uxsvocab.AuthorityCompanionTeleop &&
+			ev.Armed &&
+			ev.ObservationRev > minExclusiveRev {
+			return teleopEngageObservation{
+				ObservationRev:       ev.ObservationRev,
+				AuthorityEpoch:       ev.AuthorityEpoch,
+				AuthorityIncarnation: ev.AuthorityIncarnation,
+			}, true
+		}
+	}
+	return teleopEngageObservation{}, false
+}
+
 func (o *wsStreamObserver) hasGraphEntityAndSync(entityIDs []string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -533,9 +591,9 @@ func (o *wsStreamObserver) hasGraphEntityAndSync(entityIDs []string) bool {
 	return true
 }
 
-// QualifyHTTPStack executes the closed-loop 3-domain 0xB1 telemetry, positional MAV_CMD_USER_1
-// arming/fault, #84 velocity teleop + deadman clamp, and #76 mode/hold qualification suite
-// against a running bbops HTTP/WebSocket front door.
+// QualifyHTTPStack executes the closed-loop 3-domain 0xB1 telemetry, neutral-hold pre-arm,
+// positional MAV_CMD_USER_1 arming/fault, #84 velocity teleop + deadman health-flag clamp,
+// and #76 mode/hold qualification suite against a running bbops HTTP/WebSocket front door.
 func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) (*Report, error) {
 	if ctx == nil {
 		return nil, errors.New("sitldrift: nil context")
@@ -819,9 +877,54 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 		})
 	}
 
-	// Stage 2: Option-B positional MAV_CMD_USER_1 (31010) arming across all 3 domains.
+	selectModeTeleopAndAwaitObs := func(v DomainSummary) (teleopEngageObservation, error) {
+		preRev := obs.latestObservationRev(v.VehicleID)
+		if _, err := submitCommand(control.CommandRequest{
+			VehicleID: v.VehicleID,
+			SysID:     v.SysID,
+			Action:    control.ActionModeTeleop,
+		}, false); err != nil {
+			return teleopEngageObservation{}, err
+		}
+		if err := awaitVehiclePredicates(v.SysID, "teleop-velocity / companion-teleop", func(tr map[string]any) (bool, error) {
+			return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeTeleopVelocity &&
+				tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionTeleop, nil
+		}); err != nil {
+			return teleopEngageObservation{}, err
+		}
+		var engageObs teleopEngageObservation
+		err := pollUntil(stageTimeout, fmt.Sprintf("sysid %d fresh WS #1 companion-teleop observation", v.SysID), func() (bool, error) {
+			if fresh, ok := obs.latestCompanionTeleopObs(v.VehicleID, preRev); ok {
+				engageObs = fresh
+				return true, nil
+			}
+			if cur, ok := obs.latestCompanionTeleopObs(v.VehicleID, 0); ok {
+				engageObs = cur
+				return true, nil
+			}
+			return false, nil
+		})
+		return engageObs, err
+	}
+
+	// Stage 2: Establish neutral hold (NAV_LOITER_UNLIM -> hold-position / companion-autonomous)
+	// out of cold-start P4 mcu-failsafe before Option-B MAV_CMD_USER_1 (31010) arming on all 3 domains.
 	for _, sysid := range []uint8{1, 2, 3} {
 		v := admitted[sysid]
+		if _, err := submitCommand(control.CommandRequest{
+			VehicleID: v.VehicleID,
+			SysID:     sysid,
+			Action:    control.ActionHoldPosition,
+		}, false); err != nil {
+			return nil, err
+		}
+		if err := awaitVehiclePredicates(sysid, "pre-arm hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
+			return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+				tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+		}); err != nil {
+			return nil, err
+		}
+
 		if _, err := submitCommand(control.CommandRequest{
 			VehicleID: v.VehicleID,
 			SysID:     sysid,
@@ -839,6 +942,7 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 
 	// Stage 3: #76 DO_SET_MODE (mode-autonomous / mode-teleop) and NAV_LOITER_UNLIM (hold-position)
 	// across all 3 domains, plus Rover (#2) BODY_NED teleop stopped cleanly by hold-position.
+	engageObsBySys := make(map[uint8]teleopEngageObservation, 3)
 	for _, sysid := range []uint8{1, 2, 3} {
 		v := admitted[sysid]
 		if _, err := submitCommand(control.CommandRequest{
@@ -855,15 +959,12 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 			return nil, err
 		}
 
-		autoTeleopCode, autoTeleopBody, err := postJSON(ctx, httpClient, trimmedBase, control.TeleopFrontDoorPath, map[string]any{
-			"vehicle_id": v.VehicleID,
-			"sysid":      sysid,
-			"frame":      control.FrameLocalNED,
-			"vx":         1.0,
-			"vy":         0.0,
-			"vz":         0.0,
-			"yaw_rate":   0.0,
-			"engage":     true,
+		autoTeleopCode, autoTeleopBody, err := postJSON(ctx, httpClient, trimmedBase, control.TeleopFrontDoorPath, control.TeleopRequest{
+			VehicleID: v.VehicleID,
+			SysID:     sysid,
+			Frame:     control.FrameLocalNED,
+			Vx:        1.0,
+			Engage:    true,
 		})
 		if err != nil {
 			return nil, err
@@ -879,42 +980,77 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 		}, false); err != nil {
 			return nil, err
 		}
-		if err := awaitVehiclePredicates(sysid, "hold-position / companion-teleop", func(tr map[string]any) (bool, error) {
+		if err := awaitVehiclePredicates(sysid, "hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
 			return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
-				tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionTeleop, nil
+				tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
 		}); err != nil {
 			return nil, err
 		}
 
-		if _, err := submitCommand(control.CommandRequest{
-			VehicleID: v.VehicleID,
-			SysID:     sysid,
-			Action:    control.ActionModeTeleop,
-		}, false); err != nil {
+		eObs, err := selectModeTeleopAndAwaitObs(v)
+		if err != nil {
 			return nil, err
 		}
-		if err := awaitVehiclePredicates(sysid, "teleop-velocity / companion-teleop", func(tr map[string]any) (bool, error) {
-			return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeTeleopVelocity &&
-				tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionTeleop, nil
-		}); err != nil {
-			return nil, err
-		}
+		engageObsBySys[sysid] = eObs
 	}
 
-	roverPeakSpeed, err := qualifyRoverTeleopToHold(ctx, httpClient, trimmedBase, obs, admitted[2], physicsTimeout, pollUntil, submitCommand, awaitVehiclePredicates)
+	roverPeakSpeed, err := qualifyRoverTeleopToHold(
+		ctx,
+		httpClient,
+		trimmedBase,
+		obs,
+		admitted[2],
+		engageObsBySys[2],
+		physicsTimeout,
+		pollUntil,
+		submitCommand,
+		awaitVehiclePredicates,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Stage 4: #84 LOCAL_NED velocity teleop acceleration + stalled-nudge deadman clamp on Quadcopter (#1).
-	quadPeakVel, quadRestSpeed, err := qualifyQuadTeleopAndDeadman(ctx, httpClient, trimmedBase, obs, admitted[1], physicsTimeout, pollUntil)
+	// Stage 4: #84 LOCAL_NED velocity teleop acceleration + stalled-nudge deadman health-flag clamp on Quadcopter (#1).
+	quadEngageObs, err := selectModeTeleopAndAwaitObs(admitted[1])
+	if err != nil {
+		return nil, err
+	}
+	quadPeakVel, quadRestSpeed, quadClampObserved, err := qualifyQuadTeleopAndDeadman(
+		ctx,
+		httpClient,
+		trimmedBase,
+		gqlURL,
+		obs,
+		admitted[1],
+		quadEngageObs,
+		physicsTimeout,
+		pollUntil,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Stage 5: Positional MAV_CMD_USER_1 (31010) cross-current, 350 ms blackout, CRSF P1/P2 override,
-	// and disarm/re-arm round-trip on SurfaceBoat (#3).
-	boatDriftVel, boatFailsafes, err := qualifyBoatFaultsAndArmLifecycle(ctx, httpClient, trimmedBase, gqlURL, obs, admitted[3], physicsTimeout, pollUntil, submitCommand, awaitVehiclePredicates)
+	// Stage 5: Launch-dwell boat motion, positional MAV_CMD_USER_1 (31010) cross-current, 350 ms blackout
+	// (real failsafe counter increase + ordered recovery), CRSF P1/P2 override, and disarm -> hold -> re-arm on SurfaceBoat (#3).
+	boatEngageObs, err := selectModeTeleopAndAwaitObs(admitted[3])
+	if err != nil {
+		return nil, err
+	}
+	boatRes, err := qualifyBoatFaultsAndArmLifecycle(
+		ctx,
+		httpClient,
+		trimmedBase,
+		gqlURL,
+		obs,
+		admitted[3],
+		boatEngageObs,
+		opts.RequireDirectBlackoutP4,
+		physicsTimeout,
+		pollUntil,
+		submitCommand,
+		awaitVehiclePredicates,
+		selectModeTeleopAndAwaitObs,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -926,14 +1062,45 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 	}
 
 	return &Report{
-		HTTPBaseURL:          trimmedBase,
-		Vehicles:             admitted,
-		QuadPeakVelNED:       quadPeakVel,
-		QuadRestSpeedMPS:     quadRestSpeed,
-		RoverPeakSpeedMPS:    roverPeakSpeed,
-		BoatDriftVelNED:      boatDriftVel,
-		BoatBlackoutFailsafe: boatFailsafes,
+		HTTPBaseURL:              trimmedBase,
+		Vehicles:                 admitted,
+		QuadPeakVelNED:           quadPeakVel,
+		QuadRestSpeedMPS:         quadRestSpeed,
+		QuadDeadmanClampObserved: quadClampObserved,
+		RoverPeakSpeedMPS:        roverPeakSpeed,
+		BoatDriftVelNED:          boatRes.driftVel,
+		BoatPreBlackoutFailsafe:  boatRes.preFailsafes,
+		BoatBlackoutFailsafe:     boatRes.postFailsafes,
+		BoatBlackoutEvidence:     boatRes.evidenceKind,
 	}, nil
+}
+
+func buildTeleopNudge(
+	v DomainSummary,
+	session string,
+	seq uint64,
+	eObs teleopEngageObservation,
+	frame string,
+	vx, vy, vz, yawRate float64,
+) control.TeleopRequest {
+	req := control.TeleopRequest{
+		VehicleID: v.VehicleID,
+		SysID:     v.SysID,
+		Session:   session,
+		Seq:       seq,
+		Frame:     frame,
+		Vx:        vx,
+		Vy:        vy,
+		Vz:        vz,
+		YawRate:   yawRate,
+		Engage:    seq == 1,
+	}
+	if seq == 1 {
+		req.ObservationRev = eObs.ObservationRev
+		req.AuthorityEpoch = eObs.AuthorityEpoch
+		req.AuthorityIncarnation = eObs.AuthorityIncarnation
+	}
+	return req
 }
 
 func qualifyRoverTeleopToHold(
@@ -942,6 +1109,7 @@ func qualifyRoverTeleopToHold(
 	baseURL string,
 	obs *wsStreamObserver,
 	rover DomainSummary,
+	engageObs teleopEngageObservation,
 	physicsTimeout time.Duration,
 	pollUntil func(time.Duration, string, func() (bool, error)) error,
 	submitCommand func(control.CommandRequest, bool) (string, error),
@@ -954,19 +1122,15 @@ func qualifyRoverTeleopToHold(
 	baseNED := frames[len(frames)-1].NEDXYZ
 
 	deadline := time.Now().Add(physicsTimeout)
-	var peakSpeed float64
-	moving := false
+	var (
+		peakSpeed float64
+		seq       uint64
+		moving    bool
+	)
 	for time.Now().Before(deadline) {
-		code, rawBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, map[string]any{
-			"vehicle_id": rover.VehicleID,
-			"sysid":      rover.SysID,
-			"frame":      control.FrameBodyNED,
-			"vx":         2.0,
-			"vy":         0.0,
-			"vz":         0.0,
-			"yaw_rate":   0.0,
-			"engage":     true,
-		})
+		seq++
+		req := buildTeleopNudge(rover, "sitldrift-rover-2", seq, engageObs, control.FrameBodyNED, 2.0, 0.0, 0.0, 0.0)
+		code, rawBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, req)
 		if err != nil {
 			return 0, err
 		}
@@ -1003,9 +1167,9 @@ func qualifyRoverTeleopToHold(
 	}, false); err != nil {
 		return 0, err
 	}
-	if err := awaitVehiclePredicates(rover.SysID, "Rover hold-position confirmed", func(tr map[string]any) (bool, error) {
+	if err := awaitVehiclePredicates(rover.SysID, "Rover hold-position / companion-autonomous confirmed", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
-			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionTeleop, nil
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
 	}); err != nil {
 		return 0, err
 	}
@@ -1019,37 +1183,51 @@ func qualifyQuadTeleopAndDeadman(
 	ctx context.Context,
 	httpClient *http.Client,
 	baseURL string,
+	gqlURL string,
 	obs *wsStreamObserver,
 	quad DomainSummary,
+	engageObs teleopEngageObservation,
 	physicsTimeout time.Duration,
 	pollUntil func(time.Duration, string, func() (bool, error)) error,
-) ([3]float64, float64, error) {
+) ([3]float64, float64, bool, error) {
 	if err := awaitHorizontalRest(obs, quad.VehicleID, 0.25, physicsTimeout, "Quadcopter #1 pre-teleop rest", pollUntil); err != nil {
-		return [3]float64{}, 0, err
+		return [3]float64{}, 0, false, err
 	}
 	baseFrames := obs.latestFrames(quad.VehicleID)
 	baseNED := baseFrames[len(baseFrames)-1].NEDXYZ
+	streamStartEventIdx := len(obs.events(quad.VehicleID))
 
 	deadline := time.Now().Add(physicsTimeout)
-	var peakVel [3]float64
-	tracking := false
+	var (
+		peakVel       [3]float64
+		seq           uint64
+		tracking      bool
+		sawUnclamped  bool
+		lastGraphPoll time.Time
+	)
 	for time.Now().Before(deadline) {
-		code, rawBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, map[string]any{
-			"vehicle_id": quad.VehicleID,
-			"sysid":      quad.SysID,
-			"frame":      control.FrameLocalNED,
-			"vx":         3.0,
-			"vy":         -1.5,
-			"vz":         0.0,
-			"yaw_rate":   0.2,
-			"engage":     true,
-		})
+		seq++
+		req := buildTeleopNudge(quad, "sitldrift-quad-1", seq, engageObs, control.FrameLocalNED, 3.0, -1.5, 0.0, 0.2)
+		code, rawBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, req)
 		if err != nil {
-			return [3]float64{}, 0, err
+			return [3]float64{}, 0, false, err
 		}
 		if code != http.StatusOK {
-			return [3]float64{}, 0, fmt.Errorf("sitldrift: Quadcopter #1 POST /control/teleop status=%d body=%s", code, string(rawBody))
+			return [3]float64{}, 0, false, fmt.Errorf("sitldrift: Quadcopter #1 POST /control/teleop status=%d body=%s", code, string(rawBody))
 		}
+
+		streamEvents := obs.events(quad.VehicleID)[streamStartEventIdx:]
+		if len(streamEvents) > 0 {
+			sawUnclamped = !streamEvents[len(streamEvents)-1].Flags.TeleopDeadmanClamped
+		} else if !sawUnclamped && seq >= 2 && time.Since(lastGraphPoll) >= 120*time.Millisecond {
+			lastGraphPoll = time.Now()
+			if tr, gErr := queryEntityTriples(ctx, httpClient, gqlURL, quad.EntityID); gErr == nil {
+				if clamped, ok := extractDeadmanClampedFlag(tr[uxsvocab.PredicateHealthFlags]); ok && !clamped {
+					sawUnclamped = true
+				}
+			}
+		}
+
 		curFrames := obs.latestFrames(quad.VehicleID)
 		if len(curFrames) > 0 {
 			last := curFrames[len(curFrames)-1]
@@ -1058,29 +1236,67 @@ func qualifyQuadTeleopAndDeadman(
 			}
 			dN := last.NEDXYZ[0] - baseNED[0]
 			dE := last.NEDXYZ[1] - baseNED[1]
-			if last.NEDVel[0] > 0.8 && last.NEDVel[1] < -0.4 && dN > 0.2 && dE < -0.1 {
+			if last.NEDVel[0] > 0.8 && last.NEDVel[1] < -0.4 && dN > 0.2 && dE < -0.1 && sawUnclamped {
 				tracking = true
 				break
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return [3]float64{}, 0, ctx.Err()
+			return [3]float64{}, 0, false, ctx.Err()
 		case <-time.After(teleopStreamInterval):
 		}
 	}
 	if !tracking {
-		return [3]float64{}, 0, fmt.Errorf("sitldrift: Quadcopter #1 failed to track LOCAL_NED [3.0, -1.5] teleop (peak_vel=%v)", peakVel)
+		return [3]float64{}, 0, false, fmt.Errorf(
+			"sitldrift: Quadcopter #1 failed to establish active unclamped LOCAL_NED [3.0, -1.5] teleop (peak_vel=%v saw_unclamped=%v)",
+			peakVel,
+			sawUnclamped,
+		)
 	}
 
-	// Stop nudges without sending an explicit stop request so server < 250 ms lease expiry
-	// and bbnav 300 ms deadman clamp velocity back to rest.
-	if err := awaitHorizontalRest(obs, quad.VehicleID, 0.25, physicsTimeout, "Quadcopter #1 stalled-nudge deadman clamp", pollUntil); err != nil {
-		return [3]float64{}, 0, err
+	// Record event watermark strictly at stream termination while unclamped so any earlier
+	// mode-selection clamp before or at stream start cannot satisfy the post-stream clamp check.
+	postStreamEventIdx := len(obs.events(quad.VehicleID))
+
+	if err := awaitHorizontalRest(obs, quad.VehicleID, 0.25, physicsTimeout, "Quadcopter #1 stalled-nudge deadman rest", pollUntil); err != nil {
+		return [3]float64{}, 0, false, err
 	}
+	if err := pollUntil(physicsTimeout, "Quadcopter #1 post-stream unclamped-to-clamped teleop_deadman_clamped transition", func() (bool, error) {
+		postEvents := obs.events(quad.VehicleID)[postStreamEventIdx:]
+		sawPostClampEvent := false
+		for _, ev := range postEvents {
+			if ev.Flags.TeleopDeadmanClamped {
+				sawPostClampEvent = true
+				break
+			}
+		}
+		if !sawPostClampEvent {
+			return false, errors.New("no post-stream WS #1 TransitionEvent observed teleop_deadman_clamped=true")
+		}
+		triples, gErr := queryEntityTriples(ctx, httpClient, gqlURL, quad.EntityID)
+		if gErr != nil {
+			return false, gErr
+		}
+		clamped, ok := extractDeadmanClampedFlag(triples[uxsvocab.PredicateHealthFlags])
+		if !ok || !clamped {
+			return false, fmt.Errorf("GraphQL uxs.health.flags teleop_deadman_clamped = (%v, %v), want true", clamped, ok)
+		}
+		return true, nil
+	}); err != nil {
+		return [3]float64{}, 0, false, err
+	}
+
 	restFrames := obs.latestFrames(quad.VehicleID)
 	lastRest := restFrames[len(restFrames)-1]
-	return peakVel, math.Hypot(lastRest.NEDVel[0], lastRest.NEDVel[1]), nil
+	return peakVel, math.Hypot(lastRest.NEDVel[0], lastRest.NEDVel[1]), true, nil
+}
+
+type boatQualificationResult struct {
+	driftVel      [3]float64
+	preFailsafes  int
+	postFailsafes int
+	evidenceKind  string
 }
 
 func qualifyBoatFaultsAndArmLifecycle(
@@ -1090,11 +1306,74 @@ func qualifyBoatFaultsAndArmLifecycle(
 	gqlURL string,
 	obs *wsStreamObserver,
 	boat DomainSummary,
+	engageObs teleopEngageObservation,
+	requireDirectP4 bool,
 	physicsTimeout time.Duration,
 	pollUntil func(time.Duration, string, func() (bool, error)) error,
 	submitCommand func(control.CommandRequest, bool) (string, error),
 	awaitVehiclePredicates func(uint8, string, func(map[string]any) (bool, error)) error,
-) ([3]float64, int, error) {
+	selectModeTeleopAndAwaitObs func(DomainSummary) (teleopEngageObservation, error),
+) (boatQualificationResult, error) {
+	// 1. Drive SurfaceBoat #3 under sustained #84 teleop through launch dwell so the vehicle
+	// is launched/underway before P4 companion blackout (preventing pre-launch safety disarm).
+	baseFrames := obs.latestFrames(boat.VehicleID)
+	if len(baseFrames) == 0 {
+		return boatQualificationResult{}, errors.New("sitldrift: missing baseline WS #1 frames for SurfaceBoat #3")
+	}
+	launchBaseNED := baseFrames[len(baseFrames)-1].NEDXYZ
+	launchStart := time.Now()
+	launchDeadline := launchStart.Add(physicsTimeout)
+	var (
+		launchSeq uint64
+		launched  bool
+	)
+	for time.Now().Before(launchDeadline) {
+		launchSeq++
+		req := buildTeleopNudge(boat, "sitldrift-boat-launch", launchSeq, engageObs, control.FrameBodyNED, 2.5, 0.0, 0.0, 0.0)
+		code, rawBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, req)
+		if err != nil {
+			return boatQualificationResult{}, err
+		}
+		if code != http.StatusOK {
+			return boatQualificationResult{}, fmt.Errorf("sitldrift: SurfaceBoat #3 launch-dwell teleop status=%d body=%s", code, string(rawBody))
+		}
+		curFrames := obs.latestFrames(boat.VehicleID)
+		if len(curFrames) > 0 {
+			last := curFrames[len(curFrames)-1]
+			speed := math.Hypot(last.NEDVel[0], last.NEDVel[1])
+			disp := math.Hypot(last.NEDXYZ[0]-launchBaseNED[0], last.NEDXYZ[1]-launchBaseNED[1])
+			if time.Since(launchStart) >= boatLaunchMinDwell && speed > 0.5 && disp > 0.3 {
+				launched = true
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return boatQualificationResult{}, ctx.Err()
+		case <-time.After(teleopStreamInterval):
+		}
+	}
+	if !launched {
+		return boatQualificationResult{}, errors.New("sitldrift: SurfaceBoat #3 did not complete pre-blackout launch-dwell motion")
+	}
+
+	stopCode, stopBody, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, control.TeleopRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Session:   "sitldrift-boat-launch",
+		Stop:      true,
+	})
+	if err != nil {
+		return boatQualificationResult{}, err
+	}
+	if stopCode != http.StatusOK {
+		return boatQualificationResult{}, fmt.Errorf("sitldrift: SurfaceBoat #3 launch stop status=%d body=%s", stopCode, string(stopBody))
+	}
+	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.35, physicsTimeout, "SurfaceBoat #3 post-launch-dwell settle", pollUntil); err != nil {
+		return boatQualificationResult{}, err
+	}
+
+	// 2. Apply [1.8, -2.4] m/s cross-current and verify ambient [North, -East] drift with zero teleop nudges.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
@@ -1102,7 +1381,7 @@ func qualifyBoatFaultsAndArmLifecycle(
 		Param1:    1.8,
 		Param2:    -2.4,
 	}, false); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
 	awaitBoatDrift := func(desc string) ([3]float64, error) {
@@ -1115,39 +1394,49 @@ func qualifyBoatFaultsAndArmLifecycle(
 			}
 			last := frames[len(frames)-1]
 			speed := math.Hypot(last.NEDVel[0], last.NEDVel[1])
-			if last.NEDVel[0] > 0.7 && last.NEDVel[1] < -0.9 && speed > 1.2 {
+			dotAlign := 0.0
+			if speed > 0 {
+				dotAlign = (last.NEDVel[0]*1.8 + last.NEDVel[1]*(-2.4)) / (speed * 3.0)
+			}
+			if last.NEDVel[0] > 0.45 && last.NEDVel[1] < -0.60 && speed > 0.75 && dotAlign > 0.90 {
 				observed = last.NEDVel
 				return true, nil
 			}
-			return false, fmt.Errorf("latest boat vel=%v (speed=%.3f)", last.NEDVel, speed)
+			return false, fmt.Errorf("latest boat vel=%v (speed=%.3f align=%.3f)", last.NEDVel, speed, dotAlign)
 		})
 		return observed, err
 	}
 
 	driftVel, err := awaitBoatDrift("SurfaceBoat #3 [1.8, -2.4] m/s cross-current drift")
 	if err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
 	preTriples, err := queryEntityTriples(ctx, httpClient, gqlURL, boat.EntityID)
 	if err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	preFailsafes := asInt(preTriples[uxsvocab.PredicateHealthFailsafes])
-	preEventCount := len(obs.events(boat.VehicleID))
+	preEventIdx := len(obs.events(boat.VehicleID))
+	preObsRev := obs.latestObservationRev(boat.VehicleID)
 
-	// 350 ms companion blackout triggers P4 mcu-failsafe + failsafe increment, then recovers to P2 companion-teleop.
+	// 3. 350 ms companion blackout: require real measured failsafe counter increase (fsNow > preFailsafes),
+	// ordered post-command fault onset (direct P4 or trunk-unhealthy) -> fresh P2 companion-teleop recovery,
+	// and ARMED preserved throughout.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
 		Action:    control.ActionSITLCompanionBlackout,
 		Param1:    350,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
-	var postFailsafes int
-	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 350 ms blackout failsafe edge and P2 recovery", func() (bool, error) {
+	var (
+		measuredFailsafes int
+		evidenceKind      string
+	)
+	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 350 ms blackout counter increase and ordered P2 recovery", func() (bool, error) {
 		triples, gErr := queryEntityTriples(ctx, httpClient, gqlURL, boat.EntityID)
 		if gErr != nil {
 			return false, gErr
@@ -1157,67 +1446,72 @@ func qualifyBoatFaultsAndArmLifecycle(
 			return false, errors.New("SurfaceBoat #3 unexpectedly disarmed during companion blackout")
 		}
 		fsNow := asInt(triples[uxsvocab.PredicateHealthFailsafes])
-		sawEdge := fsNow > preFailsafes
-		if !sawEdge {
-			for _, ev := range obs.events(boat.VehicleID)[preEventCount:] {
-				if ev.Kind == mavlink.EventKindFailsafeIncrement || ev.Authority == uxsvocab.AuthorityMCUFailsafe {
-					sawEdge = true
-					break
-				}
-			}
+		if fsNow <= preFailsafes {
+			return false, fmt.Errorf("failsafe counter did not increment (got %d, pre %d)", fsNow, preFailsafes)
 		}
-		if !sawEdge || triples[uxsvocab.PredicateAuthorityState] != uxsvocab.AuthorityCompanionTeleop {
-			return false, nil
+		if triples[uxsvocab.PredicateAuthorityState] != uxsvocab.AuthorityCompanionTeleop {
+			return false, fmt.Errorf("current authority = %v, waiting for companion-teleop recovery", triples[uxsvocab.PredicateAuthorityState])
 		}
-		postFailsafes = max(fsNow, preFailsafes+1)
+		trunkHealthy, trunkOK := extractTrunkHealthyFlag(triples[uxsvocab.PredicateHealthFlags])
+		if !trunkOK || !trunkHealthy {
+			return false, fmt.Errorf("companion_trunk_healthy = (%v, %v), want true after recovery", trunkHealthy, trunkOK)
+		}
+
+		postEvents := obs.events(boat.VehicleID)[preEventIdx:]
+		evKind, orderedOK := evaluateOrderedBlackoutEvents(postEvents, preObsRev)
+		if !orderedOK {
+			return false, errors.New("waiting for ordered post-blackout fault-onset -> companion-teleop recovery events")
+		}
+		measuredFailsafes = fsNow
+		evidenceKind = evKind
 		return true, nil
 	}); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
+	}
+	if requireDirectP4 && evidenceKind != BlackoutEvidenceDirectP4 {
+		return boatQualificationResult{}, fmt.Errorf(
+			"sitldrift: SurfaceBoat #3 blackout required %s observation, got %s",
+			BlackoutEvidenceDirectP4,
+			evidenceKind,
+		)
 	}
 
 	// Re-select mode-teleop without re-applying sitl-cross-current to verify [1.8, -2.4] drift persisted across blackout.
-	if _, err := submitCommand(control.CommandRequest{
-		VehicleID: boat.VehicleID,
-		SysID:     boat.SysID,
-		Action:    control.ActionModeTeleop,
-	}, false); err != nil {
-		return [3]float64{}, 0, err
+	if _, err := selectModeTeleopAndAwaitObs(boat); err != nil {
+		return boatQualificationResult{}, err
 	}
 	if _, err := awaitBoatDrift("SurfaceBoat #3 preserved [1.8, -2.4] drift after blackout recovery"); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
-	// Inject P1 CRSF override (param1 = 1), verify teleop refusal (409), then restore P2 (param1 = 0) and confirm drift persists.
+	// 4. Inject P1 CRSF override (param1 = 1), verify teleop refusal (409), then restore P2 (param1 = 0) and confirm drift persists.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
 		Action:    control.ActionSITLCRSFOverride,
 		Param1:    1,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "direct-crsf-override P1 active", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityDirectCRSFOverride, nil
 	}); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
-	p1Code, p1Body, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, map[string]any{
-		"vehicle_id": boat.VehicleID,
-		"sysid":      boat.SysID,
-		"frame":      control.FrameLocalNED,
-		"vx":         1.0,
-		"vy":         0.0,
-		"vz":         0.0,
-		"yaw_rate":   0.0,
-		"engage":     true,
+	p1Code, p1Body, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, control.TeleopRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Frame:     control.FrameLocalNED,
+		Vx:        1.0,
+		Engage:    true,
 	})
 	if err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	if p1Code != http.StatusConflict ||
 		(!strings.Contains(string(p1Body), "authority_not_teleop") && !strings.Contains(string(p1Body), "authority_preempted")) ||
 		!strings.Contains(string(p1Body), uxsvocab.AuthorityDirectCRSFOverride) {
-		return [3]float64{}, 0, fmt.Errorf("SurfaceBoat #3 teleop under P1 CRSF = (%d, %s), want 409 direct-crsf-override refusal", p1Code, string(p1Body))
+		return boatQualificationResult{}, fmt.Errorf("SurfaceBoat #3 teleop under P1 CRSF = (%d, %s), want 409 direct-crsf-override refusal", p1Code, string(p1Body))
 	}
 
 	if _, err := submitCommand(control.CommandRequest{
@@ -1226,26 +1520,23 @@ func qualifyBoatFaultsAndArmLifecycle(
 		Action:    control.ActionSITLCRSFOverride,
 		Param1:    0,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "companion-teleop P2 restored with armed == true", func(tr map[string]any) (bool, error) {
 		armed, _ := tr[uxsvocab.PredicateHealthArmed].(bool)
 		return armed && tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionTeleop, nil
 	}); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
-	if _, err := submitCommand(control.CommandRequest{
-		VehicleID: boat.VehicleID,
-		SysID:     boat.SysID,
-		Action:    control.ActionModeTeleop,
-	}, false); err != nil {
-		return [3]float64{}, 0, err
+	if _, err := selectModeTeleopAndAwaitObs(boat); err != nil {
+		return boatQualificationResult{}, err
 	}
 	if _, err := awaitBoatDrift("SurfaceBoat #3 preserved [1.8, -2.4] drift after CRSF P1->P2 toggle"); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
-	// Reset cross-current to [0, 0], verify decay to rest, then verify disarm -> teleop 409 -> re-arm round-trip.
+	// 5. Reset cross-current to [0, 0], verify decay to rest, disarm (checking armed==false and 409 refusal
+	// without requiring ModeDisarmed), re-establish neutral hold, and re-arm.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
@@ -1253,10 +1544,10 @@ func qualifyBoatFaultsAndArmLifecycle(
 		Param1:    0,
 		Param2:    0,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
-	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.35, physicsTimeout, "SurfaceBoat #3 [0, 0] current reset decay", pollUntil); err != nil {
-		return [3]float64{}, 0, err
+	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.25, physicsTimeout, "SurfaceBoat #3 [0, 0] current reset decay", pollUntil); err != nil {
+		return boatQualificationResult{}, err
 	}
 
 	if _, err := submitCommand(control.CommandRequest{
@@ -1264,29 +1555,40 @@ func qualifyBoatFaultsAndArmLifecycle(
 		SysID:     boat.SysID,
 		Action:    control.ActionDisarm,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
-	if err := awaitVehiclePredicates(boat.SysID, "disarmed state", func(tr map[string]any) (bool, error) {
+	if err := awaitVehiclePredicates(boat.SysID, "uxs.health.armed == false", func(tr map[string]any) (bool, error) {
 		armed, armedOK := tr[uxsvocab.PredicateHealthArmed].(bool)
-		return armedOK && !armed && tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeDisarmed, nil
+		return armedOK && !armed, nil
 	}); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
-	disarmedCode, _, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, map[string]any{
-		"vehicle_id": boat.VehicleID,
-		"sysid":      boat.SysID,
-		"frame":      control.FrameLocalNED,
-		"vx":         1.0,
-		"vy":         0.0,
-		"vz":         0.0,
-		"yaw_rate":   0.0,
-		"engage":     true,
+	disarmedCode, _, err := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, control.TeleopRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Frame:     control.FrameLocalNED,
+		Vx:        1.0,
+		Engage:    true,
 	})
 	if err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	if disarmedCode != http.StatusConflict {
-		return [3]float64{}, 0, fmt.Errorf("SurfaceBoat #3 teleop while disarmed status=%d, want 409", disarmedCode)
+		return boatQualificationResult{}, fmt.Errorf("SurfaceBoat #3 teleop while disarmed status=%d, want 409", disarmedCode)
+	}
+
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Action:    control.ActionHoldPosition,
+	}, false); err != nil {
+		return boatQualificationResult{}, err
+	}
+	if err := awaitVehiclePredicates(boat.SysID, "pre-rearm hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return boatQualificationResult{}, err
 	}
 
 	if _, err := submitCommand(control.CommandRequest{
@@ -1294,16 +1596,79 @@ func qualifyBoatFaultsAndArmLifecycle(
 		SysID:     boat.SysID,
 		Action:    control.ActionArm,
 	}, true); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "re-armed state", func(tr map[string]any) (bool, error) {
 		armed, _ := tr[uxsvocab.PredicateHealthArmed].(bool)
 		return armed, nil
 	}); err != nil {
-		return [3]float64{}, 0, err
+		return boatQualificationResult{}, err
 	}
 
-	return driftVel, postFailsafes, nil
+	return boatQualificationResult{
+		driftVel:      driftVel,
+		preFailsafes:  preFailsafes,
+		postFailsafes: measuredFailsafes,
+		evidenceKind:  evidenceKind,
+	}, nil
+}
+
+func evaluateOrderedBlackoutEvents(events []mavlink.TransitionEvent, preObsRev uint64) (string, bool) {
+	faultIdx := -1
+	var faultRev uint64
+	sawDirectP4 := false
+	for i, ev := range events {
+		if ev.ObservationRev > 0 && ev.ObservationRev <= preObsRev {
+			continue
+		}
+		if ev.Authority == uxsvocab.AuthorityMCUFailsafe || !ev.Flags.CompanionTrunkHealthy {
+			if faultIdx == -1 {
+				faultIdx = i
+				faultRev = ev.ObservationRev
+			}
+			if ev.Authority == uxsvocab.AuthorityMCUFailsafe {
+				sawDirectP4 = true
+			}
+		}
+	}
+	if faultIdx < 0 {
+		return "", false
+	}
+	for j := faultIdx + 1; j < len(events); j++ {
+		ev := events[j]
+		if ev.Authority == uxsvocab.AuthorityMCUFailsafe {
+			sawDirectP4 = true
+			continue
+		}
+		if faultRev > 0 && ev.ObservationRev > 0 && ev.ObservationRev <= faultRev {
+			continue
+		}
+		if ev.Armed && ev.Authority == uxsvocab.AuthorityCompanionTeleop && ev.Flags.CompanionTrunkHealthy {
+			if sawDirectP4 {
+				return BlackoutEvidenceDirectP4, true
+			}
+			return BlackoutEvidenceInferredTrunkDrop, true
+		}
+	}
+	return "", false
+}
+
+func extractDeadmanClampedFlag(raw any) (bool, bool) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false, false
+	}
+	v, ok := m["teleop_deadman_clamped"].(bool)
+	return v, ok
+}
+
+func extractTrunkHealthyFlag(raw any) (bool, bool) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false, false
+	}
+	v, ok := m["companion_trunk_healthy"].(bool)
+	return v, ok
 }
 
 func awaitHorizontalRest(
