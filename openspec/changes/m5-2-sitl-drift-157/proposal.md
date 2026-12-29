@@ -10,7 +10,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (adds a Requirement to `openspec/specs/host-runtime/spec.md` and creates `.github/workflows/bbstack-sitl-drift.yml` under the `.github/workflows/` gate path).
 Issue: #157
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-29) sha256:1cc792fb55df
 
 ## Why
 
