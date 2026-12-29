@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 boxbotix
+#
+# Non-required scheduled and manually dispatched contract-drift qualification
+# against private boxbotix/bbstack (`bbnav sitl`).
+#
+# Security & merge-gate invariants:
+# - Never triggers on `pull_request`, `pull_request_target`, or `push`, so
+#   untrusted forks never run here, private logs never attach to PR checks, and
+#   `bbops` PR merges remain gated strictly by `CI` (`Required`) and `Merge check`.
+# - Authenticates cross-repo checkout of `boxbotix/bbstack` via the scoped
+#   read-only secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`)
+#   with `persist-credentials: false`, failing fast with a secret-free setup
+#   diagnostic when the secret is not configured.
+name: bbstack SITL Contract Drift
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbstack-sitl-drift-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    name: Live bbstack SITL (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [pinned, main]
+    steps:
+      - name: Check out boxbotix/bbops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify BBSTACK_READ_TOKEN secret is configured
+        env:
+          BBSTACK_TOKEN_PRESENT: ${{ secrets.BBSTACK_READ_TOKEN != '' && '1' || '0' }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$BBSTACK_TOKEN_PRESENT" != "1" ]; then
+            {
+              echo "### Live \`bbstack\` SITL Qualification Blocked (\`$MATRIX_TARGET\`)"
+              echo ""
+              echo "Missing repository secret \`BBSTACK_READ_TOKEN\`."
+              echo ""
+              echo "Configure a fine-grained personal access token or machine token in \`boxbotix/bbops\` **Settings -> Secrets and variables -> Actions** named \`BBSTACK_READ_TOKEN\` scoped strictly to \`boxbotix/bbstack\` with **Contents: Read-only** permission."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Missing repository secret BBSTACK_READ_TOKEN. Configure a fine-grained GitHub token with read-only Contents access to boxbotix/bbstack in boxbotix/bbops Actions secrets."
+            exit 1
+          fi
+
+      - name: Resolve target boxbotix/bbstack ref
+        id: resolve-ref
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          pinned_sha=$(sed -n 's/^[[:space:]]*UpstreamBBStackCommit[[:space:]]*=[[:space:]]*"\([0-9a-f]\{40\}\)"$/\1/p' internal/mocksitl/swarm.go)
+          if [ -z "$pinned_sha" ]; then
+            echo "::error::Failed to extract 40-char UpstreamBBStackCommit from internal/mocksitl/swarm.go"
+            exit 1
+          fi
+          case "$MATRIX_TARGET" in
+            pinned)
+              bbstack_ref="$pinned_sha"
+              ;;
+            main)
+              bbstack_ref="main"
+              ;;
+            *)
+              echo "::error::Unsupported matrix target: $MATRIX_TARGET"
+              exit 1
+              ;;
+          esac
+          printf 'pinned_sha=%s\n' "$pinned_sha" >> "$GITHUB_OUTPUT"
+          printf 'bbstack_ref=%s\n' "$bbstack_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out private boxbotix/bbstack
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: boxbotix/bbstack
+          ref: ${{ steps.resolve-ref.outputs.bbstack_ref }}
+          path: .bbstack
+          token: ${{ secrets.BBSTACK_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Rust toolchain for bbnav
+        run: |
+          cd .bbstack
+          rustup show active-toolchain
+          cargo --version
+          rustc --version
+
+      - name: Build bbnav, bbops, and bbops-mock-sitl
+        run: |
+          (cd .bbstack && cargo build --release -p bbnav)
+          mkdir -p bin
+          bbops_sha=$(git rev-parse --short HEAD)
+          GOTOOLCHAIN=auto go build -ldflags "-X main.version=sitl-drift -X main.commit=$bbops_sha" -o bin/bbops ./cmd/bbops
+          GOTOOLCHAIN=auto go build -ldflags "-X main.version=sitl-drift -X main.commit=$bbops_sha" -o bin/bbops-mock-sitl ./cmd/bbops-mock-sitl
+
+      - name: Execute closed-loop live bbnav sitl qualification
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          PINNED_SHA: ${{ steps.resolve-ref.outputs.pinned_sha }}
+        run: |
+          bbstack_sha=$(git -C .bbstack rev-parse --verify HEAD)
+          bbops_sha=$(git rev-parse --verify HEAD)
+          set +e
+          BBOPS_REQUIRE_LIVE_SITL=1 \
+            BBSTACK_TARGET="$MATRIX_TARGET" \
+            BBSTACK_COMMIT="$bbstack_sha" \
+            BBNAV_BIN="$PWD/.bbstack/target/release/bbnav" \
+            BBOPS_BIN="$PWD/bin/bbops" \
+            BRIDGE_BIN="$PWD/bin/bbops-mock-sitl" \
+            GOTOOLCHAIN=auto go test -v -count=1 -timeout 5m -run '^TestLiveBBStackSITLContractQualification$' ./internal/sitldrift
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            status="PASS"
+            note="3-domain 0xB1 telemetry, MAV_CMD_USER_1 arming/faults, #84 deadman teleop, and #76 mode/hold verified"
+          elif [ "$MATRIX_TARGET" = "pinned" ]; then
+            status="FAIL (baseline regression)"
+            note="bbops regressed against pinned mocksitl.UpstreamBBStackCommit"
+          else
+            status="FAIL (upstream main drift)"
+            note="boxbotix/bbstack main drifted relative to mocksitl.UpstreamBBStackCommit ($PINNED_SHA)"
+          fi
+          {
+            echo "### Live \`bbstack\` SITL Qualification (\`$MATRIX_TARGET\`)"
+            echo ""
+            echo "| Target | \`bbstack\` Commit | Pinned \`UpstreamBBStackCommit\` | \`bbops\` Commit | Status | Interpretation |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+            printf '| `%s` | `%s` | `%s` | `%s` | **%s** | %s |\n' "$MATRIX_TARGET" "$bbstack_sha" "$PINNED_SHA" "$bbops_sha" "$status" "$note"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
