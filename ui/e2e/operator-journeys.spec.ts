@@ -86,6 +86,7 @@ async function queryVehicleGraphState(
   readonly vel: readonly [number, number, number];
   readonly mode: string;
   readonly authority: string;
+  readonly armed: boolean;
 } | null> {
   const resp = await fetch(`${baseURL}/graph-gateway/graphql`, {
     method: "POST",
@@ -122,6 +123,7 @@ async function queryVehicleGraphState(
   const vz = byPred.get("uxs.kinematics.vz");
   const mode = byPred.get("uxs.mode.companion");
   const authority = byPred.get("uxs.authority.state");
+  const armed = byPred.get("uxs.health.armed");
   if (
     !Array.isArray(ned) ||
     ned.length !== 3 ||
@@ -129,7 +131,8 @@ async function queryVehicleGraphState(
     typeof vy !== "number" ||
     typeof vz !== "number" ||
     typeof mode !== "string" ||
-    typeof authority !== "string"
+    typeof authority !== "string" ||
+    typeof armed !== "boolean"
   ) {
     return null;
   }
@@ -138,7 +141,130 @@ async function queryVehicleGraphState(
     vel: [vx, vy, vz],
     mode,
     authority,
+    armed,
   };
+}
+
+const settledUser1Phase = /^(confirmed|commit_unknown)$/;
+
+async function readCurrentCommandId(
+  cmdStatus: Locator,
+): Promise<string | null> {
+  return (await cmdStatus.count()) === 0
+    ? null
+    : await cmdStatus.getAttribute("data-command-id");
+}
+
+async function awaitSettledCommand(
+  cmdStatus: Locator,
+  priorCommandId: string | null,
+  seenCommandIds: Set<string>,
+  expectedPhase: string | RegExp,
+  timeout = 5_000,
+): Promise<string> {
+  let settledId: string | null = null;
+  await expect
+    .poll(
+      async () => {
+        if ((await cmdStatus.count()) === 0) {
+          return null;
+        }
+        const id = await cmdStatus.getAttribute("data-command-id");
+        const phase = await cmdStatus.getAttribute("data-phase");
+        if (
+          !id ||
+          id === priorCommandId ||
+          seenCommandIds.has(id) ||
+          !phase ||
+          phase === "pending"
+        ) {
+          return null;
+        }
+        settledId = id;
+        return id;
+      },
+      { timeout },
+    )
+    .not.toBeNull();
+  expect(settledId).not.toBeNull();
+  expect(settledId).not.toBe(priorCommandId);
+  expect(seenCommandIds.has(settledId!)).toBe(false);
+  await expect(cmdStatus).toHaveAttribute("data-command-id", settledId!);
+  await expect(cmdStatus).toHaveAttribute("data-phase", expectedPhase);
+  seenCommandIds.add(settledId!);
+  return settledId!;
+}
+
+interface VehicleCalloutCluster {
+  readonly callsign: {
+    readonly text: string;
+    readonly x: number;
+    readonly y: number;
+  };
+  readonly line2: string | null;
+  readonly line3: string | null;
+  readonly extraTextsAtX: readonly string[];
+  readonly backingsCount: number;
+}
+
+function getCalloutClustersByCallsign(
+  frame: HudCanvasFrame,
+  callsignText: string,
+): readonly VehicleCalloutCluster[] {
+  return frame.texts
+    .filter((t) => t.text === callsignText)
+    .map((callsign) => {
+      const atOffset = (dy: number): string | null =>
+        frame.texts.find(
+          (t) =>
+            t !== callsign &&
+            Math.abs(t.x - callsign.x) < 1.0 &&
+            Math.abs(t.y - (callsign.y + dy)) < 1.5,
+        )?.text ?? null;
+      const line2 = atOffset(14);
+      const line3 = atOffset(28);
+      const extraTextsAtX = frame.texts
+        .filter(
+          (t) =>
+            t !== callsign &&
+            Math.abs(t.x - callsign.x) < 1.0 &&
+            t.y >= callsign.y - 4 &&
+            t.y <= callsign.y + 36,
+        )
+        .map((t) => t.text);
+      const backingsCount = frame.rects.filter(
+        (r) =>
+          Math.abs(r.x - (callsign.x - 3)) < 1.5 &&
+          r.y >= callsign.y - 16 &&
+          r.y <= callsign.y + 32,
+      ).length;
+      return {
+        callsign,
+        line2,
+        line3,
+        extraTextsAtX,
+        backingsCount,
+      };
+    });
+}
+
+function getUniqueVehicleCallout(
+  frame: HudCanvasFrame,
+  callsignText: string,
+): VehicleCalloutCluster | null {
+  const clusters = getCalloutClustersByCallsign(frame, callsignText);
+  return clusters.length === 1 ? clusters[0]! : null;
+}
+
+function hasZeroSelfRangeOnCallout(cluster: VehicleCalloutCluster): boolean {
+  return (
+    cluster.line2 !== null &&
+    cluster.line3 === null &&
+    cluster.extraTextsAtX.length === 1 &&
+    !cluster.extraTextsAtX.some(
+      (text) => text.startsWith("from #") || /\b\d+m \d{3}°\b/.test(text),
+    )
+  );
 }
 
 async function settlePilotCanvasPaint(page: Page): Promise<void> {
@@ -272,6 +398,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await page.goto(`${info.baseURL}/#mode=pilot&pilot=split`);
     const panel = page.getByTestId("control-panel");
     const cmdStatus = page.getByTestId("control-command-status");
+    const seenCommandIds = new Set<string>();
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
@@ -284,42 +411,92 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await page.getByTestId("show-fleet-btn").click();
     await expect
       .poll(async () => {
-        const texts = (await readHudFrame()).texts.map((t) => t.text);
-        const hasSelfZero = texts.some(
-          (t) => t === "0m 000°" || t.startsWith("from #1 · 0m"),
+        const frame = await readHudFrame();
+        const quad = getUniqueVehicleCallout(frame, "#1 quadcopter");
+        const rover = getUniqueVehicleCallout(frame, "#2 rover");
+        const boat = getUniqueVehicleCallout(frame, "#3 surface-boat");
+        const hasSelfZero = frame.texts.some(
+          (t) => t.text === "0m 000°" || t.text.startsWith("from #1 · 0m"),
         );
-        const from1Count = texts.filter((t) =>
-          /^from #1 · \d+m \d{3}°$/.test(t),
-        ).length;
         return (
-          !hasSelfZero && texts.includes("#1 quadcopter") && from1Count >= 2
+          !hasSelfZero &&
+          quad !== null &&
+          hasZeroSelfRangeOnCallout(quad) &&
+          /^\d+\.\dm\/s · 30\.0m$/.test(quad.line2 ?? "") &&
+          rover !== null &&
+          /^from #1 · [1-9]\d*m \d{3}°$/.test(rover.line3 ?? "") &&
+          boat !== null &&
+          /^from #1 · [1-9]\d*m \d{3}°$/.test(boat.line3 ?? "")
         );
       })
       .toBe(true);
 
-    // Switch #1 to Teleop Mode; verify held-Space target-switch cancellation before engaging #1.
+    // Prepare SurfaceBoat #3 in Teleop Mode (keeping Rover #2 orbiting untouched in Auto Mode) so both #1 and #3
+    // have an enabled Engage Teleop button during the held-Space target-switch cancellation test.
+    await page.keyboard.press("3");
+    await expect(panel).toHaveAttribute("data-sysid", "3");
     await expect(page.getByTestId("cmd-mode-teleop")).toBeEnabled({
       timeout: 5_000,
     });
+    const priorBoatTeleopCmdId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-teleop").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    await awaitSettledCommand(
+      cmdStatus,
+      priorBoatTeleopCmdId,
+      seenCommandIds,
+      "confirmed",
+    );
+    await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+    await expect(page.getByTestId("teleop-engage-btn")).toBeEnabled();
+
+    await page.keyboard.press("1");
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    await expect(page.getByTestId("cmd-mode-teleop")).toBeEnabled({
       timeout: 5_000,
     });
+    const priorQuadTeleopCmdId = await readCurrentCommandId(cmdStatus);
+    await page.getByTestId("cmd-mode-teleop").click();
+    await awaitSettledCommand(
+      cmdStatus,
+      priorQuadTeleopCmdId,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
+    await expect(page.getByTestId("teleop-engage-btn")).toBeEnabled();
+    expect(teleopPosts).toHaveLength(0);
 
+    await page.waitForTimeout(250);
+    await settlePilotCanvasPaint(page);
+
+    // Held Space on #1 cancelled when switching to eligible #3 (Engage enabled): release emits 0 Engage requests,
+    // and a subsequent fresh Space press on #3 engages #3 cleanly (+1 per activation).
     await page.getByTestId("teleop-engage-btn").focus();
     await page.keyboard.down(" ");
-    await page.keyboard.press("2");
-    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await page.keyboard.press("3");
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await expect(page.getByTestId("teleop-engage-btn")).toBeEnabled();
     await page.keyboard.up(" ");
+    await page.waitForTimeout(80);
     await settlePilotCanvasPaint(page);
+    await expect(panel).toHaveAttribute("data-engaged", "false");
     expect(teleopPosts.filter((p) => p.engage === true)).toHaveLength(0);
+
+    await engageTeleopResilient(page, panel, 3, teleopPosts, async () => {
+      await page.getByTestId("teleop-engage-btn").focus();
+      await page.keyboard.press(" ");
+    });
+    expect(
+      teleopPosts.filter((p) => p.sysid === 1 && p.engage === true),
+    ).toHaveLength(0);
+    await page.getByTestId("teleop-engage-btn").click();
+    await expect(panel).toHaveAttribute("data-engaged", "false");
 
     await page.keyboard.press("1");
     await expect(panel).toHaveAttribute("data-sysid", "1");
     await settlePilotCanvasPaint(page);
 
-    // Engage manual control on #1, drive forward at 4.0 m/s, release, and command Hold Position to stop at 0.0 m/s.
+    // Engage manual control on #1, drive forward at 4.0 m/s, verify key release slows #1 to 0.0 m/s BEFORE clicking Hold Position, then command Hold Position.
     await engageTeleopResilient(page, panel, 1, teleopPosts, () =>
       page.getByTestId("teleop-engage-btn").click(),
     );
@@ -345,10 +522,19 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("teleop-axes-readout")).toContainText(
       "vx: 0.0 m/s",
     );
+    await expect(page.getByTestId("hud-readout-gs").locator("dd")).toHaveText(
+      "0.0 m/s",
+      { timeout: 5_000 },
+    );
+
+    const priorQuadHoldCmdId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorQuadHoldCmdId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     await expect(page.getByTestId("hud-readout-gs").locator("dd")).toHaveText(
       "0.0 m/s",
       { timeout: 5_000 },
@@ -373,7 +559,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       })
       .toBe(true);
 
-    // Select still-orbiting Rover #2: #1 remains stationary at 0.0 m/s with "from #2 · ..." callouts and zero self-range on #2.
+    // Select still-orbiting Rover #2: coordinate-associate stopped #1's "0.0m/s · 30.0m" and "from #2 · ..." lines, and exclude any self-range on #2.
     await page.getByTestId("show-fleet-btn").click();
     await page
       .locator(
@@ -386,15 +572,23 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     );
     await expect
       .poll(async () => {
-        const texts = (await readHudFrame()).texts.map((t) => t.text);
-        const hasSelfZero = texts.some(
-          (t) => t === "0m 000°" || t.startsWith("from #2 · 0m"),
+        const frame = await readHudFrame();
+        const quad = getUniqueVehicleCallout(frame, "#1 quadcopter");
+        const rover = getUniqueVehicleCallout(frame, "#2 rover");
+        const boat = getUniqueVehicleCallout(frame, "#3 surface-boat");
+        const hasSelfZero = frame.texts.some(
+          (t) => t.text === "0m 000°" || t.text.startsWith("from #2 · 0m"),
         );
-        const from2Count = texts.filter((t) =>
-          /^from #2 · \d+m \d{3}°$/.test(t),
-        ).length;
         return (
-          !hasSelfZero && texts.includes("0.0m/s · 30.0m") && from2Count >= 2
+          !hasSelfZero &&
+          quad !== null &&
+          quad.line2 === "0.0m/s · 30.0m" &&
+          /^from #2 · [1-9]\d*m \d{3}°$/.test(quad.line3 ?? "") &&
+          rover !== null &&
+          hasZeroSelfRangeOnCallout(rover) &&
+          /^\d+\.\dm\/s · 0\.0m$/.test(rover.line2 ?? "") &&
+          boat !== null &&
+          /^from #2 · [1-9]\d*m \d{3}°$/.test(boat.line3 ?? "")
         );
       })
       .toBe(true);
@@ -411,7 +605,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       ),
     ).toBeLessThan(0.05);
 
-    // Tether stopped #1 while #2 stays selected at Minimal labels (100% tactical declutter): #1 keeps 2-backing 0.0m/s callout and #2 shows "from #1 · ...".
+    // Tether stopped #1 while #2 stays selected at Minimal labels (100% tactical declutter): #1 keeps 2-backing 0.0m/s callout with zero self-range, and #2's callout draws "from #1 · ...".
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
@@ -430,19 +624,20 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect
       .poll(async () => {
         const frame = await readHudFrame();
-        const callsign = frame.texts.find((t) => t.text === "#1 quadcopter");
-        if (!callsign) {
-          return false;
-        }
-        const backings = frame.rects.filter(
-          (r) => Math.abs(r.x - (callsign.x - 3)) < 1.5,
+        const quad = getUniqueVehicleCallout(frame, "#1 quadcopter");
+        const rover = getUniqueVehicleCallout(frame, "#2 rover");
+        const hasSelfZero = frame.texts.some(
+          (t) => t.text === "0m 000°" || t.text.startsWith("from #1 · 0m"),
         );
-        const texts = frame.texts.map((t) => t.text);
         return (
-          backings.length === 2 &&
-          texts.includes("0.0m/s · 30.0m") &&
-          texts.some((t) => /^from #1 · \d+m \d{3}°$/.test(t)) &&
-          !texts.includes("0m 000°")
+          !hasSelfZero &&
+          quad !== null &&
+          quad.backingsCount === 2 &&
+          quad.line2 === "0.0m/s · 30.0m" &&
+          hasZeroSelfRangeOnCallout(quad) &&
+          rover !== null &&
+          /^\d+\.\dm\/s · 0\.0m$/.test(rover.line2 ?? "") &&
+          /^from #1 · [1-9]\d*m \d{3}°$/.test(rover.line3 ?? "")
         );
       })
       .toBe(true);
@@ -451,7 +646,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await page.getByTestId("layers-view-close").click();
     await tetherBtn.click();
 
-    // Colliding sysid=1 peer disambiguates separation prefix as "from #1 (127.0.0.1:<port>) · ...".
+    // Colliding sysid=1 peer disambiguates separation prefix as "from #1 (127.0.0.1:<port>) · ..." on non-selected vehicles while selected #1 omits self-range.
     await copStack.spawnCollidingPeer(1);
     await expect(page.getByTestId("filmstrip-item")).toHaveCount(5, {
       timeout: 10_000,
@@ -463,11 +658,30 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       .click();
     await page.getByTestId("show-fleet-btn").click();
     await expect
-      .poll(async () =>
-        (await readHudFrame()).texts.some((t) =>
-          /^from #1 \(127\.0\.0\.1:\d+\) · \d+m \d{3}°$/.test(t.text),
-        ),
-      )
+      .poll(async () => {
+        const frame = await readHudFrame();
+        const quadClusters = getCalloutClustersByCallsign(
+          frame,
+          "#1 quadcopter",
+        );
+        const rover = getUniqueVehicleCallout(frame, "#2 rover");
+        if (quadClusters.length !== 2 || !rover) {
+          return false;
+        }
+        const disambiguatedRe =
+          /^from #1 \(127\.0\.0\.1:\d+\) · [1-9]\d*m \d{3}°$/;
+        const selfQuads = quadClusters.filter((c) =>
+          hasZeroSelfRangeOnCallout(c),
+        );
+        const peerQuads = quadClusters.filter((c) =>
+          disambiguatedRe.test(c.line3 ?? ""),
+        );
+        return (
+          selfQuads.length === 1 &&
+          peerQuads.length === 1 &&
+          disambiguatedRe.test(rover.line3 ?? "")
+        );
+      })
       .toBe(true);
 
     assertZeroUnexpectedBrowserErrors(
@@ -561,6 +775,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     const panel = page.getByTestId("control-panel");
     const cmdStatus = page.getByTestId("control-command-status");
     const engageBtn = page.getByTestId("teleop-engage-btn");
+    const seenCommandIds = new Set<string>();
 
     // 1. All 3 cruising vehicles boot armed in Auto Mode (never Teleop Mode).
     for (const [sysid, entityId] of [
@@ -592,10 +807,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     }
 
     // 2. Transition SurfaceBoat #3 (with cross-current) and Quadcopter #1 to Hold Position -> stationary 0.0 m/s.
+    const priorBoatHoldId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorBoatHoldId,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect
       .poll(async () => {
         const st = await queryVehicleGraphState(
@@ -616,10 +835,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       )
       .click();
     await expect(panel).toHaveAttribute("data-sysid", "1");
+    const priorQuadHold1Id = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorQuadHold1Id,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop");
     await expect(page.getByTestId("cmd-mode-autonomous")).not.toHaveClass(
       /\bmode-active\b/,
@@ -648,10 +871,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       .toBe(true);
 
     // 3. Switch Quadcopter #1 to Teleop Mode + Engage Teleop; verify Enter auto-repeat and stalled-renewal Space safety.
+    const priorQuadTeleopId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-teleop").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorQuadTeleopId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     await expect(page.getByTestId("cmd-mode-teleop")).toHaveClass(
       /\bmode-active\b/,
     );
@@ -778,10 +1005,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await page.keyboard.press("Escape");
     await expect(panel).toHaveAttribute("data-engaged", "false");
 
+    const priorDisplacedHoldId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorDisplacedHoldId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     let displacedHoldNed: readonly [number, number, number] = [0, 0, -30];
     await expect
       .poll(async () => {
@@ -800,13 +1031,23 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
         return true;
       })
       .toBe(true);
+    expect(
+      Math.hypot(
+        displacedHoldNed[0] - initialHoldNed[0],
+        displacedHoldNed[1] - initialHoldNed[1],
+      ),
+    ).toBeGreaterThan(8.0);
 
     ws1QuadSamples.length = 0;
     captureWs1Quad = true;
+    const priorAutoResumeId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-autonomous").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorAutoResumeId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     await expect(panel).toHaveAttribute(
       "data-authority",
       "companion-autonomous",
@@ -835,7 +1076,26 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       ),
     ).toBeLessThan(1.5);
 
-    const anchorSample = firstMovingSample!;
+    let firstResumedNed: readonly [number, number, number] | null = null;
+    await expect
+      .poll(async () => {
+        const st = await queryVehicleGraphState(
+          info.baseURL,
+          info.vehicles.quadcopter,
+        );
+        if (
+          !st ||
+          st.mode !== "autonomous-velocity" ||
+          st.authority !== "companion-autonomous" ||
+          Math.hypot(st.vel[0], st.vel[1]) < 3.0
+        ) {
+          return false;
+        }
+        firstResumedNed = st.ned;
+        return true;
+      })
+      .toBe(true);
+
     await expect
       .poll(
         async () => {
@@ -843,12 +1103,18 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
             info.baseURL,
             info.vehicles.quadcopter,
           );
-          return st
-            ? Math.hypot(
-                st.ned[0] - anchorSample.ned[0],
-                st.ned[1] - anchorSample.ned[1],
-              )
-            : 0;
+          if (
+            !st ||
+            st.mode !== "autonomous-velocity" ||
+            st.authority !== "companion-autonomous" ||
+            Math.hypot(st.vel[0], st.vel[1]) < 3.0
+          ) {
+            return 0;
+          }
+          return Math.hypot(
+            st.ned[0] - firstResumedNed![0],
+            st.ned[1] - firstResumedNed![1],
+          );
         },
         { timeout: 6_000 },
       )
@@ -868,7 +1134,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
   }) => {
     const { page, info } = copStack;
     const commandPosts: Array<Record<string, unknown>> = [];
-    const settledUser1Phase = /^(confirmed|commit_unknown)$/;
+    const seenCommandIds = new Set<string>();
 
     page.on("request", (req) => {
       if (
@@ -964,6 +1230,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       timeout: 3_000,
     });
     await page.mouse.up();
+    await page.waitForTimeout(620);
     expect(commandPosts).toHaveLength(0);
 
     await disarmBtn.hover();
@@ -978,6 +1245,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
 
     // Full >=600 ms Hold to Disarm while airborne dispatches strictly 1 disarm to Quadcopter #1.
+    const priorAirborneDisarmId = await readCurrentCommandId(cmdStatus);
     await disarmBtn.hover();
     await page.mouse.down();
     await expect(disarmBtn).toHaveAttribute("data-holding", "true");
@@ -986,9 +1254,12 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
-    await expect(cmdStatus).toHaveAttribute("data-phase", settledUser1Phase, {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorAirborneDisarmId,
+      seenCommandIds,
+      "confirmed",
+    );
     expect(commandPosts).toHaveLength(1);
     expect(commandPosts[0]).toMatchObject({
       sysid: 1,
@@ -996,18 +1267,22 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       action: "disarm",
     });
 
-    // Early <600 ms release on Hold to Arm UXS #1 emits 0 requests; >=600 ms Space hold under prefers-reduced-motion keeps progress fill active and arms #1.
+    // Early <600 ms release on Hold to Arm UXS #1 emits 0 requests through its full 600 ms deadline;
+    // >=600 ms Space hold under prefers-reduced-motion keeps progress fill active and arms #1.
     const armBtn = page.getByTestId("cmd-arm");
     await expect(armBtn).toContainText("Hold to Arm UXS #1");
     await expect(armBtn).toBeEnabled();
     await armBtn.hover();
     await page.mouse.down();
     await expect(armBtn).toHaveAttribute("data-holding", "true");
+    await page.waitForTimeout(60);
     await page.mouse.up();
     await expect(armBtn).toHaveAttribute("data-holding", "false");
+    await page.waitForTimeout(620);
     expect(commandPosts).toHaveLength(1);
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED");
 
+    const priorArmId = await readCurrentCommandId(cmdStatus);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await armBtn.focus();
     await page.keyboard.down(" ");
@@ -1022,6 +1297,12 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED", {
       timeout: 5_000,
     });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorArmId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     expect(commandPosts).toHaveLength(2);
     expect(commandPosts[1]).toMatchObject({
       sysid: 1,
@@ -1034,11 +1315,23 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(disarmBtn).toHaveAttribute("data-hold-mode", "instant", {
       timeout: 3_000,
     });
+    const priorGroundedDisarmId = await readCurrentCommandId(cmdStatus);
     await disarmBtn.click();
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorGroundedDisarmId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     expect(commandPosts).toHaveLength(3);
+    expect(commandPosts[2]).toMatchObject({
+      sysid: 1,
+      vehicle_id: quadVehicleKey,
+      action: "disarm",
+    });
 
     await copStack.setLinkTier(1, "direct-bench");
     await expect(panel).toHaveAttribute("data-link-tier", "direct-bench", {
@@ -1218,12 +1511,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     interface TelemetryEdge {
       readonly sysid: number;
       readonly kind: string;
+      readonly armed: boolean;
       readonly authority: string;
       readonly prev_authority?: string;
+      readonly companion_mode?: string;
       readonly companion_trunk_healthy?: boolean;
     }
     const telemetryEdges: TelemetryEdge[] = [];
-    const settledUser1Phase = /^(confirmed|commit_unknown)$/;
+    const seenCommandIds = new Set<string>();
 
     page.on("request", (req) => {
       if (req.method() !== "POST") {
@@ -1257,8 +1552,10 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
             payload?: {
               sysid?: unknown;
               kind?: unknown;
+              armed?: unknown;
               authority?: unknown;
               prev_authority?: unknown;
+              companion_mode?: unknown;
               flags?: { companion_trunk_healthy?: unknown };
             };
           };
@@ -1269,14 +1566,19 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
             env.payload &&
             typeof env.payload.sysid === "number" &&
             typeof env.payload.kind === "string" &&
+            typeof env.payload.armed === "boolean" &&
             typeof env.payload.authority === "string"
           ) {
             telemetryEdges.push({
               sysid: env.payload.sysid,
               kind: env.payload.kind,
+              armed: env.payload.armed,
               authority: env.payload.authority,
               ...(typeof env.payload.prev_authority === "string"
                 ? { prev_authority: env.payload.prev_authority }
+                : {}),
+              ...(typeof env.payload.companion_mode === "string"
+                ? { companion_mode: env.payload.companion_mode }
                 : {}),
               ...(typeof env.payload.flags?.companion_trunk_healthy ===
               "boolean"
@@ -1316,20 +1618,28 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(armedBadge).toHaveText("ARMED");
 
     // 1. Enter Teleop Mode with neutral sticks (0.0 m/s), open SITL Fault & Current Lab, and apply [1.8, -2.4] once -> 3.0 m/s.
+    const priorInitialTeleopId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-teleop").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorInitialTeleopId,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect(gsReadout).toHaveText("0.0 m/s", { timeout: 5_000 });
 
     await page.getByTestId("sitl-lab-toggle").click();
     await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
     await page.getByTestId("sitl-current-north").fill("1.8");
     await page.getByTestId("sitl-current-east").fill("-2.4");
+    const priorCurrentApplyId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("sitl-current-apply-btn").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", settledUser1Phase, {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorCurrentApplyId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     expect(commandPosts).toHaveLength(2);
     expect(commandPosts[1]).toMatchObject({
       sysid: 1,
@@ -1339,19 +1649,47 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     });
     await expect(gsReadout).toHaveText("3.0 m/s", { timeout: 5_000 });
     await expect(armedBadge).toHaveText("ARMED");
+    await expect
+      .poll(async () => {
+        const st = await queryVehicleGraphState(
+          info.baseURL,
+          info.vehicles.quadcopter,
+        );
+        return (
+          st !== null &&
+          st.armed &&
+          st.mode === "teleop-velocity" &&
+          st.authority === "companion-teleop" &&
+          Math.abs(Math.hypot(st.vel[0], st.vel[1]) - 3.0) < 0.05
+        );
+      })
+      .toBe(true);
 
-    // 2. Trigger 350 ms Companion Blackout via UI drawer: check ordered P4 -> P2 edges, latched preemption, ARMED intact, and stationary Hold (0.0 m/s).
+    // 2. Trigger 350 ms Companion Blackout via UI drawer: check command status, ordered P4 -> P2 armed edges, latched preemption, ARMED intact, and stationary Hold (0.0 m/s).
     const edgesBeforeBlackout = telemetryEdges.length;
+    const priorBlackoutId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("sitl-blackout-btn").click();
+    await awaitSettledCommand(
+      cmdStatus,
+      priorBlackoutId,
+      seenCommandIds,
+      settledUser1Phase,
+      10_000,
+    );
     await expect
       .poll(
         () => {
           const slice = telemetryEdges
             .slice(edgesBeforeBlackout)
             .filter((ev) => ev.sysid === 1 && ev.kind === "heartbeat_edge");
+          if (slice.some((ev) => !ev.armed)) {
+            return "unexpected-disarm";
+          }
           const p4Idx = slice.findIndex(
             (ev) =>
+              ev.armed &&
               ev.authority === "mcu-failsafe" &&
+              ev.companion_mode === "hold-position" &&
               ev.companion_trunk_healthy === false,
           );
           if (p4Idx < 0) {
@@ -1361,8 +1699,10 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
             .slice(p4Idx + 1)
             .some(
               (ev) =>
+                ev.armed &&
                 ev.authority === "companion-teleop" &&
                 ev.prev_authority === "mcu-failsafe" &&
+                ev.companion_mode === "hold-position" &&
                 ev.companion_trunk_healthy === true,
             );
           return p2Recovered ? "recovered" : "awaiting-p2";
@@ -1392,21 +1732,31 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
           info.baseURL,
           info.vehicles.quadcopter,
         );
-        return st?.mode ?? null;
+        return (
+          st !== null &&
+          st.armed &&
+          st.authority === "companion-teleop" &&
+          st.mode === "hold-position" &&
+          Math.hypot(st.vel[0], st.vel[1], st.vel[2]) < 1e-4
+        );
       })
-      .toBe("hold-position");
+      .toBe(true);
 
     // Explicitly select Teleop Mode -> 3.0 m/s drift returns without reapplying current!
+    const priorPostBlackoutTeleopId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-teleop").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorPostBlackoutTeleopId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     expect(commandPosts).toHaveLength(4);
     await expect(gsReadout).toHaveText("3.0 m/s", { timeout: 5_000 });
     await expect(armedBadge).toHaveText("ARMED");
 
-    // 3. Engage teleop, inject P1 CRSF Override via drawer (param1: 1) -> Hold at 0.0 m/s + disengaged;
-    //    restore P2 via drawer (param1: 0) -> 3.0 m/s with neutral sticks, zero auto-re-engagement/renewed posts, and 0.0 m/s after [0, 0].
+    // 3. Engage teleop, inject P1 CRSF Override via drawer (param1: 1) -> settled Hold mode at 0.0 m/s + disengaged;
+    //    restore P2 via drawer (param1: 0) -> settled Teleop mode at 3.0 m/s with neutral sticks, zero auto-re-engagement/renewed posts, and 0.0 m/s after [0, 0].
     await settlePilotCanvasPaint(page);
     await engageTeleopResilient(page, panel, 1, teleopPosts, () =>
       page.getByTestId("teleop-engage-btn").click(),
@@ -1415,7 +1765,15 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
     const crsfBtn = page.getByTestId("sitl-crsf-btn");
     await expect(crsfBtn).toContainText("Inject P1 CRSF Override");
+    const edgesBeforeCrsfInject = telemetryEdges.length;
+    const priorCrsfInjectId = await readCurrentCommandId(cmdStatus);
     await crsfBtn.click();
+    await awaitSettledCommand(
+      cmdStatus,
+      priorCrsfInjectId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     await expect(panel).toHaveAttribute(
       "data-authority",
       "direct-crsf-override",
@@ -1426,6 +1784,33 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(preemptBanner).toContainText("PREEMPTED");
     await expect(armedBadge).toHaveText("ARMED");
     await expect(gsReadout).toHaveText("0.0 m/s", { timeout: 5_000 });
+    await expect
+      .poll(async () => {
+        const st = await queryVehicleGraphState(
+          info.baseURL,
+          info.vehicles.quadcopter,
+        );
+        return (
+          st !== null &&
+          st.armed &&
+          st.authority === "direct-crsf-override" &&
+          st.mode === "hold-position" &&
+          Math.hypot(st.vel[0], st.vel[1], st.vel[2]) < 1e-4
+        );
+      })
+      .toBe(true);
+    expect(
+      telemetryEdges
+        .slice(edgesBeforeCrsfInject)
+        .some(
+          (ev) =>
+            ev.sysid === 1 &&
+            ev.kind === "heartbeat_edge" &&
+            ev.armed &&
+            ev.authority === "direct-crsf-override" &&
+            ev.companion_mode === "hold-position",
+        ),
+    ).toBe(true);
     expect(commandPosts).toHaveLength(5);
     expect(commandPosts[4]).toMatchObject({
       sysid: 1,
@@ -1435,7 +1820,15 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
     await expect(crsfBtn).toContainText("Restore P2 Teleop");
     const teleopPostsBeforeRestore = teleopPosts.length;
+    const edgesBeforeCrsfRestore = telemetryEdges.length;
+    const priorCrsfRestoreId = await readCurrentCommandId(cmdStatus);
     await crsfBtn.click();
+    await awaitSettledCommand(
+      cmdStatus,
+      priorCrsfRestoreId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
       timeout: 5_000,
     });
@@ -1443,6 +1836,34 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(preemptBanner).toBeVisible();
     await expect(armedBadge).toHaveText("ARMED");
     await expect(gsReadout).toHaveText("3.0 m/s", { timeout: 5_000 });
+    await expect
+      .poll(async () => {
+        const st = await queryVehicleGraphState(
+          info.baseURL,
+          info.vehicles.quadcopter,
+        );
+        return (
+          st !== null &&
+          st.armed &&
+          st.authority === "companion-teleop" &&
+          st.mode === "teleop-velocity" &&
+          Math.abs(Math.hypot(st.vel[0], st.vel[1]) - 3.0) < 0.05
+        );
+      })
+      .toBe(true);
+    expect(
+      telemetryEdges
+        .slice(edgesBeforeCrsfRestore)
+        .some(
+          (ev) =>
+            ev.sysid === 1 &&
+            ev.kind === "heartbeat_edge" &&
+            ev.armed &&
+            ev.authority === "companion-teleop" &&
+            ev.prev_authority === "direct-crsf-override" &&
+            ev.companion_mode === "teleop-velocity",
+        ),
+    ).toBe(true);
     expect(commandPosts).toHaveLength(6);
     expect(commandPosts[5]).toMatchObject({
       sysid: 1,
@@ -1454,10 +1875,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
     await page.getByTestId("sitl-current-north").fill("0");
     await page.getByTestId("sitl-current-east").fill("0");
+    const priorCurrentZeroId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("sitl-current-apply-btn").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", settledUser1Phase, {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorCurrentZeroId,
+      seenCommandIds,
+      settledUser1Phase,
+    );
     expect(commandPosts).toHaveLength(7);
     expect(commandPosts[6]).toMatchObject({
       sysid: 1,
@@ -1467,6 +1892,12 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     });
     await expect(gsReadout).toHaveText("0.0 m/s", { timeout: 5_000 });
     await expect(armedBadge).toHaveText("ARMED");
+
+    const sys1HeartbeatEdges = telemetryEdges.filter(
+      (ev) => ev.sysid === 1 && ev.kind === "heartbeat_edge",
+    );
+    expect(sys1HeartbeatEdges.length).toBeGreaterThanOrEqual(4);
+    expect(sys1HeartbeatEdges.every((ev) => ev.armed)).toBe(true);
 
     assertZeroUnexpectedBrowserErrors(
       copStack.pageErrors,
@@ -1506,34 +1937,43 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
     const panel = page.getByTestId("control-panel");
     const cmdStatus = page.getByTestId("control-command-status");
+    const seenCommandIds = new Set<string>();
     const quadVehicleKey = info.vehicles.quadcopter.split(".").at(-1)!;
     const roverVehicleKey = info.vehicles.rover.split(".").at(-1)!;
 
     // 1. Dropped #77 COMMAND_ACK transitions pending -> commit_unknown with zero retries across post-timeout #0 HEARTBEATs,
-    //    and a subsequent acknowledged command renders COMMAND ACCEPTED.
+    //    and a subsequent acknowledged command renders COMMAND ACCEPTED with a distinct data-command-id.
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
       )
       .click();
     await copStack.setDropCommandAck(1, 1);
+    const priorDroppedHoldId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "commit_unknown", {
-      timeout: 5_000,
-    });
+    const droppedHoldId = await awaitSettledCommand(
+      cmdStatus,
+      priorDroppedHoldId,
+      seenCommandIds,
+      "commit_unknown",
+    );
     await expect(cmdStatus).toContainText(
       "Command acceptance unknown. Vehicle state is shown separately.",
     );
     expect(commandPosts).toHaveLength(1);
 
     await page.waitForTimeout(1_800);
+    await expect(cmdStatus).toHaveAttribute("data-command-id", droppedHoldId);
     await expect(cmdStatus).toHaveAttribute("data-phase", "commit_unknown");
     expect(commandPosts).toHaveLength(1);
 
     await page.getByTestId("cmd-mode-teleop").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 5_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      droppedHoldId,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
     expect(commandPosts).toHaveLength(2);
 
@@ -1554,6 +1994,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     expect(commandPosts).toHaveLength(2);
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
 
+    const priorP4DisarmId = await readCurrentCommandId(cmdStatus);
     await disarmBtn.hover();
     await page.mouse.down();
     await expect(disarmBtn).toHaveAttribute("data-holding", "true");
@@ -1562,10 +2003,11 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("armed-badge")).toHaveText("DISARMED", {
       timeout: 5_000,
     });
-    await expect(cmdStatus).toHaveAttribute(
-      "data-phase",
+    await awaitSettledCommand(
+      cmdStatus,
+      priorP4DisarmId,
+      seenCommandIds,
       /^(confirmed|commit_unknown|preempted)$/,
-      { timeout: 5_000 },
     );
     expect(commandPosts).toHaveLength(3);
     expect(commandPosts[2]).toMatchObject({
@@ -1590,14 +2032,21 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     expect(commandPosts).toHaveLength(3);
     await copStack.restoreTrunkHealth(1);
 
-    // 3. MeshSupervisory LinkTier collapses active velocity pad while keeping discrete 1 Hz Hold Position operational.
+    // 3. MeshSupervisory LinkTier collapses active velocity pad, disables Disarm with hardware-switch copy, and keeps discrete 1 Hz Hold Position operational.
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
       )
       .click();
     await expect(panel).toHaveAttribute("data-sysid", "2");
+    const priorRoverTeleopId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-mode-teleop").click();
+    await awaitSettledCommand(
+      cmdStatus,
+      priorRoverTeleopId,
+      seenCommandIds,
+      "confirmed",
+    );
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
       timeout: 5_000,
     });
@@ -1612,8 +2061,14 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     });
     await expect(panel).toHaveAttribute("data-engaged", "false");
     await expect(page.getByTestId("teleop-velocity-pad")).toHaveCount(0);
+    const roverDisarmBtn = page.getByTestId("cmd-disarm");
+    await expect(roverDisarmBtn).toHaveAttribute("data-hold-mode", "instant");
+    await expect(roverDisarmBtn).toBeDisabled();
     await expect(page.getByTestId("control-supervisory-only")).toContainText(
       "Supervisory Link (1 Hz)",
+    );
+    await expect(page.getByTestId("control-supervisory-only")).toContainText(
+      "use RC hardware arm switch",
     );
     await expect(page.getByTestId("control-arm-switch-reason")).toHaveText(
       "Use RC hardware arm switch",
@@ -1643,10 +2098,15 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     expect(supSeparation.gapFromAuto).toBeGreaterThanOrEqual(12);
 
     const cmdsBeforeSupHold = commandPosts.length;
+    const priorSupHoldId = await readCurrentCommandId(cmdStatus);
     await page.getByTestId("cmd-hold-position").click();
-    await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-      timeout: 10_000,
-    });
+    await awaitSettledCommand(
+      cmdStatus,
+      priorSupHoldId,
+      seenCommandIds,
+      "confirmed",
+      10_000,
+    );
     expect(commandPosts).toHaveLength(cmdsBeforeSupHold + 1);
     expect(commandPosts.at(-1)).toMatchObject({
       sysid: 2,
