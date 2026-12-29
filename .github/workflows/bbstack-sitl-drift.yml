@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 boxbotix
+#
+# Non-required scheduled and manually dispatched contract-drift qualification
+# against private boxbotix/bbstack (`bbnav sitl`).
+#
+# Security & merge-gate invariants:
+# - Never triggers on `pull_request`, `pull_request_target`, or `push`, so
+#   untrusted forks never run here, private logs never attach to PR checks, and
+#   `bbops` PR merges remain gated strictly by `CI` (`Required`) and `Merge check`.
+# - Authenticates cross-repo checkout of `boxbotix/bbstack` via the scoped
+#   read-only secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`)
+#   with `persist-credentials: false`, failing fast with a secret-free setup
+#   diagnostic when the secret is not configured.
+# - Per-leg `if: ${{ always() }}` reporting records target, revisions, failing stage
+#   (starting from `checkout-bbops`), and leg result (`success`, `failure`, `cancelled`,
+#   `skipped`, or `missing`) without guessing cross-leg causality; `upstream-main-drift`
+#   is reserved strictly for the `compare` job when `pinned` passed and `main` failed
+#   at `qualify-test`, keeping build failures, setup failures, and incomplete evidence separate.
+name: bbstack SITL Contract Drift
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbstack-sitl-drift-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    name: Live bbstack SITL (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [pinned, main]
+    outputs:
+      pinned_result: ${{ steps.export-pinned.outputs.leg_result }}
+      pinned_stage: ${{ steps.export-pinned.outputs.failed_stage }}
+      pinned_bbstack_sha: ${{ steps.export-pinned.outputs.bbstack_sha }}
+      upstream_pin_sha: ${{ steps.export-pinned.outputs.pinned_sha || steps.export-main.outputs.pinned_sha }}
+      bbops_sha: ${{ steps.export-pinned.outputs.bbops_sha || steps.export-main.outputs.bbops_sha }}
+      main_result: ${{ steps.export-main.outputs.leg_result }}
+      main_stage: ${{ steps.export-main.outputs.failed_stage }}
+      main_bbstack_sha: ${{ steps.export-main.outputs.bbstack_sha }}
+    steps:
+      - name: Check out boxbotix/bbops
+        id: checkout-bbops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify BBSTACK_READ_TOKEN secret is configured
+        id: preflight
+        env:
+          BBSTACK_TOKEN_PRESENT: ${{ secrets.BBSTACK_READ_TOKEN != '' && '1' || '0' }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$BBSTACK_TOKEN_PRESENT" != "1" ]; then
+            {
+              echo "### Live \`bbstack\` SITL Preflight (\`$MATRIX_TARGET\`)"
+              echo ""
+              echo "Missing repository secret \`BBSTACK_READ_TOKEN\`."
+              echo ""
+              echo "Configure a fine-grained personal access token or machine token in \`boxbotix/bbops\` **Settings -> Secrets and variables -> Actions** named \`BBSTACK_READ_TOKEN\` scoped strictly to \`boxbotix/bbstack\` with **Contents: Read-only** permission."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Missing repository secret BBSTACK_READ_TOKEN. Configure a fine-grained GitHub token with read-only Contents access to boxbotix/bbstack in boxbotix/bbops Actions secrets."
+            exit 1
+          fi
+
+      - name: Resolve target boxbotix/bbstack ref
+        id: resolve-ref
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          pinned_sha=$(sed -n 's/^[[:space:]]*UpstreamBBStackCommit[[:space:]]*=[[:space:]]*"\([0-9a-f]\{40\}\)"$/\1/p' internal/mocksitl/swarm.go)
+          if [ -z "$pinned_sha" ]; then
+            echo "::error::Failed to extract 40-char UpstreamBBStackCommit from internal/mocksitl/swarm.go"
+            exit 1
+          fi
+          case "$MATRIX_TARGET" in
+            pinned)
+              bbstack_ref="$pinned_sha"
+              ;;
+            main)
+              bbstack_ref="main"
+              ;;
+            *)
+              echo "::error::Unsupported matrix target: $MATRIX_TARGET"
+              exit 1
+              ;;
+          esac
+          printf 'pinned_sha=%s\n' "$pinned_sha" >> "$GITHUB_OUTPUT"
+          printf 'bbstack_ref=%s\n' "$bbstack_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out private boxbotix/bbstack
+        id: checkout-bbstack
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: boxbotix/bbstack
+          ref: ${{ steps.resolve-ref.outputs.bbstack_ref }}
+          path: .bbstack
+          token: ${{ secrets.BBSTACK_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Rust toolchain for bbnav
+        id: rust-toolchain
+        run: |
+          cd .bbstack
+          rustup show active-toolchain
+          cargo --version
+          rustc --version
+
+      - name: Build bbnav, bbops, and bbops-mock-sitl
+        id: build
+        run: |
+          (cd .bbstack && cargo build --release -p bbnav)
+          mkdir -p bin
+          bbops_sha=$(git rev-parse --short HEAD)
+          GOTOOLCHAIN=auto go build -ldflags "-X main.version=sitl-drift -X main.commit=$bbops_sha" -o bin/bbops ./cmd/bbops
+          GOTOOLCHAIN=auto go build -ldflags "-X main.version=sitl-drift -X main.commit=$bbops_sha" -o bin/bbops-mock-sitl ./cmd/bbops-mock-sitl
+
+      - name: Execute closed-loop live bbnav sitl qualification
+        id: qualify-test
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          bbstack_sha=$(git -C .bbstack rev-parse --verify HEAD)
+          BBOPS_REQUIRE_LIVE_SITL=1 \
+            BBSTACK_TARGET="$MATRIX_TARGET" \
+            BBSTACK_COMMIT="$bbstack_sha" \
+            BBNAV_BIN="$PWD/.bbstack/target/release/bbnav" \
+            BBOPS_BIN="$PWD/bin/bbops" \
+            BRIDGE_BIN="$PWD/bin/bbops-mock-sitl" \
+            GOTOOLCHAIN=auto go test -v -count=1 -timeout 5m -run '^TestLiveBBStackSITLContractQualification$' ./internal/sitldrift
+
+      - name: Summarize leg stage and result
+        id: leg-summary
+        if: ${{ always() }}
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
+          PINNED_SHA: ${{ steps.resolve-ref.outputs.pinned_sha }}
+          CHECKOUT_BBOPS_OUTCOME: ${{ steps.checkout-bbops.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          RESOLVE_OUTCOME: ${{ steps.resolve-ref.outcome }}
+          CHECKOUT_BBSTACK_OUTCOME: ${{ steps.checkout-bbstack.outcome }}
+          SETUP_GO_OUTCOME: ${{ steps.setup-go.outcome }}
+          RUST_OUTCOME: ${{ steps.rust-toolchain.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          QUALIFY_OUTCOME: ${{ steps.qualify-test.outcome }}
+        run: |
+          bbops_sha="${BBOPS_SHA_OVERRIDE:-$(git rev-parse --verify HEAD 2>/dev/null || echo "${GITHUB_SHA:-unknown}")}"
+          bbstack_sha="${BBSTACK_SHA_OVERRIDE:-$(git -C .bbstack rev-parse --verify HEAD 2>/dev/null || echo not-checked-out)}"
+          pinned_sha="${PINNED_SHA:-unknown}"
+          leg_result="success"
+          failed_stage="none"
+          for pair in \
+            "checkout-bbops:$CHECKOUT_BBOPS_OUTCOME" \
+            "preflight-secret:$PREFLIGHT_OUTCOME" \
+            "resolve-ref:$RESOLVE_OUTCOME" \
+            "checkout-bbstack:$CHECKOUT_BBSTACK_OUTCOME" \
+            "setup-go:$SETUP_GO_OUTCOME" \
+            "rust-toolchain:$RUST_OUTCOME" \
+            "build:$BUILD_OUTCOME" \
+            "qualify-test:$QUALIFY_OUTCOME"
+          do
+            stage="${pair%%:*}"
+            outcome="${pair#*:}"
+            if [ "$outcome" != "success" ]; then
+              failed_stage="$stage"
+              case "$outcome" in
+                failure)
+                  leg_result="failure"
+                  ;;
+                cancelled)
+                  leg_result="cancelled"
+                  ;;
+                skipped)
+                  leg_result="skipped"
+                  ;;
+                "")
+                  leg_result="missing"
+                  ;;
+                *)
+                  leg_result="incomplete"
+                  ;;
+              esac
+              break
+            fi
+          done
+          printf 'leg_result=%s\n' "$leg_result" >> "$GITHUB_OUTPUT"
+          printf 'failed_stage=%s\n' "$failed_stage" >> "$GITHUB_OUTPUT"
+          printf 'bbstack_sha=%s\n' "$bbstack_sha" >> "$GITHUB_OUTPUT"
+          printf 'bbops_sha=%s\n' "$bbops_sha" >> "$GITHUB_OUTPUT"
+          printf 'pinned_sha=%s\n' "$pinned_sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Live \`bbstack\` SITL Leg Result (\`$MATRIX_TARGET\`)"
+            echo ""
+            echo "| Target | \`bbstack\` Commit | Pinned \`UpstreamBBStackCommit\` | \`bbops\` Commit | Leg Result | Failing Stage |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+            printf '| `%s` | `%s` | `%s` | `%s` | **%s** | `%s` |\n' "$MATRIX_TARGET" "$bbstack_sha" "$pinned_sha" "$bbops_sha" "$leg_result" "$failed_stage"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export pinned leg outputs
+        id: export-pinned
+        if: ${{ always() && matrix.target == 'pinned' }}
+        env:
+          LEG_RESULT: ${{ steps.leg-summary.outputs.leg_result }}
+          FAILED_STAGE: ${{ steps.leg-summary.outputs.failed_stage }}
+          BBSTACK_SHA: ${{ steps.leg-summary.outputs.bbstack_sha }}
+          BBOPS_SHA: ${{ steps.leg-summary.outputs.bbops_sha }}
+          PINNED_SHA: ${{ steps.leg-summary.outputs.pinned_sha }}
+        run: |
+          printf 'leg_result=%s\n' "$LEG_RESULT" >> "$GITHUB_OUTPUT"
+          printf 'failed_stage=%s\n' "$FAILED_STAGE" >> "$GITHUB_OUTPUT"
+          printf 'bbstack_sha=%s\n' "$BBSTACK_SHA" >> "$GITHUB_OUTPUT"
+          printf 'bbops_sha=%s\n' "$BBOPS_SHA" >> "$GITHUB_OUTPUT"
+          printf 'pinned_sha=%s\n' "$PINNED_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Export main leg outputs
+        id: export-main
+        if: ${{ always() && matrix.target == 'main' }}
+        env:
+          LEG_RESULT: ${{ steps.leg-summary.outputs.leg_result }}
+          FAILED_STAGE: ${{ steps.leg-summary.outputs.failed_stage }}
+          BBSTACK_SHA: ${{ steps.leg-summary.outputs.bbstack_sha }}
+          BBOPS_SHA: ${{ steps.leg-summary.outputs.bbops_sha }}
+          PINNED_SHA: ${{ steps.leg-summary.outputs.pinned_sha }}
+        run: |
+          printf 'leg_result=%s\n' "$LEG_RESULT" >> "$GITHUB_OUTPUT"
+          printf 'failed_stage=%s\n' "$FAILED_STAGE" >> "$GITHUB_OUTPUT"
+          printf 'bbstack_sha=%s\n' "$BBSTACK_SHA" >> "$GITHUB_OUTPUT"
+          printf 'bbops_sha=%s\n' "$BBOPS_SHA" >> "$GITHUB_OUTPUT"
+          printf 'pinned_sha=%s\n' "$PINNED_SHA" >> "$GITHUB_OUTPUT"
+
+  compare:
+    name: Compare bbstack SITL Drift
+    needs: [qualify]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Compare pinned baseline and upstream main outcomes
+        id: compare-drift
+        env:
+          PINNED_RESULT: ${{ needs.qualify.outputs.pinned_result }}
+          PINNED_STAGE: ${{ needs.qualify.outputs.pinned_stage }}
+          PINNED_BBSTACK_SHA: ${{ needs.qualify.outputs.pinned_bbstack_sha }}
+          UPSTREAM_PIN_SHA: ${{ needs.qualify.outputs.upstream_pin_sha }}
+          BBOPS_SHA: ${{ needs.qualify.outputs.bbops_sha }}
+          MAIN_RESULT: ${{ needs.qualify.outputs.main_result }}
+          MAIN_STAGE: ${{ needs.qualify.outputs.main_stage }}
+          MAIN_BBSTACK_SHA: ${{ needs.qualify.outputs.main_bbstack_sha }}
+        run: |
+          pinned_res="${PINNED_RESULT:-missing}"
+          pinned_stage="${PINNED_STAGE:-missing}"
+          pinned_sha="${PINNED_BBSTACK_SHA:-unknown}"
+          upstream_pin="${UPSTREAM_PIN_SHA:-unknown}"
+          bbops_sha="${BBOPS_SHA:-${GITHUB_SHA:-unknown}}"
+          main_res="${MAIN_RESULT:-missing}"
+          main_stage="${MAIN_STAGE:-missing}"
+          main_sha="${MAIN_BBSTACK_SHA:-unknown}"
+
+          is_setup_stage() {
+            case "$1" in
+              checkout-bbops|preflight-secret|resolve-ref|checkout-bbstack|setup-go|rust-toolchain)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          is_valid_failure_stage() {
+            case "$1" in
+              checkout-bbops|preflight-secret|resolve-ref|checkout-bbstack|setup-go|rust-toolchain|build|qualify-test)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          is_complete_leg() {
+            res="$1"
+            stg="$2"
+            if [ "$res" = "success" ] && [ "$stg" = "none" ]; then
+              return 0
+            fi
+            if [ "$res" = "failure" ] && is_valid_failure_stage "$stg"; then
+              return 0
+            fi
+            return 1
+          }
+
+          exit_code=1
+          if ! is_complete_leg "$pinned_res" "$pinned_stage" || ! is_complete_leg "$main_res" "$main_stage"; then
+            classification="incomplete-evidence"
+            note="Incomplete, skipped, cancelled, or missing leg evidence (pinned: $pinned_res/$pinned_stage, main: $main_res/$main_stage) — neutral incomplete result, not attributable to contract drift."
+          elif [ "$pinned_res" = "success" ] && [ "$main_res" = "success" ]; then
+            classification="no-drift"
+            note="Both pinned UpstreamBBStackCommit and boxbotix/bbstack main passed closed-loop SITL qualification."
+            exit_code=0
+          elif is_setup_stage "$pinned_stage" || is_setup_stage "$main_stage"; then
+            classification="setup-failed"
+            note="Runner, secret, or checkout/toolchain setup failed (pinned: $pinned_res/$pinned_stage, main: $main_res/$main_stage) before both legs built and ran qualification — neutral setup failure, not contract drift."
+          elif [ "$pinned_res" = "success" ] && [ "$main_res" = "failure" ]; then
+            if [ "$main_stage" = "qualify-test" ]; then
+              classification="upstream-main-drift"
+              note="Pinned UpstreamBBStackCommit passed while boxbotix/bbstack main failed closed-loop SITL qualification (qualify-test) — upstream main contract drift ahead of pinned baseline."
+            else
+              classification="main-build-failed"
+              note="Pinned UpstreamBBStackCommit passed while boxbotix/bbstack main failed at build before closed-loop SITL qualification ran."
+            fi
+          elif [ "$pinned_res" = "failure" ] && [ "$main_res" = "success" ]; then
+            if [ "$pinned_stage" = "build" ]; then
+              classification="pinned-build-failed"
+              note="Pinned UpstreamBBStackCommit failed at build while boxbotix/bbstack main passed."
+            else
+              classification="pinned-only-failed"
+              note="Pinned UpstreamBBStackCommit failed closed-loop SITL qualification (qualify-test) while boxbotix/bbstack main passed."
+            fi
+          else
+            classification="both-legs-failed"
+            if [ "$pinned_stage" = "build" ] && [ "$main_stage" = "build" ]; then
+              note="Both pinned and main failed at build before closed-loop SITL qualification ran — shared build failure, not upstream-only main drift."
+            else
+              note="Both pinned (stage $pinned_stage) and main (stage $main_stage) failed; shared build or bbops qualification failure — not attributable to upstream-only main drift."
+            fi
+          fi
+
+          printf 'classification=%s\n' "$classification" >> "$GITHUB_OUTPUT"
+          {
+            echo "### \`bbstack\` SITL Cross-Leg Drift Comparison"
+            echo ""
+            echo "| Classification | Pinned (\`$pinned_sha\`) | \`main\` (\`$main_sha\`) | Pinned \`UpstreamBBStackCommit\` | \`bbops\` Commit | Notes |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+            printf '| `%s` | **%s** (`%s`) | **%s** (`%s`) | `%s` | `%s` | %s |\n' "$classification" "$pinned_res" "$pinned_stage" "$main_res" "$main_stage" "$upstream_pin" "$bbops_sha" "$note"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$exit_code"

@@ -56,6 +56,25 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
    ```
    Wait for `bbops host ready` (`http://127.0.0.1:8080`), then open `http://127.0.0.1:8080` and confirm `Quadcopter` (`#1`), `Rover` (`#2`), and `SurfaceBoat` (`#3`) appear from a cold start.
 
+### Option C — Automated Headless Closed-Loop Qualification & Scheduled CI Drift Workflow (`#157`)
+
+`internal/sitldrift` (`TestLiveBBStackSITLContractQualification`) launches compiled `bbnav sitl`, `bbops-mock-sitl -bridge-sitl`, and `bbops` subprocesses on dynamically allocated loopback ports and verifies cold-start 3-domain (`Quadcopter`, `Rover`, `SurfaceBoat`) `0xB1` telemetry/SKG admission, neutral `hold-position` (`hold-position / companion-autonomous`) pre-arm and re-arm staging out of cold-start `P4` (`mcu-failsafe`), Option-B positional `MAV_CMD_USER_1 (31010)` arming/disarming, post-recovery `observation_rev` teleop engagement, `SurfaceBoat` launch-dwell motion + `[1.8, -2.4]` cross-current + `350 ms` companion blackout (real failsafe counter increase and ordered recovery preserving drift) + `P1`/`P2` CRSF directives, `#84` `Quadcopter` velocity teleop + post-stream unclamped-to-clamped `teleop_deadman_clamped` transition, and `#76` `DO_SET_MODE` / `NAV_LOITER_UNLIM` transitions:
+
+```sh
+(cd "$BBSTACK_DIR" && cargo build --release -p bbnav)
+mkdir -p bin
+GOTOOLCHAIN=auto go build -o bin/bbops ./cmd/bbops
+GOTOOLCHAIN=auto go build -o bin/bbops-mock-sitl ./cmd/bbops-mock-sitl
+
+BBOPS_REQUIRE_LIVE_SITL=1 \
+  BBNAV_BIN="$BBSTACK_DIR/target/release/bbnav" \
+  BBOPS_BIN="$PWD/bin/bbops" \
+  BRIDGE_BIN="$PWD/bin/bbops-mock-sitl" \
+  GOTOOLCHAIN=auto go test -v -count=1 -timeout 5m -run '^TestLiveBBStackSITLContractQualification$' ./internal/sitldrift
+```
+
+In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualification on daily `schedule` and manual `workflow_dispatch` (never `pull_request` or `push`, and never gating PR merges) across independent `fail-fast: false` legs for `pinned` (`mocksitl.UpstreamBBStackCommit`) and `boxbotix/bbstack` `main`, authenticated via a fine-grained repository secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`), with `if: ${{ always() }}` per-leg stage summaries (recording `checkout-bbops` through `qualify-test` and distinguishing explicit failures from `cancelled`/`skipped`/`missing` outcomes) and a cross-leg `compare` job that attributes `upstream-main-drift` strictly when `pinned` passes and `main` fails `qualify-test` (keeping build failures, neutral setup failures, and incomplete leg outputs distinct).
+
 ---
 
 ## 3. Standalone Pure-Go Swarm (`bbops-mock-sitl`, No Rust)
