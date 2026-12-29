@@ -671,6 +671,9 @@ func TestHarnessPositionalMAVCmdUser1ValidationAndZeroPartialEffects(t *testing.
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
+			if curSt, _ := bSw.VehicleState(3); curSt.GCSHeartbeatCount < idx*2+1 {
+				t.Fatalf("boundary blackout %d ms: pre-deadline GCS probe not received (count=%d)", durMs, curSt.GCSHeartbeatCount)
+			}
 			if preSt, _ := bSw.VehicleState(3); preSt.Authority != mavcodec.AuthorityMCUFailsafe || preSt.Flags.CompanionTrunkHealthy {
 				t.Fatalf("boundary blackout %d ms expired early before deadline: %+v", durMs, preSt)
 			}
@@ -689,6 +692,9 @@ func TestHarnessPositionalMAVCmdUser1ValidationAndZeroPartialEffects(t *testing.
 					break
 				}
 				time.Sleep(5 * time.Millisecond)
+			}
+			if curSt, _ := bSw.VehicleState(3); curSt.GCSHeartbeatCount < idx*2+2 {
+				t.Fatalf("boundary blackout %d ms: deadline GCS probe not received (count=%d)", durMs, curSt.GCSHeartbeatCount)
 			}
 			if recSt, _ := bSw.VehicleState(3); recSt.Authority != mavcodec.AuthorityCompanionTeleop ||
 				recSt.Mode != mavcodec.ModeHoldPosition ||

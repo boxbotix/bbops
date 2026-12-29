@@ -2965,9 +2965,12 @@ func TestDroppedAckHoldoffAcrossOrdinaryBurstsAndHardwarePreemptionPrecedence(t 
 		sendCmd(t, sink, peer, 2, mavcodec.CommandLong{
 			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
 		})
-		waitAck := time.Now().Add(500 * time.Millisecond)
-		for time.Now().Before(waitAck) && sw.Stats().SentAcks == acksBeforeHold {
+		waitHoldAck := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(waitHoldAck) && sw.Stats().SentAcks == acksBeforeHold {
 			time.Sleep(5 * time.Millisecond)
+		}
+		if sw.Stats().SentAcks == acksBeforeHold {
+			t.Fatal("timed out waiting for Hold COMMAND_ACK during holdoff")
 		}
 
 		// 3. Link-tier change, clock-sync toggle, and mode-changing local kinematics at +700..+1100ms:
@@ -2989,16 +2992,24 @@ func TestDroppedAckHoldoffAcrossOrdinaryBurstsAndHardwarePreemptionPrecedence(t 
 			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
 			Param1: 0, Param2: -1, Param5: 1,
 		})
-		for time.Now().Before(time.Now().Add(500*time.Millisecond)) && sw.Stats().SentAcks == acksBeforeArm {
+		waitArmAck := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(waitArmAck) && sw.Stats().SentAcks == acksBeforeArm {
 			time.Sleep(5 * time.Millisecond)
+		}
+		if sw.Stats().SentAcks == acksBeforeArm {
+			t.Fatal("timed out waiting for Arm COMMAND_ACK during holdoff")
 		}
 		acksBeforeAuto := sw.Stats().SentAcks
 		sendCmd(t, sink, peer, 4, mavcodec.CommandLong{
 			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
 			Param1: 1, Param2: float32(uint32(0xB1000200)),
 		})
-		for time.Now().Before(time.Now().Add(500*time.Millisecond)) && sw.Stats().SentAcks == acksBeforeAuto {
+		waitAutoAck := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(waitAutoAck) && sw.Stats().SentAcks == acksBeforeAuto {
 			time.Sleep(5 * time.Millisecond)
+		}
+		if sw.Stats().SentAcks == acksBeforeAuto {
+			t.Fatal("timed out waiting for Auto DO_SET_MODE COMMAND_ACK during holdoff")
 		}
 		setClock(1100 * time.Millisecond)
 		if err := sw.SetVehicleLocalKinematics(1, [3]float64{5, -5, -20}, [3]float64{}); err != nil {
@@ -3049,11 +3060,15 @@ func TestDroppedAckHoldoffAcrossOrdinaryBurstsAndHardwarePreemptionPrecedence(t 
 				sendCmd(t, sink, peer, 1, mavcodec.CommandLong{
 					TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
 				})
-				for time.Now().Before(time.Now().Add(500 * time.Millisecond)) {
+				waitHoldMode := time.Now().Add(500 * time.Millisecond)
+				for time.Now().Before(waitHoldMode) {
 					if st, _ := sw.VehicleState(1); st.Mode == mavcodec.ModeHoldPosition {
 						break
 					}
 					time.Sleep(5 * time.Millisecond)
+				}
+				if st, _ := sw.VehicleState(1); st.Mode != mavcodec.ModeHoldPosition {
+					t.Fatalf("%s: timed out waiting for dropped-ACK Hold mode: %+v", tc.name, st)
 				}
 				hbBefore := sw.Stats().SentHeartbeats
 				setClock(200 * time.Millisecond) // well inside 3600ms supervisory holdoff
@@ -3451,4 +3466,350 @@ func TestWireProjectionBoundsAcrossStartAddPeerAndSetVehicleLocalKinematics(t *t
 	if gotGP.RelativeAlt != 450_750 || gotGP.Alt != 460_750 || math.Abs(float64(-gotLP.Z)*1000.0-float64(gotGP.RelativeAlt)) > 1.0 {
 		t.Fatalf("#32 Z=%v vs #33 Alt=%d RelativeAlt=%d mm", gotLP.Z, gotGP.Alt, gotGP.RelativeAlt)
 	}
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestPeriodicWireBoundsSkipEvolvedOverflowContinueHealthyPeersAndResume(t *testing.T) {
+	type peerFrameCounts struct {
+		sysStatus int
+		attitude  int
+		localPos  int
+		globalPos int
+		lastLP    mavcodec.LocalPositionNED
+		lastGP    mavcodec.GlobalPositionInt
+	}
+
+	drainBySender := func(t *testing.T, sink *net.UDPConn) map[string]peerFrameCounts {
+		t.Helper()
+		out := make(map[string]peerFrameCounts)
+		buf := make([]byte, 512)
+		for {
+			_ = sink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				return out
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			key := normalizeUDPAddrPort(from).String()
+			c := out[key]
+			switch m := f.Message.(type) {
+			case mavcodec.SysStatus:
+				c.sysStatus++
+			case mavcodec.AttitudeQuaternion:
+				c.attitude++
+			case mavcodec.LocalPositionNED:
+				c.localPos++
+				c.lastLP = m
+			case mavcodec.GlobalPositionInt:
+				c.globalPos++
+				c.lastGP = m
+			}
+			out[key] = c
+		}
+	}
+
+	sendCmdAwaitAck := func(t *testing.T, sink *net.UDPConn, peer *net.UDPAddr, seq uint8, cmd mavcodec.CommandLong) {
+		t.Helper()
+		raw, err := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence: seq, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner, Message: cmd,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame: %v", err)
+		}
+		if _, err := sink.WriteToUDP(raw, peer); err != nil {
+			t.Fatalf("WriteToUDP: %v", err)
+		}
+		buf := make([]byte, 512)
+		deadline := time.Now().Add(600 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			_ = sink.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			if normalizeUDPAddrPort(from) != normalizeUDPAddrPort(peer) {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			if ack, ok := f.Message.(mavcodec.CommandAck); ok && ack.Command == cmd.Command {
+				if ack.Result != mavcodec.MAVResultAccepted {
+					t.Fatalf("cmd %d Result = %d, want ACCEPTED", cmd.Command, ack.Result)
+				}
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for ACCEPTED ACK on cmd %d from %v", cmd.Command, peer)
+	}
+
+	t.Run("evolved drift velocity and integrated altitude overflow skip #32/#33 pair with SendErrors++, continue primary and added peers, and resume on valid update", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		t0 := time.Date(2026, 12, 28, 22, 0, 0, 0, time.UTC)
+		cur := t0
+		var clockMu sync.Mutex
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return cur
+		}
+		advanceClock := func(d time.Duration) time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			cur = cur.Add(d)
+			return cur
+		}
+
+		// Use MinKinematicsHz (1 Hz) and pause/tick deterministically under lock so real wall-clock
+		// tickers cannot interleave with controlled-clock progression.
+		sw, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 1.0,
+			HeartbeatHz:  0.2,
+			Now:          nowFn,
+			Peers: []PeerSpec{
+				{SysID: 1, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+				{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+				{SysID: 3, Domain: mavcodec.DomainSurfaceBoat, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = sw.Stop(context.Background()) }()
+
+		addedAP, err := sw.AddPeer(PeerSpec{
+			SysID:    4,
+			Domain:   mavcodec.DomainSurfaceBoat,
+			LinkTier: mavcodec.LinkTierSITLLocal,
+			Mode:     mavcodec.ModeTeleopVelocity,
+			NED:      &[3]float64{5, 5, 0},
+		})
+		if err != nil {
+			t.Fatalf("AddPeer(4): %v", err)
+		}
+		p1AP, _ := sw.VehicleLocalAddr(1)
+		p2AP, _ := sw.VehicleLocalAddr(2)
+		p3AP, _ := sw.VehicleLocalAddr(3)
+		p1Key, p2Key, p3Key, p4Key := p1AP.String(), p2AP.String(), p3AP.String(), addedAP.String()
+		p1UDP := net.UDPAddrFromAddrPort(p1AP)
+		p4UDP := net.UDPAddrFromAddrPort(addedAP)
+		_ = drainBySender(t, sink)
+
+		// History A (continuous): Quadcopter #1 admitted at Vx=+327.67 m/s, then USER_1 adds +1.0 m/s North wind -> +328.67 m/s.
+		if err := sw.SetVehicleLocalKinematics(1, [3]float64{0, 0, -30}, [3]float64{327.67, 0, 0}); err != nil {
+			t.Fatalf("SetVehicleLocalKinematics(1, 327.67): %v", err)
+		}
+		_ = drainBySender(t, sink)
+		if sw.Stats().SendErrors != 0 {
+			t.Fatalf("unexpected SendErrors after valid override: %d", sw.Stats().SendErrors)
+		}
+		sendCmdAwaitAck(t, sink, p1UDP, 1, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param3: 1.0, Param4: 0, Param5: -1,
+		})
+		_ = drainBySender(t, sink)
+
+		tAt1s := advanceClock(time.Second)
+		errsBeforeA := sw.Stats().SendErrors
+		sw.mu.Lock()
+		sw.advanceAllMotionLocked(tAt1s)
+		_ = sw.sendAllKinematicsLocked(tAt1s)
+		sw.mu.Unlock()
+
+		byPeerA := drainBySender(t, sink)
+		if sw.Stats().SendErrors != errsBeforeA+1 {
+			t.Fatalf("History A SendErrors = %d, want %d", sw.Stats().SendErrors, errsBeforeA+1)
+		}
+		if byPeerA[p1Key].sysStatus != 1 || byPeerA[p1Key].attitude != 1 || byPeerA[p1Key].localPos != 0 || byPeerA[p1Key].globalPos != 0 {
+			t.Fatalf("History A peer 1 counts = %+v, want #1/#31 emitted and #32/#33 skipped", byPeerA[p1Key])
+		}
+		for _, healthyKey := range []string{p2Key, p3Key, p4Key} {
+			if byPeerA[healthyKey].localPos < 1 || byPeerA[healthyKey].globalPos < 1 {
+				t.Fatalf("History A healthy peer %s starved by peer 1 error: %+v", healthyKey, byPeerA[healthyKey])
+			}
+		}
+
+		// History A2 (pause/resume + added peer negative velocity overflow):
+		// Clear drift on #1 -> #1 immediately resumes #32/#33; meanwhile push added peer #4 to Vy=-327.68 m/s via #84
+		// + USER_1 East current -1.0 m/s -> -328.68 m/s, pause/resume #1, and verify #1 emits #32/#33 while #4 skips #32/#33!
+		if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+			t.Fatalf("pause(1): %v", err)
+		}
+		_ = advanceClock(400 * time.Millisecond)
+		if err := sw.SetPeriodicTelemetryPaused(1, false); err != nil {
+			t.Fatalf("unpause(1): %v", err)
+		}
+		sendCmdAwaitAck(t, sink, p1UDP, 2, mavcodec.CommandLong{
+			TargetSystem: 1, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param3: 0, Param4: 0, Param5: -1,
+		})
+
+		raw84, err := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence: 3, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
+			Message: mavcodec.SetPositionTargetLocalNED{
+				TargetSystem: 4, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+				TypeMask: PositionTargetVelocityYawRateMask, Vy: -327.68,
+			},
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame #84: %v", err)
+		}
+		_, _ = sink.WriteToUDP(raw84, p4UDP)
+		sendCmdAwaitAck(t, sink, p4UDP, 4, mavcodec.CommandLong{
+			TargetSystem: 4, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
+			Param1: 0, Param2: -1, Param3: 0, Param4: -1.0, Param5: -1,
+		})
+		_ = drainBySender(t, sink)
+
+		tAtA2 := advanceClock(100 * time.Millisecond)
+		errsBeforeA2 := sw.Stats().SendErrors
+		sw.mu.Lock()
+		sw.advanceAllMotionLocked(tAtA2)
+		_ = sw.sendAllKinematicsLocked(tAtA2)
+		sw.mu.Unlock()
+
+		byPeerA2 := drainBySender(t, sink)
+		if sw.Stats().SendErrors != errsBeforeA2+1 {
+			t.Fatalf("History A2 SendErrors = %d, want %d", sw.Stats().SendErrors, errsBeforeA2+1)
+		}
+		if byPeerA2[p1Key].localPos != 1 || byPeerA2[p1Key].globalPos != 1 || byPeerA2[p1Key].lastGP.Vx != 32767 {
+			t.Fatalf("History A2 peer 1 did not resume agreeing #32/#33 after drift clear: %+v", byPeerA2[p1Key])
+		}
+		if byPeerA2[p4Key].sysStatus != 1 || byPeerA2[p4Key].attitude != 1 || byPeerA2[p4Key].localPos != 0 || byPeerA2[p4Key].globalPos != 0 {
+			t.Fatalf("History A2 added peer 4 counts = %+v, want #32/#33 skipped", byPeerA2[p4Key])
+		}
+		// Restore added peer 4 via Hold Position -> added peer 4 resumes #32/#33 on next tick!
+		sendCmdAwaitAck(t, sink, p4UDP, 5, mavcodec.CommandLong{
+			TargetSystem: 4, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim,
+		})
+
+		// History B (altitude integration past MaxInt32 mm, both continuous and after pause/resume, then recovery):
+		if err := sw.SetVehicleLocalKinematics(1, [3]float64{0, 0, -2_147_473.647}, [3]float64{0, 0, -10}); err != nil {
+			t.Fatalf("SetVehicleLocalKinematics(1, MaxInt32 edge): %v", err)
+		}
+		if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+			t.Fatalf("pause(1) before alt evolution: %v", err)
+		}
+		_ = advanceClock(300 * time.Millisecond)
+		if err := sw.SetPeriodicTelemetryPaused(1, false); err != nil {
+			t.Fatalf("unpause(1) before alt evolution: %v", err)
+		}
+		_ = drainBySender(t, sink)
+
+		tAtAlt := advanceClock(time.Second)
+		errsBeforeB := sw.Stats().SendErrors
+		sw.mu.Lock()
+		sw.advanceAllMotionLocked(tAtAlt)
+		_ = sw.sendAllKinematicsLocked(tAtAlt)
+		sw.mu.Unlock()
+
+		byPeerB := drainBySender(t, sink)
+		if sw.Stats().SendErrors != errsBeforeB+1 {
+			t.Fatalf("History B SendErrors = %d, want %d", sw.Stats().SendErrors, errsBeforeB+1)
+		}
+		if byPeerB[p1Key].localPos != 0 || byPeerB[p1Key].globalPos != 0 {
+			t.Fatalf("History B peer 1 emitted clipped altitude #32/#33: %+v", byPeerB[p1Key])
+		}
+		for _, healthyKey := range []string{p2Key, p3Key, p4Key} {
+			if byPeerB[healthyKey].localPos < 1 || byPeerB[healthyKey].globalPos < 1 {
+				t.Fatalf("History B healthy peer %s missing #32/#33: %+v", healthyKey, byPeerB[healthyKey])
+			}
+		}
+
+		// Recovery via valid SetVehicleLocalKinematics restores #1 immediately AND on subsequent periodic ticks:
+		errsBeforeRecover := sw.Stats().SendErrors
+		if err := sw.SetVehicleLocalKinematics(1, [3]float64{15, -25, -80}, [3]float64{4.5, -2.25, 1.0}); err != nil {
+			t.Fatalf("recovery SetVehicleLocalKinematics: %v", err)
+		}
+		tAfterRecover := advanceClock(100 * time.Millisecond)
+		sw.mu.Lock()
+		sw.advanceAllMotionLocked(tAfterRecover)
+		_ = sw.sendAllKinematicsLocked(tAfterRecover)
+		sw.mu.Unlock()
+
+		byPeerRec := drainBySender(t, sink)
+		if sw.Stats().SendErrors != errsBeforeRecover {
+			t.Fatalf("unexpected SendErrors after valid recovery: %d -> %d", errsBeforeRecover, sw.Stats().SendErrors)
+		}
+		if byPeerRec[p1Key].localPos < 2 || byPeerRec[p1Key].globalPos < 2 || byPeerRec[p1Key].lastGP.Alt != 90_000-100 || byPeerRec[p1Key].lastGP.RelativeAlt != 80_000-100 {
+			t.Fatalf("peer 1 failed to resume agreeing #32/#33 after recovery: %+v", byPeerRec[p1Key])
+		}
+	})
+
+	t.Run("positive and negative evolved wire bounds on all 6 components skip #32/#33 without starving siblings", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		t0 := time.Date(2026, 12, 28, 22, 30, 0, 0, time.UTC)
+		sw, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 1.0,
+			HeartbeatHz:  0.2,
+			Now:          func() time.Time { return t0 },
+			Peers: []PeerSpec{
+				{SysID: 1, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeHoldPosition},
+				{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeHoldPosition},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = sw.Stop(context.Background()) }()
+
+		p1AP, _ := sw.VehicleLocalAddr(1)
+		p2AP, _ := sw.VehicleLocalAddr(2)
+		p1Key, p2Key := p1AP.String(), p2AP.String()
+		_ = drainBySender(t, sink)
+
+		componentOverflows := []struct {
+			name string
+			ned  [3]float64
+			vel  [3]float64
+		}{
+			{"+North > MaxFloat32", [3]float64{3.5e38, 0, -10}, [3]float64{}},
+			{"-North < -MaxFloat32", [3]float64{-3.5e38, 0, -10}, [3]float64{}},
+			{"+East > MaxFloat32", [3]float64{0, 3.5e38, -10}, [3]float64{}},
+			{"-East < -MaxFloat32", [3]float64{0, -3.5e38, -10}, [3]float64{}},
+			{"+Alt/-Down > MaxInt32 mm", [3]float64{0, 0, -2_147_473.648}, [3]float64{}},
+			{"-RelativeAlt/+Down < MinInt32 mm", [3]float64{0, 0, 2_147_483.649}, [3]float64{}},
+			{"+Vx > MaxInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{327.68, 0, 0}},
+			{"-Vx < MinInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{-327.69, 0, 0}},
+			{"+Vy > MaxInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{0, 327.68, 0}},
+			{"-Vy < MinInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{0, -327.69, 0}},
+			{"+Vz > MaxInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{0, 0, 327.68}},
+			{"-Vz < MinInt16 cm/s", [3]float64{0, 0, -10}, [3]float64{0, 0, -327.69}},
+		}
+		for _, tc := range componentOverflows {
+			errsBefore := sw.Stats().SendErrors
+			sw.mu.Lock()
+			sw.vehicles[1].ned = tc.ned
+			sw.vehicles[1].vel = tc.vel
+			_ = sw.sendAllKinematicsLocked(t0)
+			sw.mu.Unlock()
+
+			byPeer := drainBySender(t, sink)
+			if sw.Stats().SendErrors != errsBefore+1 {
+				t.Fatalf("%s: SendErrors = %d, want %d", tc.name, sw.Stats().SendErrors, errsBefore+1)
+			}
+			if byPeer[p1Key].localPos != 0 || byPeer[p1Key].globalPos != 0 {
+				t.Fatalf("%s: peer 1 emitted out-of-range #32/#33: %+v", tc.name, byPeer[p1Key])
+			}
+			if byPeer[p2Key].localPos != 1 || byPeer[p2Key].globalPos != 1 {
+				t.Fatalf("%s: sibling peer 2 did not emit #32/#33: %+v", tc.name, byPeer[p2Key])
+			}
+		}
+	})
 }

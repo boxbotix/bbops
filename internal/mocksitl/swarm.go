@@ -1864,15 +1864,16 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 }
 
 func (s *Swarm) sendAllHeartbeatsLocked(now time.Time) error {
+	var firstErr error
 	for _, vs := range s.allPeersLocked() {
 		if !s.canEmitPeriodicHeartbeatLocked(vs, now) {
 			continue
 		}
-		if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
-			return err
+		if err := s.sendVehicleHeartbeatLocked(vs); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Swarm) sendSysStatusLocked(vs *simVehicle) error {
@@ -1890,6 +1891,10 @@ func (s *Swarm) sendSysStatusLocked(vs *simVehicle) error {
 }
 
 func (s *Swarm) sendVehiclePositionLocked(vs *simVehicle, bootMs uint32) error {
+	if err := validateWireKinematics(vs.ned, vs.vel, s.cfg.originLLA); err != nil {
+		s.sendErrors.Add(1)
+		return err
+	}
 	if err := s.sendFrameLocked(vs, mavcodec.LocalPositionNED{
 		TimeBootMs: bootMs,
 		X:          float32(vs.ned[0]),
@@ -1952,15 +1957,16 @@ func (s *Swarm) sendVehicleKinematicsLocked(vs *simVehicle, now time.Time) error
 }
 
 func (s *Swarm) sendAllKinematicsLocked(now time.Time) error {
+	var firstErr error
 	for _, vs := range s.allPeersLocked() {
 		if vs == nil || vs.periodicPaused {
 			continue
 		}
-		if err := s.sendVehicleKinematicsLocked(vs, now); err != nil {
-			return err
+		if err := s.sendVehicleKinematicsLocked(vs, now); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Swarm) sendVehicleHeartbeatLocked(vs *simVehicle) error {
