@@ -24,10 +24,10 @@
     formatTuningNumber,
     validateTuningNumericInput,
   } from "$lib/bench/tuning-rack";
+  import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
   import {
     buildExternalContactSummary,
     buildHealthStrip,
-    buildVehicleCollisionIndex,
     formatVehicleTargetTag,
     overlayLatestTelemetryTransition,
     resolveVehicleEndpoint,
@@ -87,9 +87,7 @@
   );
   const commandableVehicle = $derived(viewportStore.selectedCommandableVehicle);
   const collisionIndex = $derived(
-    buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
-      telemetryStore.getVehicleKeysForSysId?.(sysid),
-    ),
+    buildStoreVehicleCollisionIndex(skgStore, telemetryStore),
   );
   const selectedVehicle = $derived(
     rawSelectedVehicle

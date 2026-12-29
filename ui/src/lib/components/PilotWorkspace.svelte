@@ -13,12 +13,12 @@
     type ControlClient,
     createActuationController,
   } from "$lib/control/actuation.svelte";
+  import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
   import {
     type ActiveVehicleControlPanelState,
     type FleetFreshnessContext,
     buildExternalContactSummary,
     buildHealthStrip,
-    buildVehicleCollisionIndex,
     evaluatePoisonedVehicleFreshness,
     evaluateVehicleFreshness,
     extractAbnormalHealthChips,
@@ -200,9 +200,7 @@
   });
   const collisionIndex = $derived(
     freshnessContext?.collisionIndex ??
-      buildVehicleCollisionIndex(skgStore.entities.values(), (sysid) =>
-        telemetryStore.getVehicleKeysForSysId?.(sysid),
-      ),
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore),
   );
 
   $effect(() => {

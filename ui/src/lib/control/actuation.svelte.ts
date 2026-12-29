@@ -9,6 +9,11 @@ import type {
   VehicleCollisionIndex,
 } from "../hud/view-model";
 import {
+  buildStoreVehicleCollisionIndex,
+  getTelemetryVehicleKeysForSysId,
+  resolveStoreVehiclePose,
+} from "../hud/store-bindings";
+import {
   HARDWARE_ARM_SWITCH_REASON,
   buildVehicleCollisionIndex,
   deriveControlButtonEnablement,
@@ -16,7 +21,6 @@ import {
   formatAuthorityBadge,
   formatVehicleTargetTag,
   resolveDisarmGuardState,
-  resolveLiveVehiclePose,
   resolveVehicleEndpoint,
 } from "../hud/view-model";
 import type {
@@ -1059,22 +1063,9 @@ export function resolveLiveActuationSafety(
   });
   const fastKin = telemetryStore.getKinematics(lookupKey);
   const effectiveNowMs = fallbackNowMs ?? freshnessContext?.nowMs;
-  const pose = resolveLiveVehiclePose(vehicle, {
-    fast: fastKin,
-    telemetryLink: linkState,
-    telemetryStatus: freshnessContext?.telemetryStatus ?? telemetryStore.status,
-    telemetryLastDisconnectedAt:
-      freshnessContext?.telemetryLastDisconnectedAt ??
-      telemetryStore.lastDisconnectedAt,
-    telemetryKinematicsSessionFresh:
-      freshnessContext?.hasCurrentTelemetryKinematicsSample
-        ? freshnessContext.hasCurrentTelemetryKinematicsSample(lookupKey)
-        : telemetryStore.hasCurrentSessionKinematics
-          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
-          : freshnessContext?.hasCurrentTelemetrySessionSample
-            ? freshnessContext.hasCurrentTelemetrySessionSample(lookupKey)
-            : telemetryStore.hasCurrentSessionSample?.(lookupKey),
-    skgStatus: freshnessContext?.skgStatus ?? skgStore.status,
+  const pose = resolveStoreVehiclePose(vehicle, telemetryStore, {
+    skgStatus: skgStore.status,
+    freshnessContext,
     nowMs: effectiveNowMs,
   });
   const hasAttitude = pose.hasAttitude;
@@ -1405,10 +1396,7 @@ export function createActuationController(
 
   const effectiveCollisionIndex = $derived.by<VehicleCollisionIndex>(() => {
     void telemetryStore.trackedLinkCount;
-    const liveIndex = buildVehicleCollisionIndex(
-      skgStore.entities.values(),
-      (s) => telemetryStore.getVehicleKeysForSysId?.(s),
-    );
+    const liveIndex = buildStoreVehicleCollisionIndex(skgStore, telemetryStore);
     if (contextCollidingSysIdsCsv.length === 0) {
       return liveIndex;
     }
@@ -1537,7 +1525,7 @@ export function createActuationController(
     return {
       collisionIndex: effectiveCollisionIndex,
       getTelemetryKeysForSysId: (s) =>
-        telemetryStore.getVehicleKeysForSysId?.(s),
+        getTelemetryVehicleKeysForSysId(telemetryStore, s),
       enrichRecord: (rec) => enrichGraphCommandRecord(rec),
     };
   }
@@ -1786,9 +1774,7 @@ export function createActuationController(
     const resolvedVeh = resolveLiveVehicleForKey(resolvedKey, vehicle);
     const collisionIndex =
       lastFreshnessContext?.collisionIndex ??
-      buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
-        telemetryStore.getVehicleKeysForSysId?.(s),
-      );
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore);
     return formatVehicleTargetTag(
       {
         id: resolvedVeh?.id,
@@ -3681,9 +3667,7 @@ export function createActuationController(
     const collisionIndex =
       freshnessContext?.collisionIndex ??
       lastFreshnessContext?.collisionIndex ??
-      buildVehicleCollisionIndex(skgStore.entities.values(), (s) =>
-        telemetryStore.getVehicleKeysForSysId?.(s),
-      );
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore);
     const sysidCollides = collisionIndex.collidingSysIds.has(vehicle.sysid);
     for (const entity of skgStore.entities.values()) {
       const rawParsed = parseVehicleCommandEntity(entity);

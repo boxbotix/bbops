@@ -23,12 +23,14 @@
   } from "$lib/director/annotations";
   import type { CopilotClient } from "$lib/director/copilot-client";
   import {
+    buildStoreVehicleCollisionIndex,
+    resolveStoreVehiclePose,
+  } from "$lib/hud/store-bindings";
+  import {
     type ResolvedVehiclePose,
-    buildVehicleCollisionIndex,
     doesVehicleCollide,
     evaluateVehicleFreshness,
     overlayLatestTelemetryTransition,
-    resolveLiveVehiclePose,
     resolveVehicleEndpoint,
   } from "$lib/hud/view-model";
   import {
@@ -291,16 +293,7 @@
     v: VehicleEntityState,
     nowMs = now(),
   ): ResolvedVehiclePose {
-    const lookupKey = telemetryLookupKey(v);
-    return resolveLiveVehiclePose(v, {
-      fast: telemetryStore.getKinematics(lookupKey),
-      telemetryLink: telemetryStore.getLinkState(lookupKey),
-      telemetryStatus: telemetryStore.status,
-      telemetryLastDisconnectedAt: telemetryStore.lastDisconnectedAt,
-      telemetryKinematicsSessionFresh:
-        telemetryStore.hasCurrentSessionKinematics
-          ? telemetryStore.hasCurrentSessionKinematics(lookupKey)
-          : telemetryStore.hasCurrentSessionSample?.(lookupKey),
+    return resolveStoreVehiclePose(v, telemetryStore, {
       skgStatus: skgStore.status,
       nowMs,
     });
@@ -1475,9 +1468,9 @@
     const cam = adapter.getCamera();
 
     // Reference NED and identity for screen-space range/bearing callouts (positioned tethered/selected ownship else camera center).
-    const canvasCollisionIndex = buildVehicleCollisionIndex(
-      skgStore.entities.values(),
-      (sysid) => telemetryStore.getVehicleKeysForSysId?.(sysid),
+    const canvasCollisionIndex = buildStoreVehicleCollisionIndex(
+      skgStore,
+      telemetryStore,
     );
     const refEntityId =
       viewportStore.tetheredEntityId ?? viewportStore.selectedEntityId;
