@@ -146,7 +146,7 @@ func (m *missionController) pollPeriodicCurrent(now time.Time) (mavcodec.Mission
 	msg := m.missionCurrentMsg()
 	key := [3]uint32{uint32(msg.Seq), uint32(msg.Total), uint32(msg.MissionState)}
 	changed := m.hasEmittedCurrent && m.lastEmittedCurrent != key
-	periodicDue := m.lastCurrentTxAt.IsZero() || !now.Before(m.lastCurrentTxAt.Add(MissionCurrentInterval))
+	periodicDue := !m.hasEmittedCurrent || !now.Before(m.lastCurrentTxAt.Add(MissionCurrentInterval))
 	if changed || periodicDue {
 		m.lastEmittedCurrent = key
 		m.hasEmittedCurrent = true

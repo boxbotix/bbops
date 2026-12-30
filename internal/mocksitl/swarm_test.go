@@ -5135,7 +5135,10 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					},
 				}, now)
 				wireMsgs := drainExact(sw, prevSent)
-				ack, _ := findCommandAck(wireMsgs, mavcodec.MAVCmdDoPauseContinue)
+				ack, hasAck := findCommandAck(wireMsgs, mavcodec.MAVCmdDoPauseContinue)
+				if !hasAck {
+					t.Fatalf("193 missing COMMAND_ACK")
+				}
 
 				if p1 == 0.0 {
 					if ref.state == missionRunnerRunning || ref.state == missionRunnerPaused {
@@ -5227,7 +5230,10 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					},
 				}, now)
 				wireMsgs := drainExact(sw, prevSent)
-				ack, _ := findCommandAck(wireMsgs, mavcodec.MAVCmdDoSetMissionCurrent)
+				ack, hasAck := findCommandAck(wireMsgs, mavcodec.MAVCmdDoSetMissionCurrent)
+				if !hasAck {
+					t.Fatalf("224 missing COMMAND_ACK")
+				}
 
 				isIntegral := p1 != 1.5
 				if !(p2 == 0.0 || p2 == 1.0) || !isIntegral {
@@ -7098,6 +7104,429 @@ func TestRound1ReviewFindingsClearUnusedParamsRestoresTakeoverBoundaryAnd1HzCade
 			gap := timesBySysID[4][i].Sub(timesBySysID[4][i-1])
 			if gap < 850*time.Millisecond || gap > 1180*time.Millisecond {
 				t.Fatalf("AddPeer #4 #42 interval[%d] = %v, want ~1.0s", i, gap)
+			}
+		}
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCadence(t *testing.T) {
+	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
+
+	sendWire := func(t *testing.T, conn *net.UDPConn, dst *net.UDPAddr, seq uint8, msg mavcodec.Message) {
+		t.Helper()
+		raw, err := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence:    seq,
+			SystemID:    mavcodec.GCSSystemID,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message:     msg,
+		})
+		if err != nil {
+			t.Fatalf("EncodeFrame(%T): %v", msg, err)
+		}
+		if _, err := conn.WriteToUDP(raw, dst); err != nil {
+			t.Fatalf("WriteToUDP(%T): %v", msg, err)
+		}
+	}
+
+	awaitWire := func(t *testing.T, conn *net.UDPConn, from *net.UDPAddr, match func(mavcodec.Message) bool) mavcodec.Message {
+		t.Helper()
+		buf := make([]byte, 512)
+		deadline := time.Now().Add(900 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			_ = conn.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			n, sender, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				continue
+			}
+			if from != nil && sender.Port != from.Port {
+				continue
+			}
+			fr, err := mavcodec.DecodeFrame(buf[:n])
+			if err == nil && match(fr.Message) {
+				return fr.Message
+			}
+		}
+		t.Fatal("timed out awaiting matching wire frame")
+		return nil
+	}
+
+	t.Run("Finding 4a: MeshSupervisory tier change and stationary SetVehicleLocalKinematics finish mission takeover release to P3 Hold with zero SurfaceBoat drift", func(t *testing.T) {
+		base := time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)
+
+		// Public Swarm UDP reproducer across Rover (#2) and default-current SurfaceBoat (#3, 1.8 m/s North),
+		// both #84 and 176(Teleop) takeovers, and both with and without #45 Clear at +20 ms.
+		for _, useSetMode := range []bool{false, true} {
+			for _, clearAt20ms := range []bool{false, true} {
+				sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+				if err != nil {
+					t.Fatalf("ListenUDP: %v", err)
+				}
+				var clkMu sync.Mutex
+				cur := base
+				setClock := func(next time.Time) {
+					clkMu.Lock()
+					cur = next
+					clkMu.Unlock()
+				}
+				// Default 3-vehicle swarm seeds Rover (#2) and crabbing SurfaceBoat (#3 with [1.8, 0.0] m/s North current).
+				sw, err := Start(context.Background(), Config{
+					TargetAddr:     sink.LocalAddr().String(),
+					Vehicles:       3,
+					KinematicsHz:   20.0,
+					HeartbeatHz:    2.0,
+					DeadmanTimeout: 300 * time.Millisecond,
+					HasOriginLLA:   true,
+					OriginLLA:      origin,
+					Now:            func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return cur },
+				})
+				if err != nil {
+					_ = sink.Close()
+					t.Fatalf("Start: %v", err)
+				}
+
+				for _, sysid := range []uint8{2, 3} {
+					ap, _ := sw.VehicleLocalAddr(sysid)
+					udpPeer := net.UDPAddrFromAddrPort(ap)
+					// Upload 2 waypoints so we also verify currentSeq/lastSeq preservation when !clearAt20ms.
+					sendWire(t, sink, udpPeer, 1, mavcodec.MissionCount{TargetSystem: sysid, TargetComponent: 1, Count: 2})
+					awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+						r, ok := m.(mavcodec.MissionRequestInt)
+						return ok && r.Seq == 0
+					})
+					wp0 := makeWaypointItem(0, 80, 0, origin)
+					wp0.TargetSystem = sysid
+					sendWire(t, sink, udpPeer, 2, wp0)
+					awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+						r, ok := m.(mavcodec.MissionRequestInt)
+						return ok && r.Seq == 1
+					})
+					wp1 := makeWaypointItem(1, 120, 20, origin)
+					wp1.TargetSystem = sysid
+					sendWire(t, sink, udpPeer, 3, wp1)
+					awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+						a, ok := m.(mavcodec.MissionAck)
+						return ok && a.Type == mavcodec.MAVMissionAccepted
+					})
+					// Start subrange first=1, last=1 so currentSeq=1 is distinguishable from 0.
+					sendWire(t, sink, udpPeer, 4, mavcodec.CommandLong{
+						TargetSystem: sysid, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart, Param1: 1, Param2: 1,
+					})
+					awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+						c, ok := m.(mavcodec.MissionCurrent)
+						return ok && c.MissionState == mavcodec.MissionStateActive && c.Seq == 1
+					})
+
+					// Take over via 176(Teleop) or #84 at t = base.
+					if useSetMode {
+						word := uint32(0xB1001100)
+						if sysid == 3 {
+							word = 0xB1002100
+						}
+						sendWire(t, sink, udpPeer, 5, mavcodec.CommandLong{
+							TargetSystem: sysid, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+							Param1: 1, Param2: float32(word),
+						})
+					} else {
+						sendWire(t, sink, udpPeer, 5, mavcodec.SetPositionTargetLocalNED{
+							TargetSystem: sysid, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+							TypeMask: PositionTargetVelocityYawRateMask, Vx: 0.0, Vy: 1.0,
+						})
+					}
+					awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+						c, ok := m.(mavcodec.MissionCurrent)
+						return ok && c.MissionState == mavcodec.MissionStatePaused
+					})
+
+					if clearAt20ms {
+						setClock(base.Add(20 * time.Millisecond))
+						sendWire(t, sink, udpPeer, 6, mavcodec.MissionClearAll{TargetSystem: sysid, TargetComponent: 1})
+						awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+							c, ok := m.(mavcodec.MissionCurrent)
+							return ok && c.MissionState == mavcodec.MissionStateNoMission
+						})
+					}
+				}
+
+				// Switch both Rover (#2) and SurfaceBoat (#3) to MeshSupervisory at +50 ms, then back to SitlLocal at +100 ms.
+				setClock(base.Add(50 * time.Millisecond))
+				for _, sysid := range []uint8{2, 3} {
+					if err := sw.SetVehicleLinkTier(sysid, mavcodec.LinkTierMeshSupervisory); err != nil {
+						t.Fatalf("SetVehicleLinkTier(%d, MeshSupervisory): %v", sysid, err)
+					}
+				}
+				setClock(base.Add(100 * time.Millisecond))
+				for _, sysid := range []uint8{2, 3} {
+					if err := sw.SetVehicleLinkTier(sysid, mavcodec.LinkTierSITLLocal); err != nil {
+						t.Fatalf("SetVehicleLinkTier(%d, SitlLocal): %v", sysid, err)
+					}
+				}
+				boatNEDAt100ms, _ := sw.VehicleState(3)
+
+				// Advance to +1 s and let kinematics tick.
+				setClock(base.Add(time.Second))
+				time.Sleep(80 * time.Millisecond)
+
+				stRover, _ := sw.VehicleState(2)
+				stBoat, _ := sw.VehicleState(3)
+				if stRover.Authority != mavcodec.AuthorityCompanionAutonomous || stRover.Mode != mavcodec.ModeHoldPosition || stRover.Vel != ([3]float64{}) {
+					_ = sw.Stop(context.Background())
+					_ = sink.Close()
+					t.Fatalf("Rover (useSetMode=%v clear=%v) at +1s: got %+v, want P3 HoldPosition vel=0",
+						useSetMode, clearAt20ms, stRover)
+				}
+				if stBoat.Authority != mavcodec.AuthorityCompanionAutonomous || stBoat.Mode != mavcodec.ModeHoldPosition ||
+					stBoat.Vel != ([3]float64{}) || stBoat.CrossCurrentNED != ([2]float64{1.8, 0}) ||
+					stBoat.NED != boatNEDAt100ms.NED {
+					_ = sw.Stop(context.Background())
+					_ = sink.Close()
+					t.Fatalf("SurfaceBoat (useSetMode=%v clear=%v) at +1s: got %+v (100ms NED=%v), want P3 HoldPosition vel=0 zero drift displacement",
+						useSetMode, clearAt20ms, stBoat, boatNEDAt100ms.NED)
+				}
+
+				// When not cleared, sequence (seq=1) is preserved and 193(1) resumes cleanly!
+				if !clearAt20ms {
+					apB, _ := sw.VehicleLocalAddr(3)
+					udpB := net.UDPAddrFromAddrPort(apB)
+					sendWire(t, sink, udpB, 7, mavcodec.CommandLong{
+						TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1,
+					})
+					awaitWire(t, sink, udpB, func(m mavcodec.Message) bool {
+						c, ok := m.(mavcodec.MissionCurrent)
+						return ok && c.MissionState == mavcodec.MissionStateActive && c.Seq == 1
+					})
+				}
+
+				// Sibling check on SurfaceBoat: stationary SetVehicleLocalKinematics(..., [0,0,0]) during active #84 takeover
+				// also finishes release to P3 ModeHoldPosition with zero 1.8 m/s current drift!
+				if !clearAt20ms && !useSetMode {
+					apB, _ := sw.VehicleLocalAddr(3)
+					udpB := net.UDPAddrFromAddrPort(apB)
+					setClock(base.Add(1100 * time.Millisecond))
+					sendWire(t, sink, udpB, 8, mavcodec.SetPositionTargetLocalNED{
+						TargetSystem: 3, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+						TypeMask: PositionTargetVelocityYawRateMask, Vx: 0, Vy: 1.0,
+					})
+					awaitWire(t, sink, udpB, func(m mavcodec.Message) bool {
+						c, ok := m.(mavcodec.MissionCurrent)
+						return ok && c.MissionState == mavcodec.MissionStatePaused
+					})
+					setClock(base.Add(1150 * time.Millisecond))
+					if err := sw.SetVehicleLocalKinematics(3, [3]float64{5, 5, 0}, [3]float64{}); err != nil {
+						t.Fatalf("SetVehicleLocalKinematics: %v", err)
+					}
+					setClock(base.Add(2 * time.Second))
+					time.Sleep(80 * time.Millisecond)
+					stKin, _ := sw.VehicleState(3)
+					if stKin.Authority != mavcodec.AuthorityCompanionAutonomous || stKin.Mode != mavcodec.ModeHoldPosition ||
+						stKin.Vel != ([3]float64{}) || stKin.NED != ([3]float64{5, 5, 0}) {
+						_ = sw.Stop(context.Background())
+						_ = sink.Close()
+						t.Fatalf("SurfaceBoat after SetVehicleLocalKinematics([0,0,0]) during takeover: %+v, want P3 Hold stationary at [5,5,0]", stKin)
+					}
+				}
+
+				_ = sw.Stop(context.Background())
+				_ = sink.Close()
+			}
+		}
+	})
+
+	t.Run("Finding 4b: DeadmanTimeout=MaxInt64 never overflows duration addition on #84 or 176(Teleop) mission takeover", func(t *testing.T) {
+		for _, useFrozenClock := range []bool{true, false} {
+			for _, useSetMode := range []bool{false, true} {
+				sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+				if err != nil {
+					t.Fatalf("ListenUDP: %v", err)
+				}
+				frozen := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+				cfg := Config{
+					TargetAddr:     sink.LocalAddr().String(),
+					KinematicsHz:   20.0,
+					HeartbeatHz:    2.0,
+					DeadmanTimeout: time.Duration(math.MaxInt64),
+					HasOriginLLA:   true,
+					OriginLLA:      origin,
+					Peers: []PeerSpec{{
+						SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal,
+						Mode: mavcodec.ModeHoldPosition, NED: &[3]float64{0, 0, 0},
+					}},
+				}
+				if useFrozenClock {
+					cfg.Now = func() time.Time { return frozen }
+				}
+				sw, err := Start(context.Background(), cfg)
+				if err != nil {
+					_ = sink.Close()
+					t.Fatalf("Start(MaxInt64): %v", err)
+				}
+				ap, _ := sw.VehicleLocalAddr(2)
+				udpPeer := net.UDPAddrFromAddrPort(ap)
+
+				sendWire(t, sink, udpPeer, 1, mavcodec.MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 1})
+				awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool { _, ok := m.(mavcodec.MissionRequestInt); return ok })
+				wp := makeWaypointItem(0, 100, 0, origin)
+				wp.TargetSystem = 2
+				sendWire(t, sink, udpPeer, 2, wp)
+				awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+					a, ok := m.(mavcodec.MissionAck)
+					return ok && a.Type == mavcodec.MAVMissionAccepted
+				})
+				sendWire(t, sink, udpPeer, 3, mavcodec.CommandLong{
+					TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart,
+				})
+				awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+					c, ok := m.(mavcodec.MissionCurrent)
+					return ok && c.MissionState == mavcodec.MissionStateActive
+				})
+
+				if useSetMode {
+					sendWire(t, sink, udpPeer, 4, mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+						Param1: 1, Param2: float32(uint32(0xB1001100)),
+					})
+				} else {
+					sendWire(t, sink, udpPeer, 4, mavcodec.SetPositionTargetLocalNED{
+						TargetSystem: 2, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+						TypeMask: PositionTargetVelocityYawRateMask, Vx: 1.5,
+					})
+				}
+				awaitWire(t, sink, udpPeer, func(m mavcodec.Message) bool {
+					c, ok := m.(mavcodec.MissionCurrent)
+					return ok && c.MissionState == mavcodec.MissionStatePaused
+				})
+
+				time.Sleep(80 * time.Millisecond)
+				st, _ := sw.VehicleState(2)
+				if st.Authority != mavcodec.AuthorityCompanionTeleop || st.Mode != mavcodec.ModeTeleopVelocity {
+					_ = sw.Stop(context.Background())
+					_ = sink.Close()
+					t.Fatalf("MaxInt64 takeover (frozen=%v setMode=%v) expired prematurely: %+v, want P2 ModeTeleopVelocity",
+						useFrozenClock, useSetMode, st)
+				}
+				sw.mu.Lock()
+				vs := sw.vehicles[2]
+				dl, hasDL := sw.teleopDeadlineLocked(vs)
+				rxAt := vs.lastTeleopAt
+				sw.mu.Unlock()
+				if !hasDL || !dl.After(rxAt) {
+					_ = sw.Stop(context.Background())
+					_ = sink.Close()
+					t.Fatalf("MaxInt64 teleopDeadlineLocked = (%v, %v) vs rxAt=%v, want deadline strictly after receipt",
+						dl, hasDL, rxAt)
+				}
+
+				_ = sw.Stop(context.Background())
+				_ = sink.Close()
+			}
+		}
+	})
+
+	t.Run("Finding 5: Simulation clock starting at time.Time{} emits initial #42 without early duplicates and schedules +1s and +2s across Start, AddPeer, unpause, and mesh-to-direct entry", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		var clkMu sync.Mutex
+		cur := time.Time{} // Go's zero time: 0001-01-01 00:00:00 +0000 UTC
+		setClock := func(next time.Time) {
+			clkMu.Lock()
+			cur = next
+			clkMu.Unlock()
+		}
+
+		sw, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 20.0,
+			HeartbeatHz:  0.2,
+			Now:          func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return cur },
+			Peers: []PeerSpec{
+				{SysID: 1, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeAutonomousVelocity},
+				{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierMeshHighRate, Mode: mavcodec.ModeHoldPosition},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start at time.Time{}: %v", err)
+		}
+		defer func() { _ = sw.Stop(context.Background()) }()
+
+		// AddPeer DirectBench (#3) at time.Time{}, pause + unpause #1 at time.Time{}, and transition #2 MeshHighRate -> DirectBench at time.Time{}.
+		if _, err := sw.AddPeer(PeerSpec{
+			SysID: 3, Domain: mavcodec.DomainSurfaceBoat, LinkTier: mavcodec.LinkTierDirectBench, Mode: mavcodec.ModeHoldPosition,
+		}); err != nil {
+			t.Fatalf("AddPeer(3) at time.Time{}: %v", err)
+		}
+		if err := sw.SetPeriodicTelemetryPaused(1, true); err != nil {
+			t.Fatalf("pause(1): %v", err)
+		}
+		if err := sw.SetPeriodicTelemetryPaused(1, false); err != nil {
+			t.Fatalf("unpause(1): %v", err)
+		}
+		if err := sw.SetVehicleLinkTier(2, mavcodec.LinkTierDirectBench); err != nil {
+			t.Fatalf("SetVehicleLinkTier(2, DirectBench): %v", err)
+		}
+
+		drainCurrentCounts := func(window time.Duration) map[uint8]int {
+			counts := make(map[uint8]int)
+			buf := make([]byte, 512)
+			until := time.Now().Add(window)
+			for time.Now().Before(until) {
+				_ = sink.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+				n, _, rErr := sink.ReadFromUDP(buf)
+				if rErr != nil {
+					continue
+				}
+				fr, dErr := mavcodec.DecodeFrame(buf[:n])
+				if dErr == nil {
+					if _, ok := fr.Message.(mavcodec.MissionCurrent); ok {
+						counts[fr.SystemID]++
+					}
+				}
+			}
+			return counts
+		}
+
+		// At t = time.Time{} (0s): exactly 1 initial #42 per peer (#1 from Start with 0 duplicate on unpause, #2 from mesh->direct entry, #3 from AddPeer).
+		c0 := drainCurrentCounts(120 * time.Millisecond)
+		for _, sysid := range []uint8{1, 2, 3} {
+			if c0[sysid] != 1 {
+				t.Fatalf("t=0s (time.Time{}) sysid=%d #42 count = %d, want 1 (all=%v)", sysid, c0[sysid], c0)
+			}
+		}
+
+		// Advance to +500 ms: zero early duplicate #42 emissions, AND peer #1 integrates motion from time.Time{}!
+		st1At0, _ := sw.VehicleState(1)
+		setClock(time.Time{}.Add(500 * time.Millisecond))
+		c500 := drainCurrentCounts(120 * time.Millisecond)
+		for _, sysid := range []uint8{1, 2, 3} {
+			if c500[sysid] != 0 {
+				t.Fatalf("t=+500ms sysid=%d emitted early duplicate #42: %v", sysid, c500)
+			}
+		}
+		st1At500, _ := sw.VehicleState(1)
+		if st1At500.NED == st1At0.NED {
+			t.Fatalf("peer #1 failed to integrate motion from time.Time{} to +500ms: %v", st1At500.NED)
+		}
+
+		// Advance to +1 s: each of #1, #2, #3 emits 1 periodic #42!
+		setClock(time.Time{}.Add(time.Second))
+		sw.signalDeadlineWake()
+		c1s := drainCurrentCounts(150 * time.Millisecond)
+		for _, sysid := range []uint8{1, 2, 3} {
+			if c1s[sysid] != 1 {
+				t.Fatalf("t=+1s sysid=%d #42 count = %d, want 1 (all=%v)", sysid, c1s[sysid], c1s)
+			}
+		}
+
+		// Advance to +2 s: each of #1, #2, #3 emits 1 periodic #42!
+		setClock(time.Time{}.Add(2 * time.Second))
+		sw.signalDeadlineWake()
+		c2s := drainCurrentCounts(150 * time.Millisecond)
+		for _, sysid := range []uint8{1, 2, 3} {
+			if c2s[sysid] != 1 {
+				t.Fatalf("t=+2s sysid=%d #42 count = %d, want 1 (all=%v)", sysid, c2s[sysid], c2s)
 			}
 		}
 	})

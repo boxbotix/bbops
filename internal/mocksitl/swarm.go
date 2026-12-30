@@ -433,6 +433,7 @@ type simVehicle struct {
 	teleopActive               bool
 	hasTeleopRx                bool
 	lastTeleopAt               time.Time
+	hasLastMotionAt            bool
 	lastMotionAt               time.Time
 	blackoutUntil              time.Time
 	suppressHeartbeatUntil     time.Time
@@ -505,6 +506,7 @@ func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 			vs = seedVehicle(i, sysid, resolved.linkTier)
 		}
 		vs.lastMotionAt = s.startedAt
+		vs.hasLastMotionAt = true
 		vs.initSigningClock(s.startedAt)
 		conn, listenErr := net.ListenUDP("udp", &net.UDPAddr{IP: resolved.bindIP, Port: 0})
 		if listenErr != nil {
@@ -569,6 +571,7 @@ func (s *Swarm) AddPeer(spec PeerSpec) (netip.AddrPort, error) {
 	now := s.cfg.nowFn()
 	vs := seedVehicleFromSpec(total, spec)
 	vs.lastMotionAt = now
+	vs.hasLastMotionAt = true
 	vs.initSigningClock(now)
 	vs.conn = conn
 	if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
@@ -752,7 +755,7 @@ func (s *Swarm) canEmitPeriodicMissionCurrentLocked(vs *simVehicle) bool {
 }
 
 func (s *Swarm) periodicMissionCurrentDeadlineLocked(vs *simVehicle) (time.Time, bool) {
-	if vs == nil || vs.conn == nil || !s.canEmitPeriodicMissionCurrentLocked(vs) || vs.mission.lastCurrentTxAt.IsZero() {
+	if vs == nil || vs.conn == nil || !s.canEmitPeriodicMissionCurrentLocked(vs) || !vs.mission.hasEmittedCurrent {
 		return time.Time{}, false
 	}
 	return vs.mission.lastCurrentTxAt.Add(MissionCurrentInterval), true
@@ -763,7 +766,7 @@ func (s *Swarm) teleopDeadlineLocked(vs *simVehicle) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	if vs.missionTeleopTakeover {
-		return vs.lastTeleopAt.Add(s.cfg.deadmanTimeout + time.Nanosecond), true
+		return vs.lastTeleopAt.Add(s.cfg.deadmanTimeout).Add(time.Nanosecond), true
 	}
 	return vs.lastTeleopAt.Add(s.cfg.deadmanTimeout), true
 }
@@ -1048,10 +1051,21 @@ func (s *Swarm) SetVehicleLinkTier(sysid uint8, tier mavcodec.LinkTier) error {
 		}
 	}
 	if tier == mavcodec.LinkTierMeshSupervisory {
+		if vs.missionTeleopTakeover {
+			vs.missionTeleopTakeover = false
+			vs.missionHoldOnRelease = true
+			vs.flags.TeleopDeadmanClamped = false
+			if vs.armed {
+				vs.mode = mavcodec.ModeHoldPosition
+			}
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionAutonomous
+			}
+		}
 		clearCommandedMotionLocked(vs)
 	}
 	if vs.conn != nil && s.canEmitPeriodicMissionCurrentLocked(vs) {
-		if vs.mission.lastCurrentTxAt.IsZero() {
+		if !vs.mission.hasEmittedCurrent {
 			if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
 				_ = s.sendFrameLocked(vs, curr)
 			}
@@ -1163,9 +1177,14 @@ func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) erro
 	prevMode := vs.mode
 	prevAuth := vs.authority
 
+	wasMissionTakeover := vs.missionTeleopTakeover
 	if curr, paused := vs.mission.pauseFromTakeover(now); paused {
 		_ = s.sendFrameLocked(vs, curr)
 		vs.missionHoldOnRelease = cleanVel == ([3]float64{})
+	} else if wasMissionTakeover && cleanVel == ([3]float64{}) {
+		vs.missionHoldOnRelease = true
+	} else if cleanVel != ([3]float64{}) {
+		vs.missionHoldOnRelease = false
 	}
 	vs.missionTeleopTakeover = false
 	vs.missionZeroedAuto = false
@@ -1176,7 +1195,10 @@ func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) erro
 	vs.ned = [3]float64{cleanZero(ned[0]), cleanZero(ned[1]), cleanZero(ned[2])}
 	if vs.armed {
 		if cleanVel == ([3]float64{}) {
-			if vs.mode == mavcodec.ModeAutonomousVelocity {
+			if vs.mode == mavcodec.ModeAutonomousVelocity || wasMissionTakeover {
+				if wasMissionTakeover {
+					vs.flags.TeleopDeadmanClamped = false
+				}
 				vs.mode = mavcodec.ModeHoldPosition
 				if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
 					if vs.missionHoldOnRelease {
@@ -1690,11 +1712,15 @@ func completeMissionToHoldLocked(vs *simVehicle) {
 }
 
 func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
-	if vs == nil || until.IsZero() {
+	if vs == nil {
 		return
 	}
-	if vs.lastMotionAt.IsZero() {
+	if !vs.hasLastMotionAt {
+		if until.IsZero() {
+			return
+		}
 		vs.lastMotionAt = until
+		vs.hasLastMotionAt = true
 		return
 	}
 	if !until.After(vs.lastMotionAt) {
