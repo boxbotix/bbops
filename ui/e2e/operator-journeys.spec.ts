@@ -2134,4 +2134,182 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       copStack.consoleErrors,
     );
   });
+
+  // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, active-clear denial, pause, resume, and clear", async ({
+    copStack,
+  }) => {
+    const { page, info } = copStack;
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0`);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("tactical-viewport")).toHaveAttribute(
+      "data-origin-anchored",
+      "true",
+      { timeout: 10_000 },
+    );
+
+    const panel = page.getByTestId("control-panel");
+
+    // 1. Quadcopter #1 (sitl-local): open Mission drawer and verify explicit 2D-SITL domain denial.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    await page.getByTestId("mission-drawer-toggle").click();
+    await expect(page.getByTestId("mission-drawer")).toBeVisible();
+    await expect(
+      page.getByTestId("mission-domain-denial-reason"),
+    ).toContainText("Quadcopter");
+    await expect(page.getByTestId("mission-draw-area-btn")).toBeDisabled();
+
+    // 2. Rover #2 (default mesh-high-rate): verify explicit sitl-local tier denial.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await expect(page.getByTestId("mission-tier-denial-reason")).toContainText(
+      "sitl-local",
+    );
+    await expect(page.getByTestId("mission-draw-area-btn")).toBeDisabled();
+
+    // 3. Switch both SurfaceBoat #3 and Rover #2 to sitl-local and verify both enable 2D mission planning.
+    await copStack.setLinkTier(3, "sitl-local");
+    await copStack.setLinkTier(2, "sitl-local");
+
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.surfaceBoat}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("mission-domain-denial-reason")).toHaveCount(
+      0,
+    );
+    await expect(page.getByTestId("mission-tier-denial-reason")).toHaveCount(0);
+    await expect(page.getByTestId("mission-draw-area-btn")).toBeEnabled();
+
+    // 4. Select sitl-local Rover #2, stop near NED [0, 0, 0], draw a 24m x 24m convex area on TacticalCanvas,
+    //    generate a 90-deg sweep at 8 m spacing, upload, start, observe #42/#46 SKG progress + active-clear denial,
+    //    pause at 0.0 m/s, resume, pause, and clear.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("cmd-hold-position").click();
+    await copStack.setLocalKinematics(2, [0, 35, 0], [0, 0, 0]);
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("mission-draw-area-btn").click();
+    await expect(page.getByTestId("mission-draw-area-btn")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const hudCanvas = page.locator(".safety-hud-canvas");
+    const canvasBox = await hudCanvas.boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const cx = canvasBox!.width * 0.5;
+    const cy = canvasBox!.height * 0.5;
+
+    // Click 4 convex corners in the open right map area (well clear of the 340px top-left mission drawer).
+    for (const [x, y] of [
+      [cx + 128, cy - 12],
+      [cx + 224, cy - 12],
+      [cx + 224, cy + 84],
+      [cx + 128, cy + 84],
+    ] as const) {
+      await hudCanvas.click({ position: { x, y } });
+    }
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "4 corners placed",
+    );
+
+    await page.getByTestId("mission-spacing-input").fill("8");
+    await page.getByTestId("mission-heading-input").fill("90");
+    await page.getByTestId("mission-generate-btn").click();
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "waypoints staged",
+    );
+
+    await page.getByTestId("mission-upload-btn").click();
+    await expect(page.getByTestId("mission-transfer-status")).toContainText(
+      "read-back confirmed",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
+      timeout: 10_000,
+    });
+
+    await page.getByTestId("mission-start-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-reached-progress")).not.toHaveText(
+      "None",
+      { timeout: 12_000 },
+    );
+
+    // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces the denial banner.
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-error-banner")).toContainText(
+      "MAV_MISSION_DENIED",
+      { timeout: 5_000 },
+    );
+
+    // Pause stops Rover #2 at 0.0 m/s and transitions SKG state to Paused.
+    await page.getByTestId("mission-pause-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    // Resume returns Rover #2 to Active motion.
+    await page.getByTestId("mission-resume-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+
+    // Pause again, then Clear Plan resets vehicle mission store to No Plan.
+    await page.getByTestId("mission-pause-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
+      timeout: 10_000,
+    });
+
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "No Plan",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-reached-progress")).toHaveText(
+      "None",
+    );
+
+    assertZeroUnexpectedBrowserErrors(
+      copStack.pageErrors,
+      copStack.consoleErrors,
+    );
+  });
 });

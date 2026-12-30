@@ -9,10 +9,19 @@
 -->
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import CopilotPanel from "$lib/components/CopilotPanel.svelte";
+  import MissionPlannerDrawer, {
+    type MissionCandidateMeta,
+    type MissionCommittedUpdateMeta,
+  } from "$lib/components/MissionPlannerDrawer.svelte";
   import WhiteboardTools, {
     type DrawToolMode,
   } from "$lib/components/WhiteboardTools.svelte";
+  import type {
+    ActuationController,
+    ControlClient,
+  } from "$lib/control/actuation.svelte";
   import {
     ANNOTATION_PALETTE,
     type AnnotationClient,
@@ -27,21 +36,24 @@
     resolveStoreVehiclePose,
   } from "$lib/hud/store-bindings";
   import {
+    type FleetFreshnessContext,
     type ResolvedVehiclePose,
     doesVehicleCollide,
     evaluateVehicleFreshness,
     overlayLatestTelemetryTransition,
     resolveVehicleEndpoint,
   } from "$lib/hud/view-model";
+  import type { MissionWaypoint } from "$lib/mission/survey";
   import {
     type AnnotationEntityState,
     type CopViewshedGeometry,
     type SkgStore,
     type VehicleEntityState,
     deadReckonExternalContact,
+    isCommandableVehicle,
   } from "$lib/stores/skg.svelte";
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
-  import { telemetryLookupKey } from "$lib/uxs";
+  import { resolveVehicleKey, telemetryLookupKey } from "$lib/uxs";
   import {
     COP_LAYERS,
     DECLUTTER_LEVELS,
@@ -118,6 +130,9 @@
     surfaceSlot?: Snippet;
     annotationClient?: AnnotationClient;
     copilotClient?: CopilotClient;
+    actuationController?: ActuationController;
+    controlClient?: ControlClient;
+    freshnessContext?: FleetFreshnessContext;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
     onPickEntity?: (entityId: string | null) => void;
@@ -135,6 +150,9 @@
     surfaceSlot,
     annotationClient,
     copilotClient,
+    actuationController,
+    controlClient,
+    freshnessContext,
     now = () => Date.now(),
     onSyncHash,
     onPickEntity,
@@ -231,6 +249,7 @@
   let opticsDrawerEl: HTMLDivElement | undefined = $state();
   let whiteboardToggleEl: HTMLButtonElement | undefined = $state();
   let copilotToggleEl: HTMLButtonElement | undefined = $state();
+  let missionToggleEl: HTMLButtonElement | undefined = $state();
   let originAnchored = $state(false);
   let localPosVehicleIdsCsv = $state("");
   let staleVehicleIdsCsv = $state("");
@@ -243,8 +262,94 @@
   let opticsDrawerOpen = $state(false);
   let whiteboardDrawerOpen = $state(false);
   let copilotDrawerOpen = $state(false);
+  let missionDrawerOpen = $state(false);
+  let missionDrawActive = $state(false);
   let drawMode = $state<DrawToolMode>("select");
   let draftPoints = $state.raw<readonly GeoCoord[]>([]);
+
+  const MAX_MISSION_DRAFT_VERTICES = 32;
+  const missionDraftByKey = new SvelteMap<string, readonly GeoCoord[]>();
+  const missionCandidateByKey = new SvelteMap<
+    string,
+    {
+      readonly waypoints: readonly MissionWaypoint[];
+      readonly meta: MissionCandidateMeta;
+    }
+  >();
+  const missionCommittedByKey = new SvelteMap<
+    string,
+    {
+      readonly waypoints: readonly MissionWaypoint[];
+      readonly confirmedAtRev: number;
+    }
+  >();
+
+  const selectedMissionEntity = $derived(
+    viewportStore.selectedEntityId
+      ? skgStore.getEntity(viewportStore.selectedEntityId)
+      : null,
+  );
+  const selectedCommandableMissionVehicle = $derived(
+    isCommandableVehicle(selectedMissionEntity) ? selectedMissionEntity : null,
+  );
+  const activeMissionVkey = $derived(
+    selectedCommandableMissionVehicle
+      ? resolveVehicleKey(selectedCommandableMissionVehicle)
+      : null,
+  );
+  const activeMissionDraftVertices = $derived(
+    activeMissionVkey !== null
+      ? (missionDraftByKey.get(activeMissionVkey) ?? [])
+      : [],
+  );
+  const activeMissionCandidate = $derived(
+    activeMissionVkey !== null
+      ? (missionCandidateByKey.get(activeMissionVkey) ?? null)
+      : null,
+  );
+  const activeMissionCommitted = $derived(
+    activeMissionVkey !== null
+      ? (missionCommittedByKey.get(activeMissionVkey) ?? null)
+      : null,
+  );
+
+  $effect(() => {
+    if (videoPrimary && missionDrawActive) {
+      missionDrawActive = false;
+    }
+  });
+
+  $effect(() => {
+    const liveKeys = new SvelteSet<string>();
+    for (const v of skgStore.vehicles) {
+      const vkey = resolveVehicleKey(v);
+      liveKeys.add(vkey);
+      const committed = missionCommittedByKey.get(vkey);
+      if (
+        committed !== undefined &&
+        v.mission?.hasMission === true &&
+        v.mission.state === "no-mission" &&
+        v.kvRevision > committed.confirmedAtRev
+      ) {
+        missionCommittedByKey.delete(vkey);
+      }
+    }
+    for (const key of missionDraftByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        missionDraftByKey.delete(key);
+      }
+    }
+    for (const key of missionCandidateByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        missionCandidateByKey.delete(key);
+      }
+    }
+    for (const key of missionCommittedByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        missionCommittedByKey.delete(key);
+      }
+    }
+  });
   let opticsOverlayActive = $state(false);
   let opticsSourceIsSurfaceCanvas = $state(false);
   let fullSurfaceVideoActive = $state(false);
@@ -1978,6 +2083,177 @@
 
     drawAnnotationsOverlay(ctx);
 
+    function drawMissionOverlay(ctx2d: CanvasRenderingContext2D): void {
+      if (actuationController === undefined || activeMissionVkey === null) {
+        return;
+      }
+      // Strictly non-safety cyan/indigo/violet hues (#ef4444/#f59e0b/#22c55e banned).
+      const DRAFT_STROKE_HEX = "#818cf8";
+      const DRAFT_FILL_RGBA = "rgba(129, 140, 248, 0.14)";
+      const CANDIDATE_STROKE_HEX = "#a78bfa";
+      const COMMITTED_REMAINING_HEX = "#38bdf8";
+      const COMMITTED_REACHED_HEX = "#818cf8";
+      const COMMITTED_ACTIVE_RING_HEX = "#a78bfa";
+
+      if (missionDrawerOpen && activeMissionDraftVertices.length > 0) {
+        const draftPts = activeMissionDraftVertices
+          .map((pt) => projectGeoLonLat(pt.lon, pt.lat))
+          .filter(
+            (p): p is { x: number; y: number; visible: boolean } =>
+              p !== null && p.visible,
+          );
+        if (draftPts.length > 0) {
+          ctx2d.save();
+          ctx2d.strokeStyle = DRAFT_STROKE_HEX;
+          ctx2d.fillStyle = DRAFT_FILL_RGBA;
+          ctx2d.lineWidth = 2;
+          ctx2d.setLineDash([5, 4]);
+          if (draftPts.length >= 2) {
+            ctx2d.beginPath();
+            ctx2d.moveTo(draftPts[0]!.x, draftPts[0]!.y);
+            for (let i = 1; i < draftPts.length; i += 1) {
+              ctx2d.lineTo(draftPts[i]!.x, draftPts[i]!.y);
+            }
+            if (draftPts.length >= 3) {
+              ctx2d.closePath();
+              ctx2d.fill();
+            }
+            ctx2d.stroke();
+          }
+          ctx2d.setLineDash([]);
+          for (const p of draftPts) {
+            ctx2d.beginPath();
+            ctx2d.arc(p.x, p.y, 4, 0, Math.PI * 2);
+            ctx2d.fillStyle = DRAFT_STROKE_HEX;
+            ctx2d.fill();
+          }
+          ctx2d.restore();
+        }
+      }
+
+      if (
+        missionDrawerOpen &&
+        activeMissionCandidate !== null &&
+        activeMissionCandidate.waypoints.length > 0
+      ) {
+        const candPts = activeMissionCandidate.waypoints
+          .map((wp) => projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7))
+          .filter(
+            (p): p is { x: number; y: number; visible: boolean } =>
+              p !== null && p.visible,
+          );
+        if (candPts.length > 0) {
+          ctx2d.save();
+          ctx2d.strokeStyle = CANDIDATE_STROKE_HEX;
+          ctx2d.lineWidth = 2;
+          ctx2d.setLineDash([6, 4]);
+          if (candPts.length >= 2) {
+            ctx2d.beginPath();
+            ctx2d.moveTo(candPts[0]!.x, candPts[0]!.y);
+            for (let i = 1; i < candPts.length; i += 1) {
+              ctx2d.lineTo(candPts[i]!.x, candPts[i]!.y);
+            }
+            ctx2d.stroke();
+          }
+          ctx2d.setLineDash([]);
+          for (const p of candPts) {
+            ctx2d.beginPath();
+            ctx2d.arc(p.x, p.y, 3, 0, Math.PI * 2);
+            ctx2d.fillStyle = CANDIDATE_STROKE_HEX;
+            ctx2d.fill();
+          }
+          ctx2d.restore();
+        }
+      }
+
+      if (
+        viewportStore.isLayerVisible("vehicles") &&
+        activeMissionCommitted !== null &&
+        activeMissionCommitted.waypoints.length > 0 &&
+        selectedCommandableMissionVehicle !== null
+      ) {
+        const committedWps = activeMissionCommitted.waypoints;
+        const projected = committedWps.map((wp) =>
+          projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7),
+        );
+        const m = selectedCommandableMissionVehicle.mission;
+        const isComplete = m?.hasMission === true && m.state === "complete";
+        const activeSeq =
+          m?.hasMission === true &&
+          (m.state === "active" ||
+            m.state === "paused" ||
+            m.state === "not-started")
+            ? m.seq
+            : -1;
+        const highestReached = isComplete
+          ? committedWps.length - 1
+          : m?.hasMissionReached === true && m.reachedSeq >= 0
+            ? m.reachedSeq
+            : activeSeq > 0
+              ? activeSeq - 1
+              : -1;
+
+        ctx2d.save();
+        for (let i = 0; i + 1 < projected.length; i += 1) {
+          const a = projected[i];
+          const b = projected[i + 1];
+          if (!a || !b || (!a.visible && !b.visible)) {
+            continue;
+          }
+          const segReached = isComplete || i + 1 <= highestReached;
+          ctx2d.beginPath();
+          ctx2d.moveTo(a.x, a.y);
+          ctx2d.lineTo(b.x, b.y);
+          ctx2d.strokeStyle = segReached
+            ? COMMITTED_REACHED_HEX
+            : COMMITTED_REMAINING_HEX;
+          ctx2d.lineWidth = segReached ? 2 : 2.5;
+          ctx2d.globalAlpha = segReached ? 0.72 : 0.95;
+          ctx2d.stroke();
+        }
+        ctx2d.globalAlpha = 1;
+
+        for (let idx = 0; idx < projected.length; idx += 1) {
+          const p = projected[idx];
+          if (!p || !p.visible) {
+            continue;
+          }
+          const isTarget = !isComplete && idx === activeSeq;
+          const isReached = idx <= highestReached;
+          if (isTarget) {
+            ctx2d.beginPath();
+            ctx2d.arc(p.x, p.y, 8, 0, Math.PI * 2);
+            ctx2d.strokeStyle = COMMITTED_ACTIVE_RING_HEX;
+            ctx2d.lineWidth = 2;
+            ctx2d.stroke();
+          }
+          ctx2d.beginPath();
+          ctx2d.arc(p.x, p.y, isTarget ? 4.5 : 3.8, 0, Math.PI * 2);
+          ctx2d.fillStyle = isReached
+            ? COMMITTED_REACHED_HEX
+            : COMMITTED_REMAINING_HEX;
+          ctx2d.fill();
+
+          if (isTarget) {
+            const wpLabel = `WP ${idx + 1}`;
+            ctx2d.font = "600 12px ui-monospace, SFMono-Regular, monospace";
+            drawHudTextBacking(
+              ctx2d,
+              wpLabel,
+              p.x + 11,
+              p.y - 6,
+              COMMITTED_REMAINING_HEX,
+            );
+            ctx2d.fillStyle = themePalette.hudCalloutPrimaryText;
+            ctx2d.fillText(wpLabel, p.x + 13, p.y - 6);
+          }
+        }
+        ctx2d.restore();
+      }
+    }
+
+    drawMissionOverlay(ctx);
+
     const overlayPlan = planScreenSpaceOverlays(overlayCandidates, {
       declutterDensity,
       zoomPxPerM: cam.zoomPxPerM,
@@ -2479,7 +2755,8 @@
       layersDrawerOpen ||
       opticsDrawerOpen ||
       whiteboardDrawerOpen ||
-      copilotDrawerOpen
+      copilotDrawerOpen ||
+      missionDrawerOpen
     ) {
       resizeCanvases();
     }
@@ -2671,11 +2948,20 @@
           (viewportStore.isLayerVisible("annotations") &&
             skgStore.annotations.length > 0) ||
           (drawMode !== "select" && draftPoints.length > 0);
+        const hasMissionDraw =
+          actuationController !== undefined &&
+          activeMissionVkey !== null &&
+          ((missionDrawerOpen &&
+            (activeMissionDraftVertices.length > 0 ||
+              (activeMissionCandidate?.waypoints.length ?? 0) > 0)) ||
+            (viewportStore.isLayerVisible("vehicles") &&
+              (activeMissionCommitted?.waypoints.length ?? 0) > 0));
         const hasOverlayDraw =
           !videoPrimary &&
           (viewportStore.isLayerVisible("contacts") ||
             viewportStore.isLayerVisible("vehicles") ||
-            hasAnnotationDraw);
+            hasAnnotationDraw ||
+            hasMissionDraw);
         if (hasOverlayDraw) {
           const overlayCtx = get2dContext(overlayCanvasEl);
           if (overlayCtx) {
@@ -2792,6 +3078,33 @@
     const rect = overlayCanvasEl.getBoundingClientRect();
     const localX = ev.clientX - rect.left;
     const localY = ev.clientY - rect.top;
+    if (
+      missionDrawerOpen &&
+      !videoPrimary &&
+      missionDrawActive &&
+      originAnchored &&
+      activeMissionVkey !== null
+    ) {
+      const cam = adapter.getCamera();
+      if (cam.originLla !== null) {
+        const world = adapter.unproject(localX, localY);
+        const lla = localNedToLla(
+          [world.ned[0], world.ned[1], 0],
+          cam.originLla,
+        );
+        if (lla) {
+          const prev = missionDraftByKey.get(activeMissionVkey) ?? [];
+          if (prev.length < MAX_MISSION_DRAFT_VERTICES) {
+            missionDraftByKey.set(activeMissionVkey, [
+              ...prev,
+              { lat: lla[0], lon: lla[1] },
+            ]);
+            missionCandidateByKey.delete(activeMissionVkey);
+          }
+        }
+      }
+      return;
+    }
     if (whiteboardDrawerOpen && !videoPrimary && drawMode !== "select") {
       const world = adapter.unproject(localX, localY);
       const cam = adapter.getCamera();
@@ -2877,6 +3190,12 @@
   function closeCopilotDrawer(): void {
     copilotDrawerOpen = false;
     copilotToggleEl?.focus({ preventScroll: true });
+  }
+
+  function closeMissionDrawer(): void {
+    missionDrawerOpen = false;
+    missionDrawActive = false;
+    missionToggleEl?.focus({ preventScroll: true });
   }
 
   function handleToolbarRowFocusIn(ev: FocusEvent): void {
@@ -2979,6 +3298,22 @@
       closeCopilotDrawer();
     }
   }
+
+  function handleMissionEscapeKeydown(ev: KeyboardEvent): void {
+    if (
+      missionDrawerOpen &&
+      ev.key === "Escape" &&
+      !ev.repeat &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeMissionDrawer();
+    }
+  }
 </script>
 
 <div
@@ -3057,7 +3392,14 @@
       viewportStore.isLayerVisible("annotations") &&
       skgStore.annotations.length > 0
     ) &&
-    !(drawMode !== "select" && draftPoints.length > 0)
+    !(drawMode !== "select" && draftPoints.length > 0) &&
+    !(
+      actuationController !== undefined &&
+      activeMissionVkey !== null &&
+      missionDrawerOpen &&
+      (activeMissionDraftVertices.length > 0 ||
+        (activeMissionCandidate?.waypoints.length ?? 0) > 0)
+    )
       ? "true"
       : "false"}
     tabindex="-1"
@@ -3101,7 +3443,7 @@
       if (
         target instanceof HTMLElement &&
         target.closest(
-          ".layers-view-drawer, .optics-drawer, .whiteboard-drawer, .copilot-drawer",
+          ".layers-view-drawer, .optics-drawer, .whiteboard-drawer, .copilot-drawer, .mission-drawer",
         )
       ) {
         target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -3211,6 +3553,8 @@
                 opticsDrawerOpen = false;
                 whiteboardDrawerOpen = false;
                 copilotDrawerOpen = false;
+                missionDrawerOpen = false;
+                missionDrawActive = false;
               }
             }}
             onkeydown={handleLayersEscapeKeydown}
@@ -3407,6 +3751,8 @@
               layersDrawerOpen = false;
               whiteboardDrawerOpen = false;
               copilotDrawerOpen = false;
+              missionDrawerOpen = false;
+              missionDrawActive = false;
             }
           }}
           onkeydown={handleOpticsEscapeKeydown}
@@ -3433,6 +3779,8 @@
                 layersDrawerOpen = false;
                 opticsDrawerOpen = false;
                 copilotDrawerOpen = false;
+                missionDrawerOpen = false;
+                missionDrawActive = false;
               }
             }}
             onkeydown={handleWhiteboardEscapeKeydown}
@@ -3457,12 +3805,41 @@
                 layersDrawerOpen = false;
                 opticsDrawerOpen = false;
                 whiteboardDrawerOpen = false;
+                missionDrawerOpen = false;
+                missionDrawActive = false;
               }
             }}
             onkeydown={handleCopilotEscapeKeydown}
           >
             Copilot
           </button>
+          {#if actuationController}
+            <button
+              bind:this={missionToggleEl}
+              type="button"
+              class="chip"
+              data-testid="mission-drawer-toggle"
+              aria-expanded={missionDrawerOpen}
+              aria-controls="{instanceId}-mission-drawer"
+              aria-pressed={missionDrawerOpen || missionDrawActive}
+              title="Open 2D SITL mission planning, convex lawnmower survey generator, and live mission controls"
+              onclick={() => {
+                const next = !missionDrawerOpen;
+                missionDrawerOpen = next;
+                if (next) {
+                  layersDrawerOpen = false;
+                  opticsDrawerOpen = false;
+                  whiteboardDrawerOpen = false;
+                  copilotDrawerOpen = false;
+                } else {
+                  missionDrawActive = false;
+                }
+              }}
+              onkeydown={handleMissionEscapeKeydown}
+            >
+              Mission
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -3632,6 +4009,61 @@
       {copilotClient}
       onClose={closeCopilotDrawer}
     />
+
+    {#if actuationController}
+      <MissionPlannerDrawer
+        open={missionDrawerOpen && !videoPrimary}
+        drawerId="{instanceId}-mission-drawer"
+        selectedEntity={selectedMissionEntity}
+        {telemetryStore}
+        {skgStore}
+        {actuationController}
+        {controlClient}
+        {freshnessContext}
+        {originAnchored}
+        drawActive={missionDrawActive}
+        draftVertices={activeMissionDraftVertices}
+        candidateWaypoints={activeMissionCandidate?.waypoints ?? []}
+        candidateMeta={activeMissionCandidate?.meta ?? null}
+        committedWaypoints={activeMissionCommitted?.waypoints ?? null}
+        onToggleDraw={(next) => {
+          missionDrawActive = next;
+        }}
+        onClearDraft={() => {
+          if (activeMissionVkey !== null) {
+            missionDraftByKey.delete(activeMissionVkey);
+            missionCandidateByKey.delete(activeMissionVkey);
+          }
+          missionDrawActive = false;
+        }}
+        onStageCandidate={(waypoints, meta) => {
+          if (activeMissionVkey === null) {
+            return;
+          }
+          if (waypoints.length > 0 && meta !== null) {
+            missionCandidateByKey.set(activeMissionVkey, { waypoints, meta });
+          } else {
+            missionCandidateByKey.delete(activeMissionVkey);
+          }
+        }}
+        onCommittedUpdate={(
+          vkey: string,
+          waypoints: readonly MissionWaypoint[] | null,
+          meta: MissionCommittedUpdateMeta,
+        ) => {
+          if (waypoints !== null && waypoints.length > 0) {
+            missionCommittedByKey.set(vkey, {
+              waypoints,
+              confirmedAtRev: meta.confirmedAtRev,
+            });
+          } else {
+            missionCommittedByKey.delete(vkey);
+          }
+        }}
+        onClose={closeMissionDrawer}
+        {now}
+      />
+    {/if}
   </div>
 </div>
 
@@ -3888,7 +4320,8 @@
   }
 
   .viewport-toolbar :global(.whiteboard-drawer),
-  .viewport-toolbar :global(.copilot-drawer) {
+  .viewport-toolbar :global(.copilot-drawer),
+  .viewport-toolbar :global(.mission-drawer) {
     top: calc(100% + 4px);
     max-height: max(
       48px,
@@ -3908,7 +4341,10 @@
     :global(.whiteboard-drawer),
   .tactical-viewport.has-floating-corridor
     .viewport-toolbar
-    :global(.copilot-drawer) {
+    :global(.copilot-drawer),
+  .tactical-viewport.has-floating-corridor
+    .viewport-toolbar
+    :global(.mission-drawer) {
     left: var(--drawer-safe-left, 0px);
     right: auto;
     width: min(
@@ -3922,6 +4358,7 @@
     .optics-drawer,
     .viewport-toolbar :global(.whiteboard-drawer),
     .viewport-toolbar :global(.copilot-drawer),
+    .viewport-toolbar :global(.mission-drawer),
     .tactical-viewport.has-floating-corridor .layers-view-drawer,
     .tactical-viewport.has-floating-corridor .optics-drawer,
     .tactical-viewport.has-floating-corridor
@@ -3929,7 +4366,10 @@
       :global(.whiteboard-drawer),
     .tactical-viewport.has-floating-corridor
       .viewport-toolbar
-      :global(.copilot-drawer) {
+      :global(.copilot-drawer),
+    .tactical-viewport.has-floating-corridor
+      .viewport-toolbar
+      :global(.mission-drawer) {
       left: 0;
       right: 0;
       width: 100%;

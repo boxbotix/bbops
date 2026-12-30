@@ -12139,4 +12139,319 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("posts /control/mission/{upload,clear} via createControlClient and enforces teleop release, signing warmup gates, and stop-exempt superseding mission-pause", async () => {
+    const seenRequests: Array<{ url: string; body: unknown }> = [];
+    const httpClient = createControlClient({
+      baseUrl: "http://127.0.0.1:18080",
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body =
+          typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        seenRequests.push({ url, body });
+        if (url.endsWith("/control/mission/upload")) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              result: {
+                vehicle_id: "v4-127-0-0-1-p14561-s2",
+                sysid: 2,
+                count: 2,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: {
+              code: "mission_denied",
+              message: "vehicle rejected mission clear: MAV_MISSION_DENIED",
+            },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+
+    const upResp = await httpClient.uploadMission!({
+      sysid: 2,
+      vehicle_id: "v4-127-0-0-1-p14561-s2",
+      items: [
+        {
+          seq: 0,
+          frame: "global-relative-alt-int",
+          lat_e7: 377_749_000,
+          lon_e7: -1_224_194_000,
+          alt_m: 0,
+          accept_radius_m: 0,
+          yaw_deg: null,
+        },
+        {
+          seq: 1,
+          frame: "global-relative-alt-int",
+          lat_e7: 377_750_000,
+          lon_e7: -1_224_194_000,
+          alt_m: 0,
+          accept_radius_m: 0,
+          yaw_deg: null,
+        },
+      ],
+    });
+    expect(upResp).toEqual({
+      ok: true,
+      result: {
+        vehicle_id: "v4-127-0-0-1-p14561-s2",
+        sysid: 2,
+        count: 2,
+      },
+    });
+    expect(seenRequests[0]?.url).toBe(
+      "http://127.0.0.1:18080/control/mission/upload",
+    );
+
+    const clrResp = await httpClient.clearMission!({
+      sysid: 2,
+      vehicle_id: "v4-127-0-0-1-p14561-s2",
+    });
+    expect(clrResp).toEqual({
+      ok: false,
+      error: {
+        code: "mission_denied",
+        message: "vehicle rejected mission clear: MAV_MISSION_DENIED",
+        status: 409,
+      },
+    });
+
+    // ActuationController: active #84 teleop release, signing motion gates on start/continue, and stop-exempt superseding pause.
+    let clockMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+    const vkey = "v4-127-0-0-1-p14561-s2";
+    const entityId = `boxbotix.local.robotics.uxs.vehicle.${vkey}`;
+    const stored = buildVehicleStoredPayload(
+      2,
+      {
+        "uxs.domain.kind": "rover",
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      },
+      {
+        vehicleKey: vkey,
+        observedAt: new Date(clockMs - 20).toISOString(),
+      },
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: entityId,
+        revision: 1,
+        payload: stored,
+      }),
+    );
+    skgStore.ingestRawFrame(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: 1,
+      }),
+    );
+
+    let holdoffRemainingMs = 0;
+    let clockSyncLocked = true;
+    const sentCommands: ControlCommandRequest[] = [];
+    const sentTeleops: ControlTeleopRequest[] = [];
+    let resolvePendingContinue:
+      | ((
+          resp: ControlResponse<
+            import("./actuation.svelte").ControlCommandWireResult
+          >,
+        ) => void)
+      | null = null;
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+      client: {
+        async getStatus() {
+          return {
+            ok: true,
+            result: {
+              signing_active: true,
+              holdoff_ms: 5000,
+              server_now_ms: clockMs,
+              vehicles: [
+                {
+                  vehicle_id: vkey,
+                  entity_id: entityId,
+                  endpoint: "127.0.0.1:14561",
+                  sysid: 2,
+                  signing_active: true,
+                  clock_sync_locked: clockSyncLocked,
+                  link_lost: false,
+                  holdoff_remaining_ms: holdoffRemainingMs,
+                },
+              ],
+            },
+          };
+        },
+        async submitTeleop(req) {
+          sentTeleops.push({ ...req });
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              lease_active: !req.stop,
+              expires_ms: clockMs + 240,
+            },
+          };
+        },
+        submitCommand(req) {
+          sentCommands.push({ ...req });
+          if (
+            req.action === "mission-continue" &&
+            resolvePendingContinue === null
+          ) {
+            return new Promise((resolve) => {
+              resolvePendingContinue = resolve;
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            result: {
+              command_id: `boxbotix.local.robotics.uxs.command.n1c${sentCommands.length}`,
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              cmd_id: req.action === "mission-start" ? 300 : 193,
+              action: req.action,
+              phase: "confirmed",
+              ack_result: 0,
+              detail: "accepted",
+              issued_ms: clockMs,
+            },
+          });
+        },
+      },
+    });
+
+    try {
+      const veh = skgStore.getCommandableVehicle(entityId)!;
+      controller.reconcileVehicle(veh);
+      await controller.refreshSigningStatus(vkey);
+
+      // 1) Engage teleop, then verify mission-start, mission-pause, and mission-continue each release teleop locally (sendZero: false) before #76 transmit.
+      for (const action of [
+        "mission-start",
+        "mission-pause",
+        "mission-continue",
+      ] as const) {
+        if (action === "mission-continue") {
+          resolvePendingContinue = () => {};
+        }
+        expect(await controller.engageTeleop(veh)).toBe(true);
+        expect(controller.engaged).toBe(true);
+        const teleopsBefore = sentTeleops.length;
+        const resp = await controller.sendDiscreteCommand(veh, action);
+        expect(resp.ok).toBe(true);
+        expect(controller.engaged).toBe(false);
+        expect(controller.hasTeleopSession).toBe(false);
+        // sendZero: false releases the client lease without emitting a competing #84 packet before #76.
+        expect(sentTeleops).toHaveLength(teleopsBefore);
+      }
+      resolvePendingContinue = null;
+
+      // 2) Signed warmup holdoff blocks mission-start and mission-continue locally, while mission-pause remains stop-exempt!
+      holdoffRemainingMs = 3_500;
+      clockSyncLocked = false;
+      await controller.refreshSigningStatus(vkey);
+      const countBeforeWarmup = sentCommands.length;
+
+      const blockedStart = await controller.sendDiscreteCommand(
+        veh,
+        "mission-start",
+      );
+      expect(blockedStart.ok).toBe(false);
+      if (!blockedStart.ok) {
+        expect(blockedStart.error.code).toBe("signing_holdoff_active");
+      }
+      const blockedContinue = await controller.sendDiscreteCommand(
+        veh,
+        "mission-continue",
+      );
+      expect(blockedContinue.ok).toBe(false);
+      if (!blockedContinue.ok) {
+        expect(blockedContinue.error.code).toBe("signing_holdoff_active");
+      }
+      expect(sentCommands).toHaveLength(countBeforeWarmup);
+
+      const exemptPause = await controller.sendDiscreteCommand(
+        veh,
+        "mission-pause",
+      );
+      expect(exemptPause.ok).toBe(true);
+      expect(sentCommands).toHaveLength(countBeforeWarmup + 1);
+      expect(sentCommands.at(-1)?.action).toBe("mission-pause");
+
+      // 3) Pending in-flight mission-continue never blocks immediate mission-pause supersession.
+      holdoffRemainingMs = 0;
+      clockSyncLocked = true;
+      await controller.refreshSigningStatus(vkey);
+
+      const continuePromise = controller.sendDiscreteCommand(
+        veh,
+        "mission-continue",
+      );
+      expect(controller.submittingAction).toBe("mission-continue");
+
+      const pauseSupersede = await controller.sendDiscreteCommand(
+        veh,
+        "mission-pause",
+      );
+      expect(pauseSupersede.ok).toBe(true);
+      expect(controller.latestCommand?.action).toBe("mission-pause");
+      expect(controller.latestCommand?.phase).toBe("confirmed");
+
+      resolvePendingContinue!({
+        ok: true,
+        result: {
+          command_id: "boxbotix.local.robotics.uxs.command.n1c1",
+          sysid: 2,
+          vehicle_id: vkey,
+          cmd_id: 193,
+          action: "mission-continue",
+          phase: "preempted",
+          ack_result: -1,
+          detail: "preempted by mission-pause",
+          issued_ms: clockMs - 5,
+        },
+      });
+      await continuePromise;
+      expect(controller.latestCommand?.action).toBe("mission-pause");
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

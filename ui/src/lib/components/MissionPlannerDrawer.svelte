@@ -1,0 +1,1049 @@
+<!--
+  SPDX-License-Identifier: MIT
+  Copyright (c) 2026 boxbotix
+-->
+<script lang="ts">
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import {
+    type ActuationController,
+    COMMIT_UNKNOWN_BANNER_TEXT,
+    type ControlClient,
+    createControlClient,
+    resolveCommandRecordEndpoint,
+    resolveLiveActuationSafety,
+  } from "$lib/control/actuation.svelte";
+  import type { GeoCoord } from "$lib/director/annotations";
+  import {
+    type FleetFreshnessContext,
+    doesVehicleCollide,
+    formatVehicleTargetTag,
+  } from "$lib/hud/view-model";
+  import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
+  import {
+    type MissionWaypoint,
+    generateConvexLawnmower,
+  } from "$lib/mission/survey";
+  import {
+    type CopEntityState,
+    type SkgStore,
+    type VehicleEntityState,
+    isCommandableVehicle,
+    isExternalContactEntity,
+    isVehicleEntity,
+  } from "$lib/stores/skg.svelte";
+  import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
+  import {
+    type UxsMissionState,
+    isEndpointVehicleKey,
+    resolveVehicleKey,
+  } from "$lib/uxs";
+
+  export interface MissionCandidateMeta {
+    readonly trackCount: number;
+    readonly includesBoundaryCircuit: boolean;
+  }
+
+  export interface MissionCommittedUpdateMeta {
+    readonly kind: "upload" | "clear";
+    readonly count: number;
+    readonly confirmedAtRev: number;
+  }
+
+  interface Props {
+    open: boolean;
+    drawerId: string;
+    selectedEntity: CopEntityState | null;
+    telemetryStore: TelemetryStore;
+    skgStore: SkgStore;
+    actuationController: ActuationController;
+    controlClient?: ControlClient;
+    freshnessContext?: FleetFreshnessContext;
+    originAnchored: boolean;
+    drawActive: boolean;
+    draftVertices: readonly GeoCoord[];
+    candidateWaypoints: readonly MissionWaypoint[];
+    candidateMeta: MissionCandidateMeta | null;
+    committedWaypoints: readonly MissionWaypoint[] | null;
+    onToggleDraw: (next: boolean) => void;
+    onClearDraft: () => void;
+    onStageCandidate: (
+      waypoints: readonly MissionWaypoint[],
+      meta: MissionCandidateMeta | null,
+    ) => void;
+    onCommittedUpdate: (
+      vkey: string,
+      waypoints: readonly MissionWaypoint[] | null,
+      meta: MissionCommittedUpdateMeta,
+    ) => void;
+    onClose: () => void;
+    now?: () => number;
+  }
+
+  let {
+    open,
+    drawerId,
+    selectedEntity,
+    telemetryStore,
+    skgStore,
+    actuationController,
+    controlClient,
+    freshnessContext,
+    originAnchored,
+    drawActive,
+    draftVertices,
+    candidateWaypoints,
+    candidateMeta,
+    committedWaypoints,
+    onToggleDraw,
+    onClearDraft,
+    onStageCandidate,
+    onCommittedUpdate,
+    onClose,
+    now = () => Date.now(),
+  }: Props = $props();
+
+  const resolvedClient = $derived(controlClient ?? createControlClient());
+
+  let spacingInput = $state("10");
+  let headingInput = $state("0");
+
+  const opSeqByKey = new SvelteMap<string, number>();
+  const inFlightTransferByKey = new SvelteMap<
+    string,
+    "upload" | "clear" | null
+  >();
+  const errorByKey = new SvelteMap<string, string | null>();
+  const transferNoticeByKey = new SvelteMap<string, string | null>();
+
+  $effect(() => {
+    const liveKeys = new SvelteSet<string>();
+    for (const v of skgStore.vehicles) {
+      liveKeys.add(resolveVehicleKey(v));
+    }
+    for (const key of opSeqByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        opSeqByKey.delete(key);
+      }
+    }
+    for (const key of inFlightTransferByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        inFlightTransferByKey.delete(key);
+      }
+    }
+    for (const key of errorByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        errorByKey.delete(key);
+      }
+    }
+    for (const key of transferNoticeByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        transferNoticeByKey.delete(key);
+      }
+    }
+  });
+
+  const commandableVehicle = $derived<VehicleEntityState | null>(
+    isCommandableVehicle(selectedEntity) ? selectedEntity : null,
+  );
+  const isPoisonedVehicle = $derived(
+    Boolean(
+      selectedEntity !== null &&
+      ((isVehicleEntity(selectedEntity) && selectedEntity.poisoned) ||
+        selectedEntity.poisoned),
+    ),
+  );
+  const isExternalContact = $derived(isExternalContactEntity(selectedEntity));
+
+  const collisionIndex = $derived(
+    freshnessContext?.collisionIndex ??
+      buildStoreVehicleCollisionIndex(skgStore, telemetryStore),
+  );
+
+  const activeVkey = $derived(
+    commandableVehicle ? resolveVehicleKey(commandableVehicle) : null,
+  );
+
+  const targetLabel = $derived(
+    commandableVehicle
+      ? formatVehicleTargetTag(commandableVehicle, collisionIndex)
+      : null,
+  );
+
+  const liveSafety = $derived(
+    commandableVehicle
+      ? resolveLiveActuationSafety(
+          commandableVehicle,
+          telemetryStore,
+          skgStore,
+          freshnessContext,
+          now(),
+        )
+      : null,
+  );
+
+  const is2DSupportedDomain = $derived(
+    commandableVehicle !== null &&
+      (commandableVehicle.domain === "rover" ||
+        commandableVehicle.domain === "surface-boat"),
+  );
+  const effectiveLinkTier = $derived(
+    liveSafety?.linkTier ?? commandableVehicle?.linkTier ?? null,
+  );
+  const isSitlLocal = $derived(effectiveLinkTier === "sitl-local");
+  const isMissionEligible = $derived(is2DSupportedDomain && isSitlLocal);
+
+  // Require originAnchored strictly for Draw Area vertex placement; losing
+  // originAnchored MUST NEVER disable Pause, Start, Resume, or Clear.
+  const canDrawArea = $derived(isMissionEligible && originAnchored);
+
+  $effect(() => {
+    if (drawActive && !canDrawArea) {
+      onToggleDraw(false);
+    }
+  });
+
+  const missionProgress = $derived(commandableVehicle?.mission ?? null);
+
+  function formatMissionStateLabel(
+    state: UxsMissionState | undefined,
+    hasMission: boolean,
+  ): string {
+    if (!hasMission || !state || state === "unknown") {
+      return "Awaiting telemetry";
+    }
+    switch (state) {
+      case "no-mission":
+        return "No Plan";
+      case "not-started":
+        return "Ready";
+      case "active":
+        return "Active";
+      case "paused":
+        return "Paused";
+      case "complete":
+        return "Complete";
+    }
+  }
+
+  const missionStateLabel = $derived(
+    formatMissionStateLabel(
+      missionProgress?.state,
+      missionProgress?.hasMission ?? false,
+    ),
+  );
+
+  const missionWaypointLabel = $derived.by(() => {
+    if (
+      !missionProgress?.hasMission ||
+      missionProgress.state === "no-mission" ||
+      missionProgress.total <= 0 ||
+      missionProgress.total > 128
+    ) {
+      return "—";
+    }
+    const displaySeq = Math.min(missionProgress.seq + 1, missionProgress.total);
+    return `WP ${displaySeq} / ${missionProgress.total}`;
+  });
+
+  const missionReachedLabel = $derived.by(() => {
+    if (!missionProgress?.hasMissionReached || missionProgress.reachedSeq < 0) {
+      return "None";
+    }
+    return `WP ${missionProgress.reachedSeq + 1}`;
+  });
+
+  const inFlightTransfer = $derived(
+    activeVkey !== null
+      ? (inFlightTransferByKey.get(activeVkey) ?? null)
+      : null,
+  );
+  const localError = $derived(
+    activeVkey !== null ? (errorByKey.get(activeVkey) ?? null) : null,
+  );
+  const transferNotice = $derived.by(() => {
+    if (activeVkey === null) {
+      return "No vehicle selected";
+    }
+    const explicit = transferNoticeByKey.get(activeVkey);
+    if (explicit) {
+      return explicit;
+    }
+    if (committedWaypoints !== null) {
+      return `Uploaded ${committedWaypoints.length} waypoints (read-back confirmed)`;
+    }
+    return "No local plan upload in this session";
+  });
+
+  const latestMissionCommand = $derived.by(() => {
+    const rec = actuationController.latestCommand;
+    if (!rec || !commandableVehicle || activeVkey === null) {
+      return null;
+    }
+    if (
+      rec.action !== "mission-start" &&
+      rec.action !== "mission-pause" &&
+      rec.action !== "mission-continue"
+    ) {
+      return null;
+    }
+    const resolved = resolveCommandRecordEndpoint(rec);
+    if (resolved.hasUnparseableScope) {
+      return null;
+    }
+    if (resolved.vehicleKey !== null) {
+      return resolved.vehicleKey === activeVkey ? rec : null;
+    }
+    if (doesVehicleCollide(commandableVehicle, collisionIndex)) {
+      return null;
+    }
+    return rec.sysid === commandableVehicle.sysid ? rec : null;
+  });
+
+  const activeErrorText = $derived.by(() => {
+    if (localError) {
+      return localError;
+    }
+    if (latestMissionCommand?.phase === "rejected") {
+      return (
+        latestMissionCommand.detail ||
+        `Vehicle rejected ${latestMissionCommand.action}`
+      );
+    }
+    return null;
+  });
+
+  const commitUnknownActive = $derived(
+    latestMissionCommand?.phase === "commit_unknown",
+  );
+
+  const signingMotionBlocked = $derived(
+    activeVkey !== null &&
+      actuationController.activeVehicleKey === activeVkey &&
+      actuationController.signingMotionGateReason !== null,
+  );
+
+  const isAnyCommandPendingForVehicle = $derived(
+    actuationController.submittingAction !== null ||
+      latestMissionCommand?.phase === "pending",
+  );
+
+  const hasStoredOrUploadedMission = $derived(
+    committedWaypoints !== null ||
+      (missionProgress?.hasMission === true &&
+        missionProgress.state !== "no-mission" &&
+        missionProgress.total > 0 &&
+        missionProgress.total <= 128),
+  );
+
+  const canUpload = $derived(
+    isMissionEligible &&
+      candidateWaypoints.length > 0 &&
+      inFlightTransfer === null &&
+      typeof resolvedClient.uploadMission === "function",
+  );
+
+  const canStart = $derived(
+    Boolean(
+      isMissionEligible &&
+      liveSafety?.canIssueStandardCommand &&
+      !liveSafety.isHardwarePreempted &&
+      liveSafety.armed &&
+      !signingMotionBlocked &&
+      !isAnyCommandPendingForVehicle &&
+      inFlightTransfer === null &&
+      hasStoredOrUploadedMission &&
+      missionProgress?.state !== "active",
+    ),
+  );
+
+  const canResume = $derived(
+    Boolean(
+      isMissionEligible &&
+      liveSafety?.canIssueStandardCommand &&
+      !liveSafety.isHardwarePreempted &&
+      liveSafety.armed &&
+      !signingMotionBlocked &&
+      !isAnyCommandPendingForVehicle &&
+      inFlightTransfer === null &&
+      missionProgress?.hasMission &&
+      missionProgress.state === "paused",
+    ),
+  );
+
+  const hasPendingStartOrContinue = $derived(
+    actuationController.submittingAction === "mission-start" ||
+      actuationController.submittingAction === "mission-continue" ||
+      (latestMissionCommand?.phase === "pending" &&
+        (latestMissionCommand.action === "mission-start" ||
+          latestMissionCommand.action === "mission-continue")),
+  );
+
+  // Stop-exempt Pause: never blocked by signing warmup, unlocked clock,
+  // !originAnchored, inFlightTransfer, or a pending mission-continue/start.
+  const canPause = $derived(
+    Boolean(
+      isMissionEligible &&
+      liveSafety?.canIssueStandardCommand &&
+      actuationController.submittingAction !== "mission-pause" &&
+      (missionProgress?.state === "active" ||
+        hasPendingStartOrContinue ||
+        (!missionProgress?.hasMission && committedWaypoints !== null)),
+    ),
+  );
+
+  // Keep Clear Plan enabled whenever a plan is uploaded or SKG reports a
+  // stored/active mission so attempting clear during Active exercises and
+  // surfaces the vehicle's 409 MAV_MISSION_DENIED rejection banner.
+  const canClearPlan = $derived(
+    Boolean(
+      isMissionEligible &&
+      inFlightTransfer === null &&
+      typeof resolvedClient.clearMission === "function" &&
+      (committedWaypoints !== null ||
+        (missionProgress?.hasMission === true &&
+          missionProgress.state !== "no-mission")),
+    ),
+  );
+
+  function nextOpSeq(vkey: string): number {
+    const next = (opSeqByKey.get(vkey) ?? 0) + 1;
+    opSeqByKey.set(vkey, next);
+    return next;
+  }
+
+  function handleKeydown(ev: KeyboardEvent): void {
+    if (
+      ev.key === "Escape" &&
+      !ev.repeat &&
+      !ev.ctrlKey &&
+      !ev.metaKey &&
+      !ev.altKey &&
+      !ev.shiftKey
+    ) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClose();
+    }
+  }
+
+  function handleGenerateSweep(): void {
+    if (!commandableVehicle || activeVkey === null || !isMissionEligible) {
+      return;
+    }
+    const spacingM = Number(spacingInput);
+    const headingDeg = Number(headingInput);
+    const res = generateConvexLawnmower({
+      vertices: draftVertices,
+      spacingM,
+      headingDeg,
+    });
+    if (!res.ok) {
+      onStageCandidate([], null);
+      errorByKey.set(activeVkey, res.message);
+      return;
+    }
+    errorByKey.delete(activeVkey);
+    if (drawActive) {
+      onToggleDraw(false);
+    }
+    onStageCandidate(res.waypoints, {
+      trackCount: res.trackCount,
+      includesBoundaryCircuit: res.includesBoundaryCircuit,
+    });
+  }
+
+  async function handleUploadPlan(): Promise<void> {
+    if (
+      !commandableVehicle ||
+      activeVkey === null ||
+      !canUpload ||
+      typeof resolvedClient.uploadMission !== "function"
+    ) {
+      return;
+    }
+    const targetKey = activeVkey;
+    const targetId = commandableVehicle.id;
+    const targetSysId = commandableVehicle.sysid;
+    const startRev = commandableVehicle.kvRevision;
+    const itemsSnapshot = [...candidateWaypoints];
+    const seq = nextOpSeq(targetKey);
+    inFlightTransferByKey.set(targetKey, "upload");
+    errorByKey.delete(targetKey);
+    try {
+      const resp = await resolvedClient.uploadMission({
+        sysid: targetSysId,
+        ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
+        items: itemsSnapshot,
+      });
+      if (
+        opSeqByKey.get(targetKey) !== seq ||
+        skgStore.getCommandableVehicle(targetId) === null
+      ) {
+        return;
+      }
+      if (resp.ok) {
+        transferNoticeByKey.set(
+          targetKey,
+          `Uploaded ${resp.result.count} waypoints (read-back confirmed)`,
+        );
+        onCommittedUpdate(targetKey, itemsSnapshot, {
+          kind: "upload",
+          count: resp.result.count,
+          confirmedAtRev: startRev,
+        });
+      } else {
+        errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
+      }
+    } finally {
+      if (opSeqByKey.get(targetKey) === seq) {
+        inFlightTransferByKey.delete(targetKey);
+      }
+    }
+  }
+
+  async function handleClearPlan(): Promise<void> {
+    if (
+      !commandableVehicle ||
+      activeVkey === null ||
+      !canClearPlan ||
+      typeof resolvedClient.clearMission !== "function"
+    ) {
+      return;
+    }
+    const targetKey = activeVkey;
+    const targetId = commandableVehicle.id;
+    const targetSysId = commandableVehicle.sysid;
+    const startRev = commandableVehicle.kvRevision;
+    const seq = nextOpSeq(targetKey);
+    inFlightTransferByKey.set(targetKey, "clear");
+    errorByKey.delete(targetKey);
+    try {
+      const resp = await resolvedClient.clearMission({
+        sysid: targetSysId,
+        ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
+      });
+      if (
+        opSeqByKey.get(targetKey) !== seq ||
+        skgStore.getCommandableVehicle(targetId) === null
+      ) {
+        return;
+      }
+      if (resp.ok) {
+        transferNoticeByKey.set(
+          targetKey,
+          "Vehicle plan cleared (read-back confirmed)",
+        );
+        onCommittedUpdate(targetKey, null, {
+          kind: "clear",
+          count: 0,
+          confirmedAtRev: startRev,
+        });
+      } else {
+        errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
+      }
+    } finally {
+      if (opSeqByKey.get(targetKey) === seq) {
+        inFlightTransferByKey.delete(targetKey);
+      }
+    }
+  }
+
+  async function handleDiscreteMissionAction(
+    action: "mission-start" | "mission-pause" | "mission-continue",
+  ): Promise<void> {
+    if (!commandableVehicle || activeVkey === null) {
+      return;
+    }
+    const targetKey = activeVkey;
+    errorByKey.delete(targetKey);
+    const resp = await actuationController.sendDiscreteCommand(
+      commandableVehicle,
+      action,
+      {},
+      freshnessContext,
+    );
+    if (!resp.ok) {
+      errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
+    }
+  }
+</script>
+
+{#if open}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <div
+    id={drawerId}
+    class="mission-drawer"
+    data-testid="mission-drawer"
+    data-target-key={activeVkey ?? undefined}
+    role="region"
+    aria-label="Mission planning and survey controls"
+    onkeydown={handleKeydown}
+  >
+    <div class="drawer-head">
+      <div class="drawer-title-group">
+        <span class="drawer-title">Mission &amp; 2D Survey</span>
+        {#if targetLabel}
+          <span class="drawer-target-pill" data-testid="mission-target-label">
+            {targetLabel}
+          </span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="ms-chip"
+        data-testid="mission-drawer-close"
+        onclick={onClose}
+      >
+        Close
+      </button>
+    </div>
+
+    {#if !commandableVehicle}
+      <p
+        class="ms-withheld"
+        data-testid="mission-withheld-notice"
+        role="status"
+      >
+        {#if isPoisonedVehicle}
+          Selected entity is poisoned — mission planning and actuation are
+          withheld.
+        {:else if isExternalContact}
+          External COP contact selected — mission planning applies only to
+          ownship UXS vehicles.
+        {:else}
+          Select an ownship Rover or Surface Boat to plan a 2D survey mission.
+        {/if}
+      </p>
+    {:else}
+      {#if !is2DSupportedDomain}
+        <p
+          class="ms-denial"
+          data-testid="mission-domain-denial-reason"
+          role="status"
+        >
+          2D SITL survey missions support Rover and Surface Boat only;
+          Quadcopter 3D mission planning is disabled in M5.3.
+        </p>
+      {:else if !isSitlLocal}
+        <p
+          class="ms-denial"
+          data-testid="mission-tier-denial-reason"
+          role="status"
+        >
+          Mission planning and execution require a sitl-local link (current
+          link: {effectiveLinkTier}).
+        </p>
+      {:else if !originAnchored}
+        <p class="ms-note" data-testid="mission-origin-reason" role="status">
+          Map geo-origin unanchored — awaiting vehicle position fix before
+          placing survey vertices.
+        </p>
+      {/if}
+
+      <div class="ms-progress-card" data-testid="mission-progress-card">
+        <div class="ms-progress-row">
+          <span>Vehicle State</span>
+          <strong data-testid="mission-state-label">{missionStateLabel}</strong>
+        </div>
+        <div class="ms-progress-row">
+          <span>Active Waypoint</span>
+          <strong class="ms-mono" data-testid="mission-waypoint-progress">
+            {missionWaypointLabel}
+          </strong>
+        </div>
+        <div class="ms-progress-row">
+          <span>Last Reached</span>
+          <strong class="ms-mono" data-testid="mission-reached-progress">
+            {missionReachedLabel}
+          </strong>
+        </div>
+        <div class="ms-transfer-line" data-testid="mission-transfer-status">
+          {transferNotice}
+        </div>
+      </div>
+
+      <div class="ms-section">
+        <div class="ms-section-head">Convex Lawnmower Area</div>
+        <div class="ms-btn-row" role="group" aria-label="Survey polygon tools">
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-draw-area-btn"
+            aria-pressed={drawActive}
+            disabled={!canDrawArea}
+            onclick={() => {
+              if (activeVkey !== null) {
+                errorByKey.delete(activeVkey);
+              }
+              onToggleDraw(!drawActive);
+            }}
+          >
+            {drawActive ? "Drawing Area" : "Draw Area"}
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-clear-area-btn"
+            disabled={!isMissionEligible ||
+              (draftVertices.length === 0 && candidateWaypoints.length === 0)}
+            onclick={() => {
+              if (activeVkey !== null) {
+                errorByKey.delete(activeVkey);
+              }
+              onClearDraft();
+            }}
+          >
+            Clear Area
+          </button>
+        </div>
+
+        <p class="ms-status" data-testid="mission-draft-summary">
+          {#if candidateWaypoints.length > 0}
+            {`${candidateWaypoints.length} waypoints staged (${candidateMeta?.trackCount ?? 0} tracks${candidateMeta?.includesBoundaryCircuit ? " + boundary pass" : ""})`}
+          {:else if draftVertices.length === 0}
+            Click Draw Area, then click 3+ convex corners on the map.
+          {:else}
+            {`${draftVertices.length} ${draftVertices.length === 1 ? "corner" : "corners"} placed (${draftVertices.length >= 3 ? "ready to generate" : "need 3+"})`}
+          {/if}
+        </p>
+
+        <div class="ms-field-row">
+          <label class="ms-field" for="{drawerId}-spacing">
+            <span>Spacing (m)</span>
+            <input
+              id="{drawerId}-spacing"
+              type="number"
+              min="0.5"
+              step="0.5"
+              data-testid="mission-spacing-input"
+              disabled={!isMissionEligible}
+              bind:value={spacingInput}
+            />
+          </label>
+          <label class="ms-field" for="{drawerId}-heading">
+            <span>Heading (°)</span>
+            <input
+              id="{drawerId}-heading"
+              type="number"
+              min="0"
+              max="360"
+              step="5"
+              data-testid="mission-heading-input"
+              disabled={!isMissionEligible}
+              bind:value={headingInput}
+            />
+          </label>
+        </div>
+
+        <div class="ms-btn-row">
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-generate-btn"
+            disabled={!isMissionEligible || draftVertices.length < 3}
+            onclick={handleGenerateSweep}
+          >
+            Generate Sweep
+          </button>
+          <button
+            type="button"
+            class="ms-chip ms-primary"
+            data-testid="mission-upload-btn"
+            disabled={!canUpload}
+            onclick={handleUploadPlan}
+          >
+            {inFlightTransfer === "upload" ? "Uploading…" : "Upload Plan"}
+          </button>
+        </div>
+      </div>
+
+      <div class="ms-section">
+        <div class="ms-section-head">Mission Execution</div>
+        <div
+          class="ms-btn-row"
+          role="group"
+          aria-label="Mission execution actions"
+        >
+          <button
+            type="button"
+            class="ms-chip ms-primary"
+            data-testid="mission-start-btn"
+            disabled={!canStart}
+            onclick={() => handleDiscreteMissionAction("mission-start")}
+          >
+            Start
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-pause-btn"
+            disabled={!canPause}
+            onclick={() => handleDiscreteMissionAction("mission-pause")}
+          >
+            Pause
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-resume-btn"
+            disabled={!canResume}
+            onclick={() => handleDiscreteMissionAction("mission-continue")}
+          >
+            Resume
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-clear-btn"
+            disabled={!canClearPlan}
+            onclick={handleClearPlan}
+          >
+            {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
+          </button>
+        </div>
+
+        {#if latestMissionCommand && latestMissionCommand.phase !== "rejected" && latestMissionCommand.phase !== "commit_unknown"}
+          <p
+            class="ms-cmd-status"
+            data-testid="mission-command-status"
+            role="status"
+          >
+            {#if latestMissionCommand.phase === "preempted"}
+              Superseded: {latestMissionCommand.detail ||
+                latestMissionCommand.action}
+            {:else}
+              {latestMissionCommand.action}: {latestMissionCommand.phase}
+            {/if}
+          </p>
+        {/if}
+      </div>
+
+      {#if commitUnknownActive}
+        <p
+          class="ms-warning"
+          data-testid="mission-commit-unknown-banner"
+          role="alert"
+        >
+          {COMMIT_UNKNOWN_BANNER_TEXT}
+        </p>
+      {/if}
+
+      {#if activeErrorText}
+        <p class="ms-error" data-testid="mission-error-banner" role="alert">
+          {activeErrorText}
+        </p>
+      {/if}
+    {/if}
+  </div>
+{/if}
+
+<style>
+  .mission-drawer {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 6;
+    width: min(340px, calc(100% - 8px));
+    max-height: min(26rem, 66vh);
+    overflow-y: auto;
+    pointer-events: auto;
+    background: var(--ui-surface-overlay, rgba(16, 23, 38, 0.94));
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 6px;
+    padding: 10px 12px;
+    color: var(--ui-text-primary, #f1f5f9);
+    font-family: var(--ui-font-sans);
+    font-size: var(--ui-type-body, 13px);
+    box-shadow: 0 10px 28px rgba(2, 6, 23, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .drawer-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .drawer-title {
+    font-size: var(--ui-type-body, 13px);
+    font-weight: 700;
+    color: var(--ui-text-primary, #f1f5f9);
+  }
+
+  .drawer-target-pill {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-meta, 12px);
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--ui-surface-elevated, #172033);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .ms-progress-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 8px;
+    border-radius: 5px;
+    background: var(--ui-surface-inset, #0b111e);
+    border: 1px solid var(--ui-border-subtle, #243248);
+    font-size: var(--ui-type-meta, 12px);
+  }
+
+  .ms-progress-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .ms-progress-row strong {
+    color: var(--ui-text-primary, #f1f5f9);
+    font-weight: 700;
+  }
+
+  .ms-mono {
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ms-transfer-line {
+    margin-top: 2px;
+    padding-top: 4px;
+    border-top: 1px solid var(--ui-border-subtle, #243248);
+    color: var(--ui-text-secondary, #cbd5e1);
+    font-size: var(--ui-type-meta, 12px);
+  }
+
+  .ms-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .ms-section-head {
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 700;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .ms-btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .ms-chip {
+    background: var(--ui-surface-elevated, #172033);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font: inherit;
+    font-size: var(--ui-type-meta, 12px);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ms-primary {
+    border-color: var(--ui-border-interactive, #3b82f6);
+    background: var(--ui-interactive-bg, rgba(59, 130, 246, 0.22));
+    color: var(--ui-text-primary, #f1f5f9);
+  }
+
+  .ms-chip:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ms-field-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .ms-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: var(--ui-type-meta, 12px);
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .ms-field input {
+    width: 100%;
+    box-sizing: border-box;
+    background: var(--ui-surface-inset, #0b111e);
+    color: var(--ui-text-primary, #f1f5f9);
+    border: 1px solid var(--ui-border-strong, #475569);
+    border-radius: 5px;
+    padding: 4px 7px;
+    font-family: var(--ui-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--ui-type-body, 13px);
+  }
+
+  .ms-field input:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .ms-status,
+  .ms-withheld,
+  .ms-cmd-status {
+    margin: 0;
+    font-size: var(--ui-type-meta, 12px);
+    line-height: 1.35;
+    color: var(--ui-text-secondary, #cbd5e1);
+  }
+
+  .ms-note {
+    margin: 0;
+    padding: 5px 7px;
+    border-radius: 5px;
+    font-size: var(--ui-type-meta, 12px);
+    line-height: 1.35;
+    color: var(--status-info-text, #7dd3fc);
+    background: var(--status-info-bg, rgba(56, 189, 248, 0.16));
+    border: 1px solid var(--status-info, #38bdf8);
+  }
+
+  .ms-warning {
+    margin: 0;
+    padding: 5px 7px;
+    border-radius: 5px;
+    font-size: var(--ui-type-meta, 12px);
+    line-height: 1.35;
+    color: var(--status-warning-text, #fbbf24);
+    background: var(--status-warning-bg, rgba(245, 158, 11, 0.16));
+    border: 1px solid var(--status-warning, #f59e0b);
+  }
+
+  .ms-denial,
+  .ms-error {
+    margin: 0;
+    padding: 5px 7px;
+    border-radius: 5px;
+    font-size: var(--ui-type-meta, 12px);
+    line-height: 1.35;
+    color: var(--status-error-text, #fca5a5);
+    background: var(--status-error-bg, rgba(239, 68, 68, 0.16));
+    border: 1px solid var(--status-error, #ef4444);
+  }
+</style>

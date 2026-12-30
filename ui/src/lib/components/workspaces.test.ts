@@ -35,12 +35,19 @@ import {
   createVideoStreamStore,
 } from "../video/whep.svelte";
 import {
+  COMMIT_UNKNOWN_BANNER_TEXT,
   type ControlClient,
   type ControlCommandRequest,
+  type ControlMissionClearRequest,
+  type ControlMissionUploadRequest,
+  type ControlTeleopRequest,
+  createActuationController,
   createControlClient,
 } from "../control/actuation.svelte";
 import Page from "../../routes/+page.svelte";
 import ControlPanel from "./ControlPanel.svelte";
+import MissionPlannerDrawer from "./MissionPlannerDrawer.svelte";
+import TacticalCanvas from "./TacticalCanvas.svelte";
 import WorkspaceShell from "./WorkspaceShell.svelte";
 
 describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)", () => {
@@ -13384,6 +13391,727 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       telemetryStore.disconnect();
       skgStore.disconnect();
       vi.useRealTimers();
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("mounts MissionPlannerDrawer only on Vehicle map sharing PilotWorkspace controller, gates only Draw Area on originAnchored, isolates <vkey> transfers from SKG progress, and surfaces denials without retries", async () => {
+    let clockMs = Date.parse("2026-12-30T16:00:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const obsIso = () => new Date(clockMs - 20).toISOString();
+    let rev = 1;
+    const quad1 = buildVehicleStoredPayload(
+      1,
+      {
+        "uxs.domain.kind": "quadcopter",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      },
+      { vehicleKey: "v4-127-0-0-1-p14561-s1", observedAt: obsIso() },
+    );
+    const roverAKey = "v4-127-0-0-1-p14561-s2";
+    const roverBKey = "v4-127-0-0-1-p14562-s2";
+    const roverA = buildVehicleStoredPayload(
+      2,
+      {
+        "uxs.domain.kind": "rover",
+        "uxs.link.tier": "mesh-high-rate",
+        "uxs.health.armed": true,
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+      },
+      { vehicleKey: roverAKey, observedAt: obsIso() },
+    );
+    const roverB = buildVehicleStoredPayload(
+      2,
+      {
+        "uxs.domain.kind": "rover",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+        "uxs.authority.state": "companion-teleop",
+        "uxs.mode.companion": "teleop-velocity",
+      },
+      { vehicleKey: roverBKey, observedAt: obsIso() },
+    );
+    const boat3 = buildVehicleStoredPayload(
+      3,
+      {
+        "uxs.domain.kind": "surface-boat",
+        "uxs.link.tier": "sitl-local",
+        "uxs.health.armed": true,
+      },
+      { vehicleKey: "v4-127-0-0-1-p14563-s3", observedAt: obsIso() },
+    );
+    const contactId = "boxbotix.local.cop.maritime.vessel.ais42";
+    const contactPayload = {
+      id: contactId,
+      updated_at: obsIso(),
+      triples: [
+        {
+          subject: contactId,
+          predicate: "dc.terms.title",
+          object: "Harbor Ferry",
+          source: "ais",
+          timestamp: obsIso(),
+          confidence: 1,
+        },
+        {
+          subject: contactId,
+          predicate: "cop.contact.category",
+          object: "maritime-ais",
+          source: "ais",
+          timestamp: obsIso(),
+          confidence: 1,
+        },
+        {
+          subject: contactId,
+          predicate: "geo.location.latitude",
+          object: 37.7752,
+          source: "ais",
+          timestamp: obsIso(),
+          confidence: 1,
+        },
+        {
+          subject: contactId,
+          predicate: "geo.location.longitude",
+          object: -122.419,
+          source: "ais",
+          timestamp: obsIso(),
+          confidence: 1,
+        },
+      ],
+    };
+
+    for (const item of [quad1, roverA, roverB, boat3, contactPayload]) {
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: item.id,
+          revision: rev++,
+          payload: item,
+        }),
+      );
+    }
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    const uploads: ControlMissionUploadRequest[] = [];
+    const clears: ControlMissionClearRequest[] = [];
+    const commands: ControlCommandRequest[] = [];
+    const teleops: ControlTeleopRequest[] = [];
+    let failClearDenied = false;
+    let nextCommandPhase: "confirmed" | "rejected" | "commit_unknown" =
+      "confirmed";
+    let nextCommandDetail = "accepted";
+
+    const controlClient: ControlClient = {
+      async uploadMission(req) {
+        uploads.push(req);
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+            count: req.items.length,
+          },
+        };
+      },
+      async clearMission(req) {
+        clears.push(req);
+        if (failClearDenied) {
+          return {
+            ok: false,
+            error: {
+              code: "mission_denied",
+              message: "vehicle rejected mission clear: MAV_MISSION_DENIED",
+              status: 409,
+            },
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+          },
+        };
+      },
+      async submitTeleop(req) {
+        teleops.push({ ...req });
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            lease_active: !req.stop,
+            expires_ms: clockMs + 240,
+          },
+        };
+      },
+      async submitCommand(req) {
+        commands.push({ ...req });
+        return {
+          ok: true,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.n1c${commands.length}`,
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            cmd_id: req.action === "mission-start" ? 300 : 193,
+            action: req.action,
+            phase: nextCommandPhase,
+            ack_result: nextCommandPhase === "confirmed" ? 0 : 2,
+            detail: nextCommandDetail,
+            issued_ms: clockMs,
+          },
+        };
+      },
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const graphqlClient: GraphQLClient = {
+      endpoint: "/graph-gateway/graphql",
+      entity: vi.fn(),
+      entitiesByPrefix: vi.fn(),
+      entitiesByPredicate: vi.fn(),
+      pathSearch: vi.fn(),
+    };
+    const app = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        graphqlClient,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    const flushMicro = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    };
+
+    try {
+      // 1. Fleet workspace (CopWorkspace) does NOT mount Mission toggle; Vehicle (PilotWorkspace) DOES.
+      expect(
+        hostEl.querySelector('[data-testid="mission-drawer-toggle"]'),
+      ).toBeNull();
+
+      viewportStore.setWorkspace("pilot");
+      viewportStore.selectEntity(quad1.id);
+      flushSync();
+
+      const missionToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-drawer-toggle"]',
+      );
+      expect(missionToggle).not.toBeNull();
+
+      // Mutual exclusion with Draw drawer + Escape focus return.
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="whiteboard-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="whiteboard-drawer"]'),
+      ).not.toBeNull();
+      missionToggle!.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="whiteboard-drawer"]'),
+      ).toBeNull();
+      const drawer = hostEl.querySelector<HTMLElement>(
+        '[data-testid="mission-drawer"]',
+      );
+      expect(drawer).not.toBeNull();
+
+      // Omitted unrequested UI buttons: zero Read Plan or mission-set-current controls.
+      expect(drawer!.textContent).not.toContain("Read Plan");
+      expect(drawer!.textContent).not.toContain("Set Current");
+
+      // Quadcopter #1 (sitl-local): explicit 2D-SITL denial reason + disabled controls.
+      expect(
+        hostEl.querySelector('[data-testid="mission-domain-denial-reason"]')
+          ?.textContent,
+      ).toContain("Quadcopter");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      // Escape inside drawer closes it and returns focus to mission-drawer-toggle.
+      drawer!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      flushSync();
+      expect(hostEl.querySelector('[data-testid="mission-drawer"]')).toBeNull();
+      expect(document.activeElement).toBe(missionToggle);
+
+      // Re-open drawer: Rover A (mesh-high-rate) shows sitl-local tier denial; SurfaceBoat #3 (sitl-local) enables 2D mission planning.
+      missionToggle!.click();
+      viewportStore.selectEntity(roverA.id);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-tier-denial-reason"]')
+          ?.textContent,
+      ).toContain("sitl-local");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      viewportStore.selectEntity(boat3.id);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-domain-denial-reason"]'),
+      ).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="mission-tier-denial-reason"]'),
+      ).toBeNull();
+
+      // External contact and poisoned vehicle withhold mission buttons completely.
+      viewportStore.selectEntity(contactId);
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-withheld-notice"]')
+          ?.textContent,
+      ).toContain("External COP contact");
+      expect(
+        hostEl.querySelector('[data-testid="mission-start-btn"]'),
+      ).toBeNull();
+
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: boat3.id,
+          revision: rev++,
+          error: "corrupt triple",
+        }),
+      );
+      viewportStore.selectEntity(boat3.id);
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-withheld-notice"]')
+          ?.textContent,
+      ).toContain("poisoned");
+      expect(
+        hostEl.querySelector('[data-testid="mission-start-btn"]'),
+      ).toBeNull();
+
+      // 2. Colliding Rover B (sitl-local): engage teleop on PilotWorkspace's ControlPanel, then verify Mission drawer
+      //    shares PilotWorkspace's actuationController (releasing teleop on Start), stages vertices on TacticalCanvas
+      //    without deselecting Rover B or mutating COP_LAYERS URL hash, isolates <vkey> upload/clear from Rover A,
+      //    and surfaces 409 MAV_MISSION_DENIED + commit_unknown with zero retries!
+      viewportStore.selectEntity(roverB.id);
+      flushSync();
+
+      // Anchor TacticalCanvas origin via NedGridAdapter mount test for deterministic click projection + !originAnchored Pause invariant.
+    } finally {
+      unmount(app);
+      hostEl.remove();
+    }
+
+    // Mount TacticalCanvas + shared ActuationController with NedGridAdapter to test real map click vertex placement without target deselection, <vkey>-isolated upload/clear, teleop release on Start, !originAnchored Pause safety invariant, 409 active-clear denial, and commit_unknown zero-retry banner.
+    const rafHooks: { current: FrameRequestCallback | null } = {
+      current: null,
+    };
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        rafHooks.current = cb;
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    const canvasHost = document.createElement("div");
+    Object.defineProperty(canvasHost, "clientWidth", { value: 640 });
+    Object.defineProperty(canvasHost, "clientHeight", { value: 480 });
+    document.body.appendChild(canvasHost);
+
+    const adapter = new NedGridAdapter({
+      widthPx: 640,
+      heightPx: 480,
+      centerNed: [0, 0],
+      zoomPxPerM: 4,
+    });
+
+    const sharedController = createActuationController({
+      telemetryStore,
+      skgStore,
+      client: controlClient,
+      now: () => clockMs,
+    });
+
+    viewportStore.selectEntity(roverB.id);
+    const hashBeforeMission = viewportStore.toUrlHash();
+
+    // Also upgrade roverA to sitl-local so we can verify colliding-peer <vkey> upload isolation between roverA and roverB!
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "put",
+        bucket: "ENTITY_STATES",
+        key: roverA.id,
+        revision: rev++,
+        payload: buildVehicleStoredPayload(
+          2,
+          {
+            "uxs.domain.kind": "rover",
+            "uxs.link.tier": "sitl-local",
+            "uxs.health.armed": true,
+            "uxs.authority.state": "companion-teleop",
+            "uxs.mode.companion": "teleop-velocity",
+          },
+          { vehicleKey: roverAKey, observedAt: obsIso() },
+        ),
+      }),
+    );
+
+    const canvasApp = mount(TacticalCanvas, {
+      target: canvasHost,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        actuationController: sharedController,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      const overlay =
+        canvasHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 480,
+        width: 640,
+        height: 480,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+
+      // Run 1 rAF tick so reconcileSharedOriginAndStatuses anchors originAnchored=true from the co-registered SKG fleet poses!
+      rafHooks.current?.(clockMs + 10);
+      flushSync();
+
+      expect(
+        canvasHost
+          .querySelector('[data-testid="tactical-viewport"]')
+          ?.getAttribute("data-origin-anchored"),
+      ).toBe("true");
+
+      // Open Mission drawer on TacticalCanvas and click Draw Area.
+      canvasHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      expect(
+        canvasHost.querySelector('[data-testid="mission-target-label"]')
+          ?.textContent,
+      ).toContain("UXS #2 · 127.0.0.1:14562");
+
+      canvasHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!
+        .click();
+      flushSync();
+
+      // Click 4 convex corners on .safety-hud-canvas (~40m x 40m box around center (320, 240) at 4 px/m)
+      // and verify clicks stage vertices WITHOUT changing selectedEntityId or mutating COP_LAYERS URL hashes!
+      const clickCanvasAt = (x: number, y: number) => {
+        overlay.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+        overlay.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+      };
+      clickCanvasAt(260, 180);
+      clickCanvasAt(380, 180);
+      clickCanvasAt(380, 300);
+      clickCanvasAt(260, 300);
+      flushSync();
+
+      expect(viewportStore.selectedEntityId).toBe(roverB.id);
+      expect(viewportStore.toUrlHash()).toBe(hashBeforeMission);
+      expect(
+        canvasHost.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("4 corners placed");
+
+      // Generate sweep + Upload Plan scopes strictly to roverBKey (never leaking to colliding peer roverAKey).
+      canvasHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        canvasHost.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("waypoints staged");
+
+      canvasHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0]?.vehicle_id).toBe(roverBKey);
+      expect(uploads[0]!.items.length).toBeGreaterThan(0);
+      expect(
+        canvasHost.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).toContain("read-back confirmed");
+
+      // Switch to colliding peer roverA: roverA has NO local upload or draft!
+      viewportStore.selectEntity(roverA.id);
+      flushSync();
+      expect(
+        canvasHost.querySelector('[data-testid="mission-target-label"]')
+          ?.textContent,
+      ).toContain("UXS #2 · 127.0.0.1:14561");
+      expect(
+        canvasHost.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).toContain("No local plan upload");
+
+      // Switch back to roverB, engage #84 teleop on sharedController, click Start -> releases teleop and sends 1 mission-start!
+      viewportStore.selectEntity(roverB.id);
+      flushSync();
+      expect(
+        await sharedController.engageTeleop(
+          skgStore.getCommandableVehicle(roverB.id),
+        ),
+      ).toBe(true);
+      expect(sharedController.engaged).toBe(true);
+
+      canvasHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-start-btn"]')!
+        .click();
+      await flushMicro();
+      expect(sharedController.engaged).toBe(false);
+      expect(commands.at(-1)).toMatchObject({
+        sysid: 2,
+        vehicle_id: roverBKey,
+        action: "mission-start",
+      });
+
+      // Push WS #2 SKG active mission progress on roverB and render 1 rAF tick to exercise drawMissionOverlay.
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: roverB.id,
+          revision: rev++,
+          payload: {
+            ...roverB,
+            triples: [
+              ...roverB.triples,
+              {
+                subject: roverB.id,
+                predicate: "uxs.mission.state",
+                object: "active",
+                source: "mavlink",
+                timestamp: obsIso(),
+                confidence: 1,
+              },
+              {
+                subject: roverB.id,
+                predicate: "uxs.mission.seq",
+                object: 1,
+                source: "mavlink",
+                timestamp: obsIso(),
+                confidence: 1,
+              },
+              {
+                subject: roverB.id,
+                predicate: "uxs.mission.total",
+                object: 4,
+                source: "mavlink",
+                timestamp: obsIso(),
+                confidence: 1,
+              },
+              {
+                subject: roverB.id,
+                predicate: "uxs.mission.reachedseq",
+                object: 0,
+                source: "mavlink",
+                timestamp: obsIso(),
+                confidence: 1,
+              },
+            ],
+          },
+        }),
+      );
+      flushSync();
+      rafHooks.current?.(clockMs + 16);
+
+      expect(
+        canvasHost.querySelector('[data-testid="mission-state-label"]')
+          ?.textContent,
+      ).toBe("Active");
+      expect(
+        canvasHost.querySelector('[data-testid="mission-waypoint-progress"]')
+          ?.textContent,
+      ).toContain("WP 2 / 4");
+      expect(
+        canvasHost.querySelector('[data-testid="mission-reached-progress"]')
+          ?.textContent,
+      ).toContain("WP 1");
+
+      // Attempting Clear Plan while Active surfaces 409 MAV_MISSION_DENIED in alert banner without clearing committedWaypoints.
+      failClearDenied = true;
+      canvasHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(
+        canvasHost.querySelector('[data-testid="mission-error-banner"]')
+          ?.textContent,
+      ).toContain("MAV_MISSION_DENIED");
+
+      // Dropped-ACK commit_unknown on Pause surfaces COMMIT_UNKNOWN_BANNER_TEXT with zero #76 retries.
+      nextCommandPhase = "commit_unknown";
+      nextCommandDetail = "";
+      const cmdsBeforePause = commands.length;
+      canvasHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
+        .click();
+      await flushMicro();
+      expect(commands).toHaveLength(cmdsBeforePause + 1);
+      expect(
+        canvasHost.querySelector(
+          '[data-testid="mission-commit-unknown-banner"]',
+        )?.textContent,
+      ).toContain(COMMIT_UNKNOWN_BANNER_TEXT);
+
+      expect(viewportStore.toUrlHash()).toBe(hashBeforeMission);
+    } finally {
+      unmount(canvasApp);
+      canvasHost.remove();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+
+    // Finally verify !originAnchored during an active mission disables ONLY Draw Area and NEVER disables Pause!
+    const unanchoredHost = document.createElement("div");
+    document.body.appendChild(unanchoredHost);
+    const unanchoredApp = mount(MissionPlannerDrawer, {
+      target: unanchoredHost,
+      props: {
+        open: true,
+        drawerId: "unanchored-mission-drawer",
+        selectedEntity: skgStore.getEntity(roverB.id),
+        telemetryStore,
+        skgStore,
+        actuationController: sharedController,
+        controlClient,
+        originAnchored: false,
+        drawActive: false,
+        draftVertices: [],
+        candidateWaypoints: [],
+        candidateMeta: null,
+        committedWaypoints: null,
+        onToggleDraw: () => {},
+        onClearDraft: () => {},
+        onStageCandidate: () => {},
+        onCommittedUpdate: () => {},
+        onClose: () => {},
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      expect(
+        unanchoredHost.querySelector('[data-testid="mission-origin-reason"]'),
+      ).not.toBeNull();
+      expect(
+        unanchoredHost.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )?.disabled,
+      ).toBe(true);
+      expect(
+        unanchoredHost.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-pause-btn"]',
+        )?.disabled,
+      ).toBe(false);
+    } finally {
+      unmount(unanchoredApp);
+      unanchoredHost.remove();
+      sharedController.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
     }
   });
 });

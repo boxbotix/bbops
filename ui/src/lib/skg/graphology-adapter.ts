@@ -471,6 +471,39 @@ export function formatTransitionEvent(
         detail: `${ev.link_tier} · ${ev.authority}`,
         timestamp: ev.timestamp,
       };
+    case "mission_current_edge": {
+      const m = ev.mission;
+      const progress =
+        m && m.state !== "no-mission" && m.total > 0 && m.total <= 128
+          ? `${m.state} · WP ${m.seq + 1}/${m.total}`
+          : (m?.state ?? "mission");
+      return {
+        key,
+        sysid: ev.sysid,
+        entityId: ev.entity_id,
+        kind: ev.kind,
+        severity: "nominal",
+        headline: `SYS#${ev.sysid} MISSION`,
+        detail: `${progress}${reasonSuffix}`,
+        timestamp: ev.timestamp,
+      };
+    }
+    case "mission_item_reached": {
+      const m = ev.mission;
+      const wpLabel =
+        m && m.reached_seq >= 0 ? `WP ${m.reached_seq + 1}` : "waypoint";
+      const statePrefix = m ? `${m.state} · ` : "";
+      return {
+        key,
+        sysid: ev.sysid,
+        entityId: ev.entity_id,
+        kind: ev.kind,
+        severity: "nominal",
+        headline: `SYS#${ev.sysid} WP REACHED`,
+        detail: `${statePrefix}${wpLabel}${reasonSuffix}`,
+        timestamp: ev.timestamp,
+      };
+    }
     case "heartbeat_edge": {
       const severity: SafetyBadgeSeverity =
         ev.authority === "mcu-failsafe"

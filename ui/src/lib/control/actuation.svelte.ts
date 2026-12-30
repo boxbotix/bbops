@@ -23,6 +23,7 @@ import {
   resolveDisarmGuardState,
   resolveVehicleEndpoint,
 } from "../hud/view-model";
+import type { MissionWaypoint } from "../mission/survey";
 import type {
   CopEntityState,
   SkgStore,
@@ -54,6 +55,8 @@ import {
 export const CONTROL_COMMAND_PATH = "/control/command";
 export const CONTROL_TELEOP_PATH = "/control/teleop";
 export const CONTROL_STATUS_PATH = "/control/status";
+export const CONTROL_MISSION_UPLOAD_PATH = "/control/mission/upload";
+export const CONTROL_MISSION_CLEAR_PATH = "/control/mission/clear";
 export const DEFAULT_SIGNING_HOLDOFF_MS = 5000;
 const SIGNING_COUNTDOWN_TICK_MS = 100;
 const SIGNING_STATUS_RETRY_MS = 250;
@@ -82,6 +85,9 @@ export const DISCRETE_COMMAND_ACTIONS = [
   "hold-position",
   "mode-teleop",
   "mode-autonomous",
+  "mission-start",
+  "mission-pause",
+  "mission-continue",
   "sitl-companion-blackout",
   "sitl-crsf-override",
   "sitl-cross-current",
@@ -182,6 +188,32 @@ export type ControlResponse<T> =
   | { readonly ok: true; readonly result: T }
   | { readonly ok: false; readonly error: ControlErrorDetail };
 
+export interface ControlMissionUploadRequest {
+  readonly sysid?: number;
+  readonly vehicle_id?: string;
+  readonly items: readonly MissionWaypoint[];
+}
+
+export interface ControlMissionUploadWireResult {
+  readonly vehicle_id?: string;
+  readonly entity_id?: string;
+  readonly endpoint?: string;
+  readonly sysid: number;
+  readonly count: number;
+}
+
+export interface ControlMissionClearRequest {
+  readonly sysid?: number;
+  readonly vehicle_id?: string;
+}
+
+export interface ControlMissionClearWireResult {
+  readonly vehicle_id?: string;
+  readonly entity_id?: string;
+  readonly endpoint?: string;
+  readonly sysid: number;
+}
+
 export interface ControlClient {
   submitCommand(
     req: ControlCommandRequest,
@@ -194,6 +226,12 @@ export interface ControlClient {
     sysid?: number,
     vehicleId?: string,
   ): Promise<ControlResponse<ControlStatusWireResult>>;
+  uploadMission?(
+    req: ControlMissionUploadRequest,
+  ): Promise<ControlResponse<ControlMissionUploadWireResult>>;
+  clearMission?(
+    req: ControlMissionClearRequest,
+  ): Promise<ControlResponse<ControlMissionClearWireResult>>;
 }
 
 export interface CreateControlClientOptions {
@@ -515,6 +553,20 @@ export function createControlClient(
       return getControlJson<ControlStatusWireResult>(
         fetchImpl,
         `${baseUrl}${CONTROL_STATUS_PATH}${qs}`,
+      );
+    },
+    uploadMission(req) {
+      return postControlJson<ControlMissionUploadWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_MISSION_UPLOAD_PATH}`,
+        req,
+      );
+    },
+    clearMission(req) {
+      return postControlJson<ControlMissionClearWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_MISSION_CLEAR_PATH}`,
+        req,
       );
     },
   };
@@ -3604,7 +3656,9 @@ export function createActuationController(
     if (
       action === "arm" ||
       action === "mode-teleop" ||
-      action === "mode-autonomous"
+      action === "mode-autonomous" ||
+      action === "mission-start" ||
+      action === "mission-continue"
     ) {
       const gateReason = computeSigningMotionGateReason();
       if (gateReason !== null) {
@@ -3628,7 +3682,10 @@ export function createActuationController(
       engagedVehicleKey === vkey &&
       (action === "disarm" ||
         action === "hold-position" ||
-        action === "mode-autonomous")
+        action === "mode-autonomous" ||
+        action === "mission-start" ||
+        action === "mission-pause" ||
+        action === "mission-continue")
     ) {
       await disengageTeleop({ sendZero: false });
     }

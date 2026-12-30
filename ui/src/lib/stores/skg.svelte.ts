@@ -19,7 +19,10 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  MAX_MISSION_WIRE_SEQ,
+  MISSION_UNREACHED_SEQ,
   type UxsDomainKind,
+  type UxsMissionState,
   isCompanionMode,
   isControlAuthority,
   isFiniteNumber,
@@ -27,6 +30,7 @@ import {
   isNonNegativeInt,
   isRecord,
   isUxsDomainKind,
+  isUxsMissionState,
   isValidEntityIdString,
   isValidHeadingDeg,
   isValidLatLon,
@@ -144,6 +148,17 @@ export interface CopEntityBase {
   triples: readonly SkgTriple[];
 }
 
+export interface VehicleMissionState {
+  readonly hasMission: boolean;
+  readonly state: UxsMissionState;
+  readonly seq: number;
+  readonly total: number;
+  readonly hasMissionReached: boolean;
+  readonly reachedSeq: number;
+  readonly missionObservedAt: string | null;
+  readonly missionReachedObservedAt: string | null;
+}
+
 export interface VehicleEntityState extends CopEntityBase {
   kind: "uxs-vehicle";
   org: string;
@@ -168,6 +183,7 @@ export interface VehicleEntityState extends CopEntityBase {
     longitude: number;
     altitude: number;
   };
+  mission?: VehicleMissionState;
   hasSysStatus?: boolean;
   hasAttitude?: boolean;
   hasLocalPos?: boolean;
@@ -1071,6 +1087,52 @@ export function parseCopEntityState(
         isMeasuredSkgAssertion(hdgTriple) &&
         (hdgTriple.context === "measured" || headingDeg !== 0 || hasAttitude);
 
+      const missionStateTriple = byPredicate["uxs.mission.state"];
+      const missionSeqTriple = byPredicate["uxs.mission.seq"];
+      const missionTotalTriple = byPredicate["uxs.mission.total"];
+      const missionReachedTriple = byPredicate["uxs.mission.reachedseq"];
+      const rawMissionState = missionStateTriple?.object;
+      const rawMissionSeq = missionSeqTriple?.object;
+      const rawMissionTotal = missionTotalTriple?.object;
+      const hasMission =
+        isMeasuredSkgAssertion(missionStateTriple) &&
+        isMeasuredSkgAssertion(missionSeqTriple) &&
+        isMeasuredSkgAssertion(missionTotalTriple) &&
+        isUxsMissionState(rawMissionState) &&
+        isNonNegativeInt(rawMissionSeq) &&
+        rawMissionSeq <= MAX_MISSION_WIRE_SEQ &&
+        isNonNegativeInt(rawMissionTotal) &&
+        rawMissionTotal <= MAX_MISSION_WIRE_SEQ;
+      const latestMissionTriple = hasMission
+        ? selectWinningTriple(
+            selectWinningTriple(missionStateTriple, missionSeqTriple),
+            missionTotalTriple,
+          )
+        : undefined;
+      const missionObservedAt = hasMission
+        ? normalizeKnownTimestamp(latestMissionTriple?.timestamp)
+        : null;
+
+      const rawReachedSeq = missionReachedTriple?.object;
+      const hasMissionReached =
+        isMeasuredSkgAssertion(missionReachedTriple) &&
+        isNonNegativeInt(rawReachedSeq) &&
+        rawReachedSeq <= MAX_MISSION_WIRE_SEQ;
+      const missionReachedObservedAt = hasMissionReached
+        ? normalizeKnownTimestamp(missionReachedTriple?.timestamp)
+        : null;
+
+      const mission: VehicleMissionState = {
+        hasMission,
+        state: hasMission ? rawMissionState : "unknown",
+        seq: hasMission ? rawMissionSeq : 0,
+        total: hasMission ? rawMissionTotal : 0,
+        hasMissionReached,
+        reachedSeq: hasMissionReached ? rawReachedSeq : MISSION_UNREACHED_SEQ,
+        missionObservedAt,
+        missionReachedObservedAt,
+      };
+
       const poseObservedAt = normalizeKnownTimestamp(
         latestPoseTriple?.timestamp,
       );
@@ -1141,6 +1203,7 @@ export function parseCopEntityState(
           longitude: lon,
           altitude: alt,
         },
+        mission,
       };
     }
   }
