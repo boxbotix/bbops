@@ -12,6 +12,7 @@ Track: design (adds a new Requirement and modifies existing store and browser E2
 Issue: #165
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:d9ff27b0fd53
 
 ## Why
 

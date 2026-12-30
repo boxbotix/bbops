@@ -1,7 +1,6 @@
 ## 1. Proposal Approval Gate
 
 - [ ] 1. Obtain owner or Hold-my-beer judge approval on `proposal.md`, `design.md`, and `specs/cop-ui/spec.md` before starting implementation (premise: `openspec/changes/m5-3-mission-planner-ui-165/proposal.md:1-34`, `openspec/changes/m5-3-mission-planner-ui-165/design.md:1-59`; check: `ateam state spec-check` exits 0 with zero warnings and `Approved-by:` or `Judged-by:` matches `ateam state spec-queue` digest; touches zero gate files).
-  Hold: OPEN-Q proposal awaits owner approval
 
 ## 2. Full-Swath Clean-Room Convex Lawnmower Survey Generator
 
