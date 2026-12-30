@@ -11,7 +11,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (adds a new Requirement under `openspec/specs/uxs-control/spec.md`, modifies requirements across three capabilities under `openspec/specs/`: `mavlink-ingest`, `uxs-control`, and `host-runtime`, and adds exported `internal/uxsvocab`, `internal/mavlink`, `internal/control`, and `internal/sitldrift` surface).
 Issue: #167
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-30) sha256:1b5f3f621034
 
 ## Why
 
