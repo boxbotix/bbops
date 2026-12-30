@@ -14,6 +14,7 @@
   import MissionPlannerDrawer, {
     type MissionCandidateMeta,
     type MissionCommittedUpdateMeta,
+    type MissionObservationBaseline,
   } from "$lib/components/MissionPlannerDrawer.svelte";
   import WhiteboardTools, {
     type DrawToolMode,
@@ -269,11 +270,7 @@
 
   interface MissionCommittedEntry {
     readonly waypoints: readonly MissionWaypoint[];
-    readonly baselineHasMission: boolean;
-    readonly baselineState: string | null;
-    readonly baselineTotal: number | null;
-    readonly baselineMissionObservedAt: string | null;
-    readonly baselineVehicleObservedAt: string | null;
+    readonly preUpload: MissionObservationBaseline;
     readonly acknowledgedBySkg: boolean;
   }
 
@@ -295,31 +292,64 @@
   >();
   const missionCommittedByKey = new SvelteMap<string, MissionCommittedEntry>();
 
+  function isSameAsPreUploadBaseline(
+    pre: MissionObservationBaseline,
+    m: VehicleEntityState["mission"],
+  ): boolean {
+    if (!pre.hasMission || m?.hasMission !== true) {
+      return false;
+    }
+    return (
+      m.state === pre.state &&
+      m.seq === pre.seq &&
+      m.total === pre.total &&
+      (m.missionObservedAt ?? null) === pre.missionObservedAt &&
+      m.hasMissionReached === pre.hasMissionReached &&
+      m.reachedSeq === pre.reachedSeq &&
+      (m.missionReachedObservedAt ?? null) === pre.reachedObservedAt
+    );
+  }
+
+  function isCommittedEntryAcknowledgedByVehicle(
+    committed: MissionCommittedEntry,
+    vehicle: VehicleEntityState | null,
+  ): boolean {
+    if (committed.acknowledgedBySkg) {
+      return true;
+    }
+    if (!vehicle || vehicle.poisoned || vehicle.mission?.hasMission !== true) {
+      return false;
+    }
+    const m = vehicle.mission;
+    if (m.state === "no-mission" || m.state === "unknown") {
+      return false;
+    }
+    if (isSameAsPreUploadBaseline(committed.preUpload, m)) {
+      return false;
+    }
+    return m.total === committed.waypoints.length;
+  }
+
   function isCommittedEntryValidForVehicle(
     committed: MissionCommittedEntry,
     vehicle: VehicleEntityState | null,
   ): boolean {
-    if (!vehicle || vehicle.mission?.hasMission !== true) {
+    if (!vehicle || vehicle.poisoned || vehicle.mission?.hasMission !== true) {
       return true;
     }
     const m = vehicle.mission;
-    const curObsAt = m.missionObservedAt ?? null;
-    const sameAsBaseline =
-      committed.baselineHasMission &&
-      m.state === committed.baselineState &&
-      m.total === committed.baselineTotal &&
-      curObsAt === committed.baselineMissionObservedAt;
+    const sameAsPreUpload = isSameAsPreUploadBaseline(committed.preUpload, m);
 
     if (m.state === "no-mission") {
       if (committed.acknowledgedBySkg) {
         return false;
       }
-      if (committed.baselineHasMission) {
-        return sameAsBaseline;
+      if (committed.preUpload.hasMission) {
+        return sameAsPreUpload;
       }
-      const curObsMs = parseIsoTimestampMs(curObsAt);
+      const curObsMs = parseIsoTimestampMs(m.missionObservedAt ?? null);
       const baseVehObsMs = parseIsoTimestampMs(
-        committed.baselineVehicleObservedAt,
+        committed.preUpload.vehicleObservedAt,
       );
       return !(
         curObsMs !== null &&
@@ -328,10 +358,10 @@
       );
     }
     if (m.state !== "unknown") {
-      if (m.total === committed.waypoints.length) {
+      if (!committed.acknowledgedBySkg && sameAsPreUpload) {
         return true;
       }
-      return !(committed.acknowledgedBySkg || !sameAsBaseline);
+      return m.total === committed.waypoints.length;
     }
     return true;
   }
@@ -372,6 +402,14 @@
     }
     return entry;
   });
+  const activeMissionProgressAttributed = $derived(
+    activeMissionCommitted === null
+      ? true
+      : isCommittedEntryAcknowledgedByVehicle(
+          activeMissionCommitted,
+          selectedCommandableMissionVehicle,
+        ),
+  );
 
   $effect(() => {
     if (videoPrimary && missionDrawActive) {
@@ -385,24 +423,33 @@
       const vkey = resolveVehicleKey(v);
       liveKeys.add(vkey);
       const committed = missionCommittedByKey.get(vkey);
-      if (committed !== undefined && v.mission?.hasMission === true) {
+      if (
+        committed !== undefined &&
+        !v.poisoned &&
+        v.mission?.hasMission === true
+      ) {
         if (!isCommittedEntryValidForVehicle(committed, v)) {
           missionCommittedByKey.delete(vkey);
         } else {
           const m = v.mission;
-          if (m.state === "no-mission" && !committed.baselineHasMission) {
+          if (m.state === "no-mission" && !committed.preUpload.hasMission) {
             missionCommittedByKey.set(vkey, {
               ...committed,
-              baselineHasMission: true,
-              baselineState: "no-mission",
-              baselineTotal: m.total,
-              baselineMissionObservedAt: m.missionObservedAt ?? null,
+              preUpload: {
+                hasMission: true,
+                state: "no-mission",
+                seq: m.seq,
+                total: m.total,
+                missionObservedAt: m.missionObservedAt ?? null,
+                hasMissionReached: m.hasMissionReached,
+                reachedSeq: m.reachedSeq,
+                reachedObservedAt: m.missionReachedObservedAt ?? null,
+                vehicleObservedAt: committed.preUpload.vehicleObservedAt,
+              },
             });
           } else if (
-            m.state !== "no-mission" &&
-            m.state !== "unknown" &&
-            m.total === committed.waypoints.length &&
-            !committed.acknowledgedBySkg
+            !committed.acknowledgedBySkg &&
+            isCommittedEntryAcknowledgedByVehicle(committed, v)
           ) {
             missionCommittedByKey.set(vkey, {
               ...committed,
@@ -2269,8 +2316,16 @@
           projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7),
         );
         const m = selectedCommandableMissionVehicle.mission;
-        const isComplete = m?.hasMission === true && m.state === "complete";
+        const progressAttributed = isCommittedEntryAcknowledgedByVehicle(
+          activeMissionCommitted,
+          selectedCommandableMissionVehicle,
+        );
+        const isComplete =
+          progressAttributed &&
+          m?.hasMission === true &&
+          m.state === "complete";
         const activeSeq =
+          progressAttributed &&
           m?.hasMission === true &&
           (m.state === "active" ||
             m.state === "paused" ||
@@ -2278,8 +2333,10 @@
             ? m.seq
             : -1;
         // Reached progression derives strictly from measured #46 MISSION_ITEM_REACHED
-        // (`uxs.mission.reachedseq`), never inferred from activeSeq - 1 or complete.
+        // (`uxs.mission.reachedseq`) attributed to the confirmed plan, never inferred
+        // from activeSeq - 1, complete, or an unchanged pre-upload mission observation.
         const highestReached =
+          progressAttributed &&
           m?.hasMission === true &&
           m.state !== "no-mission" &&
           m.hasMissionReached === true &&
@@ -4118,6 +4175,7 @@
         candidateWaypoints={activeMissionCandidate?.waypoints ?? []}
         candidateMeta={activeMissionCandidate?.meta ?? null}
         committedWaypoints={activeMissionCommitted?.waypoints ?? null}
+        committedProgressAttributed={activeMissionProgressAttributed}
         onToggleDraw={(next) => {
           missionDrawActive = next;
         }}
@@ -4144,20 +4202,28 @@
           meta: MissionCommittedUpdateMeta,
         ) => {
           if (waypoints !== null && waypoints.length > 0) {
-            missionCommittedByKey.set(vkey, {
+            const liveVeh =
+              skgStore.vehicles.find(
+                (v) => !v.poisoned && resolveVehicleKey(v) === vkey,
+              ) ?? null;
+            const provisional: MissionCommittedEntry = {
               waypoints,
-              baselineHasMission: meta.baselineHasMission,
-              baselineState: meta.baselineState,
-              baselineTotal: meta.baselineTotal,
-              baselineMissionObservedAt: meta.baselineMissionObservedAt,
-              baselineVehicleObservedAt: meta.baselineVehicleObservedAt,
-              acknowledgedBySkg:
-                meta.baselineHasMission &&
-                meta.baselineState !== null &&
-                meta.baselineState !== "no-mission" &&
-                meta.baselineState !== "unknown" &&
-                meta.baselineTotal === waypoints.length,
-            });
+              preUpload: meta.preUpload,
+              acknowledgedBySkg: false,
+            };
+            const acknowledgedBySkg = isCommittedEntryAcknowledgedByVehicle(
+              provisional,
+              liveVeh,
+            );
+            const nextEntry: MissionCommittedEntry = {
+              ...provisional,
+              acknowledgedBySkg,
+            };
+            if (isCommittedEntryValidForVehicle(nextEntry, liveVeh)) {
+              missionCommittedByKey.set(vkey, nextEntry);
+            } else {
+              missionCommittedByKey.delete(vkey);
+            }
           } else {
             missionCommittedByKey.delete(vkey);
           }

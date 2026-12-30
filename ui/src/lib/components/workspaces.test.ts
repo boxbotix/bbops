@@ -15289,4 +15289,899 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("retires prior route confirmation on post-mutation 4xx/2xx/5xx errors and poisoned-target completions while preserving deterministic active-run denials, scopes reached/active markers and Resume to post-upload SKG observations across same and different plan lengths on both sides of HTTP completion, and rejects blank numeric fields", async () => {
+    let clockMs = Date.parse("2026-12-30T18:00:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const roverKey = "v4-127-0-0-1-p14562-s2";
+    const roverId = `boxbotix.local.robotics.uxs.vehicle.${roverKey}`;
+    let rev = 1;
+
+    const putRoverMission = (
+      missionPredicates: Record<string, unknown>,
+      missionObsIso: string,
+    ) => {
+      const obsIso = new Date(clockMs - 10).toISOString();
+      const base = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 0,
+          ...missionPredicates,
+        },
+        { vehicleKey: roverKey, observedAt: obsIso },
+      );
+      const patchedTriples = base.triples.map((t) =>
+        t.predicate.startsWith("uxs.mission.")
+          ? { ...t, timestamp: missionObsIso }
+          : t,
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: base.id,
+          revision: rev++,
+          payload: { ...base, triples: patchedTriples },
+        }),
+      );
+    };
+
+    const putPoisonedRover = () => {
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "poisoned",
+          bucket: "ENTITY_STATES",
+          key: roverId,
+          revision: rev++,
+          error: "corrupt kv record",
+        }),
+      );
+    };
+
+    putRoverMission(
+      {
+        "uxs.mission.state": "no-mission",
+        "uxs.mission.seq": 0,
+        "uxs.mission.total": 0,
+      },
+      new Date(clockMs - 500).toISOString(),
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+    ws1Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "kinematics",
+        sysid: 2,
+        vehicle_key: roverKey,
+        endpoint: "127.0.0.1:14562",
+        seq: 1,
+        timestamp_ms: clockMs - 5,
+        ned: [0, 0, 0],
+        vel: [0, 0, 0],
+        att: [0, 0, 0],
+      }),
+    );
+
+    const deferredUploads: Array<{
+      readonly req: ControlMissionUploadRequest;
+      resolve: (
+        resp: Awaited<ReturnType<NonNullable<ControlClient["uploadMission"]>>>,
+      ) => void;
+    }> = [];
+    const deferredClears: Array<{
+      readonly req: ControlMissionClearRequest;
+      resolve: (
+        resp: Awaited<ReturnType<NonNullable<ControlClient["clearMission"]>>>,
+      ) => void;
+    }> = [];
+    let deferUploads = false;
+    let deferClears = false;
+    let nextUploadResp: Awaited<
+      ReturnType<NonNullable<ControlClient["uploadMission"]>>
+    > | null = null;
+    let nextClearResp: Awaited<
+      ReturnType<NonNullable<ControlClient["clearMission"]>>
+    > | null = null;
+    const uploadedPlans: ControlMissionUploadRequest[] = [];
+
+    const controlClient: ControlClient = {
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            lease_active: !req.stop,
+            expires_ms: clockMs + 240,
+          },
+        };
+      },
+      async submitCommand(req) {
+        return {
+          ok: true,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.r2c${rev++}`,
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            cmd_id: req.action === "mission-start" ? 300 : 193,
+            action: req.action,
+            phase: "confirmed",
+            ack_result: 0,
+            detail: "accepted",
+            issued_ms: clockMs,
+          },
+        };
+      },
+      uploadMission(req) {
+        uploadedPlans.push(req);
+        if (deferUploads) {
+          return new Promise((resolve) => {
+            deferredUploads.push({ req, resolve });
+          });
+        }
+        if (nextUploadResp !== null) {
+          const out = nextUploadResp;
+          nextUploadResp = null;
+          return Promise.resolve(out);
+        }
+        return Promise.resolve({
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+            count: req.items.length,
+          },
+        });
+      },
+      clearMission(req) {
+        if (deferClears) {
+          return new Promise((resolve) => {
+            deferredClears.push({ req, resolve });
+          });
+        }
+        if (nextClearResp !== null) {
+          const out = nextClearResp;
+          nextClearResp = null;
+          return Promise.resolve(out);
+        }
+        return Promise.resolve({
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+          },
+        });
+      },
+    };
+
+    interface PaintedStroke {
+      readonly points: ReadonlyArray<readonly [number, number]>;
+      readonly strokeStyle: string;
+      readonly lineDash: readonly number[];
+      readonly arcs: ReadonlyArray<{
+        readonly x: number;
+        readonly y: number;
+        readonly r: number;
+      }>;
+    }
+    const paintedStrokes: PaintedStroke[] = [];
+    const createRecording2dCtx = (): CanvasRenderingContext2D => {
+      let curPts: Array<readonly [number, number]> = [];
+      let curArcs: Array<{ x: number; y: number; r: number }> = [];
+      let curDash: number[] = [];
+      const stack: Array<{ strokeStyle: string; lineDash: number[] }> = [];
+      const state: Record<string, unknown> = {
+        strokeStyle: "#000000",
+        fillStyle: "#000000",
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: "12px monospace",
+        save() {
+          stack.push({
+            strokeStyle: String(state.strokeStyle),
+            lineDash: [...curDash],
+          });
+        },
+        restore() {
+          const top = stack.pop();
+          if (top) {
+            state.strokeStyle = top.strokeStyle;
+            curDash = top.lineDash;
+          }
+        },
+        clearRect() {
+          paintedStrokes.length = 0;
+        },
+        setLineDash(d: readonly number[]) {
+          curDash = [...d];
+        },
+        getLineDash() {
+          return [...curDash];
+        },
+        beginPath() {
+          curPts = [];
+          curArcs = [];
+        },
+        moveTo(x: number, y: number) {
+          curPts.push([x, y]);
+        },
+        lineTo(x: number, y: number) {
+          curPts.push([x, y]);
+        },
+        arc(x: number, y: number, r: number) {
+          curArcs.push({ x, y, r });
+        },
+        stroke() {
+          paintedStrokes.push({
+            points: [...curPts],
+            strokeStyle: String(state.strokeStyle).toLowerCase(),
+            lineDash: [...curDash],
+            arcs: [...curArcs],
+          });
+        },
+        measureText(text: string) {
+          return { width: text.length * 7 };
+        },
+      };
+      return new Proxy(state, {
+        get(target, prop) {
+          return prop in target ? target[prop as string] : () => {};
+        },
+        set(target, prop, val) {
+          target[prop as string] = val;
+          return true;
+        },
+      }) as unknown as CanvasRenderingContext2D;
+    };
+
+    const recCtx = createRecording2dCtx();
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((contextId: string) =>
+        contextId === "2d"
+          ? recCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+    const rafHooks: { current: FrameRequestCallback | null } = {
+      current: null,
+    };
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        rafHooks.current = cb;
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      client: controlClient,
+      now: () => clockMs,
+    });
+    const adapter = new NedGridAdapter({
+      widthPx: 640,
+      heightPx: 480,
+      zoomPxPerM: 4,
+    });
+    viewportStore.selectEntity(roverId);
+
+    const canvasApp = mount(TacticalCanvas, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        actuationController: controller,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      const overlay =
+        hostEl.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 480,
+        width: 640,
+        height: 480,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      const paintFrame = () => {
+        clockMs += 10;
+        rafHooks.current?.(clockMs);
+        flushSync();
+      };
+      const flushMicro = async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        flushSync();
+      };
+      const clickCanvasAt = (x: number, y: number) => {
+        overlay.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+        overlay.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+      };
+      const setField = (testId: string, val: string) => {
+        const el = hostEl.querySelector<HTMLInputElement>(
+          `[data-testid="${testId}"]`,
+        )!;
+        el.value = val;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        flushSync();
+      };
+      const countRemainingLegs = () =>
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#38bdf8" &&
+            s.lineDash.length === 0 &&
+            s.points.length === 2 &&
+            s.arcs.length === 0,
+        ).length;
+      const countReachedLegs = () =>
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#818cf8" &&
+            s.lineDash.length === 0 &&
+            s.points.length === 2 &&
+            s.arcs.length === 0,
+        ).length;
+      const countActiveTargetRings = () =>
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#a78bfa" &&
+            s.lineDash.length === 0 &&
+            s.arcs.length === 1 &&
+            s.arcs[0]!.r === 8,
+        ).length;
+
+      paintFrame();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      // Draw a 58m x 58m square (232px x 232px at 4 px/m: 204..436, 124..356 -> 6 tracks = 12 waypoints at 10m spacing, 20 tracks = 40 waypoints at 3m spacing).
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!
+        .click();
+      flushSync();
+      clickCanvasAt(204, 124);
+      clickCanvasAt(436, 124);
+      clickCanvasAt(436, 356);
+      clickCanvasAt(204, 356);
+      flushSync();
+
+      // --- Non-blocking cleanup check: clearing Heading or Spacing rejects generation instead of silently coercing "" -> 0 ---
+      setField("mission-spacing-input", "10");
+      setField("mission-heading-input", "90");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(false);
+
+      setField("mission-heading-input", "");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(true);
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-error-banner"]')
+          ?.textContent,
+      ).toContain("required numeric values");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      setField("mission-heading-input", "90");
+      setField("mission-spacing-input", "   ");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-error-banner"]')
+          ?.textContent,
+      ).toContain("required numeric values");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      // --- Finding 1A: Post-mutation 4xx/2xx/5xx errors on equal-count replacement Upload AND Clear retire old legs & confirmation ---
+      const stageAndConfirm90Deg12Wps = async () => {
+        setField("mission-spacing-input", "10");
+        setField("mission-heading-input", "90");
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="mission-generate-btn"]',
+          )!
+          .click();
+        flushSync();
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="mission-upload-btn"]',
+          )!
+          .click();
+        await flushMicro();
+        const count = uploadedPlans.at(-1)!.items.length;
+        expect(count).toBe(12);
+        paintFrame();
+        expect(countRemainingLegs()).toBe(11);
+        expect(
+          hostEl.querySelector('[data-testid="mission-transfer-status"]')
+            ?.textContent,
+        ).toContain("Uploaded 12 waypoints (read-back confirmed)");
+      };
+
+      const postMutationErrors: ReadonlyArray<{
+        readonly code: string;
+        readonly status: number;
+        readonly message: string;
+      }> = [
+        {
+          code: "vehicle_link_lost",
+          status: 409,
+          message: "link lost during read-back",
+        },
+        {
+          code: "authority_preempted",
+          status: 409,
+          message: "CRSF override during read-back",
+        },
+        {
+          code: "supervisory_link_tier",
+          status: 403,
+          message: "tier downgraded during read-back",
+        },
+        {
+          code: "vehicle_peer_changed",
+          status: 409,
+          message: "pinned peer changed during read-back",
+        },
+        {
+          code: "vehicle_not_admitted",
+          status: 404,
+          message: "session evicted during read-back",
+        },
+        {
+          code: "signing_holdoff_active",
+          status: 409,
+          message: "signing warmup restarted during read-back",
+        },
+        {
+          code: "clock_sync_unlocked",
+          status: 409,
+          message: "clock unlocked during read-back",
+        },
+        {
+          code: "http_200",
+          status: 200,
+          message: "Control request failed (200)",
+        },
+        {
+          code: "transport_unavailable",
+          status: 503,
+          message: "udp send failed",
+        },
+      ];
+
+      for (const errCase of postMutationErrors) {
+        // (i) Replacement upload 90 deg -> 270 deg (same 12 waypoints) failing with errCase MUST purge all 11 old legs!
+        await stageAndConfirm90Deg12Wps();
+        setField("mission-heading-input", "270");
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="mission-generate-btn"]',
+          )!
+          .click();
+        flushSync();
+        nextUploadResp = { ok: false, error: errCase };
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="mission-upload-btn"]',
+          )!
+          .click();
+        await flushMicro();
+        paintFrame();
+        expect(countRemainingLegs()).toBe(0);
+        expect(
+          hostEl.querySelector('[data-testid="mission-transfer-status"]')
+            ?.textContent,
+        ).not.toContain("read-back confirmed");
+
+        // (ii) Clear Plan failing with errCase MUST likewise purge all 11 old legs!
+        await stageAndConfirm90Deg12Wps();
+        nextClearResp = { ok: false, error: errCase };
+        hostEl
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="mission-clear-btn"]',
+          )!
+          .click();
+        await flushMicro();
+        paintFrame();
+        expect(countRemainingLegs()).toBe(0);
+        expect(
+          hostEl.querySelector('[data-testid="mission-transfer-status"]')
+            ?.textContent,
+        ).not.toContain("read-back confirmed");
+      }
+
+      // Deterministic non-mutating active-run denial (409 mission_denied) on both replacement Upload and Clear MUST preserve the 11 old legs!
+      await stageAndConfirm90Deg12Wps();
+      setField("mission-heading-input", "270");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      nextUploadResp = {
+        ok: false,
+        error: {
+          code: "mission_denied",
+          status: 409,
+          message: "MAV_MISSION_DENIED",
+        },
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      paintFrame();
+      expect(countRemainingLegs()).toBe(11);
+      expect(
+        hostEl.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).toContain("Uploaded 12 waypoints (read-back confirmed)");
+
+      nextClearResp = {
+        ok: false,
+        error: {
+          code: "mission_denied",
+          status: 409,
+          message: "MAV_MISSION_DENIED",
+        },
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      paintFrame();
+      expect(countRemainingLegs()).toBe(11);
+      expect(
+        hostEl.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).toContain("Uploaded 12 waypoints (read-back confirmed)");
+
+      // --- Finding 1B: Poisoned -> recovered history during in-flight replacement Upload AND in-flight Clear ---
+      // (i) Replacement upload settles with 504 while poisoned, then healthy 12-item snapshot recovers -> old 11 legs MUST NOT return!
+      setField("mission-heading-input", "270");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      deferUploads = true;
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      flushSync();
+      expect(deferredUploads).toHaveLength(1);
+
+      putPoisonedRover();
+      flushSync();
+      expect(skgStore.getCommandableVehicle(roverId)).toBeNull();
+      expect(skgStore.vehicles.some((v) => v.id === roverId)).toBe(true);
+
+      deferredUploads.shift()!.resolve({
+        ok: false,
+        error: {
+          code: "mission_commit_unknown",
+          status: 504,
+          message: "timed out while poisoned",
+        },
+      });
+      await flushMicro();
+      deferUploads = false;
+
+      // Restore healthy 12-item snapshot: prior confirmation and 11 legs MUST remain retired!
+      putRoverMission(
+        {
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 12,
+        },
+        new Date(clockMs + 100).toISOString(),
+      );
+      paintFrame();
+      expect(countRemainingLegs()).toBe(0);
+      expect(
+        hostEl.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).not.toContain("read-back confirmed");
+
+      // (ii) Clear settles with 504 while poisoned, then healthy 12-item snapshot recovers -> old 11 legs MUST NOT return!
+      await stageAndConfirm90Deg12Wps();
+      deferClears = true;
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      flushSync();
+      expect(deferredClears).toHaveLength(1);
+
+      putPoisonedRover();
+      flushSync();
+      deferredClears.shift()!.resolve({
+        ok: false,
+        error: {
+          code: "mission_commit_unknown",
+          status: 504,
+          message: "clear timed out while poisoned",
+        },
+      });
+      await flushMicro();
+      deferClears = false;
+
+      putRoverMission(
+        {
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 12,
+        },
+        new Date(clockMs + 200).toISOString(),
+      );
+      paintFrame();
+      expect(countRemainingLegs()).toBe(0);
+      expect(
+        hostEl.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).not.toContain("read-back confirmed");
+
+      // --- Finding 2: Scope reached/active markers and Resume to post-upload SKG observations across same (40) & different (12) lengths ---
+      // Spacing = 3m on 60m box => 20 tracks = 40 waypoints; Spacing = 10m => 6 tracks = 12 waypoints!
+      for (const stalePriorState of ["paused", "complete"] as const) {
+        for (const [nextSpacing, expectedCount] of [
+          ["3", 40], // same length as stale total=40!
+          ["10", 12], // different length from stale total=40!
+        ] as const) {
+          const staleObsIso = new Date(clockMs + 500).toISOString();
+          putRoverMission(
+            {
+              "uxs.mission.state": stalePriorState,
+              "uxs.mission.seq": 1,
+              "uxs.mission.total": 40,
+              "uxs.mission.reachedseq": 1,
+            },
+            staleObsIso,
+          );
+          flushSync();
+
+          // Timing A: Confirm replacement route BEFORE next #42 arrives on WS #2.
+          setField("mission-spacing-input", nextSpacing);
+          setField("mission-heading-input", "0");
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-generate-btn"]',
+            )!
+            .click();
+          flushSync();
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-upload-btn"]',
+            )!
+            .click();
+          await flushMicro();
+          expect(uploadedPlans.at(-1)!.items).toHaveLength(expectedCount);
+
+          paintFrame();
+          // Fresh replacement geometry MUST draw all expectedCount - 1 legs as remaining (#38bdf8),
+          // with ZERO reached legs (#818cf8), ZERO active target rings, and Resume DISABLED!
+          expect(countRemainingLegs()).toBe(expectedCount - 1);
+          expect(countReachedLegs()).toBe(0);
+          expect(countActiveTargetRings()).toBe(0);
+          expect(
+            hostEl.querySelector<HTMLButtonElement>(
+              '[data-testid="mission-resume-btn"]',
+            )?.disabled,
+          ).toBe(true);
+          expect(
+            hostEl.querySelector<HTMLButtonElement>(
+              '[data-testid="mission-start-btn"]',
+            )?.disabled,
+          ).toBe(false);
+
+          // Now deliver fresh #42 Ready (not-started, seq: 0, total: expectedCount):
+          // clears stale Paused/Complete, keeps 0 reached legs, disables Resume, and paints active target ring on WP 1!
+          const readyObsIso = new Date(clockMs + 600).toISOString();
+          putRoverMission(
+            {
+              "uxs.mission.state": "not-started",
+              "uxs.mission.seq": 0,
+              "uxs.mission.total": expectedCount,
+            },
+            readyObsIso,
+          );
+          paintFrame();
+          expect(countRemainingLegs()).toBe(expectedCount - 1);
+          expect(countReachedLegs()).toBe(0);
+          expect(countActiveTargetRings()).toBe(1);
+          expect(
+            hostEl.querySelector<HTMLButtonElement>(
+              '[data-testid="mission-resume-btn"]',
+            )?.disabled,
+          ).toBe(true);
+
+          // Subsequent measured #46 arrival (reachedseq = 1) restores reached leg 0 -> 1!
+          const activeReachedIso = new Date(clockMs + 700).toISOString();
+          putRoverMission(
+            {
+              "uxs.mission.state": "active",
+              "uxs.mission.seq": 2,
+              "uxs.mission.total": expectedCount,
+              "uxs.mission.reachedseq": 1,
+            },
+            activeReachedIso,
+          );
+          paintFrame();
+          expect(countReachedLegs()).toBe(1);
+          expect(countRemainingLegs()).toBe(expectedCount - 2);
+          // Stop control Pause remains enabled whenever SKG reports active!
+          expect(
+            hostEl.querySelector<HTMLButtonElement>(
+              '[data-testid="mission-pause-btn"]',
+            )?.disabled,
+          ).toBe(false);
+
+          // Timing B: Compatible #42 Ready (and measured progress) arrives DURING read-back BEFORE HTTP upload completion!
+          const preReadbackObsIso = new Date(clockMs + 800).toISOString();
+          putRoverMission(
+            {
+              "uxs.mission.state": stalePriorState,
+              "uxs.mission.seq": 1,
+              "uxs.mission.total": 40,
+              "uxs.mission.reachedseq": 1,
+            },
+            preReadbackObsIso,
+          );
+          flushSync();
+
+          setField("mission-spacing-input", nextSpacing);
+          setField("mission-heading-input", "180");
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-generate-btn"]',
+            )!
+            .click();
+          flushSync();
+
+          deferUploads = true;
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-upload-btn"]',
+            )!
+            .click();
+          flushSync();
+          expect(deferredUploads).toHaveLength(1);
+
+          // Compatible new observation arrives over WS #2 WHILE uploadMission is still in read-back!
+          const duringReadbackObsIso = new Date(clockMs + 900).toISOString();
+          putRoverMission(
+            {
+              "uxs.mission.state": "not-started",
+              "uxs.mission.seq": 0,
+              "uxs.mission.total": expectedCount,
+            },
+            duringReadbackObsIso,
+          );
+          flushSync();
+
+          deferredUploads.shift()!.resolve({
+            ok: true,
+            result: {
+              sysid: 2,
+              vehicle_id: roverKey,
+              count: expectedCount,
+            },
+          });
+          await flushMicro();
+          deferUploads = false;
+
+          paintFrame();
+          // Compatible update during read-back MUST count immediately (WP 1 active target ring painted, 0 stale reached legs)!
+          expect(countRemainingLegs()).toBe(expectedCount - 1);
+          expect(countReachedLegs()).toBe(0);
+          expect(countActiveTargetRings()).toBe(1);
+        }
+      }
+    } finally {
+      unmount(canvasApp);
+      hostEl.remove();
+      getContextSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });

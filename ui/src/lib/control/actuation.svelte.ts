@@ -654,11 +654,63 @@ function validateMissionWireIdentity(
   };
 }
 
+const NON_MUTATING_MISSION_PREFLIGHT_CODES: ReadonlySet<string> = new Set([
+  "invalid_json",
+  "request_too_large",
+  "method_not_allowed",
+  "invalid_request",
+  "invalid_vehicle_id",
+  "invalid_sysid",
+  "ambiguous_vehicle_sysid",
+]);
+
+/**
+ * Returns true ONLY when a `/control/mission/{upload,clear}` failure is
+ * guaranteed to have occurred before mutating the vehicle's committed mission
+ * store (pre-flight HTTP decode/validation refusal, concurrent slot busy
+ * `mission_transfer_in_flight`, or active-run `mission_denied`).
+ *
+ * Every other error — including `409 vehicle_link_lost`, `409 authority_preempted`,
+ * `409 vehicle_peer_changed`, `409 signing_holdoff_active`, `409 clock_sync_unlocked`,
+ * `403 supervisory_link_tier`, `403 unsigned_network_mission_unsupported`,
+ * `404 vehicle_not_admitted`, truncated/unreadable `200` bodies (`http_200` /
+ * `malformed_response`), `503 transport_unavailable`, `504 mission_commit_unknown`,
+ * and `0 network_error` — can arise during post-commit read-back verification and
+ * MUST retire prior local route confirmation.
+ */
+export function isDefinitelyNonMutatingMissionRefusal(
+  err: ControlErrorDetail,
+): boolean {
+  if (
+    err.code === "mission_denied" ||
+    err.code === "mission_transfer_in_flight"
+  ) {
+    return true;
+  }
+  if (NON_MUTATING_MISSION_PREFLIGHT_CODES.has(err.code)) {
+    return true;
+  }
+  if (
+    err.status === 400 &&
+    typeof err.code === "string" &&
+    err.code.startsWith("mission_") &&
+    err.code !== "mission_commit_unknown"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function validateMissionUploadResponse(
   resp: ControlResponse<ControlMissionUploadWireResult>,
   req: ControlMissionUploadRequest,
 ): ControlResponse<ControlMissionUploadWireResult> {
   if (!resp.ok) {
+    if (resp.error.status >= 200 && resp.error.status < 300) {
+      return malformedMissionResponse(
+        "Mission upload response body is truncated or missing result envelope.",
+      );
+    }
     return resp;
   }
   const raw = resp.result as unknown;
@@ -699,6 +751,11 @@ export function validateMissionClearResponse(
   req: ControlMissionClearRequest,
 ): ControlResponse<ControlMissionClearWireResult> {
   if (!resp.ok) {
+    if (resp.error.status >= 200 && resp.error.status < 300) {
+      return malformedMissionResponse(
+        "Mission clear response body is truncated or missing result envelope.",
+      );
+    }
     return resp;
   }
   const idCheck = validateMissionWireIdentity(resp.result as unknown, req);

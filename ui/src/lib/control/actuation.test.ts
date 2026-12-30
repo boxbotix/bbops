@@ -42,6 +42,7 @@ import {
   createActuationController,
   createControlClient,
   extractLatestVehicleCommand,
+  isDefinitelyNonMutatingMissionRefusal,
   resolveLiveActuationSafety,
 } from "./actuation.svelte";
 
@@ -12760,6 +12761,99 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       controller.dispose();
       telemetryStore.disconnect();
       skgStore.disconnect();
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("classifies post-mutation 4xx/2xx/5xx mission transfer errors fail-closed and normalizes truncated 200 bodies to malformed_response", async () => {
+    let rawResponseText = '{"ok":true'; // truncated JSON 200 body
+    const client = createControlClient({
+      baseUrl: "http://127.0.0.1:18080",
+      fetchImpl: (async () =>
+        new Response(rawResponseText, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch,
+    });
+
+    const sampleItems = [
+      {
+        seq: 0,
+        frame: "global-relative-alt-int" as const,
+        lat_e7: 377_749_000,
+        lon_e7: -1_224_194_000,
+        alt_m: 0,
+        accept_radius_m: 0,
+        yaw_deg: null,
+      },
+    ];
+
+    for (const body of ['{"ok":true', '{"ok":true}', ""]) {
+      rawResponseText = body;
+      expect(
+        await client.uploadMission!({
+          sysid: 2,
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          items: sampleItems,
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+      expect(
+        await client.clearMission!({
+          sysid: 2,
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    // Known non-mutating refusals (guaranteed pre-mutation).
+    for (const nonMutating of [
+      { code: "mission_denied", status: 409, message: "active run" },
+      { code: "mission_transfer_in_flight", status: 409, message: "slot busy" },
+      { code: "invalid_json", status: 400, message: "bad json" },
+      { code: "request_too_large", status: 413, message: "too big" },
+      { code: "method_not_allowed", status: 405, message: "bad method" },
+      { code: "invalid_request", status: 400, message: "bad req" },
+      { code: "invalid_vehicle_id", status: 400, message: "bad id" },
+      { code: "invalid_sysid", status: 400, message: "bad sysid" },
+      { code: "ambiguous_vehicle_sysid", status: 400, message: "collision" },
+      { code: "mission_invalid", status: 400, message: "empty items" },
+      { code: "mission_no_space", status: 400, message: ">128 items" },
+      { code: "mission_invalid_sequence", status: 400, message: "bad seq" },
+    ]) {
+      expect(isDefinitelyNonMutatingMissionRefusal(nonMutating)).toBe(true);
+    }
+
+    // Potentially post-mutation / read-back verification errors MUST NOT be treated as non-mutating.
+    for (const potentiallyMutated of [
+      { code: "vehicle_link_lost", status: 409, message: "link silent" },
+      { code: "authority_preempted", status: 409, message: "CRSF override" },
+      { code: "supervisory_link_tier", status: 403, message: "supervisory" },
+      {
+        code: "unsigned_network_mission_unsupported",
+        status: 403,
+        message: "unsigned",
+      },
+      { code: "vehicle_peer_changed", status: 409, message: "peer moved" },
+      { code: "vehicle_not_admitted", status: 404, message: "evicted" },
+      { code: "signing_holdoff_active", status: 409, message: "warmup" },
+      { code: "clock_sync_unlocked", status: 409, message: "clock unlocked" },
+      { code: "http_200", status: 200, message: "truncated 200" },
+      { code: "malformed_response", status: 502, message: "bad result" },
+      { code: "transport_unavailable", status: 503, message: "udp err" },
+      { code: "mission_commit_unknown", status: 504, message: "timeout" },
+      { code: "response_encode_error", status: 500, message: "encode" },
+      { code: "network_error", status: 0, message: "fetch failed" },
+      { code: "mission_count_exceeds_limit", status: 502, message: "readback" },
+    ]) {
+      expect(isDefinitelyNonMutatingMissionRefusal(potentiallyMutated)).toBe(
+        false,
+      );
     }
   });
 });

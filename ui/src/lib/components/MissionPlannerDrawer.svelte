@@ -8,9 +8,9 @@
     type ActuationController,
     COMMIT_UNKNOWN_BANNER_TEXT,
     type ControlClient,
-    type ControlErrorDetail,
     type DiscreteCommandAction,
     createControlClient,
+    isDefinitelyNonMutatingMissionRefusal,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
     validateMissionClearResponse,
@@ -49,14 +49,22 @@
     readonly headingDeg: number;
   }
 
+  export interface MissionObservationBaseline {
+    readonly hasMission: boolean;
+    readonly state: UxsMissionState | null;
+    readonly seq: number | null;
+    readonly total: number | null;
+    readonly missionObservedAt: string | null;
+    readonly hasMissionReached: boolean;
+    readonly reachedSeq: number | null;
+    readonly reachedObservedAt: string | null;
+    readonly vehicleObservedAt: string | null;
+  }
+
   export interface MissionCommittedUpdateMeta {
     readonly kind: "upload" | "clear" | "indeterminate";
     readonly count: number;
-    readonly baselineHasMission: boolean;
-    readonly baselineState: UxsMissionState | null;
-    readonly baselineTotal: number | null;
-    readonly baselineMissionObservedAt: string | null;
-    readonly baselineVehicleObservedAt: string | null;
+    readonly preUpload: MissionObservationBaseline;
   }
 
   interface Props {
@@ -74,6 +82,7 @@
     candidateWaypoints: readonly MissionWaypoint[];
     candidateMeta: MissionCandidateMeta | null;
     committedWaypoints: readonly MissionWaypoint[] | null;
+    committedProgressAttributed?: boolean;
     onToggleDraw: (next: boolean) => void;
     onClearDraft: () => void;
     onStageCandidate: (
@@ -104,6 +113,7 @@
     candidateWaypoints,
     candidateMeta,
     committedWaypoints,
+    committedProgressAttributed = true,
     onToggleDraw,
     onClearDraft,
     onStageCandidate,
@@ -416,7 +426,9 @@
       !isAnyCommandPendingForVehicle &&
       inFlightTransfer === null &&
       hasStoredOrUploadedMission &&
-      missionProgress?.state !== "active",
+      (committedWaypoints !== null && !committedProgressAttributed
+        ? true
+        : missionProgress?.state !== "active"),
     ),
   );
 
@@ -429,6 +441,7 @@
       !signingMotionBlocked &&
       !isAnyCommandPendingForVehicle &&
       inFlightTransfer === null &&
+      (committedWaypoints === null || committedProgressAttributed) &&
       missionProgress?.hasMission &&
       missionProgress.state === "paused",
     ),
@@ -478,37 +491,36 @@
     return token;
   }
 
-  function buildCommittedBaselineMeta(
-    kind: "upload" | "clear" | "indeterminate",
-    count: number,
+  function captureMissionObservationBaseline(
     vehicle: VehicleEntityState | null,
-  ): MissionCommittedUpdateMeta {
+  ): MissionObservationBaseline {
     const m = vehicle?.mission;
     const hasMission = m?.hasMission === true;
     return {
-      kind,
-      count,
-      baselineHasMission: hasMission,
-      baselineState: hasMission ? m!.state : null,
-      baselineTotal: hasMission ? m!.total : null,
-      baselineMissionObservedAt: hasMission
-        ? (m!.missionObservedAt ?? null)
+      hasMission,
+      state: hasMission ? m!.state : null,
+      seq: hasMission ? m!.seq : null,
+      total: hasMission ? m!.total : null,
+      missionObservedAt: hasMission ? (m!.missionObservedAt ?? null) : null,
+      hasMissionReached: hasMission ? m!.hasMissionReached : false,
+      reachedSeq: hasMission ? m!.reachedSeq : null,
+      reachedObservedAt: hasMission
+        ? (m!.missionReachedObservedAt ?? null)
         : null,
-      baselineVehicleObservedAt: vehicle?.observedAt ?? null,
+      vehicleObservedAt: vehicle?.observedAt ?? null,
     };
   }
 
-  function isIndeterminateMissionTransferError(
-    err: ControlErrorDetail,
-  ): boolean {
-    return (
-      err.code === "mission_commit_unknown" ||
-      err.code === "network_error" ||
-      err.code === "malformed_response" ||
-      err.code === "link_lost" ||
-      err.status === 0 ||
-      err.status >= 500
-    );
+  function buildCommittedUpdateMeta(
+    kind: "upload" | "clear" | "indeterminate",
+    count: number,
+    preUpload: MissionObservationBaseline,
+  ): MissionCommittedUpdateMeta {
+    return {
+      kind,
+      count,
+      preUpload,
+    };
   }
 
   function handleSurveyParamInput(
@@ -556,8 +568,18 @@
     if (!commandableVehicle || activeVkey === null || !isMissionEligible) {
       return;
     }
-    const spacingM = Number(activeSpacingInput);
-    const headingDeg = Number(activeHeadingInput);
+    const rawSpacing = activeSpacingInput.trim();
+    const rawHeading = activeHeadingInput.trim();
+    if (rawSpacing.length === 0 || rawHeading.length === 0) {
+      onStageCandidate([], null);
+      errorByKey.set(
+        activeVkey,
+        "Track spacing and sweep heading are required numeric values.",
+      );
+      return;
+    }
+    const spacingM = Number(rawSpacing);
+    const headingDeg = Number(rawHeading);
     const res = generateConvexLawnmower({
       vertices: draftVertices,
       spacingM,
@@ -592,6 +614,8 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const preUploadBaseline =
+      captureMissionObservationBaseline(commandableVehicle);
     const itemsSnapshot = [...candidateWaypoints];
     const req = {
       sysid: targetSysId,
@@ -603,12 +627,28 @@
     try {
       const rawResp = await resolvedClient.uploadMission(req);
       const resp = validateMissionUploadResponse(rawResp, req);
+      if (activeTransferByKey.get(targetKey)?.token !== token) {
+        return;
+      }
       const liveVehicle = skgStore.getCommandableVehicle(targetId);
-      if (
-        activeTransferByKey.get(targetKey)?.token !== token ||
-        liveVehicle === null ||
-        resolveVehicleKey(liveVehicle) !== targetKey
-      ) {
+      const targetUsable =
+        liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
+      if (!targetUsable) {
+        transferNoticeByKey.set(
+          targetKey,
+          "Vehicle plan state indeterminate after transfer",
+        );
+        onCommittedUpdate(
+          targetKey,
+          null,
+          buildCommittedUpdateMeta("indeterminate", 0, preUploadBaseline),
+        );
+        if (!resp.ok) {
+          errorByKey.set(
+            targetKey,
+            `${resp.error.message} (${resp.error.code})`,
+          );
+        }
         return;
       }
       if (resp.ok) {
@@ -616,10 +656,14 @@
         onCommittedUpdate(
           targetKey,
           itemsSnapshot,
-          buildCommittedBaselineMeta("upload", resp.result.count, liveVehicle),
+          buildCommittedUpdateMeta(
+            "upload",
+            resp.result.count,
+            preUploadBaseline,
+          ),
         );
       } else {
-        if (isIndeterminateMissionTransferError(resp.error)) {
+        if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
           transferNoticeByKey.set(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure",
@@ -627,7 +671,7 @@
           onCommittedUpdate(
             targetKey,
             null,
-            buildCommittedBaselineMeta("indeterminate", 0, liveVehicle),
+            buildCommittedUpdateMeta("indeterminate", 0, preUploadBaseline),
           );
         }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
@@ -651,6 +695,8 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const preClearBaseline =
+      captureMissionObservationBaseline(commandableVehicle);
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
@@ -660,12 +706,28 @@
     try {
       const rawResp = await resolvedClient.clearMission(req);
       const resp = validateMissionClearResponse(rawResp, req);
+      if (activeTransferByKey.get(targetKey)?.token !== token) {
+        return;
+      }
       const liveVehicle = skgStore.getCommandableVehicle(targetId);
-      if (
-        activeTransferByKey.get(targetKey)?.token !== token ||
-        liveVehicle === null ||
-        resolveVehicleKey(liveVehicle) !== targetKey
-      ) {
+      const targetUsable =
+        liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
+      if (!targetUsable) {
+        transferNoticeByKey.set(
+          targetKey,
+          "Vehicle plan state indeterminate after transfer",
+        );
+        onCommittedUpdate(
+          targetKey,
+          null,
+          buildCommittedUpdateMeta("indeterminate", 0, preClearBaseline),
+        );
+        if (!resp.ok) {
+          errorByKey.set(
+            targetKey,
+            `${resp.error.message} (${resp.error.code})`,
+          );
+        }
         return;
       }
       if (resp.ok) {
@@ -676,10 +738,10 @@
         onCommittedUpdate(
           targetKey,
           null,
-          buildCommittedBaselineMeta("clear", 0, liveVehicle),
+          buildCommittedUpdateMeta("clear", 0, preClearBaseline),
         );
       } else {
-        if (isIndeterminateMissionTransferError(resp.error)) {
+        if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
           transferNoticeByKey.set(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure",
@@ -687,7 +749,7 @@
           onCommittedUpdate(
             targetKey,
             null,
-            buildCommittedBaselineMeta("indeterminate", 0, liveVehicle),
+            buildCommittedUpdateMeta("indeterminate", 0, preClearBaseline),
           );
         }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
