@@ -885,7 +885,7 @@ func TestHostIngestsUXSVehicleSnapshotWithSignalIndexingProfile(t *testing.T) {
 	}
 	expectedIndexPreds := append(uxsvocab.SnapshotPredicates(), vocabulary.EntityIndexingProfile)
 	initialRevs := make(map[string]uint64, len(expectedIndexPreds))
-	waitForCondition(t, 10*time.Second, "PREDICATE_INDEX populated for all 23 vehicle predicates", func() bool {
+	waitForCondition(t, 10*time.Second, "PREDICATE_INDEX populated for all 27 vehicle predicates", func() bool {
 		for _, pred := range expectedIndexPreds {
 			entry, getErr := predBucket.Get(ctx, pred+"."+entityID)
 			if getErr != nil || entry.Revision() == 0 {
@@ -957,7 +957,7 @@ func TestHostIngestsUXSVehicleSnapshotWithSignalIndexingProfile(t *testing.T) {
 		for _, tr := range decoded.Data.Entity.Entity.Triples {
 			byPred[tr.Predicate] = tr.Object
 		}
-		if len(byPred) != 23 {
+		if len(byPred) != 27 {
 			return false
 		}
 		if byPred[vocabulary.EntityIndexingProfile] != vocabulary.IndexingProfileSignal {
@@ -999,8 +999,8 @@ func TestHostIngestsUXSVehicleSnapshotWithSignalIndexingProfile(t *testing.T) {
 		return strings.Contains(metricsBody, "semengine_graph_index_events_processed_total 2") &&
 			strings.Contains(metricsBody, `semengine_graph_index_reindex_events_total{result="unchanged"} 1`)
 	})
-	if !strings.Contains(metricsBody, `semengine_graph_index_reconcile_operations_total{index_type="predicate",operation="put",result="success"} 23`) {
-		t.Fatalf("expected exactly 23 predicate-index put operations across 2 snapshots; metrics:\n%s", metricsBody)
+	if !strings.Contains(metricsBody, `semengine_graph_index_reconcile_operations_total{index_type="predicate",operation="put",result="success"} 27`) {
+		t.Fatalf("expected exactly 27 predicate-index put operations across 2 snapshots; metrics:\n%s", metricsBody)
 	}
 	for _, pred := range expectedIndexPreds {
 		entry, getErr := predBucket.Get(ctx, pred+"."+entityID)
@@ -1365,7 +1365,7 @@ func TestRuntimeMAVLinkThreeLaneUDPIngest(t *testing.T) {
 		for _, tr := range decoded.Data.Entity.Entity.Triples {
 			byPred[tr.Predicate] = tr.Object
 		}
-		return len(byPred) == 23 &&
+		return len(byPred) == 27 &&
 			byPred[vocabulary.EntityIndexingProfile] == vocabulary.IndexingProfileSignal &&
 			byPred[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityDirectCRSFOverride
 	})
@@ -1594,7 +1594,7 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 	}
 
 	// Across ~1800ms of 5 Hz periodic ticks while silent, vehicle.1 MUST NOT have been redundantly
-	// re-upserted into ENTITY_STATES, while retaining all 23 predicates in GraphQL.
+	// re-upserted into ENTITY_STATES, while retaining all 27 predicates in GraphQL.
 	entry1DuringSilence, err := entityBucket.Get(ctx, vehicle1ID)
 	if err != nil {
 		t.Fatalf("ENTITY_STATES.Get(%q) during silence: %v", vehicle1ID, err)
@@ -1604,10 +1604,10 @@ func TestRuntimeMAVLinkLinkLossSilenceAndRestoration(t *testing.T) {
 			rev1Initial, entry1DuringSilence.Revision(), rev1Initial)
 	}
 	predsSilent, _, okSilent := queryEntityPredicates(vehicle1ID)
-	if !okSilent || len(predsSilent) != 23 ||
+	if !okSilent || len(predsSilent) != 27 ||
 		predsSilent[uxsvocab.PredicateAuthorityState] != uxsvocab.AuthorityDirectCRSFOverride ||
 		predsSilent[uxsvocab.PredicateHealthFailsafes] != float64(2) {
-		t.Fatalf("retained GraphQL predicates during silence = (%+v, ok=%v), want 23 predicates with DirectCRSFOverride & Failsafes=2",
+		t.Fatalf("retained GraphQL predicates during silence = (%+v, ok=%v), want 27 predicates with DirectCRSFOverride & Failsafes=2",
 			predsSilent, okSilent)
 	}
 

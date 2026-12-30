@@ -360,6 +360,7 @@ func Start(ctx context.Context, opts Options) (*Runtime, error) {
 			}
 		}
 		c.SetActuationKeyCallbacks(ctrlSvc.OnTransitionEvent, ctrlSvc.OnKeyCommandAckFrame, ctrlSvc.OnSessionEvicted)
+		c.SetMissionReplyCallback(ctrlSvc.OnMissionReplyFrame)
 		rt.mavlinkIngest.Store(c)
 	}); err != nil {
 		return cleanup(err)
@@ -1006,6 +1007,7 @@ var (
 	_ control.ObservationResolver      = runtimeMAVLinkBridge{}
 	_ control.KeyedObservationResolver = runtimeMAVLinkBridge{}
 	_ control.FrameSender              = runtimeMAVLinkBridge{}
+	_ control.SignedFrameSender        = runtimeMAVLinkBridge{}
 	_ tak.VehicleSource                = runtimeMAVLinkBridge{}
 )
 
@@ -1106,6 +1108,17 @@ func (b runtimeMAVLinkBridge) SendFrame(frame mavcodec.Frame, peer netip.AddrPor
 		return errors.New("mavlink-ingest component is unavailable")
 	}
 	return c.SendFrame(frame, peer)
+}
+
+func (b runtimeMAVLinkBridge) SendFrameWithTimestamp(frame mavcodec.Frame, peer netip.AddrPort) (uint64, bool, error) {
+	if b.comp == nil {
+		return 0, false, errors.New("mavlink-ingest component is unavailable")
+	}
+	c := b.comp.Load()
+	if c == nil {
+		return 0, false, errors.New("mavlink-ingest component is unavailable")
+	}
+	return c.SendFrameWithTimestamp(frame, peer)
 }
 
 func (b runtimeMAVLinkBridge) ShareCandidate(sysid uint8) (tak.ShareCandidate, bool) {

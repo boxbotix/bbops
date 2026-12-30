@@ -41,11 +41,16 @@ import (
 const testHelperRoleEnv = "BBOPS_SITLDRIFT_TEST_ROLE"
 
 type passiveSITLOptions struct {
-	disableBlackoutP4                bool
-	keepTrunkHealthyDuringBlackout   bool
-	disableBlackoutFailsafeIncrement bool
-	disableDeadmanClamp              bool
-	transientDisarmDuringBlackout    bool
+	disableBlackoutP4                 bool
+	keepTrunkHealthyDuringBlackout    bool
+	disableBlackoutFailsafeIncrement  bool
+	disableDeadmanClamp               bool
+	transientDisarmDuringBlackout     bool
+	suppressMissionItemReached        bool
+	suppressBoatMissionItem0Reached   bool
+	corruptRoverStandaloneDownloadAlt bool
+	allowClearWhileMissionRunning     bool
+	autoResumeAfterMissionTakeover    bool
 }
 
 type liveVehicleContractOverlay struct {
@@ -267,12 +272,13 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 	}
 
 	var (
-		stateMu     sync.Mutex
-		learnedPeer *net.UDPAddr
-		ackSeq      uint8
-		stopCh      = make(chan struct{})
-		wg          sync.WaitGroup
-		closeOnce   sync.Once
+		stateMu        sync.Mutex
+		learnedPeer    *net.UDPAddr
+		ackSeq         uint8
+		roverListCount int
+		stopCh         = make(chan struct{})
+		wg             sync.WaitGroup
+		closeOnce      sync.Once
 	)
 
 	wg.Add(2)
@@ -320,6 +326,21 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 						ov.stagedAfterDisarmNeedsHold = false
 						ov.holdActive = true
 						ov.lastStagedMode = mavcodec.ModeHoldPosition
+					case mavcodec.MAVCmdMissionStart:
+						ov.coldStartP4 = false
+						ov.stagedAfterDisarmNeedsHold = false
+						ov.holdActive = false
+						ov.lastStagedMode = mavcodec.ModeAutonomousVelocity
+					case mavcodec.MAVCmdDoPauseContinue:
+						ov.coldStartP4 = false
+						switch msg.Param1 {
+						case 0:
+							ov.holdActive = true
+							ov.lastStagedMode = mavcodec.ModeHoldPosition
+						case 1:
+							ov.holdActive = false
+							ov.lastStagedMode = mavcodec.ModeAutonomousVelocity
+						}
 					case mavcodec.MAVCmdDoSetMode:
 						cm, decCMErr := mavcodec.DecodeCustomMode(uint32(msg.Param2))
 						if decCMErr == nil {
@@ -406,6 +427,29 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 				}
 
 			default:
+				if ml, isList := frame.Message.(mavcodec.MissionRequestList); isList && ml.TargetSystem == 2 {
+					roverListCount++
+				}
+				if mc, isClear := frame.Message.(mavcodec.MissionClearAll); isClear && opts.allowClearWhileMissionRunning {
+					if snap, ok := swarm.VehicleState(mc.TargetSystem); ok && snap.Mode == mavcodec.ModeAutonomousVelocity {
+						ackSeq++
+						if rawAck, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+							Sequence:    ackSeq,
+							SystemID:    mc.TargetSystem,
+							ComponentID: mavcodec.CompIDAutopilot1,
+							Message: mavcodec.MissionAck{
+								TargetSystem:    frame.SystemID,
+								TargetComponent: frame.ComponentID,
+								Type:            mavcodec.MAVMissionAccepted,
+								MissionType:     mc.MissionType,
+							},
+						}); eErr == nil {
+							_, _ = passiveConn.WriteToUDP(rawAck, src)
+						}
+						stateMu.Unlock()
+						continue
+					}
+				}
 				for _, dst := range swarmPeers {
 					_, _ = internalConn.WriteToUDP(buf[:n], dst)
 				}
@@ -486,6 +530,37 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 					case mavcodec.SysStatus:
 						if opts.disableBlackoutFailsafeIncrement && msg.ErrorsCount1 > 0 {
 							msg.ErrorsCount1 = 0
+							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    frame.Sequence,
+								SystemID:    frame.SystemID,
+								ComponentID: frame.ComponentID,
+								Message:     msg,
+							}); encErr == nil {
+								outBytes = raw
+							}
+						}
+					case mavcodec.MissionItemReached:
+						if opts.suppressMissionItemReached ||
+							(opts.suppressBoatMissionItem0Reached && frame.SystemID == 3 && msg.Seq == 0) {
+							stateMu.Unlock()
+							continue
+						}
+					case mavcodec.MissionItemInt:
+						// Corrupt Z (alt_m) strictly on Rover #2's standalone download (second #43 list read after upload verification).
+						if opts.corruptRoverStandaloneDownloadAlt && frame.SystemID == 2 && roverListCount >= 2 && msg.Seq == 0 {
+							msg.Z = 99.0
+							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    frame.Sequence,
+								SystemID:    frame.SystemID,
+								ComponentID: frame.ComponentID,
+								Message:     msg,
+							}); encErr == nil {
+								outBytes = raw
+							}
+						}
+					case mavcodec.MissionCurrent:
+						if opts.autoResumeAfterMissionTakeover && frame.SystemID == 3 && msg.MissionState == mavcodec.MissionStatePaused {
+							msg.MissionState = mavcodec.MissionStateActive
 							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
 								Sequence:    frame.Sequence,
 								SystemID:    frame.SystemID,
@@ -800,6 +875,9 @@ func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
 			report.BoatBlackoutEvidence,
 		)
 	}
+	if !report.RoverMissionQualified || !report.SurfaceBoatMissionQualified {
+		t.Fatalf("expected 2D mission qualification flags true: rover=%v boat=%v", report.RoverMissionQualified, report.SurfaceBoatMissionQualified)
+	}
 }
 
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
@@ -808,6 +886,7 @@ func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
 		name            string
 		opts            passiveSITLOptions
 		requireDirectP4 bool
+		physicsTimeout  time.Duration
 		wantErrSubstr   string
 	}{
 		{
@@ -857,16 +936,56 @@ func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
 			requireDirectP4: false,
 			wantErrSubstr:   "unexpectedly disarmed",
 		},
+		{
+			name: "suppressed #46 MISSION_ITEM_REACHED telemetry fails 2D mission progress qualification",
+			opts: passiveSITLOptions{
+				suppressMissionItemReached: true,
+			},
+			wantErrSubstr: "waypoint 0 reached",
+		},
+		{
+			name: "suppressed SurfaceBoat #3 #46(seq=0) while Rover #2 and SurfaceBoat #46(seq=1) still arrive fails qualification",
+			opts: passiveSITLOptions{
+				suppressBoatMissionItem0Reached: true,
+			},
+			physicsTimeout: 3500 * time.Millisecond,
+			wantErrSubstr:  "without preceding #46(seq=0)",
+		},
+		{
+			name: "corrupted Rover #2 standalone downloaded waypoint alt_m fails lossless round-trip qualification",
+			opts: passiveSITLOptions{
+				corruptRoverStandaloneDownloadAlt: true,
+			},
+			wantErrSubstr: "downloaded item[0]",
+		},
+		{
+			name: "accepted #45 MISSION_CLEAR_ALL while Rover mission is Running fails denial qualification",
+			opts: passiveSITLOptions{
+				allowClearWhileMissionRunning: true,
+			},
+			wantErrSubstr: "mission_denied",
+		},
+		{
+			name: "uncommanded auto-resume after SurfaceBoat active-run teleop takeover release fails qualification",
+			opts: passiveSITLOptions{
+				autoResumeAfterMissionTakeover: true,
+			},
+			wantErrSubstr: "paused",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
+			physTimeout := 1800 * time.Millisecond
+			if tc.physicsTimeout > 0 {
+				physTimeout = tc.physicsTimeout
+			}
 			baseURL := startInProcessBridgedStack(t, ctx, 3, tc.opts)
 			_, err := sitldrift.QualifyHTTPStack(ctx, baseURL, sitldrift.QualifyOptions{
 				StageTimeout:            6 * time.Second,
-				PhysicsTimeout:          1800 * time.Millisecond,
+				PhysicsTimeout:          physTimeout,
 				PollInterval:            25 * time.Millisecond,
 				RequireDirectBlackoutP4: tc.requireDirectP4,
 			})
@@ -1799,6 +1918,48 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		if cc.wantClassification != "upstream-main-drift" && strings.Contains(sum, "`upstream-main-drift`") {
 			t.Fatalf("%s: summary unexpectedly claimed upstream-main-drift:\n%s", cc.name, sum)
 		}
+	}
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func TestOrderedMissionItemReachedAndExactIntEvaluators(t *testing.T) {
+	// 1. HasExactInt rejects nil maps, missing predicates, nil values, strings, booleans, NaN/Inf, and fractional floats
+	//    (never treating absent uxs.mission.reachedseq as 0).
+	if sitldrift.HasExactInt(nil, uxsvocab.PredicateMissionReachedSeq, 0) {
+		t.Fatal("HasExactInt(nil, ..., 0) = true, want false")
+	}
+	if sitldrift.HasExactInt(map[string]any{}, uxsvocab.PredicateMissionReachedSeq, 0) {
+		t.Fatal("HasExactInt(empty, reachedseq, 0) = true, want false")
+	}
+	for _, bad := range []any{nil, "0", true, 0.5, math.NaN(), math.Inf(1)} {
+		if sitldrift.HasExactInt(map[string]any{uxsvocab.PredicateMissionReachedSeq: bad}, uxsvocab.PredicateMissionReachedSeq, 0) {
+			t.Fatalf("HasExactInt(%v, 0) = true, want false", bad)
+		}
+	}
+	for _, exactZero := range []any{float64(0), int(0), int64(0)} {
+		if !sitldrift.HasExactInt(map[string]any{uxsvocab.PredicateMissionReachedSeq: exactZero}, uxsvocab.PredicateMissionReachedSeq, 0) {
+			t.Fatalf("HasExactInt(%T(%v), 0) = false, want true", exactZero, exactZero)
+		}
+	}
+
+	// 2. EvaluateOrderedMissionItemReached requires #46(seq=0) strictly prior to #46(seq=1).
+	mkReached := func(seq int) mavlink.TransitionEvent {
+		return mavlink.TransitionEvent{
+			Kind:    mavlink.EventKindMissionItemReached,
+			Mission: &mavlink.MissionEvent{ReachedSeq: seq},
+		}
+	}
+	if s0, s01, err := sitldrift.EvaluateOrderedMissionItemReached(nil); err != nil || s0 || s01 {
+		t.Fatalf("empty EvaluateOrderedMissionItemReached = (%v, %v, %v), want (false, false, nil)", s0, s01, err)
+	}
+	if s0, s01, err := sitldrift.EvaluateOrderedMissionItemReached([]mavlink.TransitionEvent{mkReached(0)}); err != nil || !s0 || s01 {
+		t.Fatalf("seq=0 only = (%v, %v, %v), want (true, false, nil)", s0, s01, err)
+	}
+	if s0, s01, err := sitldrift.EvaluateOrderedMissionItemReached([]mavlink.TransitionEvent{mkReached(0), mkReached(1)}); err != nil || !s0 || !s01 {
+		t.Fatalf("seq=0->1 = (%v, %v, %v), want (true, true, nil)", s0, s01, err)
+	}
+	if _, _, err := sitldrift.EvaluateOrderedMissionItemReached([]mavlink.TransitionEvent{mkReached(1)}); err == nil || !strings.Contains(err.Error(), "without preceding #46(seq=0)") {
+		t.Fatalf("seq=1 without seq=0 err = %v, want missing preceding #46(seq=0) error", err)
 	}
 }
 

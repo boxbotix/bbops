@@ -21,6 +21,7 @@ import (
 	"github.com/boxbotix/bbops/configs"
 	"github.com/boxbotix/bbops/internal/control"
 	"github.com/boxbotix/bbops/internal/mavcodec"
+	"github.com/boxbotix/bbops/internal/mocksitl"
 	"github.com/boxbotix/bbops/internal/uxsvocab"
 	"github.com/c360studio/semengine/graph"
 )
@@ -28,6 +29,7 @@ import (
 // spec: uxs-control / Pin-on-admission MAVLink v2 UDP command egress and 1 Hz GCS liveness
 // spec: uxs-control / Lease-bound at-most-once #84 velocity teleop with LinkTier and authority safety gates
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
 func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -54,8 +56,14 @@ func TestRuntimeControlEndpointsAndLifecycleCAS(t *testing.T) {
 
 	baseURL := rt.Endpoints().HTTPBaseURL
 
-	// 1. Method & same-origin enforcement on /control/command and /control/teleop.
-	for _, route := range []string{control.CommandFrontDoorPath, control.TeleopFrontDoorPath} {
+	// 1. Method & same-origin enforcement on /control/command, /control/teleop, and /control/mission/{upload,download,clear}.
+	for _, route := range []string{
+		control.CommandFrontDoorPath,
+		control.TeleopFrontDoorPath,
+		control.MissionUploadFrontDoorPath,
+		control.MissionDownloadFrontDoorPath,
+		control.MissionClearFrontDoorPath,
+	} {
 		getResp, err := http.Get(baseURL + route) //nolint:noctx
 		if err != nil {
 			t.Fatalf("GET %s: %v", route, err)
@@ -1631,5 +1639,182 @@ func TestRuntimeDefaultHTTPHostLoopbackOnWarmStoreAndExplicitConfigOmission(t *t
 			t.Fatalf("expected stored operator http_host=::1 to listen on [::1]:%d, got %v", rtV6Warm.Endpoints().HTTPPort, dErr)
 		}
 		_ = v6Conn.Close()
+	}
+}
+
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+func TestRuntimeMissionHTTPEndpointsAndSKGProjection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	rt, err := StartEphemeral(ctx, Options{
+		DataDir:   t.TempDir(),
+		Logger:    slog.New(slog.DiscardHandler),
+		Overrides: PortOverrides{MetricsPort: -1},
+		UIDir:     t.TempDir(),
+		Version:   "test-m5.3-mission",
+	}, 4)
+	if err != nil {
+		t.Fatalf("StartEphemeral: %v", err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = rt.Stop(stopCtx)
+	}()
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:   rt.Endpoints().MAVLinkUDPAddr,
+		Vehicles:     3,
+		KinematicsHz: 20.0,
+		HeartbeatHz:  10.0,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	defer func() { _ = swarm.Stop(context.Background()) }()
+
+	admitDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(admitDeadline) {
+		if tgt, ok := rt.MAVLinkIngest().ActuationTarget(2); ok && tgt.Armed && tgt.HasAttitude {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	baseURL := rt.Endpoints().HTTPBaseURL
+	postJSON := func(path, body string) (int, []byte) {
+		t.Helper()
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, strings.NewReader(body))
+		if reqErr != nil {
+			t.Fatalf("NewRequest %s: %v", path, reqErr)
+		}
+		req.Header.Set("Origin", baseURL)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("POST %s: %v", path, doErr)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// 1. Body size caps at HTTP front door: >64 KiB upload -> 400 request_too_large; >16 KiB download -> 400 request_too_large.
+	stBigUp, rawBigUp := postJSON(control.MissionUploadFrontDoorPath,
+		`{"sysid":2,"vehicle_id":"`+strings.Repeat("x", control.MaxMissionUploadBodyBytes)+`","items":[]}`)
+	if stBigUp != http.StatusBadRequest || !strings.Contains(string(rawBigUp), "request_too_large") {
+		t.Fatalf(">64 KiB upload HTTP = (%d, %s), want 400 request_too_large", stBigUp, string(rawBigUp))
+	}
+	stBigDL, rawBigDL := postJSON(control.MissionDownloadFrontDoorPath,
+		`{"sysid":2,"vehicle_id":"`+strings.Repeat("x", control.MaxControlBodyBytes)+`"}`)
+	if stBigDL != http.StatusBadRequest || !strings.Contains(string(rawBigDL), "request_too_large") {
+		t.Fatalf(">16 KiB download HTTP = (%d, %s), want 400 request_too_large", stBigDL, string(rawBigDL))
+	}
+
+	// 2. Upload 2-waypoint plan to Rover #2 over HTTP, verify download round-trip, run to completion, and verify 27-triple SKG state.
+	roverSnap, ok := swarm.VehicleState(2)
+	if !ok {
+		t.Fatal("missing Rover #2 snapshot")
+	}
+	originLLA := [3]float64{37.7749, -122.4194, 10.0}
+	lla0, _ := mocksitl.LocalNEDToLLA([3]float64{roverSnap.NED[0] + 2.2, roverSnap.NED[1], 0}, originLLA)
+	lla1, _ := mocksitl.LocalNEDToLLA([3]float64{roverSnap.NED[0] + 4.4, roverSnap.NED[1], 0}, originLLA)
+	wp0Lat, wp0Lon := int32(math.Round(lla0[0]*1e7)), int32(math.Round(lla0[1]*1e7))
+	wp1Lat, wp1Lon := int32(math.Round(lla1[0]*1e7)), int32(math.Round(lla1[1]*1e7))
+
+	upPayload := fmt.Sprintf(`{"sysid":2,"items":[{"lat_e7":%d,"lon_e7":%d,"alt_m":0,"yaw_deg":null},{"lat_e7":%d,"lon_e7":%d,"alt_m":0,"accept_radius_m":2.5,"yaw_deg":90.0}]}`,
+		wp0Lat, wp0Lon, wp1Lat, wp1Lon)
+	stUp, rawUp := postJSON(control.MissionUploadFrontDoorPath, upPayload)
+	if stUp != http.StatusOK {
+		t.Fatalf("POST /control/mission/upload = (%d, %s)", stUp, string(rawUp))
+	}
+
+	stDL, rawDL := postJSON(control.MissionDownloadFrontDoorPath, `{"sysid":2}`)
+	if stDL != http.StatusOK {
+		t.Fatalf("POST /control/mission/download = (%d, %s)", stDL, string(rawDL))
+	}
+	var dlEnv control.Envelope[control.MissionDownloadResult]
+	if err := json.Unmarshal(rawDL, &dlEnv); err != nil || !dlEnv.OK || dlEnv.Result == nil || dlEnv.Result.Count != 2 {
+		t.Fatalf("decode download result: (%+v, %v)", dlEnv, err)
+	}
+	if dlEnv.Result.Items[0].YawDeg != nil || dlEnv.Result.Items[1].YawDeg == nil || *dlEnv.Result.Items[1].YawDeg != 90.0 {
+		t.Fatalf("unexpected downloaded yaw_deg values: %+v", dlEnv.Result.Items)
+	}
+
+	stStart, rawStart := postJSON(control.CommandFrontDoorPath, `{"sysid":2,"action":"mission-start"}`)
+	if stStart != http.StatusOK {
+		t.Fatalf("POST /control/command mission-start = (%d, %s)", stStart, string(rawStart))
+	}
+
+	roverTgt, _ := rt.MAVLinkIngest().ActuationTarget(2)
+	queryMissionTriples := func() map[string]any {
+		qBody, _ := json.Marshal(map[string]any{
+			"query":     `query($id: String!) { entity(id: $id) { entity { triples { predicate object } } } }`,
+			"variables": map[string]any{"id": roverTgt.EntityID},
+		})
+		_, rawQ := postJSON("/graph-gateway/graphql", string(qBody))
+		var resp struct {
+			Data struct {
+				Entity *struct {
+					Entity *struct {
+						Triples []struct {
+							Predicate string `json:"predicate"`
+							Object    any    `json:"object"`
+						} `json:"triples"`
+					} `json:"entity"`
+				} `json:"entity"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rawQ, &resp); err != nil || resp.Data.Entity == nil || resp.Data.Entity.Entity == nil {
+			return nil
+		}
+		if len(resp.Data.Entity.Entity.Triples) != 27 {
+			t.Fatalf("Rover #2 signal triple count = %d, want 27", len(resp.Data.Entity.Entity.Triples))
+		}
+		m := make(map[string]any, len(resp.Data.Entity.Entity.Triples))
+		for _, tr := range resp.Data.Entity.Entity.Triples {
+			m[tr.Predicate] = tr.Object
+		}
+		return m
+	}
+
+	compDeadline := time.Now().Add(8 * time.Second)
+	completed := false
+	for time.Now().Before(compDeadline) {
+		tr := queryMissionTriples()
+		if tr != nil && tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateComplete &&
+			fmt.Sprint(tr[uxsvocab.PredicateMissionReachedSeq]) == "1" {
+			completed = true
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !completed {
+		t.Fatalf("Rover #2 did not reach mission complete + reachedseq=1 in SKG: last=%v", queryMissionTriples())
+	}
+
+	stClear, rawClear := postJSON(control.MissionClearFrontDoorPath, `{"sysid":2}`)
+	if stClear != http.StatusOK {
+		t.Fatalf("POST /control/mission/clear = (%d, %s)", stClear, string(rawClear))
+	}
+	clearDeadline := time.Now().Add(4 * time.Second)
+	cleared := false
+	for time.Now().Before(clearDeadline) {
+		tr := queryMissionTriples()
+		if tr != nil && tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNoMission &&
+			fmt.Sprint(tr[uxsvocab.PredicateMissionTotal]) == "65535" &&
+			fmt.Sprint(tr[uxsvocab.PredicateMissionReachedSeq]) == "-1" {
+			cleared = true
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if !cleared {
+		t.Fatalf("Rover #2 did not project cleared no-mission/65535/-1 in SKG: last=%v", queryMissionTriples())
 	}
 }

@@ -89,11 +89,12 @@ type Component struct {
 }
 
 type actuationCallbacks struct {
-	onEvent       func(TransitionEvent)
-	onAck         func(sysid uint8, ack mavcodec.CommandAck, observedAt time.Time)
-	onAckFrame    func(sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
-	onAckKeyFrame func(vkey string, peer netip.AddrPort, sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
-	onEvict       func(EvictedSession)
+	onEvent        func(TransitionEvent)
+	onAck          func(sysid uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onAckFrame     func(sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onAckKeyFrame  func(vkey string, peer netip.AddrPort, sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time)
+	onMissionFrame func(MissionReplyFrame)
+	onEvict        func(EvictedSession)
 }
 
 var (
@@ -417,15 +418,45 @@ func (c *Component) SetActuationKeyCallbacks(
 	onAckKeyFrame func(vkey string, peer netip.AddrPort, sysid, seq uint8, ack mavcodec.CommandAck, observedAt time.Time),
 	onEvict func(EvictedSession),
 ) {
-	if onEvent == nil && onAckKeyFrame == nil && onEvict == nil {
+	prev := c.actuationHooks.Load()
+	var onMission func(MissionReplyFrame)
+	if prev != nil {
+		onMission = prev.onMissionFrame
+	}
+	if onEvent == nil && onAckKeyFrame == nil && onEvict == nil && onMission == nil {
 		c.actuationHooks.Store(nil)
 		return
 	}
 	c.actuationHooks.Store(&actuationCallbacks{
-		onEvent:       onEvent,
-		onAckKeyFrame: onAckKeyFrame,
-		onEvict:       onEvict,
+		onEvent:        onEvent,
+		onAckKeyFrame:  onAckKeyFrame,
+		onMissionFrame: onMission,
+		onEvict:        onEvict,
 	})
+}
+
+// SetMissionReplyCallback registers a synchronous callback invoked outside vehicleMu
+// whenever an admitted, station-addressed `#44/#47/#51/#73` mission reply is accepted.
+func (c *Component) SetMissionReplyCallback(onMission func(MissionReplyFrame)) {
+	prev := c.actuationHooks.Load()
+	if prev == nil && onMission == nil {
+		return
+	}
+	var next actuationCallbacks
+	if prev != nil {
+		next = *prev
+	}
+	next.onMissionFrame = onMission
+	if next.onEvent == nil &&
+		next.onAck == nil &&
+		next.onAckFrame == nil &&
+		next.onAckKeyFrame == nil &&
+		next.onMissionFrame == nil &&
+		next.onEvict == nil {
+		c.actuationHooks.Store(nil)
+		return
+	}
+	c.actuationHooks.Store(&next)
 }
 
 // IngestStats reports non-blocking read-only datagram ingest, Lane 1 publish, and
@@ -490,31 +521,44 @@ func (c *Component) Stats() IngestStats {
 // SendFrame encodes frame as a MAVLink v2 (`0xFD`) packet (signed when signing is
 // configured) and transmits it over the active DatagramTransport to peer.
 func (c *Component) SendFrame(frame mavcodec.Frame, peer netip.AddrPort) error {
+	_, _, err := c.SendFrameWithTimestamp(frame, peer)
+	return err
+}
+
+// SendFrameWithTimestamp encodes and sends frame to peer, returning `(sigTimestamp, true, nil)`
+// when MAVLink v2 signing is active or `(0, false, nil)` when unsigned.
+func (c *Component) SendFrameWithTimestamp(frame mavcodec.Frame, peer netip.AddrPort) (uint64, bool, error) {
 	if !peer.IsValid() {
-		return errors.New("mavlink: invalid peer address")
+		return 0, false, errors.New("mavlink: invalid peer address")
 	}
 	holder := c.transport.Load()
 	if holder == nil || holder.tr == nil {
-		return errors.New("mavlink: transport is not running")
+		return 0, false, errors.New("mavlink: transport is not running")
 	}
 	if st := c.signing.Load(); st != nil {
 		st.sendMu.Lock()
 		defer st.sendMu.Unlock()
 		wallNow, _ := c.currentClocks()
-		raw, _, err := st.EncodeOutbound(frame, wallNow)
+		raw, sigTs, err := st.EncodeOutbound(frame, wallNow)
 		if err != nil {
-			return err
+			return 0, false, err
 		}
 		if c.beforeSignedWrite != nil {
 			c.beforeSignedWrite(frame, raw)
 		}
-		return holder.tr.WriteDatagram(raw, peer)
+		if err := holder.tr.WriteDatagram(raw, peer); err != nil {
+			return 0, false, err
+		}
+		return sigTs, true, nil
 	}
 	raw, err := mavcodec.EncodeFrame(frame)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
-	return holder.tr.WriteDatagram(raw, peer)
+	if err := holder.tr.WriteDatagram(raw, peer); err != nil {
+		return 0, false, err
+	}
+	return 0, false, nil
 }
 
 func (c *Component) start(ctx context.Context) error {
@@ -684,7 +728,12 @@ func (c *Component) ingestDecodedFrame(
 			return
 		}
 	}
-	outcome := c.tracker.IngestFrameWithClock(frame, peerAddr, wallNow, monoNow)
+	signed := signing != nil && sig != nil
+	var sigTs uint64
+	if signed {
+		sigTs = sig.Timestamp
+	}
+	outcome := c.tracker.IngestSignedFrameWithClock(frame, peerAddr, wallNow, monoNow, signed, sigTs)
 	if outcome.CountedError {
 		c.lifecycle.CountError()
 		mu.Unlock()
@@ -694,7 +743,7 @@ func (c *Component) ingestDecodedFrame(
 		mu.Unlock()
 		return
 	}
-	if signing != nil && sig != nil {
+	if signed {
 		signing.CommitInboundReplay(streamKey, sig.Timestamp)
 	}
 	c.lifecycle.CountInput(n)
@@ -737,6 +786,9 @@ func (c *Component) ingestDecodedFrame(
 			} else if hooks.onAck != nil {
 				hooks.onAck(outcome.SysID, *outcome.CommandAck, wallNow)
 			}
+		}
+		if outcome.MissionReply != nil && hooks.onMissionFrame != nil {
+			hooks.onMissionFrame(*outcome.MissionReply)
 		}
 	}
 }

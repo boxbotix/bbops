@@ -62,6 +62,15 @@ const (
 	PredicateKinematicsVz = "uxs.kinematics.vz"
 	// PredicateKinematicsHeadingDeg records vehicle heading in degrees [0, 360].
 	PredicateKinematicsHeadingDeg = "uxs.kinematics.headingdeg"
+
+	// PredicateMissionState records the 0xB1 mission execution state.
+	PredicateMissionState = "uxs.mission.state"
+	// PredicateMissionSeq records the active 0xB1 mission waypoint index (0..=65535).
+	PredicateMissionSeq = "uxs.mission.seq"
+	// PredicateMissionTotal records the stored 0xB1 mission waypoint total (0..=65535; 65535 on no-mission).
+	PredicateMissionTotal = "uxs.mission.total"
+	// PredicateMissionReachedSeq records the latest reached 0xB1 waypoint index (-1..=65535; -1 when unobserved/reset).
+	PredicateMissionReachedSeq = "uxs.mission.reachedseq"
 )
 
 const (
@@ -98,6 +107,26 @@ const (
 	LinkTierMeshHighRate = "mesh-high-rate"
 	// LinkTierMeshSupervisory indicates 1 Hz supervisory-only link tier.
 	LinkTierMeshSupervisory = "mesh-supervisory"
+
+	// MissionStateUnknown indicates mission state is unobserved or MISSION_STATE_UNKNOWN (0).
+	MissionStateUnknown = "unknown"
+	// MissionStateNoMission indicates empty vehicle mission store (MISSION_STATE_NO_MISSION = 1, total = 65535).
+	MissionStateNoMission = "no-mission"
+	// MissionStateNotStarted indicates waypoints are stored and idle (MISSION_STATE_NOT_STARTED = 2).
+	MissionStateNotStarted = "not-started"
+	// MissionStateActive indicates active waypoint guidance (MISSION_STATE_ACTIVE = 3).
+	MissionStateActive = "active"
+	// MissionStatePaused indicates paused mission execution (MISSION_STATE_PAUSED = 4).
+	MissionStatePaused = "paused"
+	// MissionStateComplete indicates final waypoint reached (MISSION_STATE_COMPLETE = 5).
+	MissionStateComplete = "complete"
+
+	// MissionUnreachedSeq is the sentinel emitted for uxs.mission.reachedseq when unobserved or reset.
+	MissionUnreachedSeq = -1
+	// MissionEmptyTotal is the common.xml UINT16_MAX sentinel reported in #42.total on no-mission.
+	MissionEmptyTotal = 65535
+	// MaxMissionWireSeq is the maximum uint16 sequence/total value representable in #42/#46.
+	MaxMissionWireSeq = 65535
 )
 
 // VehicleDomainDelegation declares bbops's entity-ID minting delegation for
@@ -108,7 +137,7 @@ var VehicleDomainDelegation = semtypes.EntityDomainDelegation{
 	Type:     "vehicle",
 }
 
-// UXSPredicates returns a fresh copy of the 18 canonical uxs.* predicates in
+// UXSPredicates returns a fresh copy of the 22 canonical uxs.* predicates in
 // deterministic snapshot emission order.
 func UXSPredicates() []string {
 	return []string{
@@ -130,13 +159,17 @@ func UXSPredicates() []string {
 		PredicateKinematicsVy,
 		PredicateKinematicsVz,
 		PredicateKinematicsHeadingDeg,
+		PredicateMissionState,
+		PredicateMissionSeq,
+		PredicateMissionTotal,
+		PredicateMissionReachedSeq,
 	}
 }
 
-// SnapshotPredicates returns a fresh copy of all 22 constant producer predicates
-// emitted on every VehicleSnapshot (18 uxs.* predicates + 3 geo.location.* + dc.terms.title).
+// SnapshotPredicates returns a fresh copy of all 26 constant producer predicates
+// emitted on every VehicleSnapshot (22 uxs.* predicates + 3 geo.location.* + dc.terms.title).
 func SnapshotPredicates() []string {
-	preds := make([]string, 0, 22)
+	preds := make([]string, 0, 26)
 	preds = append(preds, UXSPredicates()...)
 	preds = append(preds,
 		vocabulary.GeoLocationLatitude,
@@ -220,6 +253,21 @@ func IsValidCompanionMode(v string) bool {
 func IsValidLinkTier(v string) bool {
 	switch v {
 	case LinkTierSITLLocal, LinkTierDirectBench, LinkTierMeshHighRate, LinkTierMeshSupervisory:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidMissionState reports whether v is one of the 6 canonical 0xB1 mission state strings.
+func IsValidMissionState(v string) bool {
+	switch v {
+	case MissionStateUnknown,
+		MissionStateNoMission,
+		MissionStateNotStarted,
+		MissionStateActive,
+		MissionStatePaused,
+		MissionStateComplete:
 		return true
 	default:
 		return false

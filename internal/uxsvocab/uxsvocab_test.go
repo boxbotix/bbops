@@ -41,6 +41,10 @@ func TestVocabularyPackAndPredicates(t *testing.T) {
 		{name: "uxs.kinematics.vy", dataType: "float"},
 		{name: "uxs.kinematics.vz", dataType: "float"},
 		{name: "uxs.kinematics.headingdeg", dataType: "float"},
+		{name: "uxs.mission.state", dataType: "string"},
+		{name: "uxs.mission.seq", dataType: "int"},
+		{name: "uxs.mission.total", dataType: "int"},
+		{name: "uxs.mission.reachedseq", dataType: "int"},
 	}
 
 	allowedDataTypes := map[string]bool{
@@ -195,8 +199,8 @@ func TestVehicleEntityID(t *testing.T) {
 // spec: mavlink-ingest / Constant-predicate Graphable vehicle snapshot payload
 func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 	wantOrder := SnapshotPredicates()
-	if len(wantOrder) != 22 {
-		t.Fatalf("len(SnapshotPredicates()) = %d, want 22", len(wantOrder))
+	if len(wantOrder) != 26 {
+		t.Fatalf("len(SnapshotPredicates()) = %d, want 26", len(wantOrder))
 	}
 
 	for _, domain := range []string{DomainQuadcopter, DomainRover, DomainSurfaceBoat} {
@@ -224,28 +228,34 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 				CRSFLinkHealthy:       true,
 				CompanionTrunkHealthy: true,
 			},
-			Failsafes:    1,
-			CRCErrors:    2,
-			LoopDtUs:     1000,
-			MaxLoopDtUs:  1450,
-			RTTUs:        820,
-			Quaternion:   [4]float64{0.70710678, 0, 0, 0.70710678},
-			BodyRates:    [3]float64{0.01, -0.02, 0.15},
-			NED:          [3]float64{12.5, -4.25, -1.5},
-			Vx:           2.4,
-			Vy:           -0.6,
-			Vz:           0.0,
-			HeadingDeg:   360.0,
-			Latitude:     -90.0,
-			Longitude:    180.0,
-			Altitude:     142.75,
-			ObservedAt:   time.Date(2026, 11, 23, 21, 0, 0, 0, time.UTC),
-			PoseMetadata: true,
-			HasSysStatus: true,
-			HasAttitude:  true,
-			HasLocalPos:  true,
-			HasGlobalPos: true,
-			HasHeading:   true,
+			Failsafes:         1,
+			CRCErrors:         2,
+			LoopDtUs:          1000,
+			MaxLoopDtUs:       1450,
+			RTTUs:             820,
+			Quaternion:        [4]float64{0.70710678, 0, 0, 0.70710678},
+			BodyRates:         [3]float64{0.01, -0.02, 0.15},
+			NED:               [3]float64{12.5, -4.25, -1.5},
+			Vx:                2.4,
+			Vy:                -0.6,
+			Vz:                0.0,
+			HeadingDeg:        360.0,
+			MissionState:      MissionStateActive,
+			MissionSeq:        1,
+			MissionTotal:      3,
+			MissionReachedSeq: 0,
+			Latitude:          -90.0,
+			Longitude:         180.0,
+			Altitude:          142.75,
+			ObservedAt:        time.Date(2026, 11, 23, 21, 0, 0, 0, time.UTC),
+			PoseMetadata:      true,
+			HasSysStatus:      true,
+			HasAttitude:       true,
+			HasLocalPos:       true,
+			HasGlobalPos:      true,
+			HasHeading:        true,
+			HasMission:        true,
+			HasMissionReached: true,
 		}
 		if err := populated.Validate(); err != nil {
 			t.Fatalf("populated.Validate(%s): %v", domain, err)
@@ -253,17 +263,14 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 
 		initTriples := initial.Triples()
 		popTriples := populated.Triples()
-		if len(initTriples) != 22 || len(popTriples) != 22 {
-			t.Fatalf("triples len = (%d, %d), want (22, 22)", len(initTriples), len(popTriples))
+		if len(initTriples) != 26 || len(popTriples) != 26 {
+			t.Fatalf("triples len = (%d, %d), want (26, 26)", len(initTriples), len(popTriples))
 		}
 
 		var gotInitPreds, gotPopPreds []string
-		for i := range 22 {
+		for i := range 26 {
 			gotInitPreds = append(gotInitPreds, initTriples[i].Predicate)
 			gotPopPreds = append(gotPopPreds, popTriples[i].Predicate)
-			for _, tr := range []any{initTriples[i], popTriples[i]} {
-				_ = tr
-			}
 			if initTriples[i].Source == graph.SourceIndexingProfile || popTriples[i].Source == graph.SourceIndexingProfile {
 				t.Fatal("snapshot emitted reserved graph.SourceIndexingProfile")
 			}
@@ -292,16 +299,24 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 			t.Fatalf("uxs.kinematics.ned Object type = %T, want [3]float64", popTriples[13].Object)
 		}
 
-		// Birth snapshot marks unmeasured SYS_STATUS timing & pose triples [8..20] with Confidence=0 and epoch-0 timestamp,
+		// Birth snapshot marks unmeasured SYS_STATUS timing, pose, & mission triples [8..24] with Confidence=0 and epoch-0 timestamp,
 		// while populated snapshot marks measured triples with Confidence=1 and Context="measured".
 		epochZero := time.Unix(0, 0).UTC()
-		for idx := 8; idx <= 20; idx++ {
+		for idx := 8; idx <= 24; idx++ {
 			if initTriples[idx].Confidence != 0 || !initTriples[idx].Timestamp.Equal(epochZero) || initTriples[idx].Context != "" {
 				t.Fatalf("initial unmeasured triple[%d] (%s) = %+v, want Confidence=0 Timestamp=epoch0", idx, initTriples[idx].Predicate, initTriples[idx])
 			}
 			if popTriples[idx].Confidence != 1.0 || popTriples[idx].Context != "measured" {
 				t.Fatalf("populated measured triple[%d] (%s) = %+v, want Confidence=1 Context=measured", idx, popTriples[idx].Predicate, popTriples[idx])
 			}
+		}
+		if initTriples[18].Object != MissionStateUnknown || initTriples[19].Object != 0 || initTriples[20].Object != 0 || initTriples[21].Object != MissionUnreachedSeq {
+			t.Fatalf("initial mission sentinels = (%v, %v, %v, %v), want (unknown, 0, 0, -1)",
+				initTriples[18].Object, initTriples[19].Object, initTriples[20].Object, initTriples[21].Object)
+		}
+		if popTriples[18].Object != MissionStateActive || popTriples[19].Object != 1 || popTriples[20].Object != 3 || popTriples[21].Object != 0 {
+			t.Fatalf("populated mission triples = (%v, %v, %v, %v), want (active, 1, 3, 0)",
+				popTriples[18].Object, popTriples[19].Object, popTriples[20].Object, popTriples[21].Object)
 		}
 
 		// Health-only ObservedAt advancement must not overwrite earlier per-domain pose timestamps,
@@ -327,7 +342,7 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 		posOnly.LocalPosObservedUnixNs = posOnlyTS.UnixNano()
 		posOnly.ObservedAt = posOnlyTS
 		posOnlyTriples := posOnly.Triples()
-		for _, hbIdx := range []int{0, 1, 2, 3, 4, 5, 21} {
+		for _, hbIdx := range []int{0, 1, 2, 3, 4, 5, 25} {
 			if !posOnlyTriples[hbIdx].Timestamp.Equal(hbTS) {
 				t.Fatalf("posOnly triple[%d] (%s) timestamp = %v, want preserved hbTS %v",
 					hbIdx, posOnlyTriples[hbIdx].Predicate, posOnlyTriples[hbIdx].Timestamp, hbTS)
@@ -387,8 +402,89 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 	if err := boundary.Validate(); err != nil {
 		t.Fatalf("exact boundary Validate failed: %v", err)
 	}
-	if gotTitle := boundary.Triples()[21].Object; gotTitle != "UXS-3" {
+	if gotTitle := boundary.Triples()[25].Object; gotTitle != "UXS-3" {
 		t.Fatalf("blank title fallback = %v, want UXS-3", gotTitle)
+	}
+
+	// Independent HasMission vs HasMissionReached observations and monotonic reset.
+	mTS1 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+	mTS2 := mTS1.Add(100 * time.Millisecond)
+	mTS3 := mTS2.Add(100 * time.Millisecond)
+
+	only42 := baseValid()
+	only42.HasMission = true
+	only42.MissionState = MissionStateNoMission
+	only42.MissionSeq = 0
+	only42.MissionTotal = MissionEmptyTotal
+	only42.MissionObservedUnixNs = mTS1.UnixNano()
+	if err := only42.Validate(); err != nil {
+		t.Fatalf("only42.Validate: %v", err)
+	}
+	only42Tr := only42.Triples()
+	for _, idx := range []int{18, 19, 20} {
+		if only42Tr[idx].Confidence != 1.0 || only42Tr[idx].Context != "measured" || !only42Tr[idx].Timestamp.Equal(mTS1) {
+			t.Fatalf("only42 triple[%d] = %+v, want Confidence=1 Context=measured", idx, only42Tr[idx])
+		}
+	}
+	if only42Tr[20].Object != MissionEmptyTotal {
+		t.Fatalf("only42 total = %v, want %d", only42Tr[20].Object, MissionEmptyTotal)
+	}
+	if only42Tr[21].Confidence != 0.0 || only42Tr[21].Context != "" || only42Tr[21].Object != MissionUnreachedSeq {
+		t.Fatalf("only42 reachedseq = %+v, want -1 at Confidence=0", only42Tr[21])
+	}
+
+	only46 := baseValid()
+	only46.HasMissionReached = true
+	only46.MissionReachedSeq = MaxMissionWireSeq
+	only46.MissionReachedObservedUnixNs = mTS2.UnixNano()
+	if err := only46.Validate(); err != nil {
+		t.Fatalf("only46.Validate: %v", err)
+	}
+	only46Tr := only46.Triples()
+	for _, idx := range []int{18, 19, 20} {
+		if only46Tr[idx].Confidence != 0.0 || only46Tr[idx].Context != "" {
+			t.Fatalf("only46 unmeasured mission triple[%d] = %+v, want Confidence=0", idx, only46Tr[idx])
+		}
+	}
+	if only46Tr[21].Confidence != 1.0 || only46Tr[21].Context != "measured" || only46Tr[21].Object != MaxMissionWireSeq || !only46Tr[21].Timestamp.Equal(mTS2) {
+		t.Fatalf("only46 reachedseq = %+v, want %d Confidence=1 Timestamp=%v", only46Tr[21], MaxMissionWireSeq, mTS2)
+	}
+
+	// Resetting HasMissionReached -> false with monotonic MissionReachedObservedUnixNs must supersede in ReplaceBySource.
+	resetReached := *only46
+	resetReached.HasMissionReached = false
+	resetReached.MissionReachedSeq = MissionUnreachedSeq
+	resetReached.MissionReachedObservedUnixNs = mTS3.UnixNano()
+	repReached1 := graph.ReplaceBySource(nil, only46.Triples())
+	repReached2 := graph.ReplaceBySource(repReached1.Triples, resetReached.Triples())
+	if len(repReached2.Stale) != 0 {
+		t.Fatalf("ReplaceBySource rejected mission reachedseq reset: %+v", repReached2.Stale)
+	}
+	for _, tr := range repReached2.Triples {
+		if tr.Predicate == PredicateMissionReachedSeq {
+			if tr.Object != MissionUnreachedSeq || tr.Confidence != 0.0 || tr.Context != "" || !tr.Timestamp.Equal(mTS3) {
+				t.Fatalf("reset reachedseq triple = %+v, want -1 Confidence=0 Timestamp=%v", tr, mTS3)
+			}
+		}
+	}
+
+	// Check all valid mission states.
+	for _, st := range []string{
+		MissionStateUnknown,
+		MissionStateNoMission,
+		MissionStateNotStarted,
+		MissionStateActive,
+		MissionStatePaused,
+		MissionStateComplete,
+	} {
+		ms := baseValid()
+		ms.HasMission = true
+		ms.MissionState = st
+		ms.MissionSeq = MaxMissionWireSeq
+		ms.MissionTotal = MaxMissionWireSeq
+		if err := ms.Validate(); err != nil {
+			t.Fatalf("valid mission state %q rejected: %v", st, err)
+		}
 	}
 
 	mutators := []struct {
@@ -406,6 +502,33 @@ func TestVehicleSnapshotConstantPredicatesAndValidation(t *testing.T) {
 		{name: "negative max loop dt", mutate: func(s *VehicleSnapshot) { s.MaxLoopDtUs = -1 }},
 		{name: "negative rtt", mutate: func(s *VehicleSnapshot) { s.RTTUs = -1 }},
 		{name: "negative heartbeat obs ns", mutate: func(s *VehicleSnapshot) { s.HeartbeatObservedUnixNs = -1 }},
+		{name: "negative mission obs ns", mutate: func(s *VehicleSnapshot) { s.MissionObservedUnixNs = -1 }},
+		{name: "negative mission reached obs ns", mutate: func(s *VehicleSnapshot) { s.MissionReachedObservedUnixNs = -1 }},
+		{name: "measured empty mission state", mutate: func(s *VehicleSnapshot) { s.HasMission = true; s.MissionState = "" }},
+		{name: "measured invalid mission state", mutate: func(s *VehicleSnapshot) { s.HasMission = true; s.MissionState = "aborting" }},
+		{name: "unmeasured invalid mission state", mutate: func(s *VehicleSnapshot) { s.HasMission = false; s.MissionState = MissionStateActive }},
+		{name: "unmeasured non-zero mission seq", mutate: func(s *VehicleSnapshot) { s.HasMission = false; s.MissionSeq = 1 }},
+		{name: "unmeasured non-zero mission total", mutate: func(s *VehicleSnapshot) { s.HasMission = false; s.MissionTotal = 1 }},
+		{name: "negative mission seq", mutate: func(s *VehicleSnapshot) { s.HasMission = true; s.MissionState = MissionStateActive; s.MissionSeq = -1 }},
+		{name: "mission seq > 65535", mutate: func(s *VehicleSnapshot) {
+			s.HasMission = true
+			s.MissionState = MissionStateActive
+			s.MissionSeq = MaxMissionWireSeq + 1
+		}},
+		{name: "negative mission total", mutate: func(s *VehicleSnapshot) {
+			s.HasMission = true
+			s.MissionState = MissionStateActive
+			s.MissionTotal = -1
+		}},
+		{name: "mission total > 65535", mutate: func(s *VehicleSnapshot) {
+			s.HasMission = true
+			s.MissionState = MissionStateActive
+			s.MissionTotal = MaxMissionWireSeq + 1
+		}},
+		{name: "mission reached < -1", mutate: func(s *VehicleSnapshot) { s.MissionReachedSeq = -2 }},
+		{name: "mission reached > 65535", mutate: func(s *VehicleSnapshot) { s.HasMissionReached = true; s.MissionReachedSeq = MaxMissionWireSeq + 1 }},
+		{name: "measured mission reached -1", mutate: func(s *VehicleSnapshot) { s.HasMissionReached = true; s.MissionReachedSeq = -1 }},
+		{name: "unmeasured positive mission reached", mutate: func(s *VehicleSnapshot) { s.HasMissionReached = false; s.MissionReachedSeq = 1 }},
 		{name: "NaN quaternion", mutate: func(s *VehicleSnapshot) { s.Quaternion[2] = math.NaN() }},
 		{name: "+Inf body rate", mutate: func(s *VehicleSnapshot) { s.BodyRates[1] = math.Inf(1) }},
 		{name: "-Inf NED", mutate: func(s *VehicleSnapshot) { s.NED[0] = math.Inf(-1) }},
@@ -449,23 +572,25 @@ func TestVehicleSnapshotJSONVectorDimensionsViaRegisteredDecoder(t *testing.T) {
 	dec := message.NewDecoder(reg)
 
 	valid := &VehicleSnapshot{
-		Org:           "boxbotix",
-		Platform:      "gcs01",
-		SysID:         7,
-		Title:         "ROVER-7",
-		Domain:        DomainRover,
-		Authority:     AuthorityCompanionTeleop,
-		CompanionMode: ModeTeleopVelocity,
-		LinkTier:      LinkTierMeshHighRate,
-		Armed:         true,
-		Quaternion:    [4]float64{1, 0, 0, 0},
-		BodyRates:     [3]float64{0.1, -0.2, 0.3},
-		NED:           [3]float64{10.5, -4.25, 0.0},
-		HeadingDeg:    90.0,
-		Latitude:      37.7749,
-		Longitude:     -122.4194,
-		Altitude:      12.5,
-		ObservedAt:    time.Date(2026, 11, 23, 18, 0, 0, 0, time.UTC),
+		Org:               "boxbotix",
+		Platform:          "gcs01",
+		SysID:             7,
+		Title:             "ROVER-7",
+		Domain:            DomainRover,
+		Authority:         AuthorityCompanionTeleop,
+		CompanionMode:     ModeTeleopVelocity,
+		LinkTier:          LinkTierMeshHighRate,
+		Armed:             true,
+		Quaternion:        [4]float64{1, 0, 0, 0},
+		BodyRates:         [3]float64{0.1, -0.2, 0.3},
+		NED:               [3]float64{10.5, -4.25, 0.0},
+		HeadingDeg:        90.0,
+		MissionState:      MissionStateUnknown,
+		MissionReachedSeq: MissionUnreachedSeq,
+		Latitude:          37.7749,
+		Longitude:         -122.4194,
+		Altitude:          12.5,
+		ObservedAt:        time.Date(2026, 11, 23, 18, 0, 0, 0, time.UTC),
 	}
 
 	validEnvelope, err := json.Marshal(message.NewBaseMessage(valid.Schema(), valid, "decoder-test"))
@@ -547,11 +672,18 @@ func TestVehicleSnapshotJSONVectorDimensionsViaRegisteredDecoder(t *testing.T) {
 		PredicateKinematicsVy,
 		PredicateKinematicsVz,
 		PredicateKinematicsHeadingDeg,
+		PredicateMissionState,
+		PredicateMissionSeq,
+		PredicateMissionTotal,
+		PredicateMissionReachedSeq,
 	} {
 		tr := legacyByPred[unmeasuredPred]
 		if tr.Confidence != 0 || tr.Context != "" {
 			t.Fatalf("legacy v1 global-only %s = %+v, want Confidence=0 Context=\"\"", unmeasuredPred, tr)
 		}
+	}
+	if legacySnap.MissionState != MissionStateUnknown || legacySnap.MissionReachedSeq != MissionUnreachedSeq {
+		t.Fatalf("legacy v1 mission defaults = (%q, %d), want (unknown, -1)", legacySnap.MissionState, legacySnap.MissionReachedSeq)
 	}
 	if latTr := legacyByPred[vocabulary.GeoLocationLatitude]; latTr.Confidence != 1.0 || latTr.Context != "" {
 		t.Fatalf("legacy v1 global-only latitude = %+v, want Confidence=1 Context=\"\"", latTr)

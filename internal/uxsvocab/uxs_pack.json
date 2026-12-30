@@ -101,6 +101,26 @@
       "data_type": "float",
       "units": "deg",
       "range": "0-360"
+    },
+    {
+      "name": "uxs.mission.state",
+      "description": "Canonical 0xB1 mission execution state (unknown, no-mission, not-started, active, paused, complete)",
+      "data_type": "string"
+    },
+    {
+      "name": "uxs.mission.seq",
+      "description": "Active 0xB1 mission waypoint sequence index (0..=65535)",
+      "data_type": "int"
+    },
+    {
+      "name": "uxs.mission.total",
+      "description": "Total stored 0xB1 mission waypoints (0..=65535; 65535 on no-mission)",
+      "data_type": "int"
+    },
+    {
+      "name": "uxs.mission.reachedseq",
+      "description": "Latest reached 0xB1 mission waypoint sequence index (-1..=65535; -1 when unobserved or reset)",
+      "data_type": "int"
     }
   ],
   "entity_types": [

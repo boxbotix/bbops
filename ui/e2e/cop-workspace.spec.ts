@@ -710,7 +710,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       expect(unselectedHover.darkPillPixels).toBe(0);
       expect(unselectedHover.lightTextPixels).toBe(0);
 
-      // Click Rover #2 directly on the real WebGL Sigma stage and verify dark #0f172a highlight pill + 23 grounded triples.
+      // Click Rover #2 directly on the real WebGL Sigma stage and verify dark #0f172a highlight pill + 27 grounded triples.
       const roverSigmaPos = await locateSigmaNodeViaWebGLPicking(
         sigmaStage,
         info.vehicles.rover,
@@ -733,7 +733,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         "P3 CompanionAutonomous · companion-autonomous",
       );
       await expect(page.getByTestId("cortex-provenance-column")).toContainText(
-        "Recorded State Fields (23)",
+        "Recorded State Fields (27)",
       );
       await expect(page.getByTestId("cortex-provenance-column")).toContainText(
         "companion-autonomous",

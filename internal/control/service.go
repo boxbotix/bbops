@@ -296,6 +296,8 @@ type CommandRequest struct {
 	decodedFromJSON bool
 	hasParam1       bool
 	rawParam1       string
+	hasParam2       bool
+	rawParam2       string
 }
 
 // CommandResult is returned synchronously by SubmitCommand once the single non-retrying
@@ -359,6 +361,8 @@ type Options struct {
 	GCSHeartbeatInterval  time.Duration
 	CommandAckTimeout     time.Duration
 	SupervisoryAckTimeout time.Duration
+	MissionRetryInterval  time.Duration
+	MissionStepTimeout    time.Duration
 }
 
 type teleopLease struct {
@@ -650,7 +654,7 @@ type retiredControlSession struct {
 }
 
 type sessionEgressGate struct {
-	mu   sync.Mutex
+	ch   chan struct{}
 	refs int
 }
 
@@ -673,6 +677,8 @@ type Service struct {
 	gcsHeartbeatInterval  time.Duration
 	commandAckTimeout     time.Duration
 	supervisoryAckTimeout time.Duration
+	missionRetryInterval  time.Duration
+	missionStepTimeout    time.Duration
 
 	seqCounter atomic.Uint32
 	cmdCounter atomic.Uint64
@@ -723,7 +729,9 @@ type Service struct {
 	pendingWrites           map[string]pendingCommandWrite
 	lastGCSHB               map[string]time.Time
 	// shortcut: initializes uncommanded/pre-restart SITL drift to [0, 0] because bbstack@327a2f15 MAV_CMD_USER_1 lacks an unchanged-drift wire sentinel, upgrade when #160 lands
-	sitlDrift map[string][2]float32
+	sitlDrift       map[string][2]float32
+	activeMissions  map[string]*missionTransferOp
+	missionSessions map[string]*missionSessionState
 
 	leaseWake   chan struct{}
 	persistWake chan struct{}
@@ -815,6 +823,14 @@ func NewService(opts Options) (*Service, error) {
 	if supAckTimeout <= 0 {
 		supAckTimeout = DefaultSupervisoryAckTimeout
 	}
+	missionRetry := opts.MissionRetryInterval
+	if missionRetry <= 0 {
+		missionRetry = DefaultMissionRetryInterval
+	}
+	missionTimeout := opts.MissionStepTimeout
+	if missionTimeout <= 0 {
+		missionTimeout = DefaultMissionStepTimeout
+	}
 
 	return &Service{
 		org:                     org,
@@ -833,6 +849,8 @@ func NewService(opts Options) (*Service, error) {
 		gcsHeartbeatInterval:    gcsHB,
 		commandAckTimeout:       ackTimeout,
 		supervisoryAckTimeout:   supAckTimeout,
+		missionRetryInterval:    missionRetry,
+		missionStepTimeout:      missionTimeout,
 		expiringKeys:            make(map[string]bool),
 		gcsSendingKeys:          make(map[string]bool),
 		egressGates:             make(map[string]*sessionEgressGate),
@@ -867,6 +885,8 @@ func NewService(opts Options) (*Service, error) {
 		pendingWrites:           make(map[string]pendingCommandWrite),
 		lastGCSHB:               make(map[string]time.Time),
 		sitlDrift:               make(map[string][2]float32),
+		activeMissions:          make(map[string]*missionTransferOp),
+		missionSessions:         make(map[string]*missionSessionState),
 		leaseWake:               make(chan struct{}, 1),
 		persistWake:             make(chan struct{}, 1),
 	}, nil
@@ -1227,30 +1247,80 @@ func (s *Service) resolveNewRequestTarget(rawVehicleID string, rawSysID uint8, f
 	return vk, sysid, tgt, true, nil
 }
 
-func (s *Service) acquireEgressGate(vkey string) func() {
+func (s *Service) getOrCreateEgressGate(vkey string) *sessionEgressGate {
 	s.egressGateMu.Lock()
+	defer s.egressGateMu.Unlock()
 	gate := s.egressGates[vkey]
 	if gate == nil {
-		gate = &sessionEgressGate{}
+		ch := make(chan struct{}, 1)
+		ch <- struct{}{}
+		gate = &sessionEgressGate{ch: ch}
 		s.egressGates[vkey] = gate
 	}
 	gate.refs++
-	s.egressGateMu.Unlock()
+	return gate
+}
 
-	gate.mu.Lock()
+func (s *Service) releaseEgressGateRef(vkey string, gate *sessionEgressGate, unlockToken bool) {
+	if unlockToken {
+		gate.ch <- struct{}{}
+	}
+	s.egressGateMu.Lock()
+	gate.refs--
+	if gate.refs <= 0 && s.egressGates[vkey] == gate {
+		delete(s.egressGates, vkey)
+	}
+	s.egressGateMu.Unlock()
+}
+
+func (s *Service) acquireEgressGate(vkey string) func() {
+	gate := s.getOrCreateEgressGate(vkey)
+	<-gate.ch
 	var released atomic.Bool
 	return func() {
 		if !released.CompareAndSwap(false, true) {
 			return
 		}
-		gate.mu.Unlock()
-		s.egressGateMu.Lock()
-		gate.refs--
-		if gate.refs <= 0 && s.egressGates[vkey] == gate {
-			delete(s.egressGates, vkey)
-		}
-		s.egressGateMu.Unlock()
+		s.releaseEgressGateRef(vkey, gate, true)
 	}
+}
+
+func (s *Service) acquireEgressGateWithContext(ctx context.Context, vkey string, abortCh <-chan error) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	gate := s.getOrCreateEgressGate(vkey)
+	if ctx == nil {
+		select {
+		case <-gate.ch:
+		case err := <-abortCh:
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, err
+		}
+	} else {
+		select {
+		case <-ctx.Done():
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, ctx.Err()
+		case err := <-abortCh:
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, err
+		case <-gate.ch:
+		}
+		if err := ctx.Err(); err != nil {
+			s.releaseEgressGateRef(vkey, gate, true)
+			return nil, err
+		}
+	}
+	var released atomic.Bool
+	return func() {
+		if !released.CompareAndSwap(false, true) {
+			return
+		}
+		s.releaseEgressGateRef(vkey, gate, true)
+	}, nil
 }
 
 func (s *Service) isRetiredSessionLocked(vkey string, sessionGen uint64) bool {
@@ -1378,6 +1448,15 @@ func (s *Service) retireTransientVehicleStateLocked(vkey string, maxGen uint64) 
 	delete(s.lastAckPeer, vkey)
 	delete(s.lastGCSHB, vkey)
 	delete(s.sitlDrift, vkey)
+	if op := s.activeMissions[vkey]; op != nil {
+		op.abort(&ControlError{
+			Status:  http.StatusNotFound,
+			Code:    "vehicle_not_admitted",
+			Message: fmt.Sprintf("vehicle sysid %d session was evicted during mission transfer", op.sysid),
+		})
+		delete(s.activeMissions, vkey)
+	}
+	delete(s.missionSessions, vkey)
 }
 
 // OnSessionEvicted retires transient per-session control state when Tracker evicts
@@ -1497,22 +1576,52 @@ func encodeDoSetModeParam2(cm mavcodec.CustomMode) (float32, error) {
 	return customModeWordToFloat32(word)
 }
 
+func parseExactCommandIntParam(decodedFromJSON, hasRaw bool, rawToken string, floatVal float64, minVal, maxVal int64) (int64, bool) {
+	if decodedFromJSON {
+		if !hasRaw {
+			return 0, true
+		}
+		return parseExactJSONInt64Token(rawToken, minVal, maxVal)
+	}
+	if !isFiniteFloat(floatVal) || math.Trunc(floatVal) != floatVal ||
+		floatVal < float64(minVal) || floatVal > float64(maxVal) {
+		return 0, false
+	}
+	return int64(floatVal), true
+}
+
+func canSupersedeInFlight(incomingAction, existingAction string) bool {
+	if incomingAction == ActionDisarm && existingAction != ActionDisarm {
+		return true
+	}
+	if incomingAction == ActionMissionPause && existingAction != ActionMissionPause {
+		return true
+	}
+	return false
+}
+
 func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
-	p2, ok2 := narrowFiniteFloat32(req.Param2)
+	isExactIntAction := action == ActionSITLCompanionBlackout ||
+		action == ActionSITLCRSFOverride ||
+		action == ActionMissionStart ||
+		action == ActionMissionPause ||
+		action == ActionMissionContinue ||
+		action == ActionMissionSetCurrent
+	var p1, p2 float32
 	p3, ok3 := narrowFiniteFloat32(req.Param3)
-	if !ok2 || !ok3 {
+	if !ok3 {
 		return resolvedCommandSpec{}, &ControlError{
 			Status:  http.StatusBadRequest,
 			Code:    "non_finite_value",
 			Message: "command parameters must be finite float32 numbers",
 		}
 	}
-	var p1 float32
-	if !req.decodedFromJSON || (action != ActionSITLCompanionBlackout && action != ActionSITLCRSFOverride) {
-		var ok1 bool
+	if !req.decodedFromJSON || !isExactIntAction {
+		var ok1, ok2 bool
 		p1, ok1 = narrowFiniteFloat32(req.Param1)
-		if !ok1 {
+		p2, ok2 = narrowFiniteFloat32(req.Param2)
+		if !ok1 || !ok2 {
 			return resolvedCommandSpec{}, &ControlError{
 				Status:  http.StatusBadRequest,
 				Code:    "non_finite_value",
@@ -1558,6 +1667,74 @@ func resolveActionSpec(req CommandRequest) (resolvedCommandSpec, error) {
 			doSetMode:  true,
 			targetMode: mavcodec.ModeAutonomousVelocity,
 		}, nil
+	case ActionMissionStart:
+		if req.Param3 != 0 {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-start param3 must be 0",
+			}
+		}
+		first, okFirst := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam1, req.rawParam1, req.Param1, 0, MaxMissionWaypoints-1)
+		last, okLast := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam2, req.rawParam2, req.Param2, 0, MaxMissionWaypoints-1)
+		if !okFirst || !okLast || (last != 0 && last < first) {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-start param1/param2 must be exact integers in [0..127] with param2 == 0 or param2 >= param1",
+			}
+		}
+		base.Command = mavcodec.MAVCmdMissionStart
+		base.Param1 = float32(first)
+		base.Param2 = float32(last)
+		return resolvedCommandSpec{msg: base}, nil
+	case ActionMissionPause:
+		p1Zero, okP1 := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam1, req.rawParam1, req.Param1, 0, 0)
+		p2Zero, okP2 := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam2, req.rawParam2, req.Param2, 0, 0)
+		if !okP1 || !okP2 || p1Zero != 0 || p2Zero != 0 || req.Param3 != 0 {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-pause parameters must be 0",
+			}
+		}
+		base.Command = mavcodec.MAVCmdDoPauseContinue
+		base.Param1 = 0
+		return resolvedCommandSpec{msg: base}, nil
+	case ActionMissionContinue:
+		p1Zero, okP1 := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam1, req.rawParam1, req.Param1, 0, 0)
+		p2Zero, okP2 := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam2, req.rawParam2, req.Param2, 0, 0)
+		if !okP1 || !okP2 || p1Zero != 0 || p2Zero != 0 || req.Param3 != 0 {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-continue parameters must be 0",
+			}
+		}
+		base.Command = mavcodec.MAVCmdDoPauseContinue
+		base.Param1 = 1
+		return resolvedCommandSpec{msg: base}, nil
+	case ActionMissionSetCurrent:
+		if (req.decodedFromJSON && !req.hasParam1) || req.Param3 != 0 {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-set-current requires explicit integer param1 in [-1..127] and param3 == 0",
+			}
+		}
+		seqIdx, okSeq := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam1, req.rawParam1, req.Param1, -1, MaxMissionWaypoints-1)
+		resetFlag, okReset := parseExactCommandIntParam(req.decodedFromJSON, req.hasParam2, req.rawParam2, req.Param2, 0, 1)
+		if !okSeq || !okReset {
+			return resolvedCommandSpec{}, &ControlError{
+				Status:  http.StatusBadRequest,
+				Code:    "invalid_command_param",
+				Message: "mission-set-current requires exact integer param1 in [-1..127] and param2 in {0, 1}",
+			}
+		}
+		base.Command = mavcodec.MAVCmdDoSetMissionCurrent
+		base.Param1 = float32(seqIdx)
+		base.Param2 = float32(resetFlag)
+		return resolvedCommandSpec{msg: base}, nil
 	case ActionSITLCompanionBlackout:
 		var durMs uint32
 		if req.decodedFromJSON {
@@ -2620,7 +2797,12 @@ func signingHoldoffRemainingMs(target mavlink.ActuationTarget, now time.Time) in
 
 func isSigningStartAction(actionSlug string) bool {
 	switch actionSlug {
-	case ActionArm, ActionModeTeleop, ActionModeAutonomous:
+	case ActionArm,
+		ActionModeTeleop,
+		ActionModeAutonomous,
+		ActionMissionStart,
+		ActionMissionContinue,
+		ActionMissionSetCurrent:
 		return true
 	default:
 		return false
@@ -3844,12 +4026,12 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			continue
 		}
 		if existing.dispatch == dispatchReserved || existing.phase == PhasePending {
-			// Emergency Disarm MUST remain available even if another non-Disarm command sharing
-			// this MAV_CMD (e.g., SITL Arm or a SITL fault on MAV_CMD 31010) is reserved, sending, or pending.
-			if actionSlug == ActionDisarm && existing.action != ActionDisarm {
+			// Emergency Disarm and MissionPause MUST remain available even if another command sharing
+			// this MAV_CMD (e.g., SITL Arm/fault on 31010 or MissionContinue on 193) is reserved or pending.
+			if canSupersedeInFlight(actionSlug, existing.action) {
 				if existing.dispatch == dispatchReserved {
 					existing.abortedNote = "superseded_before_send"
-					existing.abortedDetail = "Superseded by Disarm prior to UDP command transmit"
+					existing.abortedDetail = "Superseded prior to UDP command transmit"
 					delete(s.inFlight, existingID)
 				}
 				continue
@@ -3971,7 +4153,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 				(other.issuedPeer.IsValid() && other.issuedPeer != normPeer) {
 				continue
 			}
-			if other.dispatch != dispatchReserved && other.phase == PhasePending && (actionSlug != ActionDisarm || other.action == ActionDisarm) {
+			if other.dispatch != dispatchReserved && other.phase == PhasePending && !canSupersedeInFlight(actionSlug, other.action) {
 				targetErr = &ControlError{
 					Status:  http.StatusConflict,
 					Code:    "command_in_flight",
@@ -4147,6 +4329,10 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 			s.ambiguousSlotIDs[otherKey] = appendBoundedIDs(s.ambiguousSlotIDs[otherKey], other.entityID)
 		}
 		if other.phase == PhasePending {
+			supersedeNote := "superseded_by_emergency_disarm"
+			if actionSlug == ActionMissionPause {
+				supersedeNote = "superseded_by_mission_pause"
+			}
 			other.phase = PhaseCommitUnknown
 			other.ackResult = UnacknowledgedResult
 			other.detail = CommitUnknownDetail
@@ -4155,7 +4341,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 				sysid:        other.sysid,
 				displaced:    other.targetDisplaced,
 				phase:        PhaseCommitUnknown,
-				note:         "superseded_by_emergency_disarm",
+				note:         supersedeNote,
 				source:       lifecycle.TransitionSourceComponent,
 				ackResult:    UnacknowledgedResult,
 				ackAccounted: boolToInt(other.ackAccounted),
@@ -4926,6 +5112,21 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 		}
 	}
 	if isPreempt {
+		if op := s.activeMissions[vkey]; op != nil {
+			if ev.Kind == mavlink.EventKindLinkLost {
+				op.abort(&ControlError{
+					Status:  http.StatusConflict,
+					Code:    "vehicle_link_lost",
+					Message: fmt.Sprintf("vehicle sysid %d link is silent (LINK LOST)", ev.SysID),
+				})
+			} else {
+				op.abort(&ControlError{
+					Status:  http.StatusConflict,
+					Code:    "authority_preempted",
+					Message: fmt.Sprintf("mission transfer preempted by %s", ev.Authority),
+				})
+			}
+		}
 		s.authEpoch[vkey]++
 		if prev, had := s.leases[vkey]; had {
 			s.recordStoppedSessionLocked(vkey, prev.session)
@@ -5017,6 +5218,15 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 			wroteAny = true
 		}
 	} else {
+		if ev.LinkTier == uxsvocab.LinkTierMeshSupervisory {
+			if op := s.activeMissions[vkey]; op != nil {
+				op.abort(&ControlError{
+					Status:  http.StatusForbidden,
+					Code:    "supervisory_link_tier",
+					Message: "0xB1 mission transfers are prohibited on mesh-supervisory links",
+				})
+			}
+		}
 		st := s.preemptState[vkey]
 		if ev.LinkTier == uxsvocab.LinkTierMeshSupervisory ||
 			!ev.Armed ||
@@ -5196,6 +5406,11 @@ func (s *Service) advanceRealtime(now time.Time, async bool) {
 				ck = strconv.Itoa(int(cmd.sysid))
 			}
 			activeKeys[ck] = cmd.sysid
+		}
+	}
+	for vkey, op := range s.activeMissions {
+		if op != nil {
+			activeKeys[vkey] = op.sysid
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -2679,11 +2680,11 @@ func FuzzTrackerIngestDatagram(f *testing.F) {
 		if err := after.Validate(); err != nil {
 			t.Fatalf("admitted snapshot violated Validate() after arbitrary datagram: %v", err)
 		}
-		if triples := after.Triples(); len(triples) != 22 {
-			t.Fatalf("Triples() count = %d, want 22", len(triples))
+		if triples := after.Triples(); len(triples) != 26 {
+			t.Fatalf("Triples() count = %d, want 26", len(triples))
 		}
 
-		// Silence evaluation after arbitrary input must preserve the 22-predicate invariant and frozen ObservedAt.
+		// Silence evaluation after arbitrary input must preserve the 26-predicate invariant and frozen ObservedAt.
 		_ = tracker.EvaluateSilence(t0.Add(20 * time.Second))
 		silentSnap, _ := tracker.Snapshot(1)
 		if silentSnap != after {
@@ -5849,6 +5850,458 @@ func TestTrackerShareSnapshotEarliestLiveAcrossPortReconnectAndTwoLivePeers(t *t
 		decFailover, err := exp.Export(tak.ShareCandidateFromSnapshot(snapFailover, toFailover), now)
 		if err != nil || decFailover.Outcome != tak.ShareEmit || !strings.Contains(string(decFailover.Payload), `lat="37.8120000"`) || !strings.Contains(string(decFailover.Payload), `type="a-f-S-X"`) {
 			t.Fatalf("post-silence Export = (outcome=%v err=%v payload=%s), want peerB surface-boat at 37.8120000", decFailover.Outcome, err, string(decFailover.Payload))
+		}
+	})
+}
+
+// spec: mavlink-ingest / Constant-predicate Graphable vehicle snapshot payload
+// spec: mavlink-ingest / Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
+func TestTrackerAndComponentMissionIngestAndReplyRouting(t *testing.T) {
+	if err := uxsvocab.Register(); err != nil {
+		t.Fatalf("uxsvocab.Register: %v", err)
+	}
+
+	peerA := netip.MustParseAddrPort("127.0.0.1:24561")
+	peerB := netip.MustParseAddrPort("127.0.0.1:24562")
+	hbRover := makeVehicleHB(
+		mavcodec.DomainRover,
+		true,
+		mavcodec.AuthorityCompanionAutonomous,
+		mavcodec.ModeHoldPosition,
+		mavcodec.LinkTierSITLLocal,
+		uxsvocab.HealthFlags{ClockSyncLocked: true, CompanionTrunkHealthy: true},
+	)
+
+	t.Run("both #42-first and #46-first orders, reachedseq resets, steady-state 1Hz suppression, and silent restoration", func(t *testing.T) {
+		tr, err := NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker: %v", err)
+		}
+		if err := tr.SetGCSSysID(250); err != nil {
+			t.Fatalf("SetGCSSysID: %v", err)
+		}
+		base := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+
+		// Unadmitted #42, #46, and #44 are ignored without error; echoed #43/#45 from GCS are ignored cleanly.
+		for _, pre := range []mavcodec.Frame{
+			{SystemID: 2, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 1, Message: mavcodec.MissionCurrent{MissionState: mavcodec.MissionStateNoMission, Total: 65535}},
+			{SystemID: 2, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 2, Message: mavcodec.MissionItemReached{Seq: 0}},
+			{SystemID: 2, ComponentID: mavcodec.CompIDAutopilot1, Sequence: 3, Message: mavcodec.MissionCount{TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner}},
+			{SystemID: 250, ComponentID: mavcodec.CompIDMissionPlanner, Sequence: 4, Message: mavcodec.MissionRequestList{TargetSystem: 2, TargetComponent: 1}},
+			{SystemID: 250, ComponentID: mavcodec.CompIDMissionPlanner, Sequence: 5, Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1}},
+		} {
+			out := tr.IngestFrameWithClock(pre, peerA, base, base)
+			if out.Accepted || out.CountedError || out.UrgentSKGSync || len(out.Events) != 0 || out.MissionReply != nil {
+				t.Fatalf("pre-admission/echoed frame %T outcome = %+v, want clean ignore", pre.Message, out)
+			}
+		}
+
+		// Peer A (#46-first before any #42): marks ONLY reachedseq at Confidence=1.0 while state/seq/total stay Confidence=0.0.
+		if out := tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hbRover}, peerA, base, base); !out.Accepted {
+			t.Fatalf("admit peerA: %+v", out)
+		}
+		t1 := base.Add(50 * time.Millisecond)
+		out46First := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 2, ComponentID: 1, Sequence: 2,
+			Message: mavcodec.MissionItemReached{Seq: 3},
+		}, peerA, t1, t1)
+		if !out46First.Accepted || !out46First.UrgentSKGSync || len(out46First.Events) != 1 ||
+			out46First.Events[0].Kind != EventKindMissionItemReached ||
+			out46First.Events[0].Mission == nil ||
+			out46First.Events[0].Mission.ReachedSeq != 3 ||
+			out46First.Events[0].Mission.State != uxsvocab.MissionStateUnknown {
+			t.Fatalf("#46-first outcome = %+v", out46First)
+		}
+		vkeyA, _ := uxsvocab.FormatVehicleKey(peerA, 2)
+		snapA, ok := tr.SnapshotByKey(vkeyA)
+		if !ok || snapA.HasMission || !snapA.HasMissionReached || snapA.MissionReachedSeq != 3 {
+			t.Fatalf("snapA after #46-first = %+v", snapA)
+		}
+		byPredA := make(map[string]message.Triple, 26)
+		for _, trp := range snapA.Triples() {
+			byPredA[trp.Predicate] = trp
+		}
+		if byPredA[uxsvocab.PredicateMissionState].Confidence != 0.0 ||
+			byPredA[uxsvocab.PredicateMissionSeq].Confidence != 0.0 ||
+			byPredA[uxsvocab.PredicateMissionTotal].Confidence != 0.0 ||
+			byPredA[uxsvocab.PredicateMissionReachedSeq].Confidence != 1.0 ||
+			byPredA[uxsvocab.PredicateMissionReachedSeq].Object != 3 {
+			t.Fatalf("#46-first triples = %+v", byPredA)
+		}
+
+		// Peer B (#42-first, full lifecycle, reachedseq resets, steady-state 1Hz suppression, and link_lost restoration).
+		if out := tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 3, ComponentID: 1, Sequence: 1, Message: hbRover}, peerB, base, base); !out.Accepted {
+			t.Fatalf("admit peerB: %+v", out)
+		}
+		vkeyB, _ := uxsvocab.FormatVehicleKey(peerB, 3)
+
+		// Invalid mission_state > 5 fails closed without mutating snapshot or advancing revision.
+		bad42 := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 2,
+			Message: mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: 6},
+		}, peerB, t1, t1)
+		if bad42.Accepted || !bad42.CountedError {
+			t.Fatalf("mission_state=6 outcome = %+v, want CountedError", bad42)
+		}
+		snapBBad, _ := tr.SnapshotByKey(vkeyB)
+		if snapBBad.HasMission {
+			t.Fatalf("invalid #42 mutated snapB: %+v", snapBBad)
+		}
+
+		// #42-first NO_MISSION (total = 65535) marks only state/seq/total at Confidence=1.0; reachedseq stays -1 at Confidence=0.0.
+		outNoMission := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 2,
+			Message: mavcodec.MissionCurrent{Seq: 0, Total: mavcodec.MissionCurrentEmptyTotal, MissionState: mavcodec.MissionStateNoMission},
+		}, peerB, t1, t1)
+		if !outNoMission.Accepted || !outNoMission.UrgentSKGSync || len(outNoMission.Events) != 1 ||
+			outNoMission.Events[0].Kind != EventKindMissionCurrentEdge ||
+			outNoMission.Events[0].Mission.State != uxsvocab.MissionStateNoMission ||
+			outNoMission.Events[0].Mission.Total != 65535 ||
+			outNoMission.Events[0].Mission.ReachedSeq != -1 {
+			t.Fatalf("#42 NO_MISSION outcome = %+v", outNoMission)
+		}
+
+		// Flush periodic batch and confirm steady-state unchanged 1 Hz #42 emits zero events, zero UrgentSKGSync, and zero batch items!
+		batch0, err := tr.BuildPeriodicBatch(nil)
+		if err != nil {
+			t.Fatalf("BuildPeriodicBatch: %v", err)
+		}
+		confirmed := make(map[string]ConfirmedRevision, len(batch0))
+		for _, item := range batch0 {
+			confirmed[item.VehicleKey] = ConfirmedRevision{SessionGen: item.SessionGen, Rev: item.Rev}
+		}
+		t2 := t1.Add(time.Second)
+		outSteady := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 3,
+			Message: mavcodec.MissionCurrent{Seq: 0, Total: mavcodec.MissionCurrentEmptyTotal, MissionState: mavcodec.MissionStateNoMission},
+		}, peerB, t2, t2)
+		if !outSteady.Accepted || outSteady.UrgentSKGSync || outSteady.Telemetry != nil || len(outSteady.Events) != 0 {
+			t.Fatalf("steady-state unchanged #42 outcome = %+v, want zero events/urgent/telemetry", outSteady)
+		}
+		if batchSteady, bErr := tr.BuildPeriodicBatch(confirmed); bErr != nil || len(batchSteady) != 0 {
+			t.Fatalf("steady-state unchanged #42 bumped revision: batch=%+v err=%v", batchSteady, bErr)
+		}
+
+		// Drive silent -> link_lost -> unchanged #42 restores session with ONLY link_restored + SKG refresh (no mission_current_edge!).
+		tSilent := t2.Add(4 * time.Second)
+		if lost := tr.EvaluateSilence(tSilent); len(lost) == 0 {
+			t.Fatal("expected link_lost after 4s silence")
+		}
+		tRestore := tSilent.Add(100 * time.Millisecond)
+		outRestored := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 1,
+			Message: mavcodec.MissionCurrent{Seq: 0, Total: mavcodec.MissionCurrentEmptyTotal, MissionState: mavcodec.MissionStateNoMission},
+		}, peerB, tRestore, tRestore)
+		if !outRestored.Accepted || !outRestored.UrgentSKGSync || len(outRestored.Events) != 1 || outRestored.Events[0].Kind != EventKindLinkRestored {
+			t.Fatalf("unchanged #42 after link_lost outcome = %+v, want ONLY link_restored + UrgentSKGSync", outRestored)
+		}
+		batchRestore, err := tr.BuildPeriodicBatch(confirmed)
+		if err != nil || len(batchRestore) != 1 || batchRestore[0].VehicleKey != vkeyB {
+			t.Fatalf("unchanged #42 restoration batch = (%+v, %v), want 1 refreshed peerB item", batchRestore, err)
+		}
+
+		// Transition NOT_STARTED -> ACTIVE -> #46(0) -> PAUSED -> ACTIVE (preserves reachedseq=0) -> #46(1) -> COMPLETE -> ACTIVE (resets reachedseq=-1) -> NOT_STARTED (resets) -> NO_MISSION (resets).
+		curT := tRestore
+		step42 := func(seq uint8, wpSeq, total uint16, state uint8) IngestOutcome {
+			curT = curT.Add(50 * time.Millisecond)
+			return tr.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 3, ComponentID: 1, Sequence: seq,
+				Message: mavcodec.MissionCurrent{Seq: wpSeq, Total: total, MissionState: state},
+			}, peerB, curT, curT)
+		}
+		step46 := func(seq uint8, reached uint16) IngestOutcome {
+			curT = curT.Add(50 * time.Millisecond)
+			return tr.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 3, ComponentID: 1, Sequence: seq,
+				Message: mavcodec.MissionItemReached{Seq: reached},
+			}, peerB, curT, curT)
+		}
+
+		_ = step42(2, 0, 2, mavcodec.MissionStateNotStarted)
+		_ = step42(3, 0, 2, mavcodec.MissionStateActive)
+		_ = step46(4, 0)
+		_ = step42(5, 1, 2, mavcodec.MissionStatePaused)
+		_ = step42(6, 1, 2, mavcodec.MissionStateActive)
+		snapPausedResume, _ := tr.SnapshotByKey(vkeyB)
+		if !snapPausedResume.HasMissionReached || snapPausedResume.MissionReachedSeq != 0 {
+			t.Fatalf("paused <-> active lost reachedseq: %+v", snapPausedResume)
+		}
+		_ = step46(7, 1)
+		_ = step42(8, 1, 2, mavcodec.MissionStateComplete)
+		snapComplete, _ := tr.SnapshotByKey(vkeyB)
+		if !snapComplete.HasMissionReached || snapComplete.MissionReachedSeq != 1 || snapComplete.MissionState != uxsvocab.MissionStateComplete {
+			t.Fatalf("complete state = %+v", snapComplete)
+		}
+		triplesComplete := snapComplete.Triples()
+
+		// Restart COMPLETE -> ACTIVE must reset HasMissionReached=false, reachedseq=-1 with monotonic timestamp accepted by ReplaceBySource.
+		outRestart := step42(9, 0, 2, mavcodec.MissionStateActive)
+		if !outRestart.Accepted || len(outRestart.Events) != 1 || outRestart.Events[0].Mission.ReachedSeq != -1 {
+			t.Fatalf("complete -> active outcome = %+v", outRestart)
+		}
+		snapRestart, _ := tr.SnapshotByKey(vkeyB)
+		if snapRestart.HasMissionReached || snapRestart.MissionReachedSeq != -1 {
+			t.Fatalf("complete -> active failed to reset reachedseq: %+v", snapRestart)
+		}
+		repRestart := graph.ReplaceBySource(triplesComplete, snapRestart.Triples())
+		if len(repRestart.Stale) != 0 {
+			t.Fatalf("ReplaceBySource rejected complete->active reachedseq reset: %+v", repRestart.Stale)
+		}
+
+		// Re-reach 0, then NOT_STARTED resets reachedseq; re-reach 0, then NO_MISSION resets reachedseq.
+		_ = step46(10, 0)
+		_ = step42(11, 0, 2, mavcodec.MissionStateNotStarted)
+		if s, _ := tr.SnapshotByKey(vkeyB); s.HasMissionReached || s.MissionReachedSeq != -1 {
+			t.Fatalf("not-started failed to reset reachedseq: %+v", s)
+		}
+		_ = step46(12, 0)
+		_ = step42(13, 0, 65535, mavcodec.MissionStateNoMission)
+		if s, _ := tr.SnapshotByKey(vkeyB); s.HasMissionReached || s.MissionReachedSeq != -1 {
+			t.Fatalf("no-mission failed to reset reachedseq: %+v", s)
+		}
+
+		// Addressing & sequence metadata on #44/#47/#51/#73 replies.
+		// Wrong target_system (255 != 250) or wrong target_component (99 != 190) are ignored cleanly.
+		for _, ignored := range []mavcodec.Message{
+			mavcodec.MissionCount{Count: 2, TargetSystem: 255, TargetComponent: mavcodec.CompIDMissionPlanner},
+			mavcodec.MissionAck{TargetSystem: 250, TargetComponent: 99},
+			mavcodec.MissionRequestInt{Seq: 0, TargetSystem: 255, TargetComponent: mavcodec.CompIDMissionPlanner},
+			mavcodec.MissionItemInt{Seq: 0, TargetSystem: 250, TargetComponent: 42},
+		} {
+			curT = curT.Add(10 * time.Millisecond)
+			out := tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 3, ComponentID: 1, Sequence: 14, Message: ignored}, peerB, curT, curT)
+			if out.Accepted || out.CountedError || out.MissionReply != nil {
+				t.Fatalf("off-target %T outcome = %+v, want ignored", ignored, out)
+			}
+		}
+
+		// Addressed replies (#44, #51, #73, #47) deliver MissionReplyFrame and track SeqGapCount/OrderUncertain.
+		outCount := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 14,
+			Message: mavcodec.MissionCount{Count: 2, TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerB, curT, curT)
+		if !outCount.Accepted || outCount.MissionReply == nil || outCount.MissionReply.OrderUncertain || outCount.MissionReply.SeqGapCount != 0 {
+			t.Fatalf("addressed #44 outcome = %+v", outCount)
+		}
+		// Skip sequence 15 (send 16) -> SeqGapCount increments to 1, OrderUncertain remains false (delta=2 <= 64).
+		outReq := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 16,
+			Message: mavcodec.MissionRequestInt{Seq: 0, TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerB, curT, curT)
+		if !outReq.Accepted || outReq.MissionReply == nil || outReq.MissionReply.OrderUncertain || outReq.MissionReply.SeqGapCount != 1 {
+			t.Fatalf("gapped #51 outcome = %+v", outReq)
+		}
+		// Unconfirmed gap delta (seq=116 from 16 -> delta=100 in 65..247) -> OrderUncertain=true.
+		outGapItem := tr.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 3, ComponentID: 1, Sequence: 116,
+			Message: mavcodec.MissionItemInt{Seq: 0, TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerB, curT, curT)
+		if !outGapItem.Accepted || outGapItem.MissionReply == nil || !outGapItem.MissionReply.OrderUncertain {
+			t.Fatalf("100-delta #73 outcome = %+v, want OrderUncertain=true", outGapItem)
+		}
+
+		// Wrap-around HasUnseenPriorWrap / PriorWrapOrder & >256-packet backward-reorder seenSeqOrder updates:
+		// Admit fresh vehicle #4 on peerA, hold back slot seq=35 while advancing >256 packets, and verify:
+		//  1) 192..255-lagged reply on unseen seq=35 (delta in 1..64) reports HasUnseenPriorWrap=true, PriorWrapOrder=35,
+		//     and does NOT jump seqStreamPos when delta > 1;
+		//  2) an already-seen slot from the prior wrap (seq=36) reports HasUnseenPriorWrap=false;
+		//  3) a backward-reordered telemetry packet in cycle 2 (>256) updates seenSeqOrder[seq] across cycles so cycle 3
+		//     sees HasUnseenPriorWrap=false on that reordered slot.
+		trWrap, err := NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker wrap: %v", err)
+		}
+		wrapT := curT
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{SystemID: 4, ComponentID: 1, Sequence: 1, Message: hbRover}, peerA, wrapT, wrapT)
+		for pos := 2; pos <= 260; pos++ {
+			seq := uint8(pos)
+			if pos == 35 {
+				continue // Leave position 35 (seq=35) unseen in cycle 1!
+			}
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: seq,
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		// At pos=260 (lastStreamSeq=4), seq=35 has delta=31 (<= 64, fwdPos=291, prevPos=35 unseen):
+		// HasUnseenPriorWrap MUST be true with PriorWrapOrder=35, and StreamHeadBefore=260 MUST NOT jump to 291!
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		outUnseenWrap := trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: 35,
+			Message: mavcodec.MissionCount{Count: 0, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerA, wrapT, wrapT)
+		if !outUnseenWrap.Accepted || outUnseenWrap.MissionReply == nil ||
+			!outUnseenWrap.MissionReply.HasUnseenPriorWrap ||
+			outUnseenWrap.MissionReply.PriorWrapOrder != 35 ||
+			outUnseenWrap.MissionReply.StreamHeadBefore != 260 {
+			t.Fatalf("unseen prior wrap #44 outcome = %+v, want HasUnseenPriorWrap=true PriorWrapOrder=35 StreamHeadBefore=260", outUnseenWrap.MissionReply)
+		}
+		if tgt4, ok := trWrap.ActuationTarget(4); !ok || tgt4.PacketOrder != 260 {
+			t.Fatalf("unseen prior wrap delta=31 jumped seqStreamPos: got PacketOrder=%d, want 260", tgt4.PacketOrder)
+		}
+
+		// Advance normally to pos=291 (seq=35 seen in cycle 2), skip pos=296 (seq=40) and deliver pos=297 (seq=41) first,
+		// then deliver backward-reordered pos=296 (seq=40) in cycle 2 (updating seenSeqOrder[40] from 40 -> 296!).
+		for pos := 261; pos <= 295; pos++ {
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: uint8(pos),
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		// At pos=291 (seq=35), next reply at pos=296 (seq=40, wait: first check seen seq=36 at pos=292 had seenSeqOrder[36]=36).
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(297 & 0xff),
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peerA, wrapT, wrapT)
+		wrapT = wrapT.Add(2 * time.Millisecond)
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(296 & 0xff),
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peerA, wrapT, wrapT)
+		// Now advance 255 more packets to pos=551 (seq=uint8(551&0xff)=39), and deliver fresh mission reply at pos=552 (seq=40, delta=1):
+		// Because backward-reordered pos=296 updated seenSeqOrder[40]=296 (== 552-256), HasUnseenPriorWrap MUST be false!
+		for pos := 298; pos <= 551; pos++ {
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: uint8(pos),
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		outReorderedSeen := trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(552 & 0xff),
+			Message: mavcodec.MissionCount{Count: 1, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerA, wrapT, wrapT)
+		if !outReorderedSeen.Accepted || outReorderedSeen.MissionReply == nil || outReorderedSeen.MissionReply.HasUnseenPriorWrap {
+			t.Fatalf("cycle-3 reply after cycle-2 backward-reordered telemetry = %+v, want HasUnseenPriorWrap=false", outReorderedSeen.MissionReply)
+		}
+	})
+
+	t.Run("signed Component routes verified #44/#47/#51/#73 replies with SigTimestamp and returns outbound SendFrameWithTimestamp", func(t *testing.T) {
+		srv, err := natsserver.NewServer(&natsserver.Options{
+			Host:      "127.0.0.1",
+			Port:      -1,
+			NoLog:     true,
+			NoSigs:    true,
+			JetStream: true,
+			StoreDir:  t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("natsserver.NewServer: %v", err)
+		}
+		srv.Start()
+		if !srv.ReadyForConnections(5 * time.Second) {
+			t.Fatal("NATS server not ready")
+		}
+		t.Cleanup(srv.Shutdown)
+
+		nc, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithMaxReconnects(0))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if err := nc.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		t.Cleanup(func() { _ = nc.Close(context.Background()) })
+		if _, err := nc.CreateStream(context.Background(), jetstream.StreamConfig{
+			Name:     "ENTITY",
+			Subjects: []string{"entity.>"},
+			Storage:  jetstream.MemoryStorage,
+			MaxAge:   time.Hour,
+			MaxBytes: 16 << 20,
+			Discard:  jetstream.DiscardOld,
+		}); err != nil {
+			t.Fatalf("CreateStream: %v", err)
+		}
+
+		comp, err := NewComponent(json.RawMessage(`{"skg_hz":5,"link_timeout_ms":500,"gcs_sysid":255,"signing_link_id":3}`), component.Dependencies{
+			NATSClient: nc,
+			Platform:   types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+		})
+		if err != nil {
+			t.Fatalf("NewComponent: %v", err)
+		}
+		key, err := mavcodec.NewSigningKey(bytes.Repeat([]byte{0x4B}, mavcodec.SigningKeySize))
+		if err != nil {
+			t.Fatalf("NewSigningKey: %v", err)
+		}
+		wmStore, err := OpenSigningWatermarkStore(filepath.Join(t.TempDir(), "wm.json"))
+		if err != nil {
+			t.Fatalf("OpenSigningWatermarkStore: %v", err)
+		}
+		if err := comp.ConfigureSigning(SigningConfig{
+			Key:      key,
+			LinkID:   3,
+			GCSSysID: 255,
+			Store:    wmStore,
+		}); err != nil {
+			t.Fatalf("ConfigureSigning: %v", err)
+		}
+		memTr := newInMemoryDatagramTransport(netip.MustParseAddrPort("127.0.0.1:14550"))
+		comp.testTransport = memTr
+
+		replyCh := make(chan MissionReplyFrame, 8)
+		comp.SetMissionReplyCallback(func(r MissionReplyFrame) {
+			replyCh <- r
+		})
+
+		if err := comp.Initialize(); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if err := comp.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = comp.Stop(context.Background()) }()
+
+		nowTicks, err := mavcodec.SigningTimestampFromTime(time.Now().UTC())
+		if err != nil {
+			t.Fatalf("SigningTimestampFromTime: %v", err)
+		}
+		rawHB, err := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+			Sequence: 1, SystemID: 2, ComponentID: 1, Message: hbRover,
+		}, key, 1, nowTicks)
+		if err != nil {
+			t.Fatalf("EncodeSignedFrame(HB): %v", err)
+		}
+		memTr.Inject(peerA, rawHB)
+
+		rawAck, err := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+			Sequence: 2, SystemID: 2, ComponentID: 1,
+			Message: mavcodec.MissionAck{
+				TargetSystem:    255,
+				TargetComponent: mavcodec.CompIDMissionPlanner,
+				Type:            mavcodec.MAVMissionAccepted,
+			},
+		}, key, 1, nowTicks+10)
+		if err != nil {
+			t.Fatalf("EncodeSignedFrame(MissionAck): %v", err)
+		}
+		memTr.Inject(peerA, rawAck)
+
+		select {
+		case got := <-replyCh:
+			if !got.Signed || got.SigTimestamp != nowTicks+10 || got.SysID != 2 {
+				t.Fatalf("signed MissionReplyFrame = %+v, want Signed=true SigTimestamp=%d", got, nowTicks+10)
+			}
+			tgt, ok := comp.ActuationTargetByKey(got.VehicleKey)
+			if !ok || tgt.LastInboundSigTimestamp != nowTicks+10 {
+				t.Fatalf("ActuationTarget LastInboundSigTimestamp = (%+v, ok=%v), want %d", tgt, ok, nowTicks+10)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for signed MissionReplyFrame")
+		}
+
+		outTs, outSigned, err := comp.SendFrameWithTimestamp(mavcodec.Frame{
+			Sequence:    1,
+			SystemID:    255,
+			ComponentID: mavcodec.CompIDMissionPlanner,
+			Message:     mavcodec.MissionRequestList{TargetSystem: 2, TargetComponent: 1},
+		}, peerA)
+		if err != nil || !outSigned || outTs == 0 {
+			t.Fatalf("SendFrameWithTimestamp = (ts=%d signed=%v err=%v), want non-zero signed timestamp", outTs, outSigned, err)
 		}
 	})
 }

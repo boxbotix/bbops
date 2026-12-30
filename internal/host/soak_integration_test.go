@@ -501,11 +501,11 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		return true
 	})
 
-	// 2. Query GraphQL for SurfaceBoat (#3) and assert 23 predicates, signal profile, and crabbing drift.
+	// 2. Query GraphQL for SurfaceBoat (#3) and assert 27 predicates, signal profile, and crabbing drift.
 	gqlURL := baseURL + "/graph-gateway/graphql"
-	waitForCondition(t, 10*time.Second, "GraphQL returns crabbing SurfaceBoat #3 with 23 triples", func() bool {
+	waitForCondition(t, 10*time.Second, "GraphQL returns crabbing SurfaceBoat #3 with 27 triples", func() bool {
 		triples, ok := queryEntityTriples(ctx, gqlURL, wantIDs[2])
-		if !ok || len(triples) != 23 {
+		if !ok || len(triples) != 27 {
 			return false
 		}
 		if triples[vocabulary.EntityIndexingProfile] != vocabulary.IndexingProfileSignal {
