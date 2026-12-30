@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -184,10 +185,18 @@ func TestSignedFrameAllNineMessagesAndUnsupportedReject(t *testing.T) {
 		{Sequence: 3, SystemID: 1, ComponentID: 1, Message: AttitudeQuaternion{TimeBootMs: 100, Q1: 1}},
 		{Sequence: 4, SystemID: 1, ComponentID: 1, Message: LocalPositionNED{TimeBootMs: 100, X: 1, Y: 2, Z: -3}},
 		{Sequence: 5, SystemID: 1, ComponentID: 1, Message: GlobalPositionInt{TimeBootMs: 100, Lat: 377749000, Lon: -1224194000}},
-		{Sequence: 6, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: CommandLong{TargetSystem: 1, TargetComponent: 1, Command: MAVCmdNavLoiterUnlim}},
-		{Sequence: 7, SystemID: 1, ComponentID: 1, Message: CommandAck{Command: MAVCmdNavLoiterUnlim, Result: MAVResultAccepted, TargetSystem: GCSSystemID, TargetComponent: CompIDMissionPlanner}},
-		{Sequence: 8, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: SetPositionTargetLocalNED{TargetSystem: 1, TargetComponent: 1, CoordinateFrame: MAVFrameLocalNED, TypeMask: PositionTargetTypeMaskVelocityOnly, Vx: 1.5}},
-		{Sequence: 9, SystemID: 1, ComponentID: 1, Message: StatusText{Severity: 6, Text: "SIGNED_OK"}},
+		{Sequence: 6, SystemID: 2, ComponentID: 1, Message: MissionCurrent{Seq: 1, Total: 4, MissionState: MissionStateActive}},
+		{Sequence: 7, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: MissionRequestList{TargetSystem: 2, TargetComponent: 1}},
+		{Sequence: 8, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: MissionCount{Count: 4, TargetSystem: 2, TargetComponent: 1}},
+		{Sequence: 9, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: MissionClearAll{TargetSystem: 2, TargetComponent: 1}},
+		{Sequence: 10, SystemID: 2, ComponentID: 1, Message: MissionItemReached{Seq: 1}},
+		{Sequence: 11, SystemID: 2, ComponentID: 1, Message: MissionAck{TargetSystem: GCSSystemID, TargetComponent: CompIDMissionPlanner, Type: MAVMissionAccepted}},
+		{Sequence: 12, SystemID: 2, ComponentID: 1, Message: MissionRequestInt{Seq: 1, TargetSystem: GCSSystemID, TargetComponent: CompIDMissionPlanner}},
+		{Sequence: 13, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: MissionItemInt{Param2: 2.0, X: 377749000, Y: -1224194000, Seq: 1, Command: MAVCmdNavWaypoint, TargetSystem: 2, TargetComponent: 1, Frame: MAVFrameGlobalRelativeAltInt, Autocontinue: 1}},
+		{Sequence: 14, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: CommandLong{TargetSystem: 1, TargetComponent: 1, Command: MAVCmdNavLoiterUnlim}},
+		{Sequence: 15, SystemID: 1, ComponentID: 1, Message: CommandAck{Command: MAVCmdNavLoiterUnlim, Result: MAVResultAccepted, TargetSystem: GCSSystemID, TargetComponent: CompIDMissionPlanner}},
+		{Sequence: 16, SystemID: GCSSystemID, ComponentID: CompIDMissionPlanner, Message: SetPositionTargetLocalNED{TargetSystem: 1, TargetComponent: 1, CoordinateFrame: MAVFrameLocalNED, TypeMask: PositionTargetTypeMaskVelocityOnly, Vx: 1.5}},
+		{Sequence: 17, SystemID: 1, ComponentID: 1, Message: StatusText{Severity: 6, Text: "SIGNED_OK"}},
 	}
 
 	for idx, f := range frames {
@@ -204,7 +213,7 @@ func TestSignedFrameAllNineMessagesAndUnsupportedReject(t *testing.T) {
 		if !bytes.Equal(raw, orig) {
 			t.Fatalf("DecodeVerifiedFrame[%d] mutated caller input buffer", idx)
 		}
-		if got.Message.MessageID() != f.Message.MessageID() || sig.Timestamp != ts || sig.LinkID != 3 {
+		if !framesEqualBitwise(got, f) || sig.Timestamp != ts || sig.LinkID != 3 {
 			t.Fatalf("round-trip mismatch at %d: got=%+v sig=%+v", idx, got, sig)
 		}
 	}
@@ -223,25 +232,53 @@ func TestSignedFrameAllNineMessagesAndUnsupportedReject(t *testing.T) {
 		t.Fatalf("validly signed bad CRC err = %v, want ErrBadChecksum", err)
 	}
 
-	// Validly signed #256 SETUP_SIGNING MUST be rejected as ErrUnsupportedMessage.
-	setupSigningPrefix := []byte{
+	// Validly signed #256 SETUP_SIGNING and excluded legacy mission IDs (#37..#41) MUST be rejected as ErrUnsupportedMessage.
+	for _, unsupportedID := range []uint32{37, 38, 39, 40, 41, 256} {
+		prefix := []byte{
+			V2MagicByte,
+			4, // dummy payload length
+			IncompatFlagSigned,
+			0,
+			1,
+			GCSSystemID,
+			CompIDMissionPlanner,
+			byte(unsupportedID), byte(unsupportedID >> 8), byte(unsupportedID >> 16),
+			1, 2, 3, 4,
+			0xAA, 0xBB, // CRC
+			1,                // link_id
+			1, 0, 0, 0, 0, 0, // timestamp
+		}
+		tag := computeSignatureTag(key, prefix)
+		pkt := append(prefix, tag[:]...)
+		_, _, uErr := DecodeVerifiedFrame(pkt, key)
+		if !errors.Is(uErr, ErrUnsupportedMessage) {
+			t.Fatalf("signed #%d err = %v, want ErrUnsupportedMessage", unsupportedID, uErr)
+		}
+		var decErr *DecodeError
+		if !errors.As(uErr, &decErr) || decErr.MessageID != unsupportedID {
+			t.Fatalf("signed #%d DecodeError = %+v, want MessageID=%d", unsupportedID, decErr, unsupportedID)
+		}
+	}
+
+	// Validly signed frame with valid X.25 CRC whose payload exceeds common.xml Full v2 Len MUST fail with ErrInvalidFrame.
+	overlongSignedBody := []byte{
 		V2MagicByte,
-		4, // dummy payload length
+		3, // #46 MISSION_ITEM_REACHED maxLen is 2 B
 		IncompatFlagSigned,
 		0,
-		1,
-		GCSSystemID,
-		CompIDMissionPlanner,
-		0x00, 0x01, 0x00, // msgid = 256 (SETUP_SIGNING)
-		1, 2, 3, 4,
-		0xAA, 0xBB, // CRC
-		1,                // link_id
-		1, 0, 0, 0, 0, 0, // timestamp
+		9,
+		2,
+		CompIDAutopilot1,
+		byte(MsgIDMissionItemReached), 0, 0,
+		1, 0, 0x7F, // 3-byte payload (> 2 B max)
 	}
-	setupTag := computeSignatureTag(key, setupSigningPrefix)
-	setupSigning := append(setupSigningPrefix, setupTag[:]...)
-	if _, _, err := DecodeVerifiedFrame(setupSigning, key); !errors.Is(err, ErrUnsupportedMessage) {
-		t.Fatalf("signed SETUP_SIGNING err = %v, want ErrUnsupportedMessage", err)
+	overlongCRC := crc16MCRF4XX(overlongSignedBody[1:], 11)
+	overlongSignedBody = binary.LittleEndian.AppendUint16(overlongSignedBody, overlongCRC)
+	overlongSignedBody = append(overlongSignedBody, 1, 5, 0, 0, 0, 0, 0) // link_id + timestamp
+	overlongTag := computeSignatureTag(key, overlongSignedBody)
+	overlongSigned := append(overlongSignedBody, overlongTag[:]...)
+	if _, _, oErr := DecodeVerifiedFrame(overlongSigned, key); !errors.Is(oErr, ErrInvalidFrame) {
+		t.Fatalf("overlong signed #46 err = %v, want ErrInvalidFrame", oErr)
 	}
 }
 
@@ -330,16 +367,37 @@ func FuzzDecodeVerifiedFrame(f *testing.F) {
 	if err != nil {
 		f.Fatalf("NewSigningKey: %v", err)
 	}
-	seedRaw, err := EncodeSignedFrame(Frame{
-		Sequence:    1,
-		SystemID:    1,
-		ComponentID: 1,
-		Message:     StatusText{Severity: 6, Text: "FUZZ"},
-	}, key, 1, 123456)
-	if err != nil {
-		f.Fatalf("EncodeSignedFrame: %v", err)
+	seedMessages := []Message{
+		Heartbeat{CustomMode: 0xB1001200, Type: 10, Autopilot: 12, BaseMode: 0x81, SystemStatus: 4},
+		SysStatus{Load: 500, ErrorsCount1: 1},
+		AttitudeQuaternion{TimeBootMs: 100, Q1: 1},
+		LocalPositionNED{TimeBootMs: 100, X: 1, Y: 2},
+		GlobalPositionInt{TimeBootMs: 100, Lat: 377749000, Lon: -1224194000, Hdg: 9000},
+		MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission},
+		MissionRequestList{TargetSystem: 2, TargetComponent: 1},
+		MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 3},
+		MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		MissionItemReached{Seq: 1},
+		MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionAccepted},
+		MissionRequestInt{TargetSystem: 255, TargetComponent: 190, Seq: 1},
+		MissionItemInt{TargetSystem: 2, TargetComponent: 1, Seq: 0, Frame: MAVFrameGlobalRelativeAltInt, Command: MAVCmdNavWaypoint, Autocontinue: 1, Param4: float32(math.NaN()), X: 377749000, Y: -1224194000},
+		CommandLong{TargetSystem: 2, TargetComponent: 1, Command: MAVCmdMissionStart},
+		CommandAck{Command: MAVCmdMissionStart, Result: MAVResultAccepted, TargetSystem: 255, TargetComponent: 190},
+		SetPositionTargetLocalNED{TargetSystem: 2, TargetComponent: 1, CoordinateFrame: MAVFrameLocalNED, TypeMask: 0x07C7, Vx: 1.5},
+		StatusText{Severity: 6, Text: "FUZZ"},
 	}
-	f.Add(seedRaw)
+	for i, msg := range seedMessages {
+		seedRaw, sErr := EncodeSignedFrame(Frame{
+			Sequence:    uint8(i + 1),
+			SystemID:    1,
+			ComponentID: 1,
+			Message:     msg,
+		}, key, 1, uint64(123456+i))
+		if sErr != nil {
+			f.Fatalf("EncodeSignedFrame(%T): %v", msg, sErr)
+		}
+		f.Add(seedRaw)
+	}
 	f.Add([]byte{})
 	f.Add([]byte{0xFD, 1, 0x01, 0, 1, 1, 1, 0, 0, 0})
 

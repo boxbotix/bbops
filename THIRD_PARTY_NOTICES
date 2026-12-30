@@ -14,8 +14,8 @@
      `boxbotix/bbstack` `.agents/review-policy.json`, `.agents/hosts/enjoy.toml`, `.agents/hosts/herdr.toml` @ `894ab3e94aee0cd0705bb8e46675bfeebcc57f3c`
    - GitHub Actions `CI` (`Required`) and `Merge check` workflows, `Taskfile.yml` `merge:check` target, `.agents/protocol.md` / `.agents/contracts/developer.md` gate-file adaptation, and `review-workflow` capability specification:
      `boxbotix/bbstack` `.github/workflows/ci.yml` @ `a2ca3ef6a953857dcb2fca5aff1fc278bad07e4d`, `.github/workflows/merge-check.yml` @ `e485d44993a2503a72e15b1b652c8f6e770e3ca4`, and `.agents/protocol.md`, `.agents/contracts/developer.md`, `Taskfile.yml`, `openspec/specs/review-workflow/spec.md` @ `4bdd0e4caf1ae78b9ac880c72a500dfe964359d0`
-   - Synthetic `0xB1` MAVLink v2 command, target/parameter validation, teleop deadman expiry, and positional SITL fault-directive semantics (`internal/mocksitl/swarm.go`):
-     `boxbotix/bbstack` `crates/bbnav/src/mavlink.rs` and `crates/bbnav/src/sitl.rs` @ `327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`
+   - Synthetic `0xB1` MAVLink v2 command, target/parameter validation, candidate-staged `1..=128` integer waypoint mission transfer and 2D Pure Pursuit execution, teleop deadman expiry, and positional SITL fault-directive semantics (`internal/mocksitl/{swarm.go,mission.go}`):
+     `boxbotix/bbstack` `crates/bbnav/src/mavlink.rs`, `crates/bbnav/src/mission.rs`, and `crates/bbnav/src/sitl.rs` @ `c3227154686a562c3871e92086ff9cd938d947a9` (2D planar line-segment Pure Pursuit geometry derived from R. Craig Coulter, *Implementation of the Pure Pursuit Path Tracking Algorithm*, CMU-RI-TR-92-01, 1992)
 
 3. **SemBoids (`C360Studio/semboids`) — MIT License**
    Copyright (c) 2026 Complete 360 Studio
@@ -32,8 +32,8 @@
    - Sigma.js v3 WebGL SKG topology canvas, neighborhood focus reducers, Graphology incremental synchronization, and ForceAtlas2 Web Worker lifecycle (`ui/src/lib/components/SkgPane.svelte`, `ui/src/lib/components/CortexWorkspace.svelte`, `ui/src/lib/skg/graphology-adapter.ts`, and `ui/src/lib/skg/sigma-layout.ts` adapted from `src/lib/components/runtime/SigmaCanvas.svelte`, `src/lib/utils/graphology-adapter.ts`, and `src/lib/utils/sigma-layout.ts`):
      `C360Studio/semstreams-ui` `src/lib/components/runtime/SigmaCanvas.svelte`, `src/lib/utils/graphology-adapter.ts`, `src/lib/utils/sigma-layout.ts` @ `3814b3d59dab7136011429cad99a8148aeceb0cc`
 
-6. **gomavlib (`bluenviron/gomavlib`) — MIT License**
-   Copyright (c) 2019 aler9
+6. **gomavlib (`bluenviron/gomavlib`) & MAVLink Standard Dialects (`mavlink/mavlink`) — MIT License**
+   Copyright (c) 2019 aler9 (`bluenviron/gomavlib`); standard `minimal.xml` / `common.xml` message definitions (`mavlink/mavlink` `message_definitions/v1.0/common.xml` @ `b864fb4d6da1ca9edf41ca23669e9a1b5543329c`)
    - MAVLink v2 (`0xFD`) packet framing, X.25 CRC, and MIT `minimal.xml` / `standard.xml` / `common.xml` generated dialect structs (`github.com/bluenviron/gomavlib/v3 v3.3.5`, restricted strictly to `pkg/dialect`, `pkg/dialects/{common,minimal,standard}`, `pkg/frame`, `pkg/message`, and `pkg/x25` with zero vendor dialect imports):
      `bluenviron/gomavlib` @ `33ff3fce8d7f2e832e08e08cf02b946de821208e` (`v3.3.5`)
 

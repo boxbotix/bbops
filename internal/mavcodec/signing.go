@@ -221,7 +221,7 @@ func EncodeSignedFrame(f Frame, key SigningKey, linkID uint8, timestamp uint64) 
 // DecodeVerifiedFrame strictly verifies a signed MAVLink v2 (0xFD, incompat_flags=0x01)
 // frame against key using constant-time 48-bit SHA-256 comparison over the exact
 // received wire bytes (header || payload || crc || link_id || timestamp_6B) before
-// verifying the X.25 CRC and decoding one of the 9 contract messages.
+// verifying the X.25 CRC and decoding one of the 17 contract messages.
 func DecodeVerifiedFrame(data []byte, key SigningKey) (Frame, Signature, error) {
 	if key.IsZero() {
 		return Frame{}, Signature{}, newDecodeError(ErrInvalidFrame, "signing key is unset")
@@ -279,11 +279,12 @@ func DecodeVerifiedFrame(data []byte, key SigningKey) (Frame, Signature, error) 
 
 	msgID := uint32(data[7]) | uint32(data[8])<<8 | uint32(data[9])<<16
 	msgRW := contractDialectRW.GetMessage(msgID)
-	if msgRW == nil {
+	maxLen, ok := maxContractPayloadLen(msgID)
+	if msgRW == nil || !ok {
 		return Frame{}, Signature{}, &DecodeError{
 			Kind:      ErrUnsupportedMessage,
 			MessageID: msgID,
-			Detail:    fmt.Sprintf("message #%d outside 9-message common.xml contract", msgID),
+			Detail:    fmt.Sprintf("message #%d outside 17-message common.xml contract", msgID),
 		}
 	}
 
@@ -302,6 +303,13 @@ func DecodeVerifiedFrame(data []byte, key SigningKey) (Frame, Signature, error) 
 			Kind:      ErrInvalidFrame,
 			MessageID: msgID,
 			Detail:    fmt.Sprintf("empty v2 payload for non-empty message #%d", msgID),
+		}
+	}
+	if payloadLen > maxLen {
+		return Frame{}, Signature{}, &DecodeError{
+			Kind:      ErrInvalidFrame,
+			MessageID: msgID,
+			Detail:    fmt.Sprintf("v2 payload length %d exceeds schema max %d for message #%d", payloadLen, maxLen, msgID),
 		}
 	}
 

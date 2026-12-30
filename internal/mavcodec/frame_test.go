@@ -344,8 +344,8 @@ func TestFrameCodecErrorPaths(t *testing.T) {
 		t.Fatalf("DecodeFrame(valid-CRC compid=0) err = %v, want ErrInvalidFrame", err)
 	}
 
-	// 8. Unsupported message IDs (#24 GPS_RAW_INT, #30 ATTITUDE, #75 COMMAND_INT, #9999).
-	for _, msgID := range []uint32{24, 30, 75, 9999} {
+	// 8. Unsupported and excluded legacy mission message IDs (#24 GPS_RAW_INT, #30 ATTITUDE, #37..#41, #70, #75, #9999).
+	for _, msgID := range []uint32{24, 30, 37, 38, 39, 40, 41, 70, 75, 9999} {
 		pkt := []byte{
 			V2MagicByte,
 			2,    // payload len
@@ -365,7 +365,7 @@ func TestFrameCodecErrorPaths(t *testing.T) {
 		}
 	}
 
-	// 9. EncodeFrame validation errors (including typed nil pointers for all 9 contract types).
+	// 9. EncodeFrame validation errors (including typed nil pointers for all 17 contract types).
 	encodeRejects := []Frame{
 		{SystemID: 0, ComponentID: 1, Message: Heartbeat{}},
 		{SystemID: 1, ComponentID: 0, Message: Heartbeat{}},
@@ -375,6 +375,14 @@ func TestFrameCodecErrorPaths(t *testing.T) {
 		{SystemID: 1, ComponentID: 1, Message: (*AttitudeQuaternion)(nil)},
 		{SystemID: 1, ComponentID: 1, Message: (*LocalPositionNED)(nil)},
 		{SystemID: 1, ComponentID: 1, Message: (*GlobalPositionInt)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionCurrent)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionRequestList)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionCount)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionClearAll)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionItemReached)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionAck)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionRequestInt)(nil)},
+		{SystemID: 1, ComponentID: 1, Message: (*MissionItemInt)(nil)},
 		{SystemID: 1, ComponentID: 1, Message: (*CommandLong)(nil)},
 		{SystemID: 1, ComponentID: 1, Message: (*CommandAck)(nil)},
 		{SystemID: 1, ComponentID: 1, Message: (*SetPositionTargetLocalNED)(nil)},
@@ -410,61 +418,110 @@ func TestFrameCodecPayloadTruncationBoundaryAndPointerMessages(t *testing.T) {
 	specs := []struct {
 		msgID    uint32
 		crcExtra byte
+		maxLen   int
 		zeroVal  Message
 		zeroPtr  Message
 		sampleV  Message
 		sampleP  Message
 	}{
 		{
-			msgID: MsgIDHeartbeat, crcExtra: 50,
+			msgID: MsgIDHeartbeat, crcExtra: 50, maxLen: 9,
 			zeroVal: Heartbeat{}, zeroPtr: &Heartbeat{},
 			sampleV: Heartbeat{Type: MAVTypeGroundRover, BaseMode: ModeFlagCustomModeEnabled, CustomMode: 0xB1001001, MAVLinkVersion: 3},
 			sampleP: &Heartbeat{Type: MAVTypeGroundRover, BaseMode: ModeFlagCustomModeEnabled, CustomMode: 0xB1001001, MAVLinkVersion: 3},
 		},
 		{
-			msgID: MsgIDSysStatus, crcExtra: 124,
+			msgID: MsgIDSysStatus, crcExtra: 124, maxLen: 43,
 			zeroVal: SysStatus{}, zeroPtr: &SysStatus{},
 			sampleV: SysStatus{Load: 450, VoltageBattery: 16200, ErrorsComm: 2},
 			sampleP: &SysStatus{Load: 450, VoltageBattery: 16200, ErrorsComm: 2},
 		},
 		{
-			msgID: MsgIDAttitudeQuaternion, crcExtra: 246,
+			msgID: MsgIDAttitudeQuaternion, crcExtra: 246, maxLen: 48,
 			zeroVal: AttitudeQuaternion{}, zeroPtr: &AttitudeQuaternion{},
 			sampleV: AttitudeQuaternion{TimeBootMs: 42, Q1: 1, Rollspeed: 0.25},
 			sampleP: &AttitudeQuaternion{TimeBootMs: 42, Q1: 1, Rollspeed: 0.25},
 		},
 		{
-			msgID: MsgIDLocalPositionNED, crcExtra: 185,
+			msgID: MsgIDLocalPositionNED, crcExtra: 185, maxLen: 28,
 			zeroVal: LocalPositionNED{}, zeroPtr: &LocalPositionNED{},
 			sampleV: LocalPositionNED{TimeBootMs: 99, X: 3.5, Y: -1.25, Z: -10.0, Vx: 1.5},
 			sampleP: &LocalPositionNED{TimeBootMs: 99, X: 3.5, Y: -1.25, Z: -10.0, Vx: 1.5},
 		},
 		{
-			msgID: MsgIDGlobalPositionInt, crcExtra: 104,
+			msgID: MsgIDGlobalPositionInt, crcExtra: 104, maxLen: 28,
 			zeroVal: GlobalPositionInt{}, zeroPtr: &GlobalPositionInt{},
 			sampleV: GlobalPositionInt{TimeBootMs: 120, Lat: 377749000, Lon: -1224194000, Alt: 15000, Hdg: 18000},
 			sampleP: &GlobalPositionInt{TimeBootMs: 120, Lat: 377749000, Lon: -1224194000, Alt: 15000, Hdg: 18000},
 		},
 		{
-			msgID: MsgIDCommandLong, crcExtra: 152,
+			msgID: MsgIDMissionCurrent, crcExtra: 28, maxLen: 18,
+			zeroVal: MissionCurrent{}, zeroPtr: &MissionCurrent{},
+			sampleV: MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission, RallyPointsID: 7},
+			sampleP: &MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission, RallyPointsID: 7},
+		},
+		{
+			msgID: MsgIDMissionRequestList, crcExtra: 132, maxLen: 3,
+			zeroVal: MissionRequestList{}, zeroPtr: &MissionRequestList{},
+			sampleV: MissionRequestList{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeFence},
+			sampleP: &MissionRequestList{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeFence},
+		},
+		{
+			msgID: MsgIDMissionCount, crcExtra: 221, maxLen: 9,
+			zeroVal: MissionCount{}, zeroPtr: &MissionCount{},
+			sampleV: MissionCount{Count: 128, TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission, OpaqueID: 0x01020304},
+			sampleP: &MissionCount{Count: 128, TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission, OpaqueID: 0x01020304},
+		},
+		{
+			msgID: MsgIDMissionClearAll, crcExtra: 232, maxLen: 3,
+			zeroVal: MissionClearAll{}, zeroPtr: &MissionClearAll{},
+			sampleV: MissionClearAll{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeRally},
+			sampleP: &MissionClearAll{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeRally},
+		},
+		{
+			msgID: MsgIDMissionItemReached, crcExtra: 11, maxLen: 2,
+			zeroVal: MissionItemReached{}, zeroPtr: &MissionItemReached{},
+			sampleV: MissionItemReached{Seq: 127},
+			sampleP: &MissionItemReached{Seq: 127},
+		},
+		{
+			msgID: MsgIDMissionAck, crcExtra: 153, maxLen: 8,
+			zeroVal: MissionAck{}, zeroPtr: &MissionAck{},
+			sampleV: MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionOperationCancelled, OpaqueID: 99},
+			sampleP: &MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionOperationCancelled, OpaqueID: 99},
+		},
+		{
+			msgID: MsgIDMissionRequestInt, crcExtra: 196, maxLen: 5,
+			zeroVal: MissionRequestInt{}, zeroPtr: &MissionRequestInt{},
+			sampleV: MissionRequestInt{Seq: 4, TargetSystem: 255, TargetComponent: 190, MissionType: MAVMissionTypeMission},
+			sampleP: &MissionRequestInt{Seq: 4, TargetSystem: 255, TargetComponent: 190, MissionType: MAVMissionTypeMission},
+		},
+		{
+			msgID: MsgIDMissionItemInt, crcExtra: 38, maxLen: 38,
+			zeroVal: MissionItemInt{}, zeroPtr: &MissionItemInt{},
+			sampleV: MissionItemInt{Param2: 2.5, Param4: float32(math.NaN()), X: 377749000, Y: -1224194000, Z: 10.5, Seq: 3, Command: MAVCmdNavWaypoint, TargetSystem: 2, TargetComponent: 1, Frame: MAVFrameGlobalRelativeAltInt, Autocontinue: 1},
+			sampleP: &MissionItemInt{Param2: 2.5, Param4: float32(math.NaN()), X: 377749000, Y: -1224194000, Z: 10.5, Seq: 3, Command: MAVCmdNavWaypoint, TargetSystem: 2, TargetComponent: 1, Frame: MAVFrameGlobalRelativeAltInt, Autocontinue: 1},
+		},
+		{
+			msgID: MsgIDCommandLong, crcExtra: 152, maxLen: 33,
 			zeroVal: CommandLong{}, zeroPtr: &CommandLong{},
 			sampleV: CommandLong{TargetSystem: 1, TargetComponent: 1, Command: 400, Param1: 1},
 			sampleP: &CommandLong{TargetSystem: 1, TargetComponent: 1, Command: 400, Param1: 1},
 		},
 		{
-			msgID: MsgIDCommandAck, crcExtra: 143,
+			msgID: MsgIDCommandAck, crcExtra: 143, maxLen: 10,
 			zeroVal: CommandAck{}, zeroPtr: &CommandAck{},
 			sampleV: CommandAck{Command: 400, Result: 0, Progress: 100, TargetSystem: 255, TargetComponent: 190},
 			sampleP: &CommandAck{Command: 400, Result: 0, Progress: 100, TargetSystem: 255, TargetComponent: 190},
 		},
 		{
-			msgID: MsgIDSetPositionTargetLocalNED, crcExtra: 143,
+			msgID: MsgIDSetPositionTargetLocalNED, crcExtra: 143, maxLen: 53,
 			zeroVal: SetPositionTargetLocalNED{}, zeroPtr: &SetPositionTargetLocalNED{},
 			sampleV: SetPositionTargetLocalNED{TargetSystem: 2, TargetComponent: 1, CoordinateFrame: 1, TypeMask: 0x07C7, Vx: 2.0, YawRate: 0.1},
 			sampleP: &SetPositionTargetLocalNED{TargetSystem: 2, TargetComponent: 1, CoordinateFrame: 1, TypeMask: 0x07C7, Vx: 2.0, YawRate: 0.1},
 		},
 		{
-			msgID: MsgIDStatusText, crcExtra: 83,
+			msgID: MsgIDStatusText, crcExtra: 83, maxLen: 54,
 			zeroVal: StatusText{}, zeroPtr: &StatusText{},
 			sampleV: StatusText{Severity: 4, Text: "deadman clamped"},
 			sampleP: &StatusText{Severity: 4, Text: "deadman clamped"},
@@ -532,6 +589,230 @@ func TestFrameCodecPayloadTruncationBoundaryAndPointerMessages(t *testing.T) {
 		if !framesEqualBitwise(decSample, Frame{Sequence: 21, SystemID: 3, ComponentID: CompIDAutopilot1, Message: tc.sampleV}) {
 			t.Fatalf("msg #%d pointer round-trip mismatch: got %+v", tc.msgID, decSample)
 		}
+
+		// 4. Exact Full v2 Len wire payload succeeds while maxLen+1 payload with valid X.25 CRC MUST fail with ErrInvalidFrame.
+		fullZeroWire := buildRawV2Packet(11, 1, CompIDAutopilot1, tc.msgID, make([]byte, tc.maxLen), tc.crcExtra)
+		decFullZero, err := DecodeFrame(fullZeroWire)
+		if err != nil {
+			t.Fatalf("msg #%d DecodeFrame(exact maxLen=%d): %v", tc.msgID, tc.maxLen, err)
+		}
+		if !framesEqualBitwise(decFullZero, Frame{Sequence: 11, SystemID: 1, ComponentID: CompIDAutopilot1, Message: tc.zeroVal}) {
+			t.Fatalf("msg #%d exact maxLen decode = %+v, want zeroVal", tc.msgID, decFullZero)
+		}
+		overlongPayload := make([]byte, tc.maxLen+1)
+		overlongPayload[tc.maxLen] = 0x5A
+		overlongWire := buildRawV2Packet(12, 1, CompIDAutopilot1, tc.msgID, overlongPayload, tc.crcExtra)
+		_, err = DecodeFrame(overlongWire)
+		if !errors.Is(err, ErrInvalidFrame) {
+			t.Fatalf("msg #%d DecodeFrame(overlong len=%d > %d) err = %v, want ErrInvalidFrame", tc.msgID, tc.maxLen+1, tc.maxLen, err)
+		}
+		if !errors.As(err, &decErr) || decErr.MessageID != tc.msgID {
+			t.Fatalf("msg #%d overlong DecodeError = %+v, want MessageID=%d", tc.msgID, decErr, tc.msgID)
+		}
+	}
+}
+
+// spec: mavlink-ingest / Clean-room common.xml MAVLink v2 frame codec and zero-GPLv3 dependency guard
+func TestMissionMessagesIndependentWireOraclesAndConstants(t *testing.T) {
+	// Independent literal checks for MIT common.xml mission enums and command/frame constants.
+	if MAVCmdNavWaypoint != 16 || MAVCmdDoPauseContinue != 193 || MAVCmdDoSetMissionCurrent != 224 || MAVCmdMissionStart != 300 {
+		t.Fatalf("mission MAV_CMD constants = (%d,%d,%d,%d), want (16,193,224,300)",
+			MAVCmdNavWaypoint, MAVCmdDoPauseContinue, MAVCmdDoSetMissionCurrent, MAVCmdMissionStart)
+	}
+	if MAVFrameGlobalInt != 5 || MAVFrameGlobalRelativeAltInt != 6 || MAVResultFailed != 4 {
+		t.Fatalf("frame/result constants = (%d,%d,%d), want (5,6,4)", MAVFrameGlobalInt, MAVFrameGlobalRelativeAltInt, MAVResultFailed)
+	}
+	if MAVMissionTypeMission != 0 || MAVMissionTypeFence != 1 || MAVMissionTypeRally != 2 || MAVMissionTypeAll != 255 {
+		t.Fatalf("MAV_MISSION_TYPE constants mismatch")
+	}
+	if MAVMissionAccepted != 0 || MAVMissionError != 1 || MAVMissionUnsupportedFrame != 2 || MAVMissionUnsupported != 3 ||
+		MAVMissionNoSpace != 4 || MAVMissionInvalid != 5 || MAVMissionInvalidParam1 != 6 || MAVMissionInvalidParam2 != 7 ||
+		MAVMissionInvalidParam3 != 8 || MAVMissionInvalidParam4 != 9 || MAVMissionInvalidParam5X != 10 || MAVMissionInvalidParam6Y != 11 ||
+		MAVMissionInvalidParam7 != 12 || MAVMissionInvalidSequence != 13 || MAVMissionDenied != 14 || MAVMissionOperationCancelled != 15 {
+		t.Fatalf("MAV_MISSION_RESULT constants mismatch")
+	}
+	if MissionStateUnknown != 0 || MissionStateNoMission != 1 || MissionStateNotStarted != 2 ||
+		MissionStateActive != 3 || MissionStatePaused != 4 || MissionStateComplete != 5 || MissionCurrentEmptyTotal != 65535 {
+		t.Fatalf("MISSION_STATE / empty total constants mismatch")
+	}
+
+	nanBits := uint32(0x7fc00123)
+	nanVal := math.Float32frombits(nanBits)
+
+	// Hand-built little-endian MAVLink v2 payload + independent X.25 CRC_EXTRA golden vectors
+	// matching MIT common.xml @ b864fb4d6da1ca9edf41ca23669e9a1b5543329c (§ 1.1–1.2).
+	var curFull [18]byte
+	binary.LittleEndian.PutUint16(curFull[0:2], 3)
+	binary.LittleEndian.PutUint16(curFull[2:4], 12)
+	curFull[4] = MissionStateActive
+	curFull[5] = 0
+	binary.LittleEndian.PutUint32(curFull[6:10], 0x11223344)
+	binary.LittleEndian.PutUint32(curFull[10:14], 0x55667788)
+	binary.LittleEndian.PutUint32(curFull[14:18], 0x99AABBCC)
+
+	var curNoMission [5]byte // trimmed from 18 B to 5 B because bytes 5..18 are 0x00
+	binary.LittleEndian.PutUint16(curNoMission[0:2], 0)
+	binary.LittleEndian.PutUint16(curNoMission[2:4], 65535)
+	curNoMission[4] = MissionStateNoMission
+
+	var cntFull [9]byte
+	binary.LittleEndian.PutUint16(cntFull[0:2], 64)
+	cntFull[2] = 2
+	cntFull[3] = 1
+	cntFull[4] = MAVMissionTypeMission
+	binary.LittleEndian.PutUint32(cntFull[5:9], 0xCAFEBABE)
+
+	var ackFull [8]byte
+	ackFull[0] = 255
+	ackFull[1] = 190
+	ackFull[2] = MAVMissionOperationCancelled
+	ackFull[3] = MAVMissionTypeMission
+	binary.LittleEndian.PutUint32(ackFull[4:8], 0x0A0B0C0D)
+
+	var reqIntTrimmed [4]byte // mission_type == 0 trims 5 B -> 4 B
+	binary.LittleEndian.PutUint16(reqIntTrimmed[0:2], 19)
+	reqIntTrimmed[2] = 255
+	reqIntTrimmed[3] = 190
+
+	var itemFull [38]byte
+	binary.LittleEndian.PutUint32(itemFull[0:4], math.Float32bits(0.0))
+	binary.LittleEndian.PutUint32(itemFull[4:8], math.Float32bits(3.5))
+	binary.LittleEndian.PutUint32(itemFull[8:12], math.Float32bits(0.0))
+	binary.LittleEndian.PutUint32(itemFull[12:16], nanBits)
+	binary.LittleEndian.PutUint32(itemFull[16:20], uint32(int32(377749123)))
+	yNeg := int32(-1224194567)
+	binary.LittleEndian.PutUint32(itemFull[20:24], uint32(yNeg))
+	binary.LittleEndian.PutUint32(itemFull[24:28], math.Float32bits(14.25))
+	binary.LittleEndian.PutUint16(itemFull[28:30], 7)
+	binary.LittleEndian.PutUint16(itemFull[30:32], MAVCmdNavWaypoint)
+	itemFull[32] = 2
+	itemFull[33] = 1
+	itemFull[34] = MAVFrameGlobalRelativeAltInt
+	itemFull[35] = 0
+	itemFull[36] = 1
+	itemFull[37] = MAVMissionTypeFence // non-zero ext byte keeps full 38 B on wire
+
+	oracles := []struct {
+		name     string
+		seq      uint8
+		sysid    uint8
+		compid   uint8
+		msg      Message
+		msgID    uint32
+		crcExtra byte
+		payload  []byte
+	}{
+		{
+			name: "#42 MISSION_CURRENT full 18 B",
+			seq:  42, sysid: 2, compid: 1,
+			msg:      MissionCurrent{Seq: 3, Total: 12, MissionState: MissionStateActive, MissionID: 0x11223344, FenceID: 0x55667788, RallyPointsID: 0x99AABBCC},
+			msgID:    42,
+			crcExtra: 28,
+			payload:  curFull[:],
+		},
+		{
+			name: "#42 MISSION_CURRENT NO_MISSION trimmed 5 B (total=65535)",
+			seq:  43, sysid: 2, compid: 1,
+			msg:      MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission},
+			msgID:    42,
+			crcExtra: 28,
+			payload:  curNoMission[:],
+		},
+		{
+			name: "#43 MISSION_REQUEST_LIST mission_type=0 trimmed to 2 B",
+			seq:  44, sysid: 255, compid: 190,
+			msg:      MissionRequestList{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission},
+			msgID:    43,
+			crcExtra: 132,
+			payload:  []byte{2, 1},
+		},
+		{
+			name: "#43 MISSION_REQUEST_LIST non-zero mission_type 3 B",
+			seq:  45, sysid: 255, compid: 190,
+			msg:      MissionRequestList{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeFence},
+			msgID:    43,
+			crcExtra: 132,
+			payload:  []byte{2, 1, 1},
+		},
+		{
+			name: "#44 MISSION_COUNT full 9 B",
+			seq:  46, sysid: 255, compid: 190,
+			msg:      MissionCount{Count: 64, TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission, OpaqueID: 0xCAFEBABE},
+			msgID:    44,
+			crcExtra: 221,
+			payload:  cntFull[:],
+		},
+		{
+			name: "#45 MISSION_CLEAR_ALL trimmed 2 B and full 3 B",
+			seq:  47, sysid: 255, compid: 190,
+			msg:      MissionClearAll{TargetSystem: 3, TargetComponent: 1, MissionType: MAVMissionTypeRally},
+			msgID:    45,
+			crcExtra: 232,
+			payload:  []byte{3, 1, 2},
+		},
+		{
+			name: "#46 MISSION_ITEM_REACHED 2 B",
+			seq:  48, sysid: 2, compid: 1,
+			msg:      MissionItemReached{Seq: 0x0201},
+			msgID:    46,
+			crcExtra: 11,
+			payload:  []byte{0x01, 0x02},
+		},
+		{
+			name: "#47 MISSION_ACK full 8 B",
+			seq:  49, sysid: 2, compid: 1,
+			msg:      MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionOperationCancelled, MissionType: MAVMissionTypeMission, OpaqueID: 0x0A0B0C0D},
+			msgID:    47,
+			crcExtra: 153,
+			payload:  ackFull[:],
+		},
+		{
+			name: "#51 MISSION_REQUEST_INT trimmed 4 B",
+			seq:  51, sysid: 2, compid: 1,
+			msg:      MissionRequestInt{Seq: 19, TargetSystem: 255, TargetComponent: 190, MissionType: MAVMissionTypeMission},
+			msgID:    51,
+			crcExtra: 196,
+			payload:  reqIntTrimmed[:],
+		},
+		{
+			name: "#73 MISSION_ITEM_INT full 38 B with bitwise NaN param4",
+			seq:  73, sysid: 255, compid: 190,
+			msg: MissionItemInt{
+				Param1: 0.0, Param2: 3.5, Param3: 0.0, Param4: nanVal,
+				X: 377749123, Y: -1224194567, Z: 14.25,
+				Seq: 7, Command: MAVCmdNavWaypoint, TargetSystem: 2, TargetComponent: 1,
+				Frame: MAVFrameGlobalRelativeAltInt, Current: 0, Autocontinue: 1, MissionType: MAVMissionTypeFence,
+			},
+			msgID:    73,
+			crcExtra: 38,
+			payload:  itemFull[:],
+		},
+	}
+
+	for _, tc := range oracles {
+		t.Run(tc.name, func(t *testing.T) {
+			wantWire := buildRawV2Packet(tc.seq, tc.sysid, tc.compid, tc.msgID, tc.payload, tc.crcExtra)
+			inFrame := Frame{Sequence: tc.seq, SystemID: tc.sysid, ComponentID: tc.compid, Message: tc.msg}
+			gotWire, err := EncodeFrame(inFrame)
+			if err != nil {
+				t.Fatalf("EncodeFrame: %v", err)
+			}
+			if !bytes.Equal(gotWire, wantWire) {
+				t.Fatalf("wire bytes mismatch:\n got=%x\nwant=%x", gotWire, wantWire)
+			}
+			decoded, err := DecodeFrame(wantWire)
+			if err != nil {
+				t.Fatalf("DecodeFrame: %v", err)
+			}
+			if !framesEqualBitwise(decoded, inFrame) {
+				t.Fatalf("decoded mismatch:\n got=%+v\nwant=%+v", decoded, inFrame)
+			}
+			if gotItem, isItem := decoded.Message.(MissionItemInt); isItem {
+				if math.Float32bits(gotItem.Param4) != nanBits {
+					t.Fatalf("Param4 NaN payload bits = 0x%08x, want 0x%08x", math.Float32bits(gotItem.Param4), nanBits)
+				}
+			}
+		})
 	}
 }
 
@@ -543,6 +824,14 @@ func FuzzDecodeFrame(f *testing.F) {
 		AttitudeQuaternion{TimeBootMs: 10, Q1: 1},
 		LocalPositionNED{TimeBootMs: 20, X: 1, Vy: -2},
 		GlobalPositionInt{TimeBootMs: 30, Lat: 100, Lon: -200, Hdg: 9000},
+		MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission},
+		MissionRequestList{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission},
+		MissionCount{Count: 4, TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission},
+		MissionClearAll{TargetSystem: 2, TargetComponent: 1, MissionType: MAVMissionTypeMission},
+		MissionItemReached{Seq: 2},
+		MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionAccepted},
+		MissionRequestInt{Seq: 1, TargetSystem: 255, TargetComponent: 190},
+		MissionItemInt{Param2: 2.0, Param4: float32(math.NaN()), X: 377749000, Y: -1224194000, Seq: 1, Command: MAVCmdNavWaypoint, TargetSystem: 2, TargetComponent: 1, Frame: MAVFrameGlobalRelativeAltInt, Autocontinue: 1},
 		CommandLong{TargetSystem: 1, TargetComponent: 1, Command: 400, Param1: 1},
 		CommandAck{Command: 400, Result: 0, Progress: 100},
 		SetPositionTargetLocalNED{TargetSystem: 1, TargetComponent: 1, CoordinateFrame: 1, TypeMask: 0x07C7, Vx: 1.5},
@@ -608,6 +897,37 @@ func framesEqualBitwise(a, b Frame) bool {
 	case GlobalPositionInt:
 		mb, ok := b.Message.(GlobalPositionInt)
 		return ok && ma == mb
+	case MissionCurrent:
+		mb, ok := b.Message.(MissionCurrent)
+		return ok && ma == mb
+	case MissionRequestList:
+		mb, ok := b.Message.(MissionRequestList)
+		return ok && ma == mb
+	case MissionCount:
+		mb, ok := b.Message.(MissionCount)
+		return ok && ma == mb
+	case MissionClearAll:
+		mb, ok := b.Message.(MissionClearAll)
+		return ok && ma == mb
+	case MissionItemReached:
+		mb, ok := b.Message.(MissionItemReached)
+		return ok && ma == mb
+	case MissionAck:
+		mb, ok := b.Message.(MissionAck)
+		return ok && ma == mb
+	case MissionRequestInt:
+		mb, ok := b.Message.(MissionRequestInt)
+		return ok && ma == mb
+	case MissionItemInt:
+		mb, ok := b.Message.(MissionItemInt)
+		return ok && ma.X == mb.X && ma.Y == mb.Y &&
+			ma.Seq == mb.Seq && ma.Command == mb.Command &&
+			ma.TargetSystem == mb.TargetSystem && ma.TargetComponent == mb.TargetComponent &&
+			ma.Frame == mb.Frame && ma.Current == mb.Current &&
+			ma.Autocontinue == mb.Autocontinue && ma.MissionType == mb.MissionType &&
+			f32Eq(ma.Param1, mb.Param1) && f32Eq(ma.Param2, mb.Param2) &&
+			f32Eq(ma.Param3, mb.Param3) && f32Eq(ma.Param4, mb.Param4) &&
+			f32Eq(ma.Z, mb.Z)
 	case CommandLong:
 		mb, ok := b.Message.(CommandLong)
 		return ok && ma.TargetSystem == mb.TargetSystem && ma.TargetComponent == mb.TargetComponent &&

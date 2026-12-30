@@ -2,8 +2,8 @@
 
 This runbook connects `bbops` (standalone Go SKG host + Svelte 5 COP/GCS UI) to either:
 
-1. **Live `boxbotix/bbstack` SITL** pinned to upstream commit `327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b` (`bbnav sitl`, which embeds `bbsim` physics and virtual reflex nodes behind one MAVLink v2 UDP socket), or
-2. **Standalone pure-Go `bbops-mock-sitl`** (`cmd/bbops-mock-sitl`, `1..=25` synthetic `0xB1` vehicles implementing the exact `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b` command contract, zero Rust toolchain required),
+1. **Live `boxbotix/bbstack` SITL** pinned to upstream commit `c3227154686a562c3871e92086ff9cd938d947a9` (`bbnav sitl`, which embeds `bbsim` physics and virtual reflex nodes behind one MAVLink v2 UDP socket), or
+2. **Standalone pure-Go `bbops-mock-sitl`** (`cmd/bbops-mock-sitl`, `1..=25` synthetic `0xB1` vehicles implementing the exact `bbstack @ c3227154686a562c3871e92086ff9cd938d947a9` command and `0xB1` integer mission contract, zero Rust toolchain required),
 
 with `#114` endpoint-keyed `(endpoint, sysid)` `<vkey>` vehicle identity, station and per-vehicle MAVLink v2 SHA-256 signing `link_id` rules, and `#123` `-video-config` per-vehicle WHEP WebRTC live video streaming.
 
@@ -16,7 +16,7 @@ with `#114` endpoint-keyed `(endpoint, sysid)` `<vkey>` vehicle identity, statio
   task build
   ```
   Produces static Svelte 5 UI assets in `ui/build` and `./bin/bbops`.
-- **For live `bbstack` SITL only:** a local checkout of `boxbotix/bbstack` (at or compatible with `327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`) with Rust/Cargo installed (`export BBSTACK_DIR=/path/to/bbstack`).
+- **For live `bbstack` SITL only:** a local checkout of `boxbotix/bbstack` (at or compatible with `c3227154686a562c3871e92086ff9cd938d947a9`) with Rust/Cargo installed (`export BBSTACK_DIR=/path/to/bbstack`).
 
 ---
 
@@ -221,7 +221,7 @@ With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP
 
 ---
 
-## 6. Supported Scenarios & Recorded Interoperability Gaps (`bbstack @ 327a2f15`)
+## 6. Supported Scenarios & Recorded Interoperability Gaps (`bbstack @ c3227154`)
 
 ### End-to-End Supported Today (`bbops` ↔ `bbnav sitl` & `bbops-mock-sitl`)
 
@@ -234,7 +234,7 @@ With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP
 | **Mode switch (`#76 DO_SET_MODE`)** | `POST /control/command` (`vehicle_id`) `action: "mode-autonomous"` or `"mode-teleop"` | `bbops` sends `Param1 = 1` (`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`) + f32-exact `0xB1` custom-mode word (`0xB1001200` Rover auto, etc.); receives `MAV_RESULT_ACCEPTED`, clears stale teleop velocity, and transitions command entity to `confirmed`; on `mode-autonomous`, `bbops-mock-sitl` smoothly resumes closed-form orbit from the vehicle's current `NED` position without jumping back to startup `homeNED`. |
 | **Hold position (`#76 NAV_LOITER_UNLIM`)** | `POST /control/command` (`vehicle_id`) `action: "hold-position"` | Receives `MAV_RESULT_ACCEPTED` and transitions command entity to `confirmed`; `bbops-mock-sitl` stops both commanded and cruise motion cleanly (`vel == [0, 0, 0]` while retaining configured `crossCurrentNED` for subsequent `Teleop`/`Auto` motion), releases non-`P1`/`P4` autonomous authority to `AuthorityCompanionTeleop`, and stages `hold-position`. |
 
-### Known Pre-Existing Interoperability Gaps (Pinned to `bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b`)
+### Known Pre-Existing Interoperability Gaps (Pinned to `bbstack @ c3227154686a562c3871e92086ff9cd938d947a9`)
 
 1. **Physical / Bench `MAV_CMD_COMPONENT_ARM_DISARM (400)` (`boxbotix/bbstack#90`):** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2793-2796`) intentionally returns `MAV_RESULT_DENIED` for `MAV_CMD_COMPONENT_ARM_DISARM (400)` until companion arm-request framing and MCU-side checks land (`boxbotix/bbstack#90`). On `sitl-local`, `bbops` arms and disarms end-to-end via Option-B positional `MAV_CMD_USER_1 (31010)` (`param5 = 1.0 | 0.0`); on physical and mesh links (`direct-bench`, `mesh-high-rate`, `mesh-supervisory`), `bbops` disables `Arm` and `Disarm` in `ControlPanel.svelte` (`"Use RC hardware arm switch"`) and rejects direct `POST /control/command` `arm`/`disarm` calls locally (`403 sitl_only_action`, `0` UDP packets).
 2. **Uncommanded Startup / Pre-Restart SITL Drift Reset (`#160`):** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2822-2863`) and `bbops-mock-sitl` (`internal/mocksitl/swarm.go:1104-1109`) overwrite `[param3, param4]` (`drift_ned_m_s`) on every accepted `MAV_CMD_USER_1 (31010)` directive for non-`Rover` vehicles with no wire unchanged-drift sentinel, and none of the 9 `0xB1` wire messages reports ambient drift separately from total velocity. `bbops` initializes tracked per-vehicle drift to `[0, 0]` on admission (matching cold-start `bbnav sitl`) and updates it after each successful `sitl-cross-current` send; therefore, sending `350 ms Blackout`, `Inject P1 CRSF Override`, or `Disarm` before `Apply Current` resets uncommanded `bbops-mock-sitl` startup current (`SurfaceBoat #3` `[1.8, 0]` m/s) or pre-restart simulator drift to `[0, 0]`. Issue `Apply Current` (`sitl-cross-current`) first when testing non-zero drift; upstream `bbstack` unchanged-drift sentinel support and `bbops` adoption are tracked in `#160`.
