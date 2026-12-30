@@ -18,12 +18,21 @@ const (
 	// V1MagicByte is the legacy MAVLink v1 start-of-frame marker (0xFE, rejected by bbops).
 	V1MagicByte byte = 0xFE
 
-	// Contract message IDs from MIT minimal.xml + common.xml.
+	// Closed 17-message 0xB1 contract message IDs from MIT minimal.xml + common.xml
+	// (@ b864fb4d6da1ca9edf41ca23669e9a1b5543329c).
 	MsgIDHeartbeat                 uint32 = 0
 	MsgIDSysStatus                 uint32 = 1
 	MsgIDAttitudeQuaternion        uint32 = 31
 	MsgIDLocalPositionNED          uint32 = 32
 	MsgIDGlobalPositionInt         uint32 = 33
+	MsgIDMissionCurrent            uint32 = 42
+	MsgIDMissionRequestList        uint32 = 43
+	MsgIDMissionCount              uint32 = 44
+	MsgIDMissionClearAll           uint32 = 45
+	MsgIDMissionItemReached        uint32 = 46
+	MsgIDMissionAck                uint32 = 47
+	MsgIDMissionRequestInt         uint32 = 51
+	MsgIDMissionItemInt            uint32 = 73
 	MsgIDCommandLong               uint32 = 76
 	MsgIDCommandAck                uint32 = 77
 	MsgIDSetPositionTargetLocalNED uint32 = 84
@@ -42,6 +51,14 @@ func mustInitContractDialect() *dialect.ReadWriter {
 				&common.MessageAttitudeQuaternion{},
 				&common.MessageLocalPositionNed{},
 				&common.MessageGlobalPositionInt{},
+				&common.MessageMissionCurrent{},
+				&common.MessageMissionRequestList{},
+				&common.MessageMissionCount{},
+				&common.MessageMissionClearAll{},
+				&common.MessageMissionItemReached{},
+				&common.MessageMissionAck{},
+				&common.MessageMissionRequestInt{},
+				&common.MessageMissionItemInt{},
 				&common.MessageCommandLong{},
 				&common.MessageCommandAck{},
 				&common.MessageSetPositionTargetLocalNed{},
@@ -55,7 +72,50 @@ func mustInitContractDialect() *dialect.ReadWriter {
 	return rw
 }
 
-// Message is the sealed interface implemented by the 9 bbops common.xml MAVLink
+// maxContractPayloadLen returns the exact MIT common.xml Full v2 payload byte
+// length (base + v2 extensions) for the 17-message 0xB1 contract.
+func maxContractPayloadLen(msgID uint32) (int, bool) {
+	switch msgID {
+	case MsgIDHeartbeat:
+		return 9, true
+	case MsgIDSysStatus:
+		return 43, true
+	case MsgIDAttitudeQuaternion:
+		return 48, true
+	case MsgIDLocalPositionNED:
+		return 28, true
+	case MsgIDGlobalPositionInt:
+		return 28, true
+	case MsgIDMissionCurrent:
+		return 18, true
+	case MsgIDMissionRequestList:
+		return 3, true
+	case MsgIDMissionCount:
+		return 9, true
+	case MsgIDMissionClearAll:
+		return 3, true
+	case MsgIDMissionItemReached:
+		return 2, true
+	case MsgIDMissionAck:
+		return 8, true
+	case MsgIDMissionRequestInt:
+		return 5, true
+	case MsgIDMissionItemInt:
+		return 38, true
+	case MsgIDCommandLong:
+		return 33, true
+	case MsgIDCommandAck:
+		return 10, true
+	case MsgIDSetPositionTargetLocalNED:
+		return 53, true
+	case MsgIDStatusText:
+		return 54, true
+	default:
+		return 0, false
+	}
+}
+
+// Message is the sealed interface implemented by the 17 bbops common.xml MAVLink
 // v2 contract message structs.
 type Message interface {
 	MessageID() uint32
@@ -153,6 +213,105 @@ type GlobalPositionInt struct {
 func (GlobalPositionInt) MessageID() uint32  { return MsgIDGlobalPositionInt }
 func (GlobalPositionInt) isContractMessage() {}
 
+// MissionCurrent represents MIT common.xml #42 MISSION_CURRENT (CRC_EXTRA = 28, base 2 B, full 18 B).
+type MissionCurrent struct {
+	Seq           uint16
+	Total         uint16
+	MissionState  uint8
+	MissionMode   uint8
+	MissionID     uint32
+	FenceID       uint32
+	RallyPointsID uint32
+}
+
+func (MissionCurrent) MessageID() uint32  { return MsgIDMissionCurrent }
+func (MissionCurrent) isContractMessage() {}
+
+// MissionRequestList represents MIT common.xml #43 MISSION_REQUEST_LIST (CRC_EXTRA = 132, base 2 B, full 3 B).
+type MissionRequestList struct {
+	TargetSystem    uint8
+	TargetComponent uint8
+	MissionType     uint8
+}
+
+func (MissionRequestList) MessageID() uint32  { return MsgIDMissionRequestList }
+func (MissionRequestList) isContractMessage() {}
+
+// MissionCount represents MIT common.xml #44 MISSION_COUNT (CRC_EXTRA = 221, base 4 B, full 9 B).
+type MissionCount struct {
+	Count           uint16
+	TargetSystem    uint8
+	TargetComponent uint8
+	MissionType     uint8
+	OpaqueID        uint32
+}
+
+func (MissionCount) MessageID() uint32  { return MsgIDMissionCount }
+func (MissionCount) isContractMessage() {}
+
+// MissionClearAll represents MIT common.xml #45 MISSION_CLEAR_ALL (CRC_EXTRA = 232, base 2 B, full 3 B).
+type MissionClearAll struct {
+	TargetSystem    uint8
+	TargetComponent uint8
+	MissionType     uint8
+}
+
+func (MissionClearAll) MessageID() uint32  { return MsgIDMissionClearAll }
+func (MissionClearAll) isContractMessage() {}
+
+// MissionItemReached represents MIT common.xml #46 MISSION_ITEM_REACHED (CRC_EXTRA = 11, base 2 B, full 2 B).
+type MissionItemReached struct {
+	Seq uint16
+}
+
+func (MissionItemReached) MessageID() uint32  { return MsgIDMissionItemReached }
+func (MissionItemReached) isContractMessage() {}
+
+// MissionAck represents MIT common.xml #47 MISSION_ACK (CRC_EXTRA = 153, base 3 B, full 8 B).
+type MissionAck struct {
+	TargetSystem    uint8
+	TargetComponent uint8
+	Type            uint8
+	MissionType     uint8
+	OpaqueID        uint32
+}
+
+func (MissionAck) MessageID() uint32  { return MsgIDMissionAck }
+func (MissionAck) isContractMessage() {}
+
+// MissionRequestInt represents MIT common.xml #51 MISSION_REQUEST_INT (CRC_EXTRA = 196, base 4 B, full 5 B).
+type MissionRequestInt struct {
+	Seq             uint16
+	TargetSystem    uint8
+	TargetComponent uint8
+	MissionType     uint8
+}
+
+func (MissionRequestInt) MessageID() uint32  { return MsgIDMissionRequestInt }
+func (MissionRequestInt) isContractMessage() {}
+
+// MissionItemInt represents MIT common.xml #73 MISSION_ITEM_INT (CRC_EXTRA = 38, base 37 B, full 38 B).
+type MissionItemInt struct {
+	Param1          float32
+	Param2          float32
+	Param3          float32
+	Param4          float32
+	X               int32
+	Y               int32
+	Z               float32
+	Seq             uint16
+	Command         uint16
+	TargetSystem    uint8
+	TargetComponent uint8
+	Frame           uint8
+	Current         uint8
+	Autocontinue    uint8
+	MissionType     uint8
+}
+
+func (MissionItemInt) MessageID() uint32  { return MsgIDMissionItemInt }
+func (MissionItemInt) isContractMessage() {}
+
 // CommandLong represents MIT common.xml #76 COMMAND_LONG.
 type CommandLong struct {
 	TargetSystem    uint8
@@ -219,7 +378,7 @@ func (StatusText) MessageID() uint32  { return MsgIDStatusText }
 func (StatusText) isContractMessage() {}
 
 // EncodeFrame encodes f into a single MAVLink v2 (0xFD) wire packet using the
-// restricted 9-message common.xml dialect.
+// restricted 17-message common.xml dialect.
 func EncodeFrame(f Frame) ([]byte, error) {
 	if f.SystemID == 0 {
 		return nil, newDecodeError(ErrInvalidFrame, "system_id must be in 1..255")
@@ -268,9 +427,9 @@ func EncodeFrame(f Frame) ([]byte, error) {
 }
 
 // DecodeFrame decodes a single MAVLink v2 (0xFD) packet from data into one of
-// the 9 common.xml contract messages, returning a typed *DecodeError without
-// panicking on malformed frames, v1 frames, bad CRCs, trailing bytes, or
-// unsupported message IDs.
+// the 17 common.xml contract messages, returning a typed *DecodeError without
+// panicking on malformed frames, v1 frames, bad CRCs, trailing/overlong bytes,
+// or unsupported message IDs.
 func DecodeFrame(data []byte) (Frame, error) {
 	if len(data) == 0 {
 		return Frame{}, newDecodeError(ErrInvalidFrame, "empty frame")
@@ -284,6 +443,37 @@ func DecodeFrame(data []byte) (Frame, error) {
 	if data[2] != 0 {
 		return Frame{}, newDecodeError(ErrInvalidFrame, fmt.Sprintf("unsupported v2 incompatibility flag 0x%02X", data[2]))
 	}
+	payloadLen := int(data[1])
+	expectedLen := v2HeaderSize + payloadLen + v2ChecksumSize
+	if len(data) != expectedLen {
+		return Frame{}, newDecodeError(ErrInvalidFrame, fmt.Sprintf("v2 frame length %d != expected %d", len(data), expectedLen))
+	}
+	if data[5] == 0 || data[6] == 0 {
+		return Frame{}, newDecodeError(ErrInvalidFrame, fmt.Sprintf("invalid sender header sysid=%d compid=%d", data[5], data[6]))
+	}
+	msgID := uint32(data[7]) | uint32(data[8])<<8 | uint32(data[9])<<16
+	maxLen, ok := maxContractPayloadLen(msgID)
+	if !ok {
+		return Frame{}, &DecodeError{
+			Kind:      ErrUnsupportedMessage,
+			MessageID: msgID,
+			Detail:    fmt.Sprintf("message #%d outside 17-message common.xml contract", msgID),
+		}
+	}
+	if payloadLen == 0 {
+		return Frame{}, &DecodeError{
+			Kind:      ErrInvalidFrame,
+			MessageID: msgID,
+			Detail:    fmt.Sprintf("empty v2 payload for non-empty message #%d", msgID),
+		}
+	}
+	if payloadLen > maxLen {
+		return Frame{}, &DecodeError{
+			Kind:      ErrInvalidFrame,
+			MessageID: msgID,
+			Detail:    fmt.Sprintf("v2 payload length %d exceeds schema max %d for message #%d", payloadLen, maxLen, msgID),
+		}
+	}
 
 	byteReader := bytes.NewReader(data)
 	bufReader := bufio.NewReader(byteReader)
@@ -292,38 +482,25 @@ func DecodeFrame(data []byte) (Frame, error) {
 		DialectRW:     contractDialectRW,
 	}
 	if err := r.Initialize(); err != nil {
-		return Frame{}, wrapDecodeError(ErrInvalidFrame, 0, "initialize frame reader", err)
+		return Frame{}, wrapDecodeError(ErrInvalidFrame, msgID, "initialize frame reader", err)
 	}
 
 	fr, err := r.Read()
 	if err != nil {
 		if strings.Contains(err.Error(), "wrong checksum") {
-			return Frame{}, wrapDecodeError(ErrBadChecksum, 0, "x25 crc verification failed", err)
+			return Frame{}, wrapDecodeError(ErrBadChecksum, msgID, "x25 crc verification failed", err)
 		}
-		return Frame{}, wrapDecodeError(ErrInvalidFrame, 0, "read v2 frame", err)
-	}
-	if bufReader.Buffered() != 0 || byteReader.Len() != 0 {
-		return Frame{}, newDecodeError(ErrInvalidFrame, "unexpected trailing bytes after v2 frame")
+		return Frame{}, wrapDecodeError(ErrInvalidFrame, msgID, "read v2 frame", err)
 	}
 
 	v2, ok := fr.(*frame.V2Frame)
 	if !ok {
 		return Frame{}, newDecodeError(ErrNonV2Frame, fmt.Sprintf("decoded %T, expected *frame.V2Frame", fr))
 	}
-	if v2.SystemID == 0 || v2.ComponentID == 0 {
-		return Frame{}, newDecodeError(ErrInvalidFrame, fmt.Sprintf("invalid sender header sysid=%d compid=%d", v2.SystemID, v2.ComponentID))
-	}
 
 	domainMsg, err := fromWireMessage(v2.Message)
 	if err != nil {
 		return Frame{}, err
-	}
-	if data[1] == 0 {
-		return Frame{}, &DecodeError{
-			Kind:      ErrInvalidFrame,
-			MessageID: domainMsg.MessageID(),
-			Detail:    fmt.Sprintf("empty v2 payload for non-empty message #%d", domainMsg.MessageID()),
-		}
 	}
 	return Frame{
 		Sequence:    v2.SequenceNumber,
@@ -358,6 +535,46 @@ func derefMessage(msg Message) (Message, error) {
 	case *GlobalPositionInt:
 		if m == nil {
 			return nil, newDecodeError(ErrInvalidFrame, "typed nil *GlobalPositionInt message")
+		}
+		return *m, nil
+	case *MissionCurrent:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionCurrent message")
+		}
+		return *m, nil
+	case *MissionRequestList:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionRequestList message")
+		}
+		return *m, nil
+	case *MissionCount:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionCount message")
+		}
+		return *m, nil
+	case *MissionClearAll:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionClearAll message")
+		}
+		return *m, nil
+	case *MissionItemReached:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionItemReached message")
+		}
+		return *m, nil
+	case *MissionAck:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionAck message")
+		}
+		return *m, nil
+	case *MissionRequestInt:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionRequestInt message")
+		}
+		return *m, nil
+	case *MissionItemInt:
+		if m == nil {
+			return nil, newDecodeError(ErrInvalidFrame, "typed nil *MissionItemInt message")
 		}
 		return *m, nil
 	case *CommandLong:
@@ -452,6 +669,73 @@ func toWireMessage(msg Message) (message.Message, error) {
 			Vy:          m.Vy,
 			Vz:          m.Vz,
 			Hdg:         m.Hdg,
+		}, nil
+	case MissionCurrent:
+		return &common.MessageMissionCurrent{
+			Seq:           m.Seq,
+			Total:         m.Total,
+			MissionState:  common.MISSION_STATE(m.MissionState),
+			MissionMode:   m.MissionMode,
+			MissionId:     m.MissionID,
+			FenceId:       m.FenceID,
+			RallyPointsId: m.RallyPointsID,
+		}, nil
+	case MissionRequestList:
+		return &common.MessageMissionRequestList{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
+		}, nil
+	case MissionCount:
+		return &common.MessageMissionCount{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Count:           m.Count,
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
+			OpaqueId:        m.OpaqueID,
+		}, nil
+	case MissionClearAll:
+		return &common.MessageMissionClearAll{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
+		}, nil
+	case MissionItemReached:
+		return &common.MessageMissionItemReached{
+			Seq: m.Seq,
+		}, nil
+	case MissionAck:
+		return &common.MessageMissionAck{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Type:            common.MAV_MISSION_RESULT(m.Type),
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
+			OpaqueId:        m.OpaqueID,
+		}, nil
+	case MissionRequestInt:
+		return &common.MessageMissionRequestInt{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Seq:             m.Seq,
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
+		}, nil
+	case MissionItemInt:
+		return &common.MessageMissionItemInt{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Seq:             m.Seq,
+			Frame:           common.MAV_FRAME(m.Frame),
+			Command:         common.MAV_CMD(m.Command),
+			Current:         m.Current,
+			Autocontinue:    m.Autocontinue,
+			Param1:          m.Param1,
+			Param2:          m.Param2,
+			Param3:          m.Param3,
+			Param4:          m.Param4,
+			X:               m.X,
+			Y:               m.Y,
+			Z:               m.Z,
+			MissionType:     common.MAV_MISSION_TYPE(m.MissionType),
 		}, nil
 	case CommandLong:
 		return &common.MessageCommandLong{
@@ -585,6 +869,73 @@ func fromWireMessage(msg message.Message) (Message, error) {
 			Vz:          m.Vz,
 			Hdg:         m.Hdg,
 		}, nil
+	case *common.MessageMissionCurrent:
+		return MissionCurrent{
+			Seq:           m.Seq,
+			Total:         m.Total,
+			MissionState:  uint8(m.MissionState),
+			MissionMode:   m.MissionMode,
+			MissionID:     m.MissionId,
+			FenceID:       m.FenceId,
+			RallyPointsID: m.RallyPointsId,
+		}, nil
+	case *common.MessageMissionRequestList:
+		return MissionRequestList{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     uint8(m.MissionType),
+		}, nil
+	case *common.MessageMissionCount:
+		return MissionCount{
+			Count:           m.Count,
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     uint8(m.MissionType),
+			OpaqueID:        m.OpaqueId,
+		}, nil
+	case *common.MessageMissionClearAll:
+		return MissionClearAll{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     uint8(m.MissionType),
+		}, nil
+	case *common.MessageMissionItemReached:
+		return MissionItemReached{
+			Seq: m.Seq,
+		}, nil
+	case *common.MessageMissionAck:
+		return MissionAck{
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Type:            uint8(m.Type),
+			MissionType:     uint8(m.MissionType),
+			OpaqueID:        m.OpaqueId,
+		}, nil
+	case *common.MessageMissionRequestInt:
+		return MissionRequestInt{
+			Seq:             m.Seq,
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			MissionType:     uint8(m.MissionType),
+		}, nil
+	case *common.MessageMissionItemInt:
+		return MissionItemInt{
+			Param1:          m.Param1,
+			Param2:          m.Param2,
+			Param3:          m.Param3,
+			Param4:          m.Param4,
+			X:               m.X,
+			Y:               m.Y,
+			Z:               m.Z,
+			Seq:             m.Seq,
+			Command:         uint16(m.Command),
+			TargetSystem:    m.TargetSystem,
+			TargetComponent: m.TargetComponent,
+			Frame:           uint8(m.Frame),
+			Current:         m.Current,
+			Autocontinue:    m.Autocontinue,
+			MissionType:     uint8(m.MissionType),
+		}, nil
 	case *common.MessageCommandLong:
 		return CommandLong{
 			TargetSystem:    m.TargetSystem,
@@ -638,7 +989,7 @@ func fromWireMessage(msg message.Message) (Message, error) {
 		return nil, &DecodeError{
 			Kind:      ErrUnsupportedMessage,
 			MessageID: m.ID,
-			Detail:    fmt.Sprintf("message #%d outside 9-message common.xml contract", m.ID),
+			Detail:    fmt.Sprintf("message #%d outside 17-message common.xml contract", m.ID),
 		}
 	default:
 		return nil, newDecodeError(ErrUnsupportedMessage, fmt.Sprintf("unexpected wire message %T", msg))

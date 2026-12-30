@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 C360Studio
 // Copyright (c) 2026 boxbotix
-// Command, target/parameter validation, teleop deadman expiry, and SITL fault-directive
+// Command, target/parameter validation, candidate-staged 0xB1 integer waypoint mission
+// transfer & 2D Pure Pursuit execution, teleop deadman expiry, and SITL fault-directive
 // semantics adapted from boxbotix/bbstack (Apache-2.0 OR MIT, elected under MIT):
-// crates/bbnav/src/mavlink.rs and crates/bbnav/src/sitl.rs
-// @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b.
+// crates/bbnav/src/mavlink.rs, crates/bbnav/src/mission.rs, and crates/bbnav/src/sitl.rs
+// @ c3227154686a562c3871e92086ff9cd938d947a9.
 
 package mocksitl
 
@@ -25,8 +26,8 @@ import (
 
 const (
 	// UpstreamBBStackCommit pins the boxbotix/bbstack revision whose MAVLink v2
-	// command and SITL fault contract internal/mocksitl implements.
-	UpstreamBBStackCommit = "327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b"
+	// command, 0xB1 integer mission, and SITL fault contract internal/mocksitl implements.
+	UpstreamBBStackCommit = "c3227154686a562c3871e92086ff9cd938d947a9"
 
 	// MinVehicles is the minimum supported synthetic swarm size.
 	MinVehicles = 1
@@ -83,6 +84,7 @@ type PeerSpec struct {
 	Mode     mavcodec.CompanionMode
 	NED      *[3]float64
 	PoseLess bool
+	Ingress  EdgeIngress
 }
 
 // PeerStats summarizes signature- and watermark-verified inbound actuation frames
@@ -223,7 +225,7 @@ func validateWireKinematics(ned, vel, originLLA [3]float64) error {
 	return validateWireVelocity(vel)
 }
 
-func validatePeerSpecAtIndex(index int, spec PeerSpec, originLLA [3]float64) error {
+func validatePeerSpecAtIndex(index int, spec PeerSpec, originLLA [3]float64, signingKey mavcodec.SigningKey) error {
 	if spec.SysID < 1 || spec.SysID > 254 {
 		return fmt.Errorf("mocksitl: invalid peer sysid %d (want 1..254)", spec.SysID)
 	}
@@ -235,6 +237,12 @@ func validatePeerSpecAtIndex(index int, spec PeerSpec, originLLA [3]float64) err
 	}
 	if spec.Mode > mavcodec.ModeHoldPosition {
 		return fmt.Errorf("mocksitl: unsupported peer mode %d", spec.Mode)
+	}
+	if spec.Ingress > IngressUntrustedNetworkTelemetryOnly {
+		return fmt.Errorf("mocksitl: unsupported peer ingress %d", spec.Ingress)
+	}
+	if spec.Ingress == IngressNetworkSigned && signingKey.IsZero() {
+		return fmt.Errorf("mocksitl: peer sysid %d IngressNetworkSigned requires non-zero Config.SigningKey", spec.SysID)
 	}
 	if spec.PoseLess && spec.Mode != mavcodec.ModeDisarmed {
 		return fmt.Errorf("mocksitl: pose-less peer sysid %d requires ModeDisarmed", spec.SysID)
@@ -314,7 +322,7 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 		seenSysIDs := make(map[uint8]bool, len(cfg.Peers))
 		peers = make([]PeerSpec, len(cfg.Peers))
 		for i, spec := range cfg.Peers {
-			if err := validatePeerSpecAtIndex(i, spec, origin); err != nil {
+			if err := validatePeerSpecAtIndex(i, spec, origin, cfg.SigningKey); err != nil {
 				return resolvedConfig{}, err
 			}
 			if seenSysIDs[spec.SysID] {
@@ -412,6 +420,15 @@ type simVehicle struct {
 	pitchDeg                   float64
 	yawDeg                     float64
 	poseLess                   bool
+	ingress                    EdgeIngress
+	hasStartWatermark          bool
+	startWatermark             uint64
+	mission                    missionController
+	missionTeleopTakeover      bool
+	missionHoldOnRelease       bool
+	missionZeroedAuto          bool
+	pendingMissionOut          []mavcodec.Message
+	pendingMissionHB           bool
 	periodicPaused             bool
 	teleopActive               bool
 	hasTeleopRx                bool
@@ -488,6 +505,7 @@ func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 			vs = seedVehicle(i, sysid, resolved.linkTier)
 		}
 		vs.lastMotionAt = s.startedAt
+		vs.initSigningClock(s.startedAt)
 		conn, listenErr := net.ListenUDP("udp", &net.UDPAddr{IP: resolved.bindIP, Port: 0})
 		if listenErr != nil {
 			_ = s.Stop(context.Background())
@@ -522,7 +540,7 @@ func Start(ctx context.Context, cfg Config) (*Swarm, error) {
 // its initial telemetry burst, and attaches it to Swarm's heartbeat, kinematics,
 // deadline, and inbound command loops.
 func (s *Swarm) AddPeer(spec PeerSpec) (netip.AddrPort, error) {
-	if err := validatePeerSpecAtIndex(0, spec, s.cfg.originLLA); err != nil {
+	if err := validatePeerSpecAtIndex(0, spec, s.cfg.originLLA, s.cfg.signingKey); err != nil {
 		return netip.AddrPort{}, err
 	}
 	s.mu.Lock()
@@ -536,7 +554,7 @@ func (s *Swarm) AddPeer(spec PeerSpec) (netip.AddrPort, error) {
 	if total >= MaxVehicles {
 		return netip.AddrPort{}, fmt.Errorf("mocksitl: swarm at max capacity %d", MaxVehicles)
 	}
-	if err := validatePeerSpecAtIndex(total, spec, s.cfg.originLLA); err != nil {
+	if err := validatePeerSpecAtIndex(total, spec, s.cfg.originLLA, s.cfg.signingKey); err != nil {
 		return netip.AddrPort{}, err
 	}
 	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: s.cfg.bindIP, Port: 0})
@@ -551,6 +569,7 @@ func (s *Swarm) AddPeer(spec PeerSpec) (netip.AddrPort, error) {
 	now := s.cfg.nowFn()
 	vs := seedVehicleFromSpec(total, spec)
 	vs.lastMotionAt = now
+	vs.initSigningClock(now)
 	vs.conn = conn
 	if err := s.sendVehicleHeartbeatLocked(vs); err != nil {
 		_ = conn.Close()
@@ -560,9 +579,18 @@ func (s *Swarm) AddPeer(spec PeerSpec) (netip.AddrPort, error) {
 		_ = conn.Close()
 		return netip.AddrPort{}, err
 	}
+	if s.canEmitPeriodicMissionCurrentLocked(vs) {
+		if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+			if err := s.sendFrameLocked(vs, curr); err != nil {
+				_ = conn.Close()
+				return netip.AddrPort{}, err
+			}
+		}
+	}
 	s.extraPeers = append(s.extraPeers, vs)
 	s.rxWg.Add(1)
 	go s.readVehicleLoop(vs)
+	s.signalDeadlineWake()
 	return ap, nil
 }
 
@@ -675,6 +703,7 @@ func seedVehicleForDomain(index int, sysid uint8, domain mavcodec.VehicleDomain,
 func seedVehicleFromSpec(index int, spec PeerSpec) *simVehicle {
 	vs := seedVehicleForDomain(index, spec.SysID, spec.Domain, spec.LinkTier)
 	vs.poseLess = spec.PoseLess
+	vs.ingress = spec.Ingress
 	vs.mode = spec.Mode
 	vs.armed = spec.Mode != mavcodec.ModeDisarmed
 	if spec.Mode == mavcodec.ModeAutonomousVelocity {
@@ -696,6 +725,66 @@ func seedVehicleFromSpec(index int, spec PeerSpec) *simVehicle {
 	return vs
 }
 
+func (vs *simVehicle) initSigningClock(now time.Time) {
+	if vs == nil || vs.ingress != IngressNetworkSigned {
+		return
+	}
+	if ticks, err := mavcodec.SigningTimestampFromTime(now.UTC()); err == nil && ticks > 0 {
+		vs.observeSigningClock(ticks)
+	}
+}
+
+func (vs *simVehicle) observeSigningClock(nowTicks uint64) {
+	if vs == nil || vs.ingress != IngressNetworkSigned {
+		return
+	}
+	if !vs.hasStartWatermark && nowTicks > 0 {
+		vs.startWatermark = nowTicks
+		vs.hasStartWatermark = true
+	}
+}
+
+func (s *Swarm) canEmitPeriodicMissionCurrentLocked(vs *simVehicle) bool {
+	return vs != nil &&
+		!vs.periodicPaused &&
+		!vs.poseLess &&
+		(vs.linkTier == mavcodec.LinkTierSITLLocal || vs.linkTier == mavcodec.LinkTierDirectBench)
+}
+
+func (s *Swarm) sendAllMissionCurrentsLocked(now time.Time) error {
+	var firstErr error
+	for _, vs := range s.allPeersLocked() {
+		if !s.canEmitPeriodicMissionCurrentLocked(vs) {
+			continue
+		}
+		if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+			if err := s.sendFrameLocked(vs, curr); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func (s *Swarm) flushPendingMissionLocked(vs *simVehicle, now time.Time) {
+	if vs == nil {
+		return
+	}
+	if len(vs.pendingMissionOut) > 0 {
+		msgs := vs.pendingMissionOut
+		vs.pendingMissionOut = nil
+		for _, msg := range msgs {
+			_ = s.sendFrameLocked(vs, msg)
+		}
+	}
+	if vs.pendingMissionHB {
+		vs.pendingMissionHB = false
+		if s.canEmitPeriodicHeartbeatLocked(vs, now) {
+			_ = s.sendVehicleHeartbeatLocked(vs)
+		}
+	}
+}
+
 func (s *Swarm) allPeersLocked() []*simVehicle {
 	out := make([]*simVehicle, 0, len(s.sysids)+len(s.extraPeers))
 	for _, sysid := range s.sysids {
@@ -714,6 +803,15 @@ func (s *Swarm) emitInitialBurstLocked() error {
 	}
 	if err := s.sendAllKinematicsLocked(now); err != nil {
 		return err
+	}
+	for _, vs := range s.allPeersLocked() {
+		if s.canEmitPeriodicMissionCurrentLocked(vs) {
+			if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+				if err := s.sendFrameLocked(vs, curr); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if !s.cfg.emitInitialStatusText {
 		return nil
@@ -912,9 +1010,10 @@ func (s *Swarm) EmitStatusText(sysid uint8, severity uint8, text string) error {
 	return nil
 }
 
-// SetVehicleLinkTier switches sysid's 0xB1 LinkTier (clearing active teleop if
-// transitioning to mesh-supervisory) and emits a #0 HEARTBEAT frame unless a
-// dropped-ACK holdoff is currently withholding ordinary heartbeats.
+// SetVehicleLinkTier switches sysid's 0xB1 LinkTier (pausing any running mission if
+// leaving sitl-local and clearing active teleop if transitioning to mesh-supervisory)
+// and emits a #0 HEARTBEAT frame unless a dropped-ACK holdoff is currently withholding
+// ordinary heartbeats.
 func (s *Swarm) SetVehicleLinkTier(sysid uint8, tier mavcodec.LinkTier) error {
 	if tier > mavcodec.LinkTierMeshSupervisory {
 		return fmt.Errorf("mocksitl: unsupported link tier %d", tier)
@@ -928,7 +1027,24 @@ func (s *Swarm) SetVehicleLinkTier(sysid uint8, tier mavcodec.LinkTier) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	vs.linkTier = tier
+	if tier != mavcodec.LinkTierSITLLocal {
+		if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+			_ = s.sendFrameLocked(vs, curr)
+			vs.missionTeleopTakeover = false
+			vs.missionZeroedAuto = false
+			vs.missionHoldOnRelease = true
+			if vs.armed {
+				vs.mode = mavcodec.ModeHoldPosition
+			}
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionAutonomous
+			}
+			vs.flags.TeleopDeadmanClamped = false
+			clearCommandedMotionLocked(vs)
+		}
+	}
 	if tier == mavcodec.LinkTierMeshSupervisory {
 		clearCommandedMotionLocked(vs)
 	}
@@ -950,6 +1066,7 @@ func (s *Swarm) SetClockSyncLocked(sysid uint8, locked bool) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	vs.flags.ClockSyncLocked = locked
 	if !s.isHeartbeatSuppressedLocked(vs, now) {
 		return s.sendVehicleHeartbeatLocked(vs)
@@ -957,7 +1074,7 @@ func (s *Swarm) SetClockSyncLocked(sysid uint8, locked bool) error {
 	return nil
 }
 
-// SetPeriodicTelemetryPaused suppresses or resumes periodic #0/#1/#31/#32/#33
+// SetPeriodicTelemetryPaused suppresses or resumes periodic #0/#1/#31/#32/#33/#42
 // emissions for sysid, integrating any pre-pause motion before freezing motion
 // across the paused window and emitting an immediate current-state #0 HEARTBEAT
 // upon unpausing unless a dropped-ACK holdoff is active.
@@ -971,6 +1088,7 @@ func (s *Swarm) SetPeriodicTelemetryPaused(sysid uint8, paused bool) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	wasPaused := vs.periodicPaused
 	vs.periodicPaused = paused
 	if wasPaused && !paused && !s.isHeartbeatSuppressedLocked(vs, now) {
@@ -999,9 +1117,10 @@ func (s *Swarm) SetDropCommandAck(sysid uint8, count int) error {
 
 // SetVehicleLocalKinematics validates #32/#33 wire projection bounds, updates sysid's
 // simulated local NED position and velocity (rejecting pose-less vehicles or non-zero
-// velocity on disarmed vehicles, and exiting autonomous orbit cleanly without arming the
-// 300 ms teleop deadman), and immediately transmits #32 LOCAL_POSITION_NED +
-// #33 GLOBAL_POSITION_INT (plus #0 HEARTBEAT on mode/authority change when not suppressed).
+// velocity on disarmed vehicles, pausing any running mission, and exiting autonomous
+// orbit cleanly without arming the 300 ms teleop deadman), and immediately transmits
+// #32 LOCAL_POSITION_NED + #33 GLOBAL_POSITION_INT (plus #0 HEARTBEAT on mode/authority
+// change when not suppressed).
 func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) error {
 	if err := validateWireKinematics(ned, vel, s.cfg.originLLA); err != nil {
 		return err
@@ -1022,9 +1141,16 @@ func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) erro
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	prevMode := vs.mode
 	prevAuth := vs.authority
 
+	if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+		_ = s.sendFrameLocked(vs, curr)
+		vs.missionHoldOnRelease = cleanVel == ([3]float64{})
+	}
+	vs.missionTeleopTakeover = false
+	vs.missionZeroedAuto = false
 	vs.teleopActive = false
 	vs.hasTeleopRx = false
 	vs.lastTeleopAt = time.Time{}
@@ -1035,7 +1161,11 @@ func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) erro
 			if vs.mode == mavcodec.ModeAutonomousVelocity {
 				vs.mode = mavcodec.ModeHoldPosition
 				if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
-					vs.authority = mavcodec.AuthorityCompanionTeleop
+					if vs.missionHoldOnRelease {
+						vs.authority = mavcodec.AuthorityCompanionAutonomous
+					} else {
+						vs.authority = mavcodec.AuthorityCompanionTeleop
+					}
 				}
 			}
 			vs.cmdVel = [3]float64{}
@@ -1062,9 +1192,9 @@ func (s *Swarm) SetVehicleLocalKinematics(sysid uint8, ned, vel [3]float64) erro
 	return s.sendVehiclePositionLocked(vs, bootMs)
 }
 
-// PulseCRSFOverride switches sysid to P1 DirectCRSFOverride (entering stationary
-// HoldPosition when armed while preserving sysid's active LinkTier and crossCurrentNED)
-// and immediately emits a #0 HEARTBEAT frame.
+// PulseCRSFOverride switches sysid to P1 DirectCRSFOverride (pausing any running mission
+// and entering stationary HoldPosition when armed while preserving sysid's active LinkTier
+// and crossCurrentNED) and immediately emits a #0 HEARTBEAT frame.
 func (s *Swarm) PulseCRSFOverride(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1075,6 +1205,15 @@ func (s *Swarm) PulseCRSFOverride(sysid uint8) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
+	if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+		_ = s.sendFrameLocked(vs, curr)
+		vs.missionHoldOnRelease = true
+	} else if vs.missionTeleopTakeover {
+		vs.missionHoldOnRelease = true
+	}
+	vs.missionTeleopTakeover = false
+	vs.missionZeroedAuto = false
 	vs.authority = mavcodec.AuthorityDirectCRSFOverride
 	if vs.armed {
 		vs.mode = mavcodec.ModeHoldPosition
@@ -1085,9 +1224,10 @@ func (s *Swarm) PulseCRSFOverride(sysid uint8) error {
 	return s.sendVehicleHeartbeatLocked(vs)
 }
 
-// RestoreCompanionTeleop returns sysid to P2 CompanionTeleop (ModeTeleopVelocity
-// when armed, ModeDisarmed when disarmed) while preserving its active LinkTier
-// and immediately emits a #0 HEARTBEAT frame.
+// RestoreCompanionTeleop returns sysid to companion control after P1 CRSF override
+// (P3 ModeHoldPosition when holding a paused/completed mission, else P2 ModeTeleopVelocity
+// when armed or ModeDisarmed when disarmed) while preserving its active LinkTier and
+// immediately emits a #0 HEARTBEAT frame.
 func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1098,14 +1238,21 @@ func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = true
 	vs.flags.TeleopDeadmanClamped = false
-	vs.authority = mavcodec.AuthorityCompanionTeleop
-	if vs.armed {
-		vs.mode = mavcodec.ModeTeleopVelocity
+	vs.missionTeleopTakeover = false
+	if vs.armed && vs.missionHoldOnRelease {
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
+		vs.mode = mavcodec.ModeHoldPosition
 	} else {
-		vs.mode = mavcodec.ModeDisarmed
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		if vs.armed {
+			vs.mode = mavcodec.ModeTeleopVelocity
+		} else {
+			vs.mode = mavcodec.ModeDisarmed
+		}
 	}
 	clearCommandedMotionLocked(vs)
 	vs.suppressHeartbeatUntil = time.Time{}
@@ -1113,8 +1260,9 @@ func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 }
 
 // TriggerTrunkPull simulates an instant CM5-to-MCU companion trunk disconnect
-// (companion_trunk_healthy = false, P4 McuFailsafe, stationary HoldPosition when armed,
-// failsafe increment) and immediately emits #0 HEARTBEAT + #1 SYS_STATUS frames.
+// (companion_trunk_healthy = false, P4 McuFailsafe, pausing any running mission,
+// stationary HoldPosition when armed, failsafe increment) and immediately emits
+// #0 HEARTBEAT + #1 SYS_STATUS frames.
 func (s *Swarm) TriggerTrunkPull(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1125,6 +1273,15 @@ func (s *Swarm) TriggerTrunkPull(sysid uint8) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
+	if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+		_ = s.sendFrameLocked(vs, curr)
+		vs.missionHoldOnRelease = true
+	} else if vs.missionTeleopTakeover {
+		vs.missionHoldOnRelease = true
+	}
+	vs.missionTeleopTakeover = false
+	vs.missionZeroedAuto = false
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = false
 	vs.authority = mavcodec.AuthorityMCUFailsafe
@@ -1141,9 +1298,9 @@ func (s *Swarm) TriggerTrunkPull(sysid uint8) error {
 	return s.sendSysStatusLocked(vs)
 }
 
-// RestoreTrunkHealth restores companion trunk health and P2 CompanionTeleop
-// (stationary HoldPosition when armed, ModeDisarmed when disarmed) and immediately
-// emits a #0 HEARTBEAT frame.
+// RestoreTrunkHealth restores companion trunk health and stationary HoldPosition
+// (P3 when holding a paused/completed mission, else P2 CompanionTeleop when armed,
+// ModeDisarmed when disarmed) and immediately emits a #0 HEARTBEAT frame.
 func (s *Swarm) RestoreTrunkHealth(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1154,14 +1311,21 @@ func (s *Swarm) RestoreTrunkHealth(sysid uint8) error {
 	now := s.cfg.nowFn()
 	s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = true
 	vs.flags.TeleopDeadmanClamped = false
-	vs.authority = mavcodec.AuthorityCompanionTeleop
-	if vs.armed {
+	vs.missionTeleopTakeover = false
+	if vs.armed && vs.missionHoldOnRelease {
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
 		vs.mode = mavcodec.ModeHoldPosition
 	} else {
-		vs.mode = mavcodec.ModeDisarmed
+		vs.authority = mavcodec.AuthorityCompanionTeleop
+		if vs.armed {
+			vs.mode = mavcodec.ModeHoldPosition
+		} else {
+			vs.mode = mavcodec.ModeDisarmed
+		}
 	}
 	clearCommandedMotionLocked(vs)
 	vs.suppressHeartbeatUntil = time.Time{}
@@ -1279,6 +1443,7 @@ func (s *Swarm) runLoop(ctx context.Context) {
 			s.mu.Lock()
 			s.checkDeadlinesLocked(now)
 			_ = s.sendAllHeartbeatsLocked(now)
+			_ = s.sendAllMissionCurrentsLocked(now)
 			armDeadlineLocked(now)
 			s.mu.Unlock()
 		case <-kinTicker.C:
@@ -1287,6 +1452,7 @@ func (s *Swarm) runLoop(ctx context.Context) {
 			s.checkDeadlinesLocked(now)
 			s.advanceAllMotionLocked(now)
 			_ = s.sendAllKinematicsLocked(now)
+			_ = s.sendAllMissionCurrentsLocked(now)
 			armDeadlineLocked(now)
 			s.mu.Unlock()
 		}
@@ -1308,6 +1474,9 @@ func (s *Swarm) earliestDeadlineLocked() (time.Time, bool) {
 		}
 		if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
 			consider(vs.lastTeleopAt.Add(s.cfg.deadmanTimeout))
+		}
+		if uploadAt, ok := vs.mission.nextUploadDeadline(); ok {
+			consider(uploadAt)
 		}
 	}
 	return earliest, has
@@ -1342,7 +1511,7 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 	fired := false
 	for {
 		var (
-			nextKind uint8 // 1 = blackout expiry, 2 = teleop deadman expiry
+			nextKind uint8 // 1 = blackout expiry, 2 = teleop deadman expiry, 3 = mission upload retry/timeout
 			nextAt   time.Time
 		)
 		if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
@@ -1356,18 +1525,35 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 				nextAt = deadmanAt
 			}
 		}
+		if uploadAt, ok := vs.mission.nextUploadDeadline(); ok && !now.Before(uploadAt) && (nextKind == 0 || uploadAt.Before(nextAt)) {
+			nextKind = 3
+			nextAt = uploadAt
+		}
 		if nextKind == 0 {
 			break
 		}
 		advanceVehicleMotionLocked(vs, nextAt)
+		s.flushPendingMissionLocked(vs, nextAt)
 		switch nextKind {
 		case 1:
 			vs.blackoutUntil = time.Time{}
 			vs.flags.CompanionTrunkHealthy = true
 			if vs.authority == mavcodec.AuthorityMCUFailsafe {
-				vs.authority = mavcodec.AuthorityCompanionTeleop
-				vs.mode = mavcodec.ModeHoldPosition
+				if vs.armed && vs.missionHoldOnRelease {
+					vs.authority = mavcodec.AuthorityCompanionAutonomous
+					vs.flags.TeleopDeadmanClamped = false
+				} else {
+					vs.authority = mavcodec.AuthorityCompanionTeleop
+				}
+				if vs.armed {
+					vs.mode = mavcodec.ModeHoldPosition
+				} else {
+					vs.mode = mavcodec.ModeDisarmed
+				}
 				clearCommandedMotionLocked(vs)
+			}
+			if s.canEmitPeriodicHeartbeatLocked(vs, nextAt) {
+				_ = s.sendVehicleHeartbeatLocked(vs)
 			}
 		case 2:
 			vs.teleopActive = false
@@ -1375,16 +1561,33 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 			vs.lastTeleopAt = time.Time{}
 			vs.cmdVel = [3]float64{}
 			vs.yawRateDegS = 0
-			vs.flags.TeleopDeadmanClamped = true
+			if vs.missionTeleopTakeover {
+				vs.missionTeleopTakeover = false
+				vs.missionHoldOnRelease = true
+				vs.flags.TeleopDeadmanClamped = false
+				if vs.armed {
+					vs.mode = mavcodec.ModeHoldPosition
+				}
+				if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+					vs.authority = mavcodec.AuthorityCompanionAutonomous
+				}
+			} else {
+				vs.flags.TeleopDeadmanClamped = true
+			}
 			recomputeEffectiveVelLocked(vs)
-		}
-		if s.canEmitPeriodicHeartbeatLocked(vs, nextAt) {
-			_ = s.sendVehicleHeartbeatLocked(vs)
+			if s.canEmitPeriodicHeartbeatLocked(vs, nextAt) {
+				_ = s.sendVehicleHeartbeatLocked(vs)
+			}
+		case 3:
+			for _, m := range vs.mission.pollUploadTimers(nextAt) {
+				_ = s.sendFrameLocked(vs, m)
+			}
 		}
 		fired = true
 	}
 	if fired {
 		advanceVehicleMotionLocked(vs, now)
+		s.flushPendingMissionLocked(vs, now)
 	}
 	return fired
 }
@@ -1392,14 +1595,17 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 func (s *Swarm) advanceAllMotionLocked(now time.Time) {
 	for _, vs := range s.allPeersLocked() {
 		advanceVehicleMotionLocked(vs, now)
+		s.flushPendingMissionLocked(vs, now)
 	}
 }
 
-func isAutonomousCruiseLocked(vs *simVehicle) bool {
+func isAutonomousDemoOrbitLocked(vs *simVehicle) bool {
 	return vs != nil &&
 		vs.armed &&
 		vs.mode == mavcodec.ModeAutonomousVelocity &&
-		vs.authority == mavcodec.AuthorityCompanionAutonomous
+		vs.authority == mavcodec.AuthorityCompanionAutonomous &&
+		vs.mission.runnerState != missionRunnerRunning &&
+		!vs.missionZeroedAuto
 }
 
 func orbitOffsetNED(domain mavcodec.VehicleDomain, phaseRad float64) (float64, float64) {
@@ -1418,6 +1624,30 @@ func reanchorOrbitLocked(vs *simVehicle) {
 	}
 }
 
+func applyMissionGuidanceVelocityLocked(vs *simVehicle, velNE [2]float64) {
+	vs.cmdVel = [3]float64{velNE[0], velNE[1], 0}
+	vs.yawRateDegS = 0
+	if math.Hypot(velNE[0], velNE[1]) > degenerateDistM {
+		vs.yawDeg = normalizeDeg360(math.Atan2(velNE[1], velNE[0]) * 180.0 / math.Pi)
+	}
+	recomputeEffectiveVelLocked(vs)
+}
+
+func completeMissionToHoldLocked(vs *simVehicle) {
+	vs.missionTeleopTakeover = false
+	vs.missionZeroedAuto = false
+	vs.missionHoldOnRelease = true
+	if vs.armed {
+		vs.mode = mavcodec.ModeHoldPosition
+	}
+	if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
+	}
+	vs.flags.TeleopDeadmanClamped = false
+	clearCommandedMotionLocked(vs)
+	vs.pendingMissionHB = true
+}
+
 func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
 	if vs == nil || until.IsZero() {
 		return
@@ -1429,12 +1659,61 @@ func advanceVehicleMotionLocked(vs *simVehicle, until time.Time) {
 	if !until.After(vs.lastMotionAt) {
 		return
 	}
-	dt := until.Sub(vs.lastMotionAt).Seconds()
+	startAt := vs.lastMotionAt
+	dt := until.Sub(startAt).Seconds()
 	vs.lastMotionAt = until
 	if dt <= 0 || vs.periodicPaused || !vs.armed || vs.poseLess {
 		return
 	}
-	if !isAutonomousCruiseLocked(vs) {
+	if vs.mission.runnerState == missionRunnerRunning {
+		maxStep := time.Duration(purePursuitMaxStepSec * float64(time.Second))
+		cur := startAt
+		for cur.Before(until) && vs.mission.runnerState == missionRunnerRunning {
+			stepEnd := cur.Add(maxStep)
+			if stepEnd.After(until) {
+				stepEnd = until
+			}
+			stepDt := stepEnd.Sub(cur).Seconds()
+			velNE, completed, active, msgs := vs.mission.stepGuidance(
+				cur,
+				[2]float64{vs.ned[0], vs.ned[1]},
+				vs.domain,
+			)
+			if len(msgs) > 0 {
+				vs.pendingMissionOut = append(vs.pendingMissionOut, msgs...)
+			}
+			if completed {
+				completeMissionToHoldLocked(vs)
+				break
+			}
+			if active {
+				applyMissionGuidanceVelocityLocked(vs, velNE)
+			}
+			if stepDt > 0 {
+				vs.ned[0] += vs.vel[0] * stepDt
+				vs.ned[1] += vs.vel[1] * stepDt
+				vs.ned[2] += vs.vel[2] * stepDt
+				velNE2, completed2, active2, msgs2 := vs.mission.stepGuidance(
+					stepEnd,
+					[2]float64{vs.ned[0], vs.ned[1]},
+					vs.domain,
+				)
+				if len(msgs2) > 0 {
+					vs.pendingMissionOut = append(vs.pendingMissionOut, msgs2...)
+				}
+				if completed2 {
+					completeMissionToHoldLocked(vs)
+					break
+				}
+				if active2 {
+					applyMissionGuidanceVelocityLocked(vs, velNE2)
+				}
+			}
+			cur = stepEnd
+		}
+		return
+	}
+	if !isAutonomousDemoOrbitLocked(vs) {
 		vs.ned[0] += vs.vel[0] * dt
 		vs.ned[1] += vs.vel[1] * dt
 		vs.ned[2] += vs.vel[2] * dt
@@ -1453,7 +1732,7 @@ func recomputeEffectiveVelLocked(vs *simVehicle) {
 		vs.vel = [3]float64{}
 		return
 	}
-	if isAutonomousCruiseLocked(vs) {
+	if isAutonomousDemoOrbitLocked(vs) {
 		if vs.domain == mavcodec.DomainSurfaceBoat {
 			vs.yawDeg = 90.0
 			vs.vel = [3]float64{
@@ -1511,6 +1790,7 @@ func (s *Swarm) readVehicleLoop(vs *simVehicle) {
 				continue
 			}
 			s.mu.Lock()
+			now := s.cfg.nowFn()
 			if vs.inSigningTs == nil {
 				vs.inSigningTs = make(map[signingStreamKey]uint64)
 			}
@@ -1523,9 +1803,24 @@ func (s *Swarm) readVehicleLoop(vs *simVehicle) {
 				s.mu.Unlock()
 				continue
 			}
+			if vs.ingress == IngressNetworkSigned {
+				nowTicks, tsErr := mavcodec.SigningTimestampFromTime(now.UTC())
+				if tsErr == nil {
+					vs.observeSigningClock(nowTicks)
+				}
+				if !exemptFromStartClockBound(vs.domain, frame.Message) {
+					if tsErr != nil ||
+						!vs.hasStartWatermark ||
+						absDiffU64(sig.Timestamp, nowTicks) > SigningStartCommandMaxOffset ||
+						sig.Timestamp <= vs.startWatermark+SigningStartCommandMaxOffset {
+						s.mu.Unlock()
+						continue
+					}
+				}
+			}
 			vs.inSigningTs[skey] = sig.Timestamp
 			s.receivedFrames.Add(1)
-			wake := s.handleInboundFrameWithAuthLocked(vs, frame, s.cfg.nowFn(), true)
+			wake := s.handleInboundFrameWithAuthLocked(vs, frame, now, true)
 			s.mu.Unlock()
 			if wake {
 				s.signalDeadlineWake()
@@ -1554,9 +1849,38 @@ func (s *Swarm) handleInboundFrameLocked(vs *simVehicle, frame mavcodec.Frame, n
 func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.Frame, now time.Time, signedVerified bool) bool {
 	// Reconcile elapsed deadlines and integrate position/yaw up to event receipt time BEFORE
 	// inspecting authority, mode, or heading so incoming LOCAL_NED/BODY_NED setpoints and
-	// hold/mode/fault/arm commands never outrun an expired deadman/blackout or rotate by stale yaw.
+	// hold/mode/fault/arm/mission commands never outrun an expired deadman/blackout/upload timer
+	// or rotate by stale yaw.
 	deadlineFired := s.checkVehicleDeadlinesLocked(vs, now)
 	advanceVehicleMotionLocked(vs, now)
+	s.flushPendingMissionLocked(vs, now)
+
+	if vs.ingress == IngressUntrustedNetworkTelemetryOnly {
+		if cmd, ok := frame.Message.(mavcodec.CommandLong); ok && targetsThisNode(vs.sysid, cmd.TargetSystem, cmd.TargetComponent) {
+			if vs.dropAckCount > 0 {
+				vs.dropAckCount--
+				holdoff := dropAckStandardHeartbeatHoldoff
+				if vs.linkTier == mavcodec.LinkTierMeshSupervisory {
+					holdoff = dropAckSupervisoryHeartbeatHoldoff
+				}
+				if until := now.Add(holdoff); until.After(vs.suppressHeartbeatUntil) {
+					vs.suppressHeartbeatUntil = until
+				}
+				return deadlineFired
+			}
+			if err := s.sendFrameLocked(vs, mavcodec.CommandAck{
+				Command:         cmd.Command,
+				Result:          mavcodec.MAVResultDenied,
+				TargetSystem:    frame.SystemID,
+				TargetComponent: frame.ComponentID,
+			}); err == nil {
+				s.sentAcks.Add(1)
+			}
+		}
+		return deadlineFired
+	}
+
+	peer := missionPeer{sysID: frame.SystemID, compID: frame.ComponentID}
 
 	switch msg := frame.Message.(type) {
 	case mavcodec.Heartbeat:
@@ -1564,6 +1888,57 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 			vs.gcsHeartbeatCount++
 		}
 		return deadlineFired
+
+	case mavcodec.MissionRequestList:
+		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return deadlineFired
+		}
+		for _, reply := range vs.mission.handleMissionRequestList(peer, msg) {
+			_ = s.sendFrameLocked(vs, reply)
+		}
+		return deadlineFired
+
+	case mavcodec.MissionCount:
+		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return deadlineFired
+		}
+		for _, reply := range vs.mission.handleMissionCount(now, peer, msg) {
+			_ = s.sendFrameLocked(vs, reply)
+		}
+		return vs.mission.staging != nil || deadlineFired
+
+	case mavcodec.MissionClearAll:
+		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return deadlineFired
+		}
+		replies, cleared := vs.mission.handleMissionClearAll(now, peer, msg)
+		if cleared {
+			vs.missionHoldOnRelease = false
+			vs.missionZeroedAuto = false
+			vs.missionTeleopTakeover = false
+		}
+		for _, reply := range replies {
+			_ = s.sendFrameLocked(vs, reply)
+		}
+		return deadlineFired
+
+	case mavcodec.MissionRequestInt:
+		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return deadlineFired
+		}
+		for _, reply := range vs.mission.handleMissionRequestInt(peer, msg) {
+			_ = s.sendFrameLocked(vs, reply)
+		}
+		return deadlineFired
+
+	case mavcodec.MissionItemInt:
+		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
+			return deadlineFired
+		}
+		for _, reply := range vs.mission.handleMissionItemInt(now, peer, msg, s.cfg.originLLA) {
+			_ = s.sendFrameLocked(vs, reply)
+		}
+		return vs.mission.staging != nil || deadlineFired
 
 	case mavcodec.SetPositionTargetLocalNED:
 		if vs.poseLess || vs.linkTier == mavcodec.LinkTierMeshSupervisory {
@@ -1575,7 +1950,10 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 		if msg.TypeMask != PositionTargetVelocityYawRateMask {
 			return deadlineFired
 		}
-		if !vs.armed || vs.authority != mavcodec.AuthorityCompanionTeleop {
+		canMissionTakeover := vs.authority == mavcodec.AuthorityCompanionAutonomous &&
+			(vs.mission.runnerState == missionRunnerRunning ||
+				(vs.mission.runnerState == missionRunnerPaused && vs.missionHoldOnRelease))
+		if !vs.armed || (vs.authority != mavcodec.AuthorityCompanionTeleop && !canMissionTakeover) {
 			return deadlineFired
 		}
 		vx := float64(msg.Vx)
@@ -1604,8 +1982,20 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 		yawRate = cleanZero(yawRate)
 
 		prevMode := vs.mode
+		prevAuth := vs.authority
 		prevClamped := vs.flags.TeleopDeadmanClamped
 
+		if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+			_ = s.sendFrameLocked(vs, curr)
+			vs.missionTeleopTakeover = true
+			vs.missionHoldOnRelease = true
+			vs.missionZeroedAuto = false
+		} else if canMissionTakeover {
+			vs.missionTeleopTakeover = true
+			vs.missionHoldOnRelease = true
+			vs.missionZeroedAuto = false
+		}
+		vs.authority = mavcodec.AuthorityCompanionTeleop
 		vs.mode = mavcodec.ModeTeleopVelocity
 		vs.cmdVel = [3]float64{vN, vE, vz}
 		vs.yawRateDegS = cleanZero(yawRate * 180.0 / math.Pi)
@@ -1618,7 +2008,7 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 			vs.lastVerifiedNonZeroVel = vs.cmdVel
 		}
 		recomputeEffectiveVelLocked(vs)
-		if (vs.mode != prevMode || vs.flags.TeleopDeadmanClamped != prevClamped) &&
+		if (vs.mode != prevMode || vs.authority != prevAuth || vs.flags.TeleopDeadmanClamped != prevClamped) &&
 			s.canEmitPeriodicHeartbeatLocked(vs, now) {
 			_ = s.sendVehicleHeartbeatLocked(vs)
 		}
@@ -1628,7 +2018,7 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 		if !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
 			return deadlineFired
 		}
-		result, wake := applyCommandLocked(vs, msg, now)
+		result, extraMsgs, wake := applyCommandWithExtraLocked(vs, msg, now)
 		if signedVerified && !s.cfg.signingKey.IsZero() &&
 			result == mavcodec.MAVResultAccepted &&
 			msg.Command == mavcodec.MAVCmdUser1 &&
@@ -1644,6 +2034,9 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 			if until := now.Add(holdoff); until.After(vs.suppressHeartbeatUntil) {
 				vs.suppressHeartbeatUntil = until
 			}
+			for _, extra := range extraMsgs {
+				_ = s.sendFrameLocked(vs, extra)
+			}
 			return wake || deadlineFired
 		}
 		if err := s.sendFrameLocked(vs, mavcodec.CommandAck{
@@ -1653,6 +2046,9 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 			TargetComponent: frame.ComponentID,
 		}); err == nil {
 			s.sentAcks.Add(1)
+		}
+		for _, extra := range extraMsgs {
+			_ = s.sendFrameLocked(vs, extra)
 		}
 		if result == mavcodec.MAVResultAccepted && !s.isHeartbeatSuppressedLocked(vs, now) {
 			_ = s.sendVehicleHeartbeatLocked(vs)
@@ -1714,47 +2110,81 @@ func clearCommandedMotionLocked(vs *simVehicle) {
 	recomputeEffectiveVelLocked(vs)
 }
 
+func canExecuteMissionLocked(vs *simVehicle) bool {
+	return vs != nil &&
+		vs.linkTier == mavcodec.LinkTierSITLLocal &&
+		(vs.domain == mavcodec.DomainRover || vs.domain == mavcodec.DomainSurfaceBoat)
+}
+
+func missionReadyToRunLocked(vs *simVehicle) bool {
+	return vs != nil &&
+		vs.armed &&
+		!vs.poseLess &&
+		vs.flags.CompanionTrunkHealthy &&
+		vs.authority != mavcodec.AuthorityDirectCRSFOverride &&
+		vs.authority != mavcodec.AuthorityMCUFailsafe &&
+		!math.IsNaN(vs.ned[0]) && !math.IsInf(vs.ned[0], 0) &&
+		!math.IsNaN(vs.ned[1]) && !math.IsInf(vs.ned[1], 0)
+}
+
 func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time) (uint8, bool) {
+	res, _, wake := applyCommandWithExtraLocked(vs, msg, now)
+	return res, wake
+}
+
+func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time) (uint8, []mavcodec.Message, bool) {
 	if vs.poseLess || !allCommandParamsFinite(msg) {
-		return mavcodec.MAVResultDenied, false
+		return mavcodec.MAVResultDenied, nil, false
 	}
 	switch msg.Command {
 	case mavcodec.MAVCmdComponentArmDisarm:
-		// Matches boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/mavlink.rs:2793-2796):
+		// Matches boxbotix/bbstack @ c3227154686a562c3871e92086ff9cd938d947a9:
 		// deny MAVLink ARM_DISARM until companion arm request frame & MCU-side checks land (bbstack#90).
-		return mavcodec.MAVResultDenied, false
+		return mavcodec.MAVResultDenied, nil, false
 
 	case mavcodec.MAVCmdNavLoiterUnlim:
 		advanceVehicleMotionLocked(vs, now)
+		var extra []mavcodec.Message
+		if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+			extra = append(extra, curr)
+			vs.missionHoldOnRelease = true
+		}
+		vs.missionTeleopTakeover = false
+		vs.missionZeroedAuto = false
 		vs.mode = mavcodec.ModeHoldPosition
 		if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
-			vs.authority = mavcodec.AuthorityCompanionTeleop
+			if vs.missionHoldOnRelease {
+				vs.authority = mavcodec.AuthorityCompanionAutonomous
+			} else {
+				vs.authority = mavcodec.AuthorityCompanionTeleop
+			}
 		}
 		vs.flags.TeleopDeadmanClamped = false
 		clearCommandedMotionLocked(vs)
-		return mavcodec.MAVResultAccepted, false
+		return mavcodec.MAVResultAccepted, extra, false
 
 	case mavcodec.MAVCmdDoSetMode:
 		baseFlags, ok := exactU8(msg.Param1)
 		if !ok || (baseFlags&mavcodec.ModeFlagCustomModeEnabled) == 0 {
-			return mavcodec.MAVResultDenied, false
+			return mavcodec.MAVResultDenied, nil, false
 		}
-		p2 := float64(msg.Param2)
-		if p2 < 1.0 || p2 >= 4_294_967_296.0 || math.Trunc(p2) != p2 {
-			return mavcodec.MAVResultDenied, false
-		}
-		word := uint32(p2)
-		if float32(word) != msg.Param2 {
-			return mavcodec.MAVResultDenied, false
-		}
-		cm, err := mavcodec.DecodeCustomMode(word)
-		if err != nil || cm.Domain != vs.domain || cm.CompanionMode == mavcodec.ModeDisarmed {
-			return mavcodec.MAVResultDenied, false
+		cmMode, ok := decodeSetModeParam2(msg.Param2, vs.domain)
+		if !ok {
+			return mavcodec.MAVResultDenied, nil, false
 		}
 		advanceVehicleMotionLocked(vs, now)
 		vs.flags.TeleopDeadmanClamped = false
-		switch cm.CompanionMode {
+		var extra []mavcodec.Message
+		switch cmMode {
 		case mavcodec.ModeTeleopVelocity:
+			if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+				extra = append(extra, curr)
+				vs.missionTeleopTakeover = true
+				vs.missionHoldOnRelease = true
+			} else if vs.mission.runnerState == missionRunnerPaused && vs.missionHoldOnRelease {
+				vs.missionTeleopTakeover = true
+			}
+			vs.missionZeroedAuto = false
 			vs.mode = mavcodec.ModeTeleopVelocity
 			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
 				vs.authority = mavcodec.AuthorityCompanionTeleop
@@ -1762,52 +2192,192 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 			clearCommandedMotionLocked(vs)
 			vs.hasTeleopRx = true
 			vs.lastTeleopAt = now
-			return mavcodec.MAVResultAccepted, true
+			return mavcodec.MAVResultAccepted, extra, true
 		case mavcodec.ModeAutonomousVelocity:
+			if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+				extra = append(extra, curr)
+			}
+			vs.missionTeleopTakeover = false
 			vs.mode = mavcodec.ModeAutonomousVelocity
 			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
 				vs.authority = mavcodec.AuthorityCompanionAutonomous
 			}
-			reanchorOrbitLocked(vs)
-			clearCommandedMotionLocked(vs)
-			return mavcodec.MAVResultAccepted, false
-		case mavcodec.ModeHoldPosition:
-			vs.mode = mavcodec.ModeHoldPosition
-			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
-				vs.authority = mavcodec.AuthorityCompanionTeleop
+			if len(vs.mission.store) > 0 {
+				vs.missionZeroedAuto = true
+				vs.missionHoldOnRelease = true
+			} else {
+				vs.missionZeroedAuto = false
+				reanchorOrbitLocked(vs)
 			}
 			clearCommandedMotionLocked(vs)
-			return mavcodec.MAVResultAccepted, false
+			return mavcodec.MAVResultAccepted, extra, false
+		case mavcodec.ModeHoldPosition:
+			if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+				extra = append(extra, curr)
+				vs.missionHoldOnRelease = true
+			}
+			vs.missionTeleopTakeover = false
+			vs.missionZeroedAuto = false
+			vs.mode = mavcodec.ModeHoldPosition
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				if vs.missionHoldOnRelease {
+					vs.authority = mavcodec.AuthorityCompanionAutonomous
+				} else {
+					vs.authority = mavcodec.AuthorityCompanionTeleop
+				}
+			}
+			clearCommandedMotionLocked(vs)
+			return mavcodec.MAVResultAccepted, extra, false
 		default:
-			return mavcodec.MAVResultDenied, false
+			return mavcodec.MAVResultDenied, nil, false
 		}
 
+	case mavcodec.MAVCmdMissionStart:
+		advanceVehicleMotionLocked(vs, now)
+		if !canExecuteMissionLocked(vs) || !missionReadyToRunLocked(vs) {
+			return mavcodec.MAVResultDenied, nil, false
+		}
+		velNE, extra, res := vs.mission.start(
+			now,
+			msg.Param1,
+			msg.Param2,
+			[5]float32{msg.Param3, msg.Param4, msg.Param5, msg.Param6, msg.Param7},
+			[2]float64{vs.ned[0], vs.ned[1]},
+			vs.domain,
+		)
+		if res != mavcodec.MAVResultAccepted {
+			return res, nil, false
+		}
+		vs.missionTeleopTakeover = false
+		vs.missionHoldOnRelease = false
+		vs.missionZeroedAuto = false
+		vs.teleopActive = false
+		vs.hasTeleopRx = false
+		vs.lastTeleopAt = time.Time{}
+		vs.flags.TeleopDeadmanClamped = false
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
+		vs.mode = mavcodec.ModeAutonomousVelocity
+		applyMissionGuidanceVelocityLocked(vs, velNE)
+		return mavcodec.MAVResultAccepted, extra, false
+
+	case mavcodec.MAVCmdDoPauseContinue:
+		advanceVehicleMotionLocked(vs, now)
+		if !canExecuteMissionLocked(vs) {
+			return mavcodec.MAVResultDenied, nil, false
+		}
+		if msg.Param2 != 0.0 || msg.Param3 != 0.0 || msg.Param4 != 0.0 ||
+			msg.Param5 != 0.0 || msg.Param6 != 0.0 || msg.Param7 != 0.0 {
+			return mavcodec.MAVResultDenied, nil, false
+		}
+		if msg.Param1 == 0.0 {
+			extra, res := vs.mission.pause(now)
+			if res != mavcodec.MAVResultAccepted {
+				return res, nil, false
+			}
+			vs.missionTeleopTakeover = false
+			vs.missionZeroedAuto = false
+			vs.missionHoldOnRelease = true
+			if vs.armed {
+				vs.mode = mavcodec.ModeHoldPosition
+			}
+			if vs.authority != mavcodec.AuthorityDirectCRSFOverride && vs.authority != mavcodec.AuthorityMCUFailsafe {
+				vs.authority = mavcodec.AuthorityCompanionAutonomous
+			}
+			vs.flags.TeleopDeadmanClamped = false
+			clearCommandedMotionLocked(vs)
+			return mavcodec.MAVResultAccepted, extra, false
+		}
+		if msg.Param1 == 1.0 {
+			if !missionReadyToRunLocked(vs) {
+				return mavcodec.MAVResultDenied, nil, false
+			}
+			velNE, extra, res := vs.mission.resume(
+				now,
+				[2]float64{vs.ned[0], vs.ned[1]},
+				vs.domain,
+			)
+			if res != mavcodec.MAVResultAccepted {
+				return res, nil, false
+			}
+			vs.missionTeleopTakeover = false
+			vs.missionHoldOnRelease = false
+			vs.missionZeroedAuto = false
+			vs.teleopActive = false
+			vs.hasTeleopRx = false
+			vs.lastTeleopAt = time.Time{}
+			vs.flags.TeleopDeadmanClamped = false
+			vs.authority = mavcodec.AuthorityCompanionAutonomous
+			vs.mode = mavcodec.ModeAutonomousVelocity
+			applyMissionGuidanceVelocityLocked(vs, velNE)
+			return mavcodec.MAVResultAccepted, extra, false
+		}
+		return mavcodec.MAVResultDenied, nil, false
+
+	case mavcodec.MAVCmdDoSetMissionCurrent:
+		advanceVehicleMotionLocked(vs, now)
+		if !canExecuteMissionLocked(vs) {
+			return mavcodec.MAVResultDenied, nil, false
+		}
+		if msg.Param3 != 0.0 || msg.Param4 != 0.0 || msg.Param5 != 0.0 ||
+			msg.Param6 != 0.0 || msg.Param7 != 0.0 {
+			return mavcodec.MAVResultDenied, nil, false
+		}
+		poseOK := !vs.poseLess &&
+			!math.IsNaN(vs.ned[0]) && !math.IsInf(vs.ned[0], 0) &&
+			!math.IsNaN(vs.ned[1]) && !math.IsInf(vs.ned[1], 0)
+		velNE, updateVel, extra, res := vs.mission.setCurrent(
+			now,
+			msg.Param1,
+			msg.Param2,
+			poseOK,
+			[2]float64{vs.ned[0], vs.ned[1]},
+			vs.domain,
+		)
+		if res != mavcodec.MAVResultAccepted {
+			return res, nil, false
+		}
+		if updateVel {
+			applyMissionGuidanceVelocityLocked(vs, velNE)
+		}
+		return mavcodec.MAVResultAccepted, extra, false
+
 	case mavcodec.MAVCmdUser1:
-		// Matches boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b (crates/bbnav/src/mavlink.rs:2822-2863):
+		// Matches boxbotix/bbstack @ c3227154686a562c3871e92086ff9cd938d947a9:
+		// sitl-local + LoopbackTrusted only;
 		// param1 = trunk_blackout_ms (exact u32 in 0..=16_777_216; 0 unchanged),
 		// param2 = crsf_override_active (<0 unchanged, 0 off, 1 on),
 		// param3, param4 = drift_ned_m_s [north, east] (water current on SurfaceBoat, wind on Quadcopter, ignored on Rover),
 		// param5 = arm_switch_high (<0 unchanged, 0 disarmed, 1 armed).
-		if vs.linkTier != mavcodec.LinkTierSITLLocal {
-			return mavcodec.MAVResultDenied, false
+		if vs.linkTier != mavcodec.LinkTierSITLLocal || vs.ingress != IngressLoopbackTrusted {
+			return mavcodec.MAVResultDenied, nil, false
 		}
 		blackoutMs, ok := exactU32Ms(msg.Param1)
 		if !ok {
-			return mavcodec.MAVResultDenied, false
+			return mavcodec.MAVResultDenied, nil, false
 		}
 		crsfOn, hasCRSF, ok := sitlSwitchParam(msg.Param2)
 		if !ok {
-			return mavcodec.MAVResultDenied, false
+			return mavcodec.MAVResultDenied, nil, false
 		}
 		armHigh, hasArm, ok := sitlSwitchParam(msg.Param5)
 		if !ok {
-			return mavcodec.MAVResultDenied, false
+			return mavcodec.MAVResultDenied, nil, false
 		}
 
 		advanceVehicleMotionLocked(vs, now)
 
 		wake := false
+		var missionBurst *mavcodec.MissionCurrent
 		if blackoutMs > 0 {
+			if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+				c := curr
+				missionBurst = &c
+				vs.missionHoldOnRelease = true
+			} else if vs.missionTeleopTakeover {
+				vs.missionHoldOnRelease = true
+			}
+			vs.missionTeleopTakeover = false
+			vs.missionZeroedAuto = false
 			vs.authority = mavcodec.AuthorityMCUFailsafe
 			vs.mode = mavcodec.ModeHoldPosition
 			vs.flags.CompanionTrunkHealthy = false
@@ -1819,16 +2389,31 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 		}
 		if hasCRSF {
 			if crsfOn {
+				if curr, paused := vs.mission.pauseFromTakeover(now); paused {
+					c := curr
+					missionBurst = &c
+					vs.missionHoldOnRelease = true
+				} else if vs.missionTeleopTakeover {
+					vs.missionHoldOnRelease = true
+				}
+				vs.missionTeleopTakeover = false
+				vs.missionZeroedAuto = false
 				vs.authority = mavcodec.AuthorityDirectCRSFOverride
 				vs.mode = mavcodec.ModeHoldPosition
 				vs.flags.TeleopDeadmanClamped = true
 				clearCommandedMotionLocked(vs)
 			} else if vs.authority == mavcodec.AuthorityDirectCRSFOverride {
-				vs.authority = mavcodec.AuthorityCompanionTeleop
-				if vs.armed {
-					vs.mode = mavcodec.ModeTeleopVelocity
+				vs.missionTeleopTakeover = false
+				if vs.armed && vs.missionHoldOnRelease {
+					vs.authority = mavcodec.AuthorityCompanionAutonomous
+					vs.mode = mavcodec.ModeHoldPosition
 				} else {
-					vs.mode = mavcodec.ModeDisarmed
+					vs.authority = mavcodec.AuthorityCompanionTeleop
+					if vs.armed {
+						vs.mode = mavcodec.ModeTeleopVelocity
+					} else {
+						vs.mode = mavcodec.ModeDisarmed
+					}
 				}
 				vs.flags.TeleopDeadmanClamped = false
 				recomputeEffectiveVelLocked(vs)
@@ -1837,6 +2422,13 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 		if hasArm {
 			vs.armed = armHigh
 			if !armHigh {
+				if _, curr, reset := vs.mission.disarmToIdle(now); reset {
+					c := curr
+					missionBurst = &c
+				}
+				vs.missionTeleopTakeover = false
+				vs.missionHoldOnRelease = false
+				vs.missionZeroedAuto = false
 				vs.mode = mavcodec.ModeDisarmed
 				clearCommandedMotionLocked(vs)
 			} else if vs.mode == mavcodec.ModeDisarmed {
@@ -1846,7 +2438,7 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 				}
 				recomputeEffectiveVelLocked(vs)
 			} else {
-				if vs.mode == mavcodec.ModeAutonomousVelocity {
+				if vs.mode == mavcodec.ModeAutonomousVelocity && len(vs.mission.store) == 0 {
 					reanchorOrbitLocked(vs)
 				}
 				recomputeEffectiveVelLocked(vs)
@@ -1856,10 +2448,14 @@ func applyCommandLocked(vs *simVehicle, msg mavcodec.CommandLong, now time.Time)
 			vs.crossCurrentNED = [2]float64{cleanZero(float64(msg.Param3)), cleanZero(float64(msg.Param4))}
 			recomputeEffectiveVelLocked(vs)
 		}
-		return mavcodec.MAVResultAccepted, wake
+		var extra []mavcodec.Message
+		if missionBurst != nil {
+			extra = append(extra, *missionBurst)
+		}
+		return mavcodec.MAVResultAccepted, extra, wake
 
 	default:
-		return mavcodec.MAVResultUnsupported, false
+		return mavcodec.MAVResultUnsupported, nil, false
 	}
 }
 

@@ -27,8 +27,8 @@ var (
 	// ErrBadChecksum indicates an X.25 CRC mismatch on a MAVLink v2 frame.
 	ErrBadChecksum = errors.New("mavcodec: checksum mismatch")
 
-	// ErrUnsupportedMessage indicates a MAVLink message ID outside the 9-message
-	// bbops common.xml edge contract.
+	// ErrUnsupportedMessage indicates a MAVLink message ID outside the 17-message
+	// bbops common.xml 0xB1 edge contract.
 	ErrUnsupportedMessage = errors.New("mavcodec: unsupported message id")
 
 	// ErrInvalidFrame indicates malformed framing, truncated or trailing bytes,

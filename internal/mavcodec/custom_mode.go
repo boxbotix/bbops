@@ -25,16 +25,22 @@ const (
 	MAVLinkVersionV2          uint8 = 3
 	MaxStatusTextBytes        int   = 50
 
-	// Standard MIT common.xml #84 SET_POSITION_TARGET_LOCAL_NED frame & velocity-only mask.
+	// Standard MIT common.xml #84 SET_POSITION_TARGET_LOCAL_NED & #73 MISSION_ITEM_INT frames.
 	MAVFrameLocalNED                   uint8  = 1
+	MAVFrameGlobalInt                  uint8  = 5
+	MAVFrameGlobalRelativeAltInt       uint8  = 6
 	MAVFrameBodyNED                    uint8  = 8
 	PositionTargetTypeMaskVelocityOnly uint16 = 0x07C7
 
-	// Standard MIT common.xml #76 COMMAND_LONG command IDs and #77 COMMAND_ACK results.
-	MAVCmdNavLoiterUnlim     uint16 = 17
-	MAVCmdDoSetMode          uint16 = 176
-	MAVCmdComponentArmDisarm uint16 = 400
-	MAVCmdUser1              uint16 = 31010
+	// Standard MIT common.xml #76 COMMAND_LONG / #73 MISSION_ITEM_INT command IDs and #77 COMMAND_ACK results.
+	MAVCmdNavWaypoint         uint16 = 16
+	MAVCmdNavLoiterUnlim      uint16 = 17
+	MAVCmdDoSetMode           uint16 = 176
+	MAVCmdDoPauseContinue     uint16 = 193
+	MAVCmdDoSetMissionCurrent uint16 = 224
+	MAVCmdMissionStart        uint16 = 300
+	MAVCmdComponentArmDisarm  uint16 = 400
+	MAVCmdUser1               uint16 = 31010
 
 	MAVResultAccepted            uint8 = 0
 	MAVResultTemporarilyRejected uint8 = 1
@@ -43,6 +49,39 @@ const (
 	MAVResultFailed              uint8 = 4
 	MAVResultInProgress          uint8 = 5
 	MAVResultCancelled           uint8 = 6
+
+	// Standard MIT common.xml MAV_MISSION_TYPE values (only MAVMissionTypeMission = 0 is accepted by 0xB1).
+	MAVMissionTypeMission uint8 = 0
+	MAVMissionTypeFence   uint8 = 1
+	MAVMissionTypeRally   uint8 = 2
+	MAVMissionTypeAll     uint8 = 255
+
+	// Standard MIT common.xml MAV_MISSION_RESULT codes (0..=15).
+	MAVMissionAccepted           uint8 = 0
+	MAVMissionError              uint8 = 1
+	MAVMissionUnsupportedFrame   uint8 = 2
+	MAVMissionUnsupported        uint8 = 3
+	MAVMissionNoSpace            uint8 = 4
+	MAVMissionInvalid            uint8 = 5
+	MAVMissionInvalidParam1      uint8 = 6
+	MAVMissionInvalidParam2      uint8 = 7
+	MAVMissionInvalidParam3      uint8 = 8
+	MAVMissionInvalidParam4      uint8 = 9
+	MAVMissionInvalidParam5X     uint8 = 10
+	MAVMissionInvalidParam6Y     uint8 = 11
+	MAVMissionInvalidParam7      uint8 = 12
+	MAVMissionInvalidSequence    uint8 = 13
+	MAVMissionDenied             uint8 = 14
+	MAVMissionOperationCancelled uint8 = 15
+
+	// Standard MIT common.xml MISSION_STATE codes (#42 MISSION_CURRENT.mission_state) and empty total sentinel.
+	MissionStateUnknown      uint8  = 0
+	MissionStateNoMission    uint8  = 1
+	MissionStateNotStarted   uint8  = 2
+	MissionStateActive       uint8  = 3
+	MissionStatePaused       uint8  = 4
+	MissionStateComplete     uint8  = 5
+	MissionCurrentEmptyTotal uint16 = 65535
 )
 
 const (
