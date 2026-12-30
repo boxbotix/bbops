@@ -46,11 +46,13 @@ const (
 	minQuatNormSq = 1e-6
 
 	// TransitionEvent Kind discriminators published on bbops.telemetry.events.<sysid>.
-	EventKindHeartbeatEdge     = "heartbeat_edge"
-	EventKindFailsafeIncrement = "failsafe_increment"
-	EventKindStatusText        = "statustext"
-	EventKindLinkLost          = "link_lost"
-	EventKindLinkRestored      = "link_restored"
+	EventKindHeartbeatEdge      = "heartbeat_edge"
+	EventKindFailsafeIncrement  = "failsafe_increment"
+	EventKindStatusText         = "statustext"
+	EventKindMissionCurrentEdge = "mission_current_edge"
+	EventKindMissionItemReached = "mission_item_reached"
+	EventKindLinkLost           = "link_lost"
+	EventKindLinkRestored       = "link_restored"
 
 	// DefaultLinkTimeout is the default silence threshold for bench and high-rate links (`3s`).
 	DefaultLinkTimeout = DefaultLinkTimeoutMs * time.Millisecond
@@ -88,6 +90,33 @@ type StatusTextEvent struct {
 	ChunkSeq uint8  `json:"chunk_seq"`
 }
 
+// MissionEvent carries #42 MISSION_CURRENT or #46 MISSION_ITEM_REACHED edge metadata
+// inside a Lane 3 TransitionEvent.
+type MissionEvent struct {
+	State      string `json:"state"`
+	Seq        int    `json:"seq"`
+	Total      int    `json:"total"`
+	ReachedSeq int    `json:"reached_seq"`
+}
+
+// MissionReplyFrame delivers an admitted, pinned-peer #44/#47/#51/#73 vehicle mission
+// transfer reply together with its link/sequence/signing attribution metadata.
+type MissionReplyFrame struct {
+	VehicleKey     string
+	SessionGen     uint64
+	PeerAddr       netip.AddrPort
+	SysID          uint8
+	Seq            uint8
+	LinkEpoch      uint64
+	PacketOrder    uint64
+	SeqGapCount    uint64
+	OrderUncertain bool
+	Signed         bool
+	SigTimestamp   uint64
+	Message        mavcodec.Message
+	ObservedAt     time.Time
+}
+
 // TransitionEvent is the Lane 3 edge payload published immediately onto
 // `bbops.telemetry.events.<vkey>` whenever consecutive HEARTBEAT fields flip,
 // #1 SYS_STATUS failsafes increment, #253 STATUSTEXT arrives, or per-session link
@@ -114,6 +143,7 @@ type TransitionEvent struct {
 	Flags                uxsvocab.HealthFlags `json:"flags"`
 	Failsafes            int                  `json:"failsafes"`
 	StatusText           *StatusTextEvent     `json:"status_text,omitempty"`
+	Mission              *MissionEvent        `json:"mission,omitempty"`
 	Timestamp            int64                `json:"timestamp"`
 }
 
@@ -165,6 +195,8 @@ type ActuationTarget struct {
 	LatestHeartbeatReceiptRev uint64
 	LinkEpoch                 uint64
 	PacketOrder               uint64
+	SeqGapCount               uint64
+	LastInboundSigTimestamp   uint64
 	LastAckOrder              uint64
 	LastAckSeq                uint64
 	LastAckUncertain          bool
@@ -193,6 +225,7 @@ type IngestOutcome struct {
 	Events        []TransitionEvent
 	CommandAck    *mavcodec.CommandAck
 	CommandAckSeq uint8
+	MissionReply  *MissionReplyFrame
 	UrgentSKGSync bool
 }
 
@@ -301,6 +334,8 @@ type vehicleSession struct {
 	hasSeqStream                    bool
 	lastStreamSeq                   uint8
 	seqStreamPos                    uint64
+	seqGapCount                     uint64
+	lastInboundSigTs                uint64
 	hasPendingGap                   bool
 	pendingGapSeq                   uint8
 	pendingGapOrder                 uint64
@@ -786,12 +821,16 @@ func (s *vehicleSession) advanceTelemetrySeq(seq uint8, isHeartbeat bool) {
 		return
 	}
 	if delta <= 64 {
+		if delta > 1 {
+			s.seqGapCount++
+		}
 		s.seqStreamPos += uint64(delta)
 		s.lastStreamSeq = seq
 		s.seenSeqOrder[seq] = s.seqStreamPos
 		return
 	}
 	if s.isUnconfirmedGapDelta(seq, delta, isHeartbeat) {
+		s.seqGapCount++
 		s.hasPendingGap = true
 		s.pendingGapSeq = seq
 		s.pendingGapOrder = s.seqStreamPos + uint64(delta)
@@ -809,6 +848,30 @@ func (s *vehicleSession) advanceTelemetrySeq(seq uint8, isHeartbeat bool) {
 	if s.seqStreamPos > back && s.seenSeqOrder[seq] == 0 {
 		s.seenSeqOrder[seq] = s.seqStreamPos - back
 	}
+}
+
+func (s *vehicleSession) evaluateMissionReplySeq(seq uint8) (candPos uint64, orderUncertain bool) {
+	if !s.hasSeqStream {
+		return 1, false
+	}
+	if s.hasPendingGap && seq == s.pendingGapSeq {
+		return s.pendingGapOrder, true
+	}
+	delta := uint8(seq - s.lastStreamSeq)
+	if delta == 0 {
+		return s.seqStreamPos, false
+	}
+	if delta <= 64 {
+		return s.seqStreamPos + uint64(delta), false
+	}
+	if s.isUnconfirmedGapDelta(seq, delta, false) {
+		return s.seqStreamPos + uint64(delta), true
+	}
+	back := uint64(uint8(s.lastStreamSeq - seq))
+	if s.seqStreamPos <= back {
+		return 0, true
+	}
+	return s.seqStreamPos - back, false
 }
 
 func (s *vehicleSession) evaluateCommandAckSeq(seq uint8, msg mavcodec.CommandAck) (candPos uint64, advanceHead, setGap, recordAckSlot, isDup, uncertain bool) {
@@ -918,6 +981,7 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 		s.hasLifePendingGap = false
 		s.hasSeqStream = false
 		s.seqStreamPos = 0
+		s.seqGapCount = 0
 		s.clearPendingGap()
 		s.lastAckOrder = 0
 		s.lastAckSeq = 0
@@ -1166,11 +1230,34 @@ func (t *Tracker) IngestFrameWithClock(frame mavcodec.Frame, peer netip.AddrPort
 }
 
 func (t *Tracker) ingestFrameAt(frame mavcodec.Frame, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
+	return t.ingestSignedFrameAt(frame, peer, wallUTC, monoSample, false, 0)
+}
+
+// IngestSignedFrameWithClock processes an already-decoded MAVLink v2 Frame together
+// with optional verified MAVLink v2 signature metadata.
+func (t *Tracker) IngestSignedFrameWithClock(
+	frame mavcodec.Frame,
+	peer netip.AddrPort,
+	wallUTC, monoSample time.Time,
+	signed bool,
+	sigTimestamp uint64,
+) IngestOutcome {
+	return t.ingestSignedFrameAt(frame, peer, observedUTC(wallUTC), monoOrEpoch(monoSample), signed, sigTimestamp)
+}
+
+func (t *Tracker) ingestSignedFrameAt(
+	frame mavcodec.Frame,
+	peer netip.AddrPort,
+	wallUTC, monoSample time.Time,
+	signed bool,
+	sigTimestamp uint64,
+) IngestOutcome {
 	if frame.Message == nil {
 		return IngestOutcome{CountedError: true}
 	}
 
 	// Peer GCS heartbeats (commonly sysid=255 or MAV_TYPE_GCS=6 with custom_mode=0)
+	// and echoed outbound GCS actuation/mission requests (#43, #45, #76, #84, or non-vehicle sender)
 	// are benign peer traffic on shared UDP links and are ignored without counting errors.
 	if hb, isHB := frame.Message.(mavcodec.Heartbeat); isHB {
 		vh, err := mavcodec.DecodeHeartbeat(hb)
@@ -1183,30 +1270,56 @@ func (t *Tracker) ingestFrameAt(frame mavcodec.Frame, peer netip.AddrPort, wallU
 		if frame.SystemID < minVehicleSysID || frame.SystemID > maxVehicleSysID || frame.ComponentID != mavcodec.CompIDAutopilot1 {
 			return IngestOutcome{CountedError: true}
 		}
-		return t.applyHeartbeat(frame.SystemID, frame.Sequence, vh, peer, wallUTC, monoSample)
+		out := t.applyHeartbeat(frame.SystemID, frame.Sequence, vh, peer, wallUTC, monoSample)
+		if signed && out.Accepted {
+			t.recordSignedInboundWatermark(out.VehicleKey, out.SessionGen, sigTimestamp)
+		}
+		return out
+	}
+
+	switch frame.Message.(type) {
+	case mavcodec.MissionRequestList, mavcodec.MissionClearAll:
+		return IngestOutcome{}
 	}
 
 	if frame.SystemID < minVehicleSysID || frame.SystemID > maxVehicleSysID || frame.ComponentID != mavcodec.CompIDAutopilot1 {
 		return IngestOutcome{CountedError: true}
 	}
 
+	var out IngestOutcome
 	switch msg := frame.Message.(type) {
 	case mavcodec.SysStatus:
-		return t.applySysStatus(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applySysStatus(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
 	case mavcodec.AttitudeQuaternion:
-		return t.applyAttitudeQuaternion(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applyAttitudeQuaternion(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
 	case mavcodec.LocalPositionNED:
-		return t.applyLocalPositionNED(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applyLocalPositionNED(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
 	case mavcodec.GlobalPositionInt:
-		return t.applyGlobalPositionInt(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applyGlobalPositionInt(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+	case mavcodec.MissionCurrent:
+		out = t.applyMissionCurrent(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+	case mavcodec.MissionItemReached:
+		out = t.applyMissionItemReached(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+	case mavcodec.MissionCount:
+		out = t.applyMissionReply(frame.SystemID, frame.Sequence, mavcodec.MsgIDMissionCount, msg.TargetSystem, msg.TargetComponent, msg, peer, wallUTC, monoSample, signed, sigTimestamp)
+	case mavcodec.MissionAck:
+		out = t.applyMissionReply(frame.SystemID, frame.Sequence, mavcodec.MsgIDMissionAck, msg.TargetSystem, msg.TargetComponent, msg, peer, wallUTC, monoSample, signed, sigTimestamp)
+	case mavcodec.MissionRequestInt:
+		out = t.applyMissionReply(frame.SystemID, frame.Sequence, mavcodec.MsgIDMissionRequestInt, msg.TargetSystem, msg.TargetComponent, msg, peer, wallUTC, monoSample, signed, sigTimestamp)
+	case mavcodec.MissionItemInt:
+		out = t.applyMissionReply(frame.SystemID, frame.Sequence, mavcodec.MsgIDMissionItemInt, msg.TargetSystem, msg.TargetComponent, msg, peer, wallUTC, monoSample, signed, sigTimestamp)
 	case mavcodec.CommandAck:
-		return t.applyCommandAck(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applyCommandAck(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
 	case mavcodec.StatusText:
-		return t.applyStatusText(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
+		out = t.applyStatusText(frame.SystemID, frame.Sequence, msg, peer, wallUTC, monoSample)
 	default:
 		// Outbound GCS actuation messages (#76, #84) are ignored cleanly if echoed on shared UDP links.
 		return IngestOutcome{}
 	}
+	if signed && out.Accepted {
+		t.recordSignedInboundWatermark(out.VehicleKey, out.SessionGen, sigTimestamp)
+	}
+	return out
 }
 
 func applyHeartbeatFields(base uxsvocab.VehicleSnapshot, vh mavcodec.VehicleHeartbeat, wallUTC time.Time) (uxsvocab.VehicleSnapshot, bool) {
@@ -1605,6 +1718,8 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 		snap.LocalPosObservedUnixNs = obsNs
 		snap.GlobalPosObservedUnixNs = obsNs
 		snap.HeadingObservedUnixNs = obsNs
+		snap.MissionObservedUnixNs = obsNs
+		snap.MissionReachedObservedUnixNs = obsNs
 		snap.ObservedAt = wallUTC
 		if valErr := snap.Validate(); valErr != nil {
 			t.mu.Unlock()
@@ -2461,6 +2576,326 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 	}
 }
 
+func (t *Tracker) recordSignedInboundWatermark(vkey string, sessionGen, sigTs uint64) {
+	if vkey == "" || sigTs == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if sess, ok := t.sessions[vkey]; ok && sess.sessionGen == sessionGen && sigTs > sess.lastInboundSigTs {
+		sess.lastInboundSigTs = sigTs
+	}
+}
+
+func missionWireStateToVocab(raw uint8) (string, bool) {
+	switch raw {
+	case mavcodec.MissionStateUnknown:
+		return uxsvocab.MissionStateUnknown, true
+	case mavcodec.MissionStateNoMission:
+		return uxsvocab.MissionStateNoMission, true
+	case mavcodec.MissionStateNotStarted:
+		return uxsvocab.MissionStateNotStarted, true
+	case mavcodec.MissionStateActive:
+		return uxsvocab.MissionStateActive, true
+	case mavcodec.MissionStatePaused:
+		return uxsvocab.MissionStatePaused, true
+	case mavcodec.MissionStateComplete:
+		return uxsvocab.MissionStateComplete, true
+	default:
+		return "", false
+	}
+}
+
+func monotonicDomainObsNs(prev int64, wallUTC time.Time) int64 {
+	obsNs := unixNanoOrZero(wallUTC)
+	if obsNs < prev {
+		return prev
+	}
+	return obsNs
+}
+
+func buildMissionTransitionEvent(
+	sess *vehicleSession,
+	snap uxsvocab.VehicleSnapshot,
+	sessInc string,
+	seq uint8,
+	msgID uint32,
+	kind, reason string,
+	wallUTC time.Time,
+) TransitionEvent {
+	state := snap.MissionState
+	if !snap.HasMission || state == "" {
+		state = uxsvocab.MissionStateUnknown
+	}
+	reached := uxsvocab.MissionUnreachedSeq
+	if snap.HasMissionReached {
+		reached = snap.MissionReachedSeq
+	}
+	return TransitionEvent{
+		SysID:                snap.SysID,
+		VehicleKey:           sess.vkey,
+		Endpoint:             snap.Endpoint,
+		SessionGen:           sess.sessionGen,
+		EntityID:             snap.EntityID(),
+		Domain:               snap.Domain,
+		Seq:                  seq,
+		MsgID:                msgID,
+		Kind:                 kind,
+		Reasons:              []string{reason},
+		Armed:                snap.Armed,
+		Authority:            snap.Authority,
+		AuthorityIncarnation: sessInc,
+		AuthorityEpoch:       sess.authorityEpoch,
+		ObservationRev:       sess.obsRev,
+		CompanionMode:        snap.CompanionMode,
+		LinkTier:             snap.LinkTier,
+		Flags:                snap.Flags,
+		Failsafes:            snap.Failsafes,
+		Mission: &MissionEvent{
+			State:      state,
+			Seq:        snap.MissionSeq,
+			Total:      snap.MissionTotal,
+			ReachedSeq: reached,
+		},
+		Timestamp: wallUTC.UnixMilli(),
+	}
+}
+
+func (t *Tracker) applyMissionCurrent(sysid, seq uint8, msg mavcodec.MissionCurrent, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
+		return IngestOutcome{CountedError: true}
+	}
+	stateStr, stateOK := missionWireStateToVocab(msg.MissionState)
+	if !stateOK {
+		return IngestOutcome{CountedError: true}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	sess, exists := t.sessions[vkey]
+	if !exists {
+		return IngestOutcome{}
+	}
+	if !matchesPinnedPeer(sess, normPeer) {
+		return IngestOutcome{CountedError: true}
+	}
+
+	wasLost := sess.linkLost
+	var events []TransitionEvent
+	urgent := false
+	if !wasLost {
+		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+	}
+
+	prev := sess.snap
+	resetReached := stateStr == uxsvocab.MissionStateNoMission ||
+		stateStr == uxsvocab.MissionStateNotStarted ||
+		(prev.HasMission && prev.MissionState == uxsvocab.MissionStateComplete && stateStr == uxsvocab.MissionStateActive)
+
+	nextHasReached := prev.HasMissionReached
+	nextReachedSeq := prev.MissionReachedSeq
+	nextReachedObsNs := prev.MissionReachedObservedUnixNs
+	if resetReached {
+		nextHasReached = false
+		nextReachedSeq = uxsvocab.MissionUnreachedSeq
+		if prev.HasMissionReached {
+			nextReachedObsNs = monotonicDomainObsNs(prev.MissionReachedObservedUnixNs, wallUTC)
+		}
+	}
+
+	missionChanged := !prev.HasMission ||
+		prev.MissionState != stateStr ||
+		prev.MissionSeq != int(msg.Seq) ||
+		prev.MissionTotal != int(msg.Total) ||
+		(prev.HasMissionReached != nextHasReached)
+
+	next := prev
+	if missionChanged {
+		next.HasMission = true
+		next.MissionState = stateStr
+		next.MissionSeq = int(msg.Seq)
+		next.MissionTotal = int(msg.Total)
+		next.MissionObservedUnixNs = monotonicDomainObsNs(prev.MissionObservedUnixNs, wallUTC)
+		next.HasMissionReached = nextHasReached
+		next.MissionReachedSeq = nextReachedSeq
+		next.MissionReachedObservedUnixNs = nextReachedObsNs
+		next.ObservedAt = wallUTC
+		if err := next.Validate(); err != nil {
+			return IngestOutcome{CountedError: true}
+		}
+		sess.snap = next
+		sess.rev++
+		urgent = true
+	} else if wasLost {
+		next.ObservedAt = wallUTC
+		if err := next.Validate(); err != nil {
+			return IngestOutcome{CountedError: true}
+		}
+		sess.snap = next
+		sess.rev++
+		urgent = true
+	}
+
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDMissionCurrent, normPeer, wallUTC, monoSample)
+	sessInc := t.sessionIncarnation(sess)
+	if wasLost {
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, sessInc, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDMissionCurrent, EventKindLinkRestored, "link_restored", wallUTC))
+	}
+	if missionChanged {
+		events = append(events, buildMissionTransitionEvent(sess, next, sessInc, seq, mavcodec.MsgIDMissionCurrent, EventKindMissionCurrentEdge, "mission_current_edge", wallUTC))
+	}
+
+	return IngestOutcome{
+		Accepted:      true,
+		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
+		Events:        events,
+		UrgentSKGSync: urgent,
+	}
+}
+
+func (t *Tracker) applyMissionItemReached(sysid, seq uint8, msg mavcodec.MissionItemReached, peer netip.AddrPort, wallUTC, monoSample time.Time) IngestOutcome {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
+		return IngestOutcome{CountedError: true}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	sess, exists := t.sessions[vkey]
+	if !exists {
+		return IngestOutcome{}
+	}
+	if !matchesPinnedPeer(sess, normPeer) {
+		return IngestOutcome{CountedError: true}
+	}
+
+	wasLost := sess.linkLost
+	var events []TransitionEvent
+	if !wasLost {
+		events, _ = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+	}
+
+	next := sess.snap
+	next.HasMissionReached = true
+	next.MissionReachedSeq = int(msg.Seq)
+	next.MissionReachedObservedUnixNs = monotonicDomainObsNs(sess.snap.MissionReachedObservedUnixNs, wallUTC)
+	next.ObservedAt = wallUTC
+	if err := next.Validate(); err != nil {
+		return IngestOutcome{CountedError: true}
+	}
+
+	sess.snap = next
+	sess.rev++
+	sess.recordAcceptedPacket(seq, mavcodec.MsgIDMissionItemReached, normPeer, wallUTC, monoSample)
+	sessInc := t.sessionIncarnation(sess)
+	if wasLost {
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, sessInc, sess.authorityEpoch, sess.obsRev, seq, mavcodec.MsgIDMissionItemReached, EventKindLinkRestored, "link_restored", wallUTC))
+	}
+	events = append(events, buildMissionTransitionEvent(sess, next, sessInc, seq, mavcodec.MsgIDMissionItemReached, EventKindMissionItemReached, "mission_item_reached", wallUTC))
+
+	return IngestOutcome{
+		Accepted:      true,
+		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
+		Events:        events,
+		UrgentSKGSync: true,
+	}
+}
+
+func (t *Tracker) applyMissionReply(
+	sysid, seq uint8,
+	msgID uint32,
+	targetSys, targetComp uint8,
+	msg mavcodec.Message,
+	peer netip.AddrPort,
+	wallUTC, monoSample time.Time,
+	signed bool,
+	sigTimestamp uint64,
+) IngestOutcome {
+	normPeer, vkey, peerOK := t.resolveInboundPeerKey(peer, sysid)
+	if !peerOK {
+		return IngestOutcome{CountedError: true}
+	}
+	if targetSys != 0 && targetSys != t.GCSSysID() {
+		return IngestOutcome{}
+	}
+	if targetComp != 0 && targetComp != mavcodec.CompIDMissionPlanner {
+		return IngestOutcome{}
+	}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	sess, exists := t.sessions[vkey]
+	if !exists {
+		return IngestOutcome{}
+	}
+	if !matchesPinnedPeer(sess, normPeer) {
+		return IngestOutcome{CountedError: true}
+	}
+
+	wasLost := sess.linkLost
+	var events []TransitionEvent
+	urgent := false
+	var candPos uint64
+	var orderUncertain bool
+	if !wasLost {
+		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+		candPos, orderUncertain = sess.evaluateMissionReplySeq(seq)
+	}
+
+	next := sess.snap
+	if wasLost {
+		next.ObservedAt = wallUTC
+		if err := next.Validate(); err != nil {
+			return IngestOutcome{CountedError: true}
+		}
+		sess.snap = next
+		sess.rev++
+		urgent = true
+	}
+	sess.recordAcceptedPacket(seq, msgID, normPeer, wallUTC, monoSample)
+	if wasLost {
+		candPos = 1
+		orderUncertain = false
+		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
+		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, msgID, EventKindLinkRestored, "link_restored", wallUTC))
+	}
+
+	reply := MissionReplyFrame{
+		VehicleKey:     sess.vkey,
+		SessionGen:     sess.sessionGen,
+		PeerAddr:       normPeer,
+		SysID:          sysid,
+		Seq:            seq,
+		LinkEpoch:      sess.linkEpoch,
+		PacketOrder:    candPos,
+		SeqGapCount:    sess.seqGapCount,
+		OrderUncertain: orderUncertain,
+		Signed:         signed,
+		SigTimestamp:   sigTimestamp,
+		Message:        msg,
+		ObservedAt:     wallUTC,
+	}
+	return IngestOutcome{
+		Accepted:      true,
+		SysID:         sysid,
+		VehicleKey:    vkey,
+		SessionGen:    sess.sessionGen,
+		Events:        events,
+		MissionReply:  &reply,
+		UrgentSKGSync: urgent,
+	}
+}
+
 func buildTelemetryFrame(sess *vehicleSession, seq uint8, msgID uint32, now time.Time) TelemetryFrame {
 	return TelemetryFrame{
 		SysID:        sess.snap.SysID,
@@ -2737,6 +3172,7 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	sess.hasLifePendingGap = false
 	sess.hasSeqStream = false
 	sess.seqStreamPos = 0
+	sess.seqGapCount = 0
 	sess.clearPendingGap()
 	sess.lastAckOrder = 0
 	sess.lastAckSeq = 0
@@ -2912,6 +3348,8 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		LatestHeartbeatReceiptRev: sess.hbReceiptSeq,
 		LinkEpoch:                 sess.linkEpoch,
 		PacketOrder:               sess.seqStreamPos,
+		SeqGapCount:               sess.seqGapCount,
+		LastInboundSigTimestamp:   sess.lastInboundSigTs,
 		LastAckOrder:              uint64(sess.lastAckOrder),
 		LastAckSeq:                sess.lastAckSeq,
 		LastAckUncertain:          sess.lastAckUncertain,

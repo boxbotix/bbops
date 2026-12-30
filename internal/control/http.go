@@ -56,7 +56,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 		SysID     uint8           `json:"sysid,omitempty"`
 		Action    string          `json:"action"`
 		Param1    json.RawMessage `json:"param1"`
-		Param2    float64         `json:"param2,omitempty"`
+		Param2    json.RawMessage `json:"param2"`
 		Param3    float64         `json:"param3,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
@@ -73,7 +73,6 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 		VehicleID:       wire.VehicleID,
 		SysID:           wire.SysID,
 		Action:          wire.Action,
-		Param2:          wire.Param2,
 		Param3:          wire.Param3,
 		decodedFromJSON: true,
 	}
@@ -87,6 +86,17 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 		r.hasParam1 = true
 		r.rawParam1 = rawToken
 		r.Param1 = parsed
+	}
+	rawParam2 := bytes.TrimSpace(wire.Param2)
+	if len(rawParam2) > 0 && !bytes.Equal(rawParam2, []byte("null")) {
+		rawToken := string(rawParam2)
+		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+			return errors.New("param2 must be a JSON number")
+		}
+		parsed, _ := strconv.ParseFloat(rawToken, 64)
+		r.hasParam2 = true
+		r.rawParam2 = rawToken
+		r.Param2 = parsed
 	}
 	return nil
 }
@@ -211,14 +221,18 @@ func bindShutdownContext(base, shutdownCtx context.Context) (context.Context, fu
 }
 
 func decodeStrictBody(w http.ResponseWriter, r *http.Request, target any) bool {
-	limited := http.MaxBytesReader(w, r.Body, MaxControlBodyBytes)
+	return decodeStrictBodyWithLimit(w, r, MaxControlBodyBytes, "16 KiB", target)
+}
+
+func decodeStrictBodyWithLimit(w http.ResponseWriter, r *http.Request, maxBytes int64, limitLabel string, target any) bool {
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	defer func() { _ = limited.Close() }()
 
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeControlError[struct{}](w, http.StatusBadRequest, "request_too_large", "request body exceeds 16 KiB limit")
+			writeControlError[struct{}](w, http.StatusBadRequest, "request_too_large", "request body exceeds "+limitLabel+" limit")
 			return false
 		}
 		writeControlError[struct{}](w, http.StatusBadRequest, "bad_request", "failed to read request body")

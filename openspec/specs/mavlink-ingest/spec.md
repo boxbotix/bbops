@@ -6,11 +6,11 @@ Defines the `bbops` UXS consumer vocabulary pack (`internal/uxsvocab`), SemEngin
 ## Requirements
 
 ### Requirement: UXS consumer vocabulary pack and ADR-102 vehicle entity identity
-`internal/uxsvocab` SHALL register `uxs.vehicle`, `EntityDomainDelegation` (`Producer: "bbops"`, `Domain: "uxs"`, `Type: "vehicle"`), and 18 lowercase 3-part underscore-free `uxs.*` predicates in `semengine`'s 7-datatype set, reuse `geo.location.{latitude,longitude,altitude}`, `dc.terms.title`, and `entity.indexing.profile`, and mint/parse 6-part `<org>.<platform>.robotics.uxs.vehicle.<instance>` IDs (`<= 256` B, `sysid 1..=254`) across bijective `<vkey>` and legacy `<sysid>` tokens.
+`internal/uxsvocab` SHALL register `uxs.vehicle`, `EntityDomainDelegation` (`Producer: "bbops"`, `Domain: "uxs"`, `Type: "vehicle"`), and 22 lowercase 3-part underscore-free `uxs.*` predicates in `semengine`'s 7-datatype set, reuse `geo.location.{latitude,longitude,altitude}`, `dc.terms.title`, and `entity.indexing.profile`, and mint/parse 6-part `<org>.<platform>.robotics.uxs.vehicle.<instance>` IDs (`<= 256` B, `sysid 1..=254`) across bijective `<vkey>` and legacy `<sysid>` tokens.
 
 #### Scenario: Registered UXS predicates satisfy SemEngine 3-part grammar and closed datatype set
 - **WHEN** the `uxsvocab` pack is validated and registered with `semengine/vocabulary` alongside `EntityDomainDelegation` (`Producer: "bbops"`, `Domain: "uxs"`, `Type: "vehicle"`) and built-ins (`geo.location.{latitude,longitude,altitude}`, `dc.terms.title`, `entity.indexing.profile`)
-- **THEN** `uxs.vehicle` and all 18 `uxs.*` predicates (`uxs.domain.kind`, `uxs.authority.state`, `uxs.mode.companion`, `uxs.link.tier`, `uxs.health.{armed,flags,failsafes,crcerrors,loopdtus,maxloopdtus,rttus}`, `uxs.attitude.{quaternion,rates}`, `uxs.kinematics.{ned,vx,vy,vz,headingdeg}`) resolve without error
+- **THEN** `uxs.vehicle` and all 22 `uxs.*` predicates (`uxs.domain.kind`, `uxs.authority.state`, `uxs.mode.companion`, `uxs.link.tier`, `uxs.health.{armed,flags,failsafes,crcerrors,loopdtus,maxloopdtus,rttus}`, `uxs.attitude.{quaternion,rates}`, `uxs.kinematics.{ned,vx,vy,vz,headingdeg}`, `uxs.mission.{state,seq,total,reachedseq}`) resolve without error
 - **AND** zero predicate segments contain uppercase characters or underscores, and every declared datatype belongs to `{string, entity_id, int, float, bool, datetime, json}`
 
 #### Scenario: Vehicle entity ID builder formats valid sysids and rejects invalid inputs
@@ -23,16 +23,16 @@ Defines the `bbops` UXS consumer vocabulary pack (`internal/uxsvocab`), SemEngin
 - **AND** valid 6-part IDs pass `semengine/pkg/types.ParseEntityID` while every non-canonical or out-of-range input returns a validation error
 
 ### Requirement: Constant-predicate Graphable vehicle snapshot payload
-`internal/uxsvocab` SHALL register `graph.Graphable` `VehicleSnapshot` (`uxs.vehicle.v1`, `IndexingProfileSignal`, wired at `internal/host` startup) emitting a constant 22-predicate set (18 `uxs.*`, `geo.location.{latitude,longitude,altitude}`, `dc.terms.title`) with finite zero/sentinel defaults, rejecting `NaN`/`±Inf` or bad `Endpoint` in `Validate()`, minting `.<vkey>` when `Endpoint` is set (else `.<sysid>`), and avoiding post-birth `PREDICATE_INDEX` rewrites.
+`internal/uxsvocab` SHALL register `graph.Graphable` `VehicleSnapshot` (`uxs.vehicle.v1`, `IndexingProfileSignal`, wired at `internal/host` startup) emitting a constant 26-predicate set (22 `uxs.*`, `geo.location.{latitude,longitude,altitude}`, `dc.terms.title`) with independent `HasMission`/`HasMissionReached` confidence, rejecting `NaN`/`±Inf`, bad mission fields, or bad `Endpoint` in `Validate()`, minting `.<vkey>` (else `.<sysid>`), and avoiding post-birth `PREDICATE_INDEX` rewrites.
 
 #### Scenario: Uninitialized and populated vehicle snapshots emit identical predicate sets
-- **WHEN** `Triples()` is evaluated on a newly initialized `VehicleSnapshot` (prior to `#1 SYS_STATUS` or `#33 GLOBAL_POSITION_INT` arrival) and on a fully populated `VehicleSnapshot` for `Quadcopter`, `Rover`, and `SurfaceBoat` (with and without `Endpoint` set)
-- **THEN** all snapshots emit the exact same 22 canonical predicate names in deterministic order and omit producer-stamped `graph.SourceIndexingProfile`
-- **AND** `Validate()` rejects non-finite (`NaN`/`±Inf`) floats, malformed `Endpoint` values, or unknown enum strings
+- **WHEN** `Triples()` is evaluated on an uninitialized `VehicleSnapshot`, on pre-upgrade JSON omitting mission fields, on `#42`-only (`HasMission && !HasMissionReached`) and `#46`-only (`!HasMission && HasMissionReached`) snapshots, and on fully populated `Quadcopter`, `Rover`, and `SurfaceBoat` snapshots
+- **THEN** all snapshots emit the exact same 26 canonical predicate names in deterministic order, using `HasMission` strictly for `uxs.mission.{state,seq,total}` and `HasMissionReached` strictly for `uxs.mission.reachedseq` so unobserved or reset fields retain sentinel values (`"unknown"`, `0`, `0`, `-1`) at `Confidence = 0.0`
+- **AND** `Validate()` rejects non-finite (`NaN`/`±Inf`) floats, out-of-range mission sequence/total/reached bounds, malformed `Endpoint` values, or unknown enum strings while omitting producer-stamped `graph.SourceIndexingProfile`
 
 #### Scenario: Host runtime ingests VehicleSnapshot into ENTITY_STATES with signal indexing profile
 - **WHEN** a running `bbops` host publishes a `uxs.vehicle.v1` `VehicleSnapshot` onto `entity.uxs.upsert`
-- **THEN** `ENTITY_STATES` and `POST /graph-gateway/graphql` materialize `<org>.<platform>.robotics.uxs.vehicle.<instance>` (`<vkey>` when `Endpoint` is set, `<sysid>` otherwise) carrying all 22 producer triples plus `entity.indexing.profile = "signal"`
+- **THEN** `ENTITY_STATES` and `POST /graph-gateway/graphql` materialize `<org>.<platform>.robotics.uxs.vehicle.<instance>` (`<vkey>` when `Endpoint` is set, `<sysid>` otherwise) carrying all 26 producer triples plus `entity.indexing.profile = "signal"`
 
 ### Requirement: bbstack 0xB1 HEARTBEAT custom_mode bitfield codec
 The `internal/mavcodec` package SHALL deterministically pack and unpack the 32-bit `bbstack` `0xB1` `HEARTBEAT.custom_mode` bitfield (`[31:24] = 0xB1`, `[23:20] = LinkTier` `{0..3}`, `[19:16] = HealthFlags` `{clock_sync_locked, teleop_deadman_clamped, crsf_link_healthy, companion_trunk_healthy}`, `[15:12] = VehicleDomain` `{0..2}`, `[11:8] = CompanionMode` `{0..3}`, `[7:0] = ControlAuthority` `{0..3}`), returning typed errors rather than panicking on non-`0xB1` magic bytes, out-of-range enum nibbles, or invalid `HEARTBEAT` envelopes.
@@ -66,21 +66,27 @@ The `internal/mavcodec` package SHALL deterministically pack and unpack the 32-b
 - **THEN** zero packages or modules match `ardupilotmega`, `ardupilot`, `betaflight`, `inav`, `cleanflight`, `semlink`, or `semops`
 
 ### Requirement: Three-lane hybrid MAVLink v2 UDP telemetry and SKG ingest component
-`internal/mavlink` SHALL ingest `0xFD` `#0/#1/#31/#32/#33/#253` (`sysid 1..=254`, `compid = 1`) via internal 4-method `DatagramTransport` (UDP `127.0.0.1:14550` default, `1–5 Hz` SKG default `1 Hz`, silence timeout, `[256]` stripes, `MaxVehicleSessions = 512` retiring transient publish/control state on `linkLost` eviction with generation fencing, zero `bblink` IPC) per `<vkey>`: Lane 1 `bbops.telemetry.<vkey>`, Lane 2 `entity.uxs.upsert`, and Lane 3 `bbops.telemetry.events.<vkey>`.
+`internal/mavlink` SHALL ingest `0xFD` `#0/#1/#31/#32/#33/#42/#46/#253` and route `#44/#47/#51/#73` (`sysid 1..=254`, `compid = 1`) via `DatagramTransport` (`127.0.0.1:14550` default, `1–5 Hz` SKG, silence timeout, `[256]` stripes, `MaxVehicleSessions = 512` retiring transient state on `linkLost` eviction with generation fencing, zero `bblink` IPC) per `<vkey>`: Lane 1 `bbops.telemetry.<vkey>`, Lane 2 `entity.uxs.upsert`, and Lane 3 `bbops.telemetry.events.<vkey>`.
 
 #### Scenario: Lane 1 streams multi-sysid kinematics uncoalesced to WebSocket #1
 - **WHEN** `Quadcopter`, `Rover`, and `SurfaceBoat` peers (`sysid` `1..=254`, `compid = 1`) transmit `0xB1` `#0 HEARTBEAT` followed by `#31 ATTITUDE_QUATERNION`, `#32 LOCAL_POSITION_NED`, and `#33 GLOBAL_POSITION_INT` datagrams to `bbops`
 - **THEN** `output/websocket` instance #1 delivers uncoalesced `at-most-once` `data` frames on `bbops.telemetry.<vkey>` carrying each vehicle's `vehicle_key`, `sysid`, fused quaternion, body rates, local NED position/velocity, global lat/lon/alt, and heading in `[0, 360]`
 
 #### Scenario: Lane 2 builds constant-predicate VehicleSnapshot batches at flush time and halts silent re-upserts
-- **WHEN** active vehicle sessions accumulate `#0 HEARTBEAT`, `#1 SYS_STATUS`, `#31`, `#32`, and optional `#33` telemetry across periodic `1–5 Hz` snapshot ticks (including prior to first `#33` GPS fix) and subsequently go silent with zero new packets
+- **WHEN** active vehicle sessions accumulate `#0 HEARTBEAT`, `#1 SYS_STATUS`, `#31`, `#32`, optional `#33`, and `#42/#46` telemetry across periodic `1–5 Hz` snapshot ticks (including prior to first `#33` GPS fix or `#42` progress packet) and subsequently go silent with zero new packets
 - **THEN** `internal/mavlink` builds `uxs.vehicle.v1` `VehicleSnapshot` batches (`IndexingProfileSignal`) at flush time via `natsclient.PublishBatchToStream` on `entity.uxs.upsert` (`ENTITY` -> `processor/graph-ingest` -> `ENTITY_STATES`) without blocking datagram reads under JetStream backpressure
-- **AND** `ENTITY_STATES`, `output/websocket` instance #2, and `POST /graph-gateway/graphql` materialize `<org>.<platform>.robotics.uxs.vehicle.<vkey>` with the constant 22-predicate set and stop re-upserting unchanged snapshots while retaining last-known state
+- **AND** `ENTITY_STATES`, `output/websocket` instance #2, and `POST /graph-gateway/graphql` materialize `<org>.<platform>.robotics.uxs.vehicle.<vkey>` with the constant 26-predicate set and stop re-upserting unchanged snapshots while retaining last-known state
 
 #### Scenario: Lane 3 flushes instant authority, failsafe, and deadman transitions while keeping STATUSTEXT event-only
 - **WHEN** a vehicle's consecutive `#0 HEARTBEAT` flips `ControlAuthority` (such as `CompanionTeleop` -> `DirectCrsfOverride` or `McuFailsafe`), `armed`, `CompanionMode`, `LinkTier`, or `HealthFlags` (`teleop_deadman_clamped`) or `#1 SYS_STATUS` increments `failsafes`, and subsequently `#253 STATUSTEXT` arrives without changing `VehicleSnapshot` predicates
 - **THEN** `internal/mavlink` immediately publishes transition events for all edges (including `statustext`) on `bbops.telemetry.events.<vkey>` (received on WebSocket #1)
 - **AND** it triggers an out-of-band `VehicleSnapshot` flush to `entity.uxs.upsert` ahead of periodic flushes for `#0`/`#1` state edges while skipping any SKG flush for `#253 STATUSTEXT`
+
+#### Scenario: Mission progress #42 and #46 project independent SKG observations and edge-only Lane 3 events while routing #44/#47/#51/#73 replies
+- **WHEN** an admitted session transmits `#42` and `#46` in both first-packet orders (`#42`-first and `#46`-first), transitions across `NO_MISSION` (`total = 65535`), `NOT_STARTED`, `ACTIVE`, `PAUSED`, and `COMPLETE`, sends unchanged `1 Hz` `#42` packets while live and after `link_lost` silence, sends invalid `#42` (`mission_state > 5`), echoed `#43/#45`, and `#44/#47/#51/#73` replies
+- **THEN** `#42` updates only `HasMission` (`state/seq/total`) and `#46` updates only `HasMissionReached` (`reachedseq`), resetting `HasMissionReached = false` (`reachedseq = -1` at `Confidence = 0.0` with monotonic timestamp) on `no-mission`, `not-started`, and `complete -> active` while preserving `reachedseq` across `paused <-> active`
+- **AND** mission changes and `#46` arrivals emit `mission_current_edge` and `mission_item_reached` with urgent SKG flushes, an unchanged `#42` after silence emits only `link_restored` and refreshes SKG without a `mission_current_edge`, and live unchanged `1 Hz` `#42` packets emit zero Lane 1/3 messages and zero SKG revision increments
+- **AND** out-of-range `#42` (`mission_state > 5`) fails closed (`CountedError: true`) without mutating `VehicleSnapshot`, echoed `#43/#45` and other-station `#44/#47/#51/#73` frames are ignored cleanly, and `gcs_sysid`-addressed `#44/#47/#51/#73` frames forward to the keyed mission callback
 
 #### Scenario: Per-sysid silence emits a single link_lost edge and next accepted packet emits link_restored
 - **WHEN** an admitted `(endpoint, sysid)` session stops sending valid MAVLink v2 packets across multiple SKG ticks past the configured silence threshold (evaluated on the existing SKG tick without extra goroutines or per-vehicle timers) and later transmits a valid packet

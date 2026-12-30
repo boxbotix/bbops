@@ -136,12 +136,29 @@ func TestSigningHoldoffClockSyncAndImmediateEligibleStops(t *testing.T) {
 	// At t = 0 and t = 4999 ms on sitl-local: start/mode commands and non-zero #84 MUST fail with 409 signing_holdoff_active and zero packets.
 	for _, offset := range []time.Duration{0, 4999 * time.Millisecond} {
 		setNow(baseTime.Add(offset))
-		for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
-			_, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+		for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous, ActionMissionStart, ActionMissionContinue, ActionMissionSetCurrent} {
+			req := CommandRequest{SysID: 1, Action: action}
+			if action == ActionMissionSetCurrent {
+				req.Param1 = 0
+				req.hasParam1 = true
+			}
+			_, err := svc.SubmitCommand(context.Background(), req)
 			var ce *ControlError
 			if !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "signing_holdoff_active" {
 				t.Fatalf("offset=%v action=%s err=%v, want 409 signing_holdoff_active", offset, action, err)
 			}
+		}
+		if _, err := svc.UploadMission(context.Background(), MissionUploadRequest{
+			SysID: 1,
+			Items: []MissionWaypoint{{LatE7: 377749000, LonE7: -1224194000, AltM: 0}},
+		}); !errors.As(err, new(*ControlError)) {
+			t.Fatalf("offset=%v UploadMission err=%v, want 409 signing_holdoff_active", offset, err)
+		}
+		if _, err := svc.DownloadMission(context.Background(), MissionDownloadRequest{SysID: 1}); !errors.As(err, new(*ControlError)) {
+			t.Fatalf("offset=%v DownloadMission err=%v, want 409 signing_holdoff_active", offset, err)
+		}
+		if _, err := svc.ClearMission(context.Background(), MissionClearRequest{SysID: 1}); !errors.As(err, new(*ControlError)) {
+			t.Fatalf("offset=%v ClearMission err=%v, want 409 signing_holdoff_active", offset, err)
 		}
 		for _, req := range []TeleopRequest{
 			{SysID: 1, Frame: FrameLocalNED, Vx: 1.0, Engage: true},
@@ -183,15 +200,18 @@ func TestSigningHoldoffClockSyncAndImmediateEligibleStops(t *testing.T) {
 	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionDisarm}); err != nil {
 		t.Fatalf("immediate Disarm during warmup+unlocked failed: %v", err)
 	}
-	if got := sender.countByMsgID(mavcodec.MsgIDCommandLong); got != 2 {
-		t.Fatalf("sent #76 commands = %d, want 2 (hold-position + disarm)", got)
+	if _, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: ActionMissionPause}); err != nil {
+		t.Fatalf("immediate MissionPause during warmup+unlocked failed: %v", err)
+	}
+	if got := sender.countByMsgID(mavcodec.MsgIDCommandLong); got != 3 {
+		t.Fatalf("sent #76 commands = %d, want 3 (hold-position + disarm + mission-pause)", got)
 	}
 
-	// Existing authority preemption MUST still block hold-position and disarm on direct-crsf-override.
+	// Existing authority preemption MUST still block hold-position, disarm, and mission-pause on direct-crsf-override.
 	preempted := unlockedTarget
 	preempted.Authority = uxsvocab.AuthorityDirectCRSFOverride
 	targets.set(preempted)
-	for _, action := range []string{ActionHoldPosition, ActionDisarm} {
+	for _, action := range []string{ActionHoldPosition, ActionDisarm, ActionMissionPause} {
 		_, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
 		var ce *ControlError
 		if !errors.As(err, &ce) || ce.Code != "authority_preempted" {
@@ -203,11 +223,37 @@ func TestSigningHoldoffClockSyncAndImmediateEligibleStops(t *testing.T) {
 	setNow(baseTime.Add(5 * time.Second))
 	targets.set(unlockedTarget)
 	beforeUnlockedSent := len(sender.snapshot())
-	for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous} {
-		_, err := svc.SubmitCommand(context.Background(), CommandRequest{SysID: 1, Action: action})
+	for _, action := range []string{ActionArm, ActionModeTeleop, ActionModeAutonomous, ActionMissionStart, ActionMissionContinue, ActionMissionSetCurrent} {
+		req := CommandRequest{SysID: 1, Action: action}
+		if action == ActionMissionSetCurrent {
+			req.Param1 = 0
+			req.hasParam1 = true
+		}
+		_, err := svc.SubmitCommand(context.Background(), req)
 		var ce *ControlError
 		if !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "clock_sync_unlocked" {
 			t.Fatalf("5s unlocked %s err = %v, want 409 clock_sync_unlocked", action, err)
+		}
+	}
+	for _, fn := range []func() error{
+		func() error {
+			_, err := svc.UploadMission(context.Background(), MissionUploadRequest{
+				SysID: 1, Items: []MissionWaypoint{{LatE7: 377749000, LonE7: -1224194000, AltM: 0}},
+			})
+			return err
+		},
+		func() error {
+			_, err := svc.DownloadMission(context.Background(), MissionDownloadRequest{SysID: 1})
+			return err
+		},
+		func() error {
+			_, err := svc.ClearMission(context.Background(), MissionClearRequest{SysID: 1})
+			return err
+		},
+	} {
+		var ce *ControlError
+		if err := fn(); !errors.As(err, &ce) || ce.Status != http.StatusConflict || ce.Code != "clock_sync_unlocked" {
+			t.Fatalf("5s unlocked /control/mission/* err = %v, want 409 clock_sync_unlocked", err)
 		}
 	}
 	if _, err := svc.SubmitTeleop(context.Background(), TeleopRequest{

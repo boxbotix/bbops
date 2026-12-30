@@ -4489,6 +4489,9 @@ func deliverTrackerOutcome(svc *Service, out mavlink.IngestOutcome, now time.Tim
 			svc.OnCommandAckFrame(out.SysID, out.CommandAckSeq, *out.CommandAck, now)
 		}
 	}
+	if out.MissionReply != nil {
+		svc.OnMissionReplyFrame(*out.MissionReply)
+	}
 }
 
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption

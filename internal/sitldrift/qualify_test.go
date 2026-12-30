@@ -46,6 +46,9 @@ type passiveSITLOptions struct {
 	disableBlackoutFailsafeIncrement bool
 	disableDeadmanClamp              bool
 	transientDisarmDuringBlackout    bool
+	suppressMissionItemReached       bool
+	allowClearWhileMissionRunning    bool
+	autoResumeAfterMissionTakeover   bool
 }
 
 type liveVehicleContractOverlay struct {
@@ -320,6 +323,21 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 						ov.stagedAfterDisarmNeedsHold = false
 						ov.holdActive = true
 						ov.lastStagedMode = mavcodec.ModeHoldPosition
+					case mavcodec.MAVCmdMissionStart:
+						ov.coldStartP4 = false
+						ov.stagedAfterDisarmNeedsHold = false
+						ov.holdActive = false
+						ov.lastStagedMode = mavcodec.ModeAutonomousVelocity
+					case mavcodec.MAVCmdDoPauseContinue:
+						ov.coldStartP4 = false
+						switch msg.Param1 {
+						case 0:
+							ov.holdActive = true
+							ov.lastStagedMode = mavcodec.ModeHoldPosition
+						case 1:
+							ov.holdActive = false
+							ov.lastStagedMode = mavcodec.ModeAutonomousVelocity
+						}
 					case mavcodec.MAVCmdDoSetMode:
 						cm, decCMErr := mavcodec.DecodeCustomMode(uint32(msg.Param2))
 						if decCMErr == nil {
@@ -406,6 +424,26 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 				}
 
 			default:
+				if mc, isClear := frame.Message.(mavcodec.MissionClearAll); isClear && opts.allowClearWhileMissionRunning {
+					if snap, ok := swarm.VehicleState(mc.TargetSystem); ok && snap.Mode == mavcodec.ModeAutonomousVelocity {
+						ackSeq++
+						if rawAck, eErr := mavcodec.EncodeFrame(mavcodec.Frame{
+							Sequence:    ackSeq,
+							SystemID:    mc.TargetSystem,
+							ComponentID: mavcodec.CompIDAutopilot1,
+							Message: mavcodec.MissionAck{
+								TargetSystem:    frame.SystemID,
+								TargetComponent: frame.ComponentID,
+								Type:            mavcodec.MAVMissionAccepted,
+								MissionType:     mc.MissionType,
+							},
+						}); eErr == nil {
+							_, _ = passiveConn.WriteToUDP(rawAck, src)
+						}
+						stateMu.Unlock()
+						continue
+					}
+				}
 				for _, dst := range swarmPeers {
 					_, _ = internalConn.WriteToUDP(buf[:n], dst)
 				}
@@ -486,6 +524,23 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 					case mavcodec.SysStatus:
 						if opts.disableBlackoutFailsafeIncrement && msg.ErrorsCount1 > 0 {
 							msg.ErrorsCount1 = 0
+							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+								Sequence:    frame.Sequence,
+								SystemID:    frame.SystemID,
+								ComponentID: frame.ComponentID,
+								Message:     msg,
+							}); encErr == nil {
+								outBytes = raw
+							}
+						}
+					case mavcodec.MissionItemReached:
+						if opts.suppressMissionItemReached {
+							stateMu.Unlock()
+							continue
+						}
+					case mavcodec.MissionCurrent:
+						if opts.autoResumeAfterMissionTakeover && frame.SystemID == 3 && msg.MissionState == mavcodec.MissionStatePaused {
+							msg.MissionState = mavcodec.MissionStateActive
 							if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
 								Sequence:    frame.Sequence,
 								SystemID:    frame.SystemID,
@@ -800,6 +855,9 @@ func TestClosedLoopQualificationRunnerAndDriftDetection(t *testing.T) {
 			report.BoatBlackoutEvidence,
 		)
 	}
+	if !report.RoverMissionQualified || !report.SurfaceBoatMissionQualified {
+		t.Fatalf("expected 2D mission qualification flags true: rover=%v boat=%v", report.RoverMissionQualified, report.SurfaceBoatMissionQualified)
+	}
 }
 
 // spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
@@ -856,6 +914,27 @@ func TestFaultAndDeadmanTransitionNegativeHistories(t *testing.T) {
 			},
 			requireDirectP4: false,
 			wantErrSubstr:   "unexpectedly disarmed",
+		},
+		{
+			name: "suppressed #46 MISSION_ITEM_REACHED telemetry fails 2D mission progress qualification",
+			opts: passiveSITLOptions{
+				suppressMissionItemReached: true,
+			},
+			wantErrSubstr: "waypoint 0 reached",
+		},
+		{
+			name: "accepted #45 MISSION_CLEAR_ALL while Rover mission is Running fails denial qualification",
+			opts: passiveSITLOptions{
+				allowClearWhileMissionRunning: true,
+			},
+			wantErrSubstr: "mission_denied",
+		},
+		{
+			name: "uncommanded auto-resume after SurfaceBoat active-run teleop takeover release fails qualification",
+			opts: passiveSITLOptions{
+				autoResumeAfterMissionTakeover: true,
+			},
+			wantErrSubstr: "paused",
 		},
 	}
 

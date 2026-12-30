@@ -47,7 +47,7 @@ type HealthFlags struct {
 }
 
 // VehicleSnapshot is the constant-predicate Graphable SKG entity payload for a
-// controllable UXS vehicle. Every snapshot emits the exact same 22 producer
+// controllable UXS vehicle. Every snapshot emits the exact same 26 producer
 // predicates so `processor/graph-index` skips PREDICATE_INDEX rewrites after
 // initial entity birth, while `processor/graph-ingest` stamps
 // `entity.indexing.profile = "signal"` from the payload registration.
@@ -79,24 +79,33 @@ type VehicleSnapshot struct {
 	Vz         float64    `json:"vz"`
 	HeadingDeg float64    `json:"heading_deg"`
 
+	MissionState      string `json:"mission_state,omitempty"`
+	MissionSeq        int    `json:"mission_seq"`
+	MissionTotal      int    `json:"mission_total"`
+	MissionReachedSeq int    `json:"mission_reached_seq"`
+
 	Latitude  float64 `json:"latitude"`
 	Longitude float64 `json:"longitude"`
 	Altitude  float64 `json:"altitude"`
 
 	ObservedAt time.Time `json:"observed_at"`
 
-	PoseMetadata            bool  `json:"pose_metadata,omitempty"`
-	HasSysStatus            bool  `json:"has_sys_status,omitempty"`
-	HasAttitude             bool  `json:"has_attitude,omitempty"`
-	HasLocalPos             bool  `json:"has_local_pos,omitempty"`
-	HasGlobalPos            bool  `json:"has_global_pos,omitempty"`
-	HasHeading              bool  `json:"has_heading,omitempty"`
-	HeartbeatObservedUnixNs int64 `json:"heartbeat_observed_unix_ns,omitempty"`
-	SysStatusObservedUnixNs int64 `json:"sys_status_observed_unix_ns,omitempty"`
-	AttitudeObservedUnixNs  int64 `json:"attitude_observed_unix_ns,omitempty"`
-	LocalPosObservedUnixNs  int64 `json:"local_pos_observed_unix_ns,omitempty"`
-	GlobalPosObservedUnixNs int64 `json:"global_pos_observed_unix_ns,omitempty"`
-	HeadingObservedUnixNs   int64 `json:"heading_observed_unix_ns,omitempty"`
+	PoseMetadata                 bool  `json:"pose_metadata,omitempty"`
+	HasSysStatus                 bool  `json:"has_sys_status,omitempty"`
+	HasAttitude                  bool  `json:"has_attitude,omitempty"`
+	HasLocalPos                  bool  `json:"has_local_pos,omitempty"`
+	HasGlobalPos                 bool  `json:"has_global_pos,omitempty"`
+	HasHeading                   bool  `json:"has_heading,omitempty"`
+	HasMission                   bool  `json:"has_mission,omitempty"`
+	HasMissionReached            bool  `json:"has_mission_reached,omitempty"`
+	HeartbeatObservedUnixNs      int64 `json:"heartbeat_observed_unix_ns,omitempty"`
+	SysStatusObservedUnixNs      int64 `json:"sys_status_observed_unix_ns,omitempty"`
+	AttitudeObservedUnixNs       int64 `json:"attitude_observed_unix_ns,omitempty"`
+	LocalPosObservedUnixNs       int64 `json:"local_pos_observed_unix_ns,omitempty"`
+	GlobalPosObservedUnixNs      int64 `json:"global_pos_observed_unix_ns,omitempty"`
+	HeadingObservedUnixNs        int64 `json:"heading_observed_unix_ns,omitempty"`
+	MissionObservedUnixNs        int64 `json:"mission_observed_unix_ns,omitempty"`
+	MissionReachedObservedUnixNs int64 `json:"mission_reached_observed_unix_ns,omitempty"`
 }
 
 var (
@@ -120,21 +129,23 @@ func NewVehicleSnapshot(org, platform string, sysid uint8, domain string) (*Vehi
 		return nil, fmt.Errorf("uxsvocab: invalid vehicle domain %q", domain)
 	}
 	return &VehicleSnapshot{
-		Org:           org,
-		Platform:      platform,
-		SysID:         sysid,
-		Title:         defaultVehicleTitle(sysid),
-		Domain:        domain,
-		Authority:     AuthorityMCUFailsafe,
-		CompanionMode: ModeDisarmed,
-		LinkTier:      LinkTierSITLLocal,
-		PoseMetadata:  true,
+		Org:               org,
+		Platform:          platform,
+		SysID:             sysid,
+		Title:             defaultVehicleTitle(sysid),
+		Domain:            domain,
+		Authority:         AuthorityMCUFailsafe,
+		CompanionMode:     ModeDisarmed,
+		LinkTier:          LinkTierSITLLocal,
+		MissionState:      MissionStateUnknown,
+		MissionReachedSeq: MissionUnreachedSeq,
+		PoseMetadata:      true,
 	}, nil
 }
 
 // NewVehicleSnapshotForEndpoint constructs an endpoint-keyed VehicleSnapshot initialized
 // with neutral finite defaults and canonicalized Endpoint (`<addr>:<port>`), minting
-// `<org>.<platform>.robotics.uxs.vehicle.<vkey>` while keeping the constant 22-predicate set.
+// `<org>.<platform>.robotics.uxs.vehicle.<vkey>` while keeping the constant 26-predicate set.
 func NewVehicleSnapshotForEndpoint(org, platform string, peer netip.AddrPort, sysid uint8, domain string) (*VehicleSnapshot, error) {
 	normPeer, err := NormalizeVehicleEndpoint(peer)
 	if err != nil {
@@ -147,16 +158,18 @@ func NewVehicleSnapshotForEndpoint(org, platform string, peer netip.AddrPort, sy
 		return nil, fmt.Errorf("uxsvocab: invalid vehicle domain %q", domain)
 	}
 	return &VehicleSnapshot{
-		Org:           org,
-		Platform:      platform,
-		SysID:         sysid,
-		Endpoint:      normPeer.String(),
-		Title:         defaultVehicleTitle(sysid),
-		Domain:        domain,
-		Authority:     AuthorityMCUFailsafe,
-		CompanionMode: ModeDisarmed,
-		LinkTier:      LinkTierSITLLocal,
-		PoseMetadata:  true,
+		Org:               org,
+		Platform:          platform,
+		SysID:             sysid,
+		Endpoint:          normPeer.String(),
+		Title:             defaultVehicleTitle(sysid),
+		Domain:            domain,
+		Authority:         AuthorityMCUFailsafe,
+		CompanionMode:     ModeDisarmed,
+		LinkTier:          LinkTierSITLLocal,
+		MissionState:      MissionStateUnknown,
+		MissionReachedSeq: MissionUnreachedSeq,
+		PoseMetadata:      true,
 	}, nil
 }
 
@@ -199,8 +212,43 @@ func (s *VehicleSnapshot) Validate() error {
 	if s.Failsafes < 0 || s.CRCErrors < 0 || s.LoopDtUs < 0 || s.MaxLoopDtUs < 0 || s.RTTUs < 0 {
 		return errors.New("uxsvocab: health counters and durations must be non-negative")
 	}
-	if s.HeartbeatObservedUnixNs < 0 || s.SysStatusObservedUnixNs < 0 || s.AttitudeObservedUnixNs < 0 || s.LocalPosObservedUnixNs < 0 || s.GlobalPosObservedUnixNs < 0 || s.HeadingObservedUnixNs < 0 {
+	if s.HeartbeatObservedUnixNs < 0 ||
+		s.SysStatusObservedUnixNs < 0 ||
+		s.AttitudeObservedUnixNs < 0 ||
+		s.LocalPosObservedUnixNs < 0 ||
+		s.GlobalPosObservedUnixNs < 0 ||
+		s.HeadingObservedUnixNs < 0 ||
+		s.MissionObservedUnixNs < 0 ||
+		s.MissionReachedObservedUnixNs < 0 {
 		return errors.New("uxsvocab: domain observation timestamps must be non-negative")
+	}
+	if s.HasMission {
+		if !IsValidMissionState(s.MissionState) {
+			return fmt.Errorf("uxsvocab: invalid mission state %q", s.MissionState)
+		}
+	} else {
+		if s.MissionState != "" && s.MissionState != MissionStateUnknown {
+			return fmt.Errorf("uxsvocab: unmeasured mission state %q must be empty or %q", s.MissionState, MissionStateUnknown)
+		}
+		if s.MissionSeq != 0 || s.MissionTotal != 0 {
+			return fmt.Errorf("uxsvocab: unmeasured mission seq/total (%d, %d) must be (0, 0)", s.MissionSeq, s.MissionTotal)
+		}
+	}
+	if s.MissionSeq < 0 || s.MissionSeq > MaxMissionWireSeq {
+		return fmt.Errorf("uxsvocab: mission_seq %d out of [0, %d]", s.MissionSeq, MaxMissionWireSeq)
+	}
+	if s.MissionTotal < 0 || s.MissionTotal > MaxMissionWireSeq {
+		return fmt.Errorf("uxsvocab: mission_total %d out of [0, %d]", s.MissionTotal, MaxMissionWireSeq)
+	}
+	if s.MissionReachedSeq < MissionUnreachedSeq || s.MissionReachedSeq > MaxMissionWireSeq {
+		return fmt.Errorf("uxsvocab: mission_reached_seq %d out of [%d, %d]", s.MissionReachedSeq, MissionUnreachedSeq, MaxMissionWireSeq)
+	}
+	if s.HasMissionReached {
+		if s.MissionReachedSeq < 0 {
+			return fmt.Errorf("uxsvocab: measured mission_reached_seq %d must be >= 0", s.MissionReachedSeq)
+		}
+	} else if s.MissionReachedSeq > 0 {
+		return fmt.Errorf("uxsvocab: unmeasured mission_reached_seq %d must be %d (or zero-value 0)", s.MissionReachedSeq, MissionUnreachedSeq)
 	}
 
 	for i, v := range s.Quaternion {
@@ -269,9 +317,10 @@ func (s *VehicleSnapshot) UnmarshalJSON(data []byte) error {
 	var base alias
 	aux := struct {
 		*alias
-		Quaternion []*float64 `json:"quaternion"`
-		BodyRates  []*float64 `json:"body_rates"`
-		NED        []*float64 `json:"ned"`
+		Quaternion        []*float64 `json:"quaternion"`
+		BodyRates         []*float64 `json:"body_rates"`
+		NED               []*float64 `json:"ned"`
+		MissionReachedSeq *int       `json:"mission_reached_seq"`
 	}{
 		alias: &base,
 	}
@@ -279,6 +328,14 @@ func (s *VehicleSnapshot) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	next := VehicleSnapshot(base)
+	if !next.HasMission && next.MissionState == "" {
+		next.MissionState = MissionStateUnknown
+	}
+	if aux.MissionReachedSeq != nil {
+		next.MissionReachedSeq = *aux.MissionReachedSeq
+	} else if !next.HasMissionReached {
+		next.MissionReachedSeq = MissionUnreachedSeq
+	}
 	if err := copyStrictFloat64Vector("quaternion", aux.Quaternion, next.Quaternion[:]); err != nil {
 		return err
 	}
@@ -332,7 +389,7 @@ func (s *VehicleSnapshot) EntityID() string {
 	return id
 }
 
-// Triples implements graph.Graphable, emitting the constant 22-predicate producer
+// Triples implements graph.Graphable, emitting the constant 26-predicate producer
 // set in deterministic order without stamping reserved graph.SourceIndexingProfile.
 func (s *VehicleSnapshot) Triples() []message.Triple {
 	entityID := s.EntityID()
@@ -455,11 +512,43 @@ func (s *VehicleSnapshot) Triples() []message.Triple {
 		domainTriple(PredicateKinematicsVy, s.Vy, hasPoseMeta, s.HasLocalPos, s.LocalPosObservedUnixNs, legacyLocal),
 		domainTriple(PredicateKinematicsVz, s.Vz, hasPoseMeta, s.HasLocalPos, s.LocalPosObservedUnixNs, legacyLocal),
 		domainTriple(PredicateKinematicsHeadingDeg, s.HeadingDeg, hasPoseMeta, s.HasHeading, s.HeadingObservedUnixNs, legacyHdg),
+		domainTriple(PredicateMissionState, normalizedMissionState(s.HasMission, s.MissionState), true, s.HasMission, s.MissionObservedUnixNs, false),
+		domainTriple(PredicateMissionSeq, normalizedMissionSeq(s.HasMission, s.MissionSeq), true, s.HasMission, s.MissionObservedUnixNs, false),
+		domainTriple(PredicateMissionTotal, normalizedMissionTotal(s.HasMission, s.MissionTotal), true, s.HasMission, s.MissionObservedUnixNs, false),
+		domainTriple(PredicateMissionReachedSeq, normalizedMissionReachedSeq(s.HasMissionReached, s.MissionReachedSeq), true, s.HasMissionReached, s.MissionReachedObservedUnixNs, false),
 		domainTriple(vocabulary.GeoLocationLatitude, s.Latitude, hasPoseMeta, s.HasGlobalPos, s.GlobalPosObservedUnixNs, legacyGlobal),
 		domainTriple(vocabulary.GeoLocationLongitude, s.Longitude, hasPoseMeta, s.HasGlobalPos, s.GlobalPosObservedUnixNs, legacyGlobal),
 		domainTriple(vocabulary.GeoLocationAltitude, s.Altitude, hasPoseMeta, s.HasGlobalPos, s.GlobalPosObservedUnixNs, legacyGlobal),
 		tripleAt(vocabulary.DCTermsTitle, title, hbTS),
 	}
+}
+
+func normalizedMissionState(hasMission bool, state string) string {
+	if !hasMission || state == "" {
+		return MissionStateUnknown
+	}
+	return state
+}
+
+func normalizedMissionSeq(hasMission bool, seq int) int {
+	if !hasMission {
+		return 0
+	}
+	return seq
+}
+
+func normalizedMissionTotal(hasMission bool, total int) int {
+	if !hasMission {
+		return 0
+	}
+	return total
+}
+
+func normalizedMissionReachedSeq(hasReached bool, seq int) int {
+	if !hasReached {
+		return MissionUnreachedSeq
+	}
+	return seq
 }
 
 // RegisterPayloads registers the `uxs.vehicle.v1` VehicleSnapshot payload with

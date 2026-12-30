@@ -52,7 +52,7 @@ const (
 	// while WS #1 observed !CompanionTrunkHealthy -> CompanionTrunkHealthy recovery and a real failsafe increment.
 	BlackoutEvidenceInferredTrunkDrop = "inferred-trunk-blackout"
 
-	expectedSignalTripleCount = 23
+	expectedSignalTripleCount = 27
 	maxCapturedLogBytes       = 16 * 1024
 
 	defaultStageTimeout   = 12 * time.Second
@@ -94,16 +94,18 @@ type DomainSummary struct {
 
 // Report summarizes a completed closed-loop 3-domain SITL qualification run.
 type Report struct {
-	HTTPBaseURL              string
-	Vehicles                 map[uint8]DomainSummary
-	QuadPeakVelNED           [3]float64
-	QuadRestSpeedMPS         float64
-	QuadDeadmanClampObserved bool
-	RoverPeakSpeedMPS        float64
-	BoatDriftVelNED          [3]float64
-	BoatPreBlackoutFailsafe  int
-	BoatBlackoutFailsafe     int
-	BoatBlackoutEvidence     string
+	HTTPBaseURL                 string
+	Vehicles                    map[uint8]DomainSummary
+	QuadPeakVelNED              [3]float64
+	QuadRestSpeedMPS            float64
+	QuadDeadmanClampObserved    bool
+	RoverPeakSpeedMPS           float64
+	RoverMissionQualified       bool
+	BoatDriftVelNED             [3]float64
+	BoatPreBlackoutFailsafe     int
+	BoatBlackoutFailsafe        int
+	BoatBlackoutEvidence        string
+	SurfaceBoatMissionQualified bool
 }
 
 // ResolveLiveEnvConfig parses live-SITL environment variables, failing closed when
@@ -1066,6 +1068,38 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 		return nil, err
 	}
 
+	// Stage 6: 0xB1 2D integer waypoint mission upload, download, pause, active-run teleop takeover,
+	// resume, completion, set-current reset, and clear across Rover (#2) and SurfaceBoat (#3).
+	if err := qualifyRover2DMissionLifecycle(
+		ctx,
+		httpClient,
+		trimmedBase,
+		obs,
+		admitted[2],
+		stageTimeout,
+		physicsTimeout,
+		pollUntil,
+		submitCommand,
+		awaitVehiclePredicates,
+	); err != nil {
+		return nil, err
+	}
+	if err := qualifySurfaceBoat2DMissionAndTakeover(
+		ctx,
+		httpClient,
+		trimmedBase,
+		obs,
+		admitted[3],
+		stageTimeout,
+		physicsTimeout,
+		pollUntil,
+		submitCommand,
+		awaitVehiclePredicates,
+		selectModeTeleopAndAwaitObs,
+	); err != nil {
+		return nil, err
+	}
+
 	for _, sysid := range []uint8{1, 2, 3} {
 		ds := admitted[sysid]
 		ds.WS1Samples = obs.frameCount(ds.VehicleID)
@@ -1073,16 +1107,18 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 	}
 
 	return &Report{
-		HTTPBaseURL:              trimmedBase,
-		Vehicles:                 admitted,
-		QuadPeakVelNED:           quadPeakVel,
-		QuadRestSpeedMPS:         quadRestSpeed,
-		QuadDeadmanClampObserved: quadClampObserved,
-		RoverPeakSpeedMPS:        roverPeakSpeed,
-		BoatDriftVelNED:          boatRes.driftVel,
-		BoatPreBlackoutFailsafe:  boatRes.preFailsafes,
-		BoatBlackoutFailsafe:     boatRes.postFailsafes,
-		BoatBlackoutEvidence:     boatRes.evidenceKind,
+		HTTPBaseURL:                 trimmedBase,
+		Vehicles:                    admitted,
+		QuadPeakVelNED:              quadPeakVel,
+		QuadRestSpeedMPS:            quadRestSpeed,
+		QuadDeadmanClampObserved:    quadClampObserved,
+		RoverPeakSpeedMPS:           roverPeakSpeed,
+		RoverMissionQualified:       true,
+		BoatDriftVelNED:             boatRes.driftVel,
+		BoatPreBlackoutFailsafe:     boatRes.preFailsafes,
+		BoatBlackoutFailsafe:        boatRes.postFailsafes,
+		BoatBlackoutEvidence:        boatRes.evidenceKind,
+		SurfaceBoatMissionQualified: true,
 	}, nil
 }
 
@@ -1675,6 +1711,447 @@ func qualifyBoatFaultsAndArmLifecycle(
 		postFailsafes: measuredFailsafes,
 		evidenceKind:  evidenceKind,
 	}, nil
+}
+
+func latestGlobalOriginLLA(
+	obs *wsStreamObserver,
+	vehicleID string,
+	timeout time.Duration,
+	pollUntil func(time.Duration, string, func() (bool, error)) error,
+) ([3]float64, error) {
+	var out [3]float64
+	err := pollUntil(timeout, fmt.Sprintf("%s fresh #33 GLOBAL_POSITION_INT sample", vehicleID), func() (bool, error) {
+		frames := obs.latestFrames(vehicleID)
+		for i := len(frames) - 1; i >= 0; i-- {
+			f := frames[i]
+			if f.HasGlobalPos && allFinite3(f.LatLonAlt) {
+				out = f.LatLonAlt
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	return out, err
+}
+
+func deriveNorthWaypoint(originLLA [3]float64, northOffsetM float64, frame string, altM, radiusM float64, yawDeg *float64) (control.MissionWaypoint, error) {
+	lla, err := mocksitl.LocalNEDToLLA([3]float64{northOffsetM, 0, 0}, originLLA)
+	if err != nil {
+		return control.MissionWaypoint{}, err
+	}
+	return control.MissionWaypoint{
+		Frame:         frame,
+		LatE7:         int32(math.Round(lla[0] * 1e7)),
+		LonE7:         int32(math.Round(lla[1] * 1e7)),
+		AltM:          altM,
+		AcceptRadiusM: radiusM,
+		YawDeg:        yawDeg,
+	}, nil
+}
+
+func qualifyRover2DMissionLifecycle(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	obs *wsStreamObserver,
+	rover DomainSummary,
+	stageTimeout time.Duration,
+	physicsTimeout time.Duration,
+	pollUntil func(time.Duration, string, func() (bool, error)) error,
+	submitCommand func(control.CommandRequest, bool) (string, error),
+	awaitVehiclePredicates func(uint8, string, func(map[string]any) (bool, error)) error,
+) error {
+	// Ensure Rover #2 starts stationary in hold-position before sampling live #33 origin.
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+		Action:    control.ActionHoldPosition,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitHorizontalRest(obs, rover.VehicleID, 0.25, physicsTimeout, "Rover #2 pre-mission rest", pollUntil); err != nil {
+		return err
+	}
+
+	curLLA, err := latestGlobalOriginLLA(obs, rover.VehicleID, stageTimeout, pollUntil)
+	if err != nil {
+		return err
+	}
+	yaw90 := 90.0
+	wp0, err := deriveNorthWaypoint(curLLA, 3.0, control.MissionFrameGlobalRelativeAltInt, 0, 0.8, nil)
+	if err != nil {
+		return err
+	}
+	wp1, err := deriveNorthWaypoint(curLLA, 6.0, control.MissionFrameGlobalInt, math.Round(curLLA[2]), 0.8, &yaw90)
+	if err != nil {
+		return err
+	}
+
+	// 1. Upload 2-waypoint plan -> SKG projects not-started, seq=0, total=2, reachedseq=-1.
+	upCode, upRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionUploadFrontDoorPath, control.MissionUploadRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+		Items:     []control.MissionWaypoint{wp0, wp1},
+	})
+	if err != nil {
+		return err
+	}
+	if upCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: Rover #2 mission upload status=%d body=%s", upCode, string(upRaw))
+	}
+	if err := awaitVehiclePredicates(rover.SysID, "uploaded not-started 2-waypoint mission", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNotStarted &&
+			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
+			asInt(tr[uxsvocab.PredicateMissionTotal]) == 2 &&
+			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+	}); err != nil {
+		return err
+	}
+
+	// 2. Rover-only lossless download round-trip (nil <-> NaN yaw_deg, finite yaw_deg, both frames, exact degE7).
+	dlCode, dlRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionDownloadFrontDoorPath, control.MissionDownloadRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+	})
+	if err != nil {
+		return err
+	}
+	if dlCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: Rover #2 mission download status=%d body=%s", dlCode, string(dlRaw))
+	}
+	var dlEnv control.Envelope[control.MissionDownloadResult]
+	if err := json.Unmarshal(dlRaw, &dlEnv); err != nil || !dlEnv.OK || dlEnv.Result == nil || dlEnv.Result.Count != 2 || len(dlEnv.Result.Items) != 2 {
+		return fmt.Errorf("sitldrift: Rover #2 decode mission download: err=%v body=%s", err, string(dlRaw))
+	}
+	got0, got1 := dlEnv.Result.Items[0], dlEnv.Result.Items[1]
+	if got0.Frame != wp0.Frame || got0.LatE7 != wp0.LatE7 || got0.LonE7 != wp0.LonE7 || got0.YawDeg != nil ||
+		math.Abs(got0.AcceptRadiusM-0.8) > 1e-4 {
+		return fmt.Errorf("sitldrift: Rover #2 downloaded item[0] = %+v, want %+v (nil yaw_deg)", got0, wp0)
+	}
+	if got1.Frame != wp1.Frame || got1.LatE7 != wp1.LatE7 || got1.LonE7 != wp1.LonE7 ||
+		got1.YawDeg == nil || math.Abs(*got1.YawDeg-90.0) > 1e-4 || math.Abs(got1.AcceptRadiusM-0.8) > 1e-4 {
+		return fmt.Errorf("sitldrift: Rover #2 downloaded item[1] = %+v, want %+v (yaw_deg=90)", got1, wp1)
+	}
+
+	// 3. Start mission -> active + motion, verify Running #45 clear denial (409 mission_denied),
+	//    observe #46(0) progress, then execute manual mission-pause -> paused + rest.
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+		Action:    control.ActionMissionStart,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(rover.SysID, "mission active", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateActive &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return err
+	}
+
+	denyCode, denyRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionClearFrontDoorPath, control.MissionClearRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+	})
+	if err != nil {
+		return err
+	}
+	if denyCode != http.StatusConflict || !strings.Contains(string(denyRaw), "mission_denied") {
+		return fmt.Errorf("sitldrift: Rover #2 clear while Running = (%d, %s), want 409 mission_denied", denyCode, string(denyRaw))
+	}
+
+	if err := pollUntil(physicsTimeout, "Rover #2 #46(0) waypoint 0 reached", func() (bool, error) {
+		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", rover.EntityID)
+		if gErr != nil {
+			return false, gErr
+		}
+		return asInt(triples[uxsvocab.PredicateMissionReachedSeq]) >= 0 &&
+			asInt(triples[uxsvocab.PredicateMissionSeq]) == 1, nil
+	}); err != nil {
+		return err
+	}
+
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+		Action:    control.ActionMissionPause,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(rover.SysID, "manual mission-pause -> paused / hold-position", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStatePaused &&
+			tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous &&
+			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == 0, nil
+	}); err != nil {
+		return err
+	}
+	if err := awaitHorizontalRest(obs, rover.VehicleID, 0.25, physicsTimeout, "Rover #2 manual mission-pause rest", pollUntil); err != nil {
+		return err
+	}
+
+	// 4. Resume via mission-continue -> #46(1) + complete + hold-position rest, then clear -> no-mission (total=65535) and empty download.
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+		Action:    control.ActionMissionContinue,
+	}, false); err != nil {
+		return err
+	}
+	if err := pollUntil(physicsTimeout, "Rover #2 #46(1) + mission complete", func() (bool, error) {
+		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", rover.EntityID)
+		if gErr != nil {
+			return false, gErr
+		}
+		return triples[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateComplete &&
+			asInt(triples[uxsvocab.PredicateMissionReachedSeq]) == 1 &&
+			triples[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			triples[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return err
+	}
+	if err := awaitHorizontalRest(obs, rover.VehicleID, 0.25, physicsTimeout, "Rover #2 mission complete rest", pollUntil); err != nil {
+		return err
+	}
+
+	clrCode, clrRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionClearFrontDoorPath, control.MissionClearRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+	})
+	if err != nil {
+		return err
+	}
+	if clrCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: Rover #2 mission clear status=%d body=%s", clrCode, string(clrRaw))
+	}
+	if err := awaitVehiclePredicates(rover.SysID, "cleared no-mission (total=65535, reachedseq=-1)", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNoMission &&
+			asInt(tr[uxsvocab.PredicateMissionTotal]) == 65535 &&
+			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
+			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+	}); err != nil {
+		return err
+	}
+
+	emptyCode, emptyRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionDownloadFrontDoorPath, control.MissionDownloadRequest{
+		VehicleID: rover.VehicleID,
+		SysID:     rover.SysID,
+	})
+	if err != nil {
+		return err
+	}
+	if emptyCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: Rover #2 post-clear download status=%d body=%s", emptyCode, string(emptyRaw))
+	}
+	var emptyEnv control.Envelope[control.MissionDownloadResult]
+	if err := json.Unmarshal(emptyRaw, &emptyEnv); err != nil || !emptyEnv.OK || emptyEnv.Result == nil ||
+		emptyEnv.Result.Count != 0 || len(emptyEnv.Result.Items) != 0 {
+		return fmt.Errorf("sitldrift: Rover #2 post-clear download = (%+v, %v), want count=0 items=[]", emptyEnv, err)
+	}
+	return nil
+}
+
+func qualifySurfaceBoat2DMissionAndTakeover(
+	ctx context.Context,
+	httpClient *http.Client,
+	baseURL string,
+	obs *wsStreamObserver,
+	boat DomainSummary,
+	stageTimeout time.Duration,
+	physicsTimeout time.Duration,
+	pollUntil func(time.Duration, string, func() (bool, error)) error,
+	submitCommand func(control.CommandRequest, bool) (string, error),
+	awaitVehiclePredicates func(uint8, string, func(map[string]any) (bool, error)) error,
+	selectModeTeleopAndAwaitObs func(DomainSummary) (teleopEngageObservation, error),
+) error {
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Action:    control.ActionHoldPosition,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.25, physicsTimeout, "SurfaceBoat #3 pre-mission rest", pollUntil); err != nil {
+		return err
+	}
+
+	curLLA, err := latestGlobalOriginLLA(obs, boat.VehicleID, stageTimeout, pollUntil)
+	if err != nil {
+		return err
+	}
+	wp0, err := deriveNorthWaypoint(curLLA, 2.5, control.MissionFrameGlobalRelativeAltInt, 0, 0.8, nil)
+	if err != nil {
+		return err
+	}
+	wp1, err := deriveNorthWaypoint(curLLA, 4.5, control.MissionFrameGlobalRelativeAltInt, 0, 0.8, nil)
+	if err != nil {
+		return err
+	}
+
+	// 1. Upload 2-waypoint plan -> not-started, then mission-start -> active + Northward cruise motion.
+	upCode, upRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionUploadFrontDoorPath, control.MissionUploadRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Items:     []control.MissionWaypoint{wp0, wp1},
+	})
+	if err != nil {
+		return err
+	}
+	if upCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: SurfaceBoat #3 mission upload status=%d body=%s", upCode, string(upRaw))
+	}
+	if err := awaitVehiclePredicates(boat.SysID, "uploaded not-started 2-waypoint mission", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNotStarted &&
+			asInt(tr[uxsvocab.PredicateMissionTotal]) == 2, nil
+	}); err != nil {
+		return err
+	}
+
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Action:    control.ActionMissionStart,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(boat.SysID, "mission active", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateActive &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return err
+	}
+	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 active mission North velocity > 0.4 m/s", func() (bool, error) {
+		frames := obs.latestFrames(boat.VehicleID)
+		if len(frames) == 0 {
+			return false, nil
+		}
+		return frames[len(frames)-1].NEDVel[0] > 0.4, nil
+	}); err != nil {
+		return err
+	}
+
+	// 2. SurfaceBoat-only active-run teleop takeover: switch mode-teleop directly while active (Running),
+	//    stream #84 Eastward nudges, stop streaming for > 300 ms, and verify stationary hold-position /
+	//    companion-autonomous with paused mission state and NO auto-resume.
+	takeoverObs, err := selectModeTeleopAndAwaitObs(boat)
+	if err != nil {
+		return err
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		nudge := buildTeleopNudge(boat, "boat-mission-takeover", seq, takeoverObs, control.FrameLocalNED, 0.0, 1.2, 0.0, 0.0)
+		code, raw, pErr := postJSON(ctx, httpClient, baseURL, control.TeleopFrontDoorPath, nudge)
+		if pErr != nil {
+			return pErr
+		}
+		if code != http.StatusOK {
+			return fmt.Errorf("sitldrift: SurfaceBoat #3 takeover teleop seq=%d status=%d body=%s", seq, code, string(raw))
+		}
+		if seq < 4 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(teleopStreamInterval):
+			}
+		}
+	}
+
+	// Wait > 300 ms past bbops lease expiry without sending hold-position or mission-pause:
+	// vehicle must settle into hold-position / companion-autonomous with mission state == paused at rest.
+	if err := awaitVehiclePredicates(boat.SysID, "post-takeover release hold-position / companion-autonomous / paused", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStatePaused &&
+			tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return err
+	}
+	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.25, physicsTimeout, "SurfaceBoat #3 post-takeover release rest", pollUntil); err != nil {
+		return err
+	}
+	// Dwell > 300 ms after release rest to prove the vehicle does NOT auto-resume without mission-continue.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(340 * time.Millisecond):
+	}
+	postDwellTriples, err := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", boat.EntityID)
+	if err != nil {
+		return err
+	}
+	if postDwellTriples[uxsvocab.PredicateMissionState] != uxsvocab.MissionStatePaused ||
+		postDwellTriples[uxsvocab.PredicateModeCompanion] != uxsvocab.ModeHoldPosition ||
+		postDwellTriples[uxsvocab.PredicateAuthorityState] != uxsvocab.AuthorityCompanionAutonomous {
+		return fmt.Errorf("sitldrift: SurfaceBoat #3 auto-resumed or left autonomous hold after >300ms takeover release: state=%v mode=%v auth=%v",
+			postDwellTriples[uxsvocab.PredicateMissionState],
+			postDwellTriples[uxsvocab.PredicateModeCompanion],
+			postDwellTriples[uxsvocab.PredicateAuthorityState])
+	}
+	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.25, physicsTimeout, "SurfaceBoat #3 stationary hold dwell check", pollUntil); err != nil {
+		return err
+	}
+
+	// 3. Resume via mission-continue -> reach WP0 (#46(0)) -> reach WP1 (#46(1)) + complete.
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Action:    control.ActionMissionContinue,
+	}, false); err != nil {
+		return err
+	}
+	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(0) waypoint 0 reached", func() (bool, error) {
+		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", boat.EntityID)
+		if gErr != nil {
+			return false, gErr
+		}
+		return asInt(triples[uxsvocab.PredicateMissionReachedSeq]) >= 0, nil
+	}); err != nil {
+		return err
+	}
+	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(1) + mission complete", func() (bool, error) {
+		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", boat.EntityID)
+		if gErr != nil {
+			return false, gErr
+		}
+		return triples[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateComplete &&
+			asInt(triples[uxsvocab.PredicateMissionReachedSeq]) == 1 &&
+			triples[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			triples[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
+		return err
+	}
+
+	// 4. SurfaceBoat-only mission-set-current(seq=-1, reset=1) resets complete -> paused (preserving current seq=1), then clear -> no-mission (65535).
+	if _, err := submitCommand(control.CommandRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+		Action:    control.ActionMissionSetCurrent,
+		Param1:    -1,
+		Param2:    1,
+	}, false); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(boat.SysID, "mission-set-current(-1, 1) complete -> paused seq=1", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStatePaused &&
+			asInt(tr[uxsvocab.PredicateMissionSeq]) == 1, nil
+	}); err != nil {
+		return err
+	}
+
+	clrCode, clrRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionClearFrontDoorPath, control.MissionClearRequest{
+		VehicleID: boat.VehicleID,
+		SysID:     boat.SysID,
+	})
+	if err != nil {
+		return err
+	}
+	if clrCode != http.StatusOK {
+		return fmt.Errorf("sitldrift: SurfaceBoat #3 mission clear status=%d body=%s", clrCode, string(clrRaw))
+	}
+	return awaitVehiclePredicates(boat.SysID, "cleared no-mission (total=65535, reachedseq=-1)", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNoMission &&
+			asInt(tr[uxsvocab.PredicateMissionTotal]) == 65535 &&
+			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
+			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+	})
 }
 
 // EvaluateOrderedBlackoutHistory scans post-command WS #1 TransitionEvents in arrival

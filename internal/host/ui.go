@@ -138,7 +138,11 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 					wsRoutes.Control.ServeStatus(w, r)
 					return
 				}
-				if normalizedPath == control.CommandFrontDoorPath || normalizedPath == control.TeleopFrontDoorPath {
+				if normalizedPath == control.CommandFrontDoorPath ||
+					normalizedPath == control.TeleopFrontDoorPath ||
+					normalizedPath == control.MissionUploadFrontDoorPath ||
+					normalizedPath == control.MissionDownloadFrontDoorPath ||
+					normalizedPath == control.MissionClearFrontDoorPath {
 					if r.Method != http.MethodPost {
 						w.Header().Set("Allow", http.MethodPost)
 						http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -153,11 +157,18 @@ func NewUIMiddleware(uiDir string, isReady func() bool, wsRoutes WebSocketProxyR
 						next.ServeHTTP(w, r)
 						return
 					}
-					if normalizedPath == control.CommandFrontDoorPath {
+					switch normalizedPath {
+					case control.CommandFrontDoorPath:
 						wsRoutes.Control.ServeCommand(w, r, wsRoutes.ShutdownCtx)
-						return
+					case control.TeleopFrontDoorPath:
+						wsRoutes.Control.ServeTeleop(w, r, wsRoutes.ShutdownCtx)
+					case control.MissionUploadFrontDoorPath:
+						wsRoutes.Control.ServeMissionUpload(w, r, wsRoutes.ShutdownCtx)
+					case control.MissionDownloadFrontDoorPath:
+						wsRoutes.Control.ServeMissionDownload(w, r, wsRoutes.ShutdownCtx)
+					case control.MissionClearFrontDoorPath:
+						wsRoutes.Control.ServeMissionClear(w, r, wsRoutes.ShutdownCtx)
 					}
-					wsRoutes.Control.ServeTeleop(w, r, wsRoutes.ShutdownCtx)
 					return
 				}
 				next.ServeHTTP(w, r)
