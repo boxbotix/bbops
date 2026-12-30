@@ -6099,6 +6099,85 @@ func TestTrackerAndComponentMissionIngestAndReplyRouting(t *testing.T) {
 		if !outGapItem.Accepted || outGapItem.MissionReply == nil || !outGapItem.MissionReply.OrderUncertain {
 			t.Fatalf("100-delta #73 outcome = %+v, want OrderUncertain=true", outGapItem)
 		}
+
+		// Wrap-around HasUnseenPriorWrap / PriorWrapOrder & >256-packet backward-reorder seenSeqOrder updates:
+		// Admit fresh vehicle #4 on peerA, hold back slot seq=35 while advancing >256 packets, and verify:
+		//  1) 192..255-lagged reply on unseen seq=35 (delta in 1..64) reports HasUnseenPriorWrap=true, PriorWrapOrder=35,
+		//     and does NOT jump seqStreamPos when delta > 1;
+		//  2) an already-seen slot from the prior wrap (seq=36) reports HasUnseenPriorWrap=false;
+		//  3) a backward-reordered telemetry packet in cycle 2 (>256) updates seenSeqOrder[seq] across cycles so cycle 3
+		//     sees HasUnseenPriorWrap=false on that reordered slot.
+		trWrap, err := NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker wrap: %v", err)
+		}
+		wrapT := curT
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{SystemID: 4, ComponentID: 1, Sequence: 1, Message: hbRover}, peerA, wrapT, wrapT)
+		for pos := 2; pos <= 260; pos++ {
+			seq := uint8(pos)
+			if pos == 35 {
+				continue // Leave position 35 (seq=35) unseen in cycle 1!
+			}
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: seq,
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		// At pos=260 (lastStreamSeq=4), seq=35 has delta=31 (<= 64, fwdPos=291, prevPos=35 unseen):
+		// HasUnseenPriorWrap MUST be true with PriorWrapOrder=35, and StreamHeadBefore=260 MUST NOT jump to 291!
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		outUnseenWrap := trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: 35,
+			Message: mavcodec.MissionCount{Count: 0, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerA, wrapT, wrapT)
+		if !outUnseenWrap.Accepted || outUnseenWrap.MissionReply == nil ||
+			!outUnseenWrap.MissionReply.HasUnseenPriorWrap ||
+			outUnseenWrap.MissionReply.PriorWrapOrder != 35 ||
+			outUnseenWrap.MissionReply.StreamHeadBefore != 260 {
+			t.Fatalf("unseen prior wrap #44 outcome = %+v, want HasUnseenPriorWrap=true PriorWrapOrder=35 StreamHeadBefore=260", outUnseenWrap.MissionReply)
+		}
+		if tgt4, ok := trWrap.ActuationTarget(4); !ok || tgt4.PacketOrder != 260 {
+			t.Fatalf("unseen prior wrap delta=31 jumped seqStreamPos: got PacketOrder=%d, want 260", tgt4.PacketOrder)
+		}
+
+		// Advance normally to pos=291 (seq=35 seen in cycle 2), skip pos=296 (seq=40) and deliver pos=297 (seq=41) first,
+		// then deliver backward-reordered pos=296 (seq=40) in cycle 2 (updating seenSeqOrder[40] from 40 -> 296!).
+		for pos := 261; pos <= 295; pos++ {
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: uint8(pos),
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		// At pos=291 (seq=35), next reply at pos=296 (seq=40, wait: first check seen seq=36 at pos=292 had seenSeqOrder[36]=36).
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(297 & 0xff),
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peerA, wrapT, wrapT)
+		wrapT = wrapT.Add(2 * time.Millisecond)
+		_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(296 & 0xff),
+			Message: mavcodec.AttitudeQuaternion{Q1: 1},
+		}, peerA, wrapT, wrapT)
+		// Now advance 255 more packets to pos=551 (seq=uint8(551&0xff)=39), and deliver fresh mission reply at pos=552 (seq=40, delta=1):
+		// Because backward-reordered pos=296 updated seenSeqOrder[40]=296 (== 552-256), HasUnseenPriorWrap MUST be false!
+		for pos := 298; pos <= 551; pos++ {
+			wrapT = wrapT.Add(5 * time.Millisecond)
+			_ = trWrap.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 4, ComponentID: 1, Sequence: uint8(pos),
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peerA, wrapT, wrapT)
+		}
+		wrapT = wrapT.Add(5 * time.Millisecond)
+		outReorderedSeen := trWrap.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 4, ComponentID: 1, Sequence: uint8(552 & 0xff),
+			Message: mavcodec.MissionCount{Count: 1, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner},
+		}, peerA, wrapT, wrapT)
+		if !outReorderedSeen.Accepted || outReorderedSeen.MissionReply == nil || outReorderedSeen.MissionReply.HasUnseenPriorWrap {
+			t.Fatalf("cycle-3 reply after cycle-2 backward-reordered telemetry = %+v, want HasUnseenPriorWrap=false", outReorderedSeen.MissionReply)
+		}
 	})
 
 	t.Run("signed Component routes verified #44/#47/#51/#73 replies with SigTimestamp and returns outbound SendFrameWithTimestamp", func(t *testing.T) {

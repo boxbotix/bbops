@@ -654,7 +654,7 @@ type retiredControlSession struct {
 }
 
 type sessionEgressGate struct {
-	mu   sync.Mutex
+	ch   chan struct{}
 	refs int
 }
 
@@ -1247,30 +1247,80 @@ func (s *Service) resolveNewRequestTarget(rawVehicleID string, rawSysID uint8, f
 	return vk, sysid, tgt, true, nil
 }
 
-func (s *Service) acquireEgressGate(vkey string) func() {
+func (s *Service) getOrCreateEgressGate(vkey string) *sessionEgressGate {
 	s.egressGateMu.Lock()
+	defer s.egressGateMu.Unlock()
 	gate := s.egressGates[vkey]
 	if gate == nil {
-		gate = &sessionEgressGate{}
+		ch := make(chan struct{}, 1)
+		ch <- struct{}{}
+		gate = &sessionEgressGate{ch: ch}
 		s.egressGates[vkey] = gate
 	}
 	gate.refs++
-	s.egressGateMu.Unlock()
+	return gate
+}
 
-	gate.mu.Lock()
+func (s *Service) releaseEgressGateRef(vkey string, gate *sessionEgressGate, unlockToken bool) {
+	if unlockToken {
+		gate.ch <- struct{}{}
+	}
+	s.egressGateMu.Lock()
+	gate.refs--
+	if gate.refs <= 0 && s.egressGates[vkey] == gate {
+		delete(s.egressGates, vkey)
+	}
+	s.egressGateMu.Unlock()
+}
+
+func (s *Service) acquireEgressGate(vkey string) func() {
+	gate := s.getOrCreateEgressGate(vkey)
+	<-gate.ch
 	var released atomic.Bool
 	return func() {
 		if !released.CompareAndSwap(false, true) {
 			return
 		}
-		gate.mu.Unlock()
-		s.egressGateMu.Lock()
-		gate.refs--
-		if gate.refs <= 0 && s.egressGates[vkey] == gate {
-			delete(s.egressGates, vkey)
-		}
-		s.egressGateMu.Unlock()
+		s.releaseEgressGateRef(vkey, gate, true)
 	}
+}
+
+func (s *Service) acquireEgressGateWithContext(ctx context.Context, vkey string, abortCh <-chan error) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	gate := s.getOrCreateEgressGate(vkey)
+	if ctx == nil {
+		select {
+		case <-gate.ch:
+		case err := <-abortCh:
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, err
+		}
+	} else {
+		select {
+		case <-ctx.Done():
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, ctx.Err()
+		case err := <-abortCh:
+			s.releaseEgressGateRef(vkey, gate, false)
+			return nil, err
+		case <-gate.ch:
+		}
+		if err := ctx.Err(); err != nil {
+			s.releaseEgressGateRef(vkey, gate, true)
+			return nil, err
+		}
+	}
+	var released atomic.Bool
+	return func() {
+		if !released.CompareAndSwap(false, true) {
+			return
+		}
+		s.releaseEgressGateRef(vkey, gate, true)
+	}, nil
 }
 
 func (s *Service) isRetiredSessionLocked(vkey string, sessionGen uint64) bool {

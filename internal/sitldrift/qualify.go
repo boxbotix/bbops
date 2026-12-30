@@ -1778,11 +1778,11 @@ func qualifyRover2DMissionLifecycle(
 		return err
 	}
 	yaw90 := 90.0
-	wp0, err := deriveNorthWaypoint(curLLA, 3.0, control.MissionFrameGlobalRelativeAltInt, 0, 0.8, nil)
+	wp0, err := deriveNorthWaypoint(curLLA, 3.0, control.MissionFrameGlobalRelativeAltInt, 2.5, 0.8, nil)
 	if err != nil {
 		return err
 	}
-	wp1, err := deriveNorthWaypoint(curLLA, 6.0, control.MissionFrameGlobalInt, math.Round(curLLA[2]), 0.8, &yaw90)
+	wp1, err := deriveNorthWaypoint(curLLA, 6.0, control.MissionFrameGlobalInt, math.Round(curLLA[2])+1.5, 0.8, &yaw90)
 	if err != nil {
 		return err
 	}
@@ -1801,14 +1801,14 @@ func qualifyRover2DMissionLifecycle(
 	}
 	if err := awaitVehiclePredicates(rover.SysID, "uploaded not-started 2-waypoint mission", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNotStarted &&
-			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
-			asInt(tr[uxsvocab.PredicateMissionTotal]) == 2 &&
-			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionSeq, 0) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionTotal, 2) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionReachedSeq, -1), nil
 	}); err != nil {
 		return err
 	}
 
-	// 2. Rover-only lossless download round-trip (nil <-> NaN yaw_deg, finite yaw_deg, both frames, exact degE7).
+	// 2. Rover-only lossless download round-trip (seq, frame, degE7, alt_m, accept_radius_m, nil <-> NaN and finite yaw_deg).
 	dlCode, dlRaw, err := postJSON(ctx, httpClient, baseURL, control.MissionDownloadFrontDoorPath, control.MissionDownloadRequest{
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
@@ -1824,17 +1824,22 @@ func qualifyRover2DMissionLifecycle(
 		return fmt.Errorf("sitldrift: Rover #2 decode mission download: err=%v body=%s", err, string(dlRaw))
 	}
 	got0, got1 := dlEnv.Result.Items[0], dlEnv.Result.Items[1]
-	if got0.Frame != wp0.Frame || got0.LatE7 != wp0.LatE7 || got0.LonE7 != wp0.LonE7 || got0.YawDeg != nil ||
-		math.Abs(got0.AcceptRadiusM-0.8) > 1e-4 {
-		return fmt.Errorf("sitldrift: Rover #2 downloaded item[0] = %+v, want %+v (nil yaw_deg)", got0, wp0)
+	if got0.Seq == nil || *got0.Seq != 0 ||
+		got0.Frame != wp0.Frame || got0.LatE7 != wp0.LatE7 || got0.LonE7 != wp0.LonE7 ||
+		math.Abs(got0.AltM-wp0.AltM) > 1e-4 ||
+		got0.YawDeg != nil || math.Abs(got0.AcceptRadiusM-wp0.AcceptRadiusM) > 1e-4 {
+		return fmt.Errorf("sitldrift: Rover #2 downloaded item[0] = %+v, want %+v (seq=0, nil yaw_deg)", got0, wp0)
 	}
-	if got1.Frame != wp1.Frame || got1.LatE7 != wp1.LatE7 || got1.LonE7 != wp1.LonE7 ||
-		got1.YawDeg == nil || math.Abs(*got1.YawDeg-90.0) > 1e-4 || math.Abs(got1.AcceptRadiusM-0.8) > 1e-4 {
-		return fmt.Errorf("sitldrift: Rover #2 downloaded item[1] = %+v, want %+v (yaw_deg=90)", got1, wp1)
+	if got1.Seq == nil || *got1.Seq != 1 ||
+		got1.Frame != wp1.Frame || got1.LatE7 != wp1.LatE7 || got1.LonE7 != wp1.LonE7 ||
+		math.Abs(got1.AltM-wp1.AltM) > 1e-4 ||
+		got1.YawDeg == nil || math.Abs(*got1.YawDeg-90.0) > 1e-4 || math.Abs(got1.AcceptRadiusM-wp1.AcceptRadiusM) > 1e-4 {
+		return fmt.Errorf("sitldrift: Rover #2 downloaded item[1] = %+v, want %+v (seq=1, yaw_deg=90)", got1, wp1)
 	}
 
 	// 3. Start mission -> active + motion, verify Running #45 clear denial (409 mission_denied),
-	//    observe #46(0) progress, then execute manual mission-pause -> paused + rest.
+	//    observe explicit #46(0) progress, then execute manual mission-pause -> paused + rest.
+	roverMissionEventStart := len(obs.events(rover.VehicleID))
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
@@ -1860,15 +1865,28 @@ func qualifyRover2DMissionLifecycle(
 		return fmt.Errorf("sitldrift: Rover #2 clear while Running = (%d, %s), want 409 mission_denied", denyCode, string(denyRaw))
 	}
 
-	if err := pollUntil(physicsTimeout, "Rover #2 #46(0) waypoint 0 reached", func() (bool, error) {
+	var roverOrderErr error
+	roverStep0Err := pollUntil(physicsTimeout, "Rover #2 #46(0) waypoint 0 reached", func() (bool, error) {
+		seen0, _, ordErr := EvaluateOrderedMissionItemReached(obs.events(rover.VehicleID)[roverMissionEventStart:])
+		if ordErr != nil {
+			roverOrderErr = ordErr
+			return true, nil
+		}
+		if !seen0 {
+			return false, nil
+		}
 		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", rover.EntityID)
 		if gErr != nil {
 			return false, gErr
 		}
-		return asInt(triples[uxsvocab.PredicateMissionReachedSeq]) >= 0 &&
-			asInt(triples[uxsvocab.PredicateMissionSeq]) == 1, nil
-	}); err != nil {
-		return err
+		return HasExactInt(triples, uxsvocab.PredicateMissionReachedSeq, 0) &&
+			HasExactInt(triples, uxsvocab.PredicateMissionSeq, 1), nil
+	})
+	if roverOrderErr != nil {
+		return roverOrderErr
+	}
+	if roverStep0Err != nil {
+		return roverStep0Err
 	}
 
 	if _, err := submitCommand(control.CommandRequest{
@@ -1882,7 +1900,7 @@ func qualifyRover2DMissionLifecycle(
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStatePaused &&
 			tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
 			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous &&
-			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == 0, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionReachedSeq, 0), nil
 	}); err != nil {
 		return err
 	}
@@ -1890,7 +1908,7 @@ func qualifyRover2DMissionLifecycle(
 		return err
 	}
 
-	// 4. Resume via mission-continue -> #46(1) + complete + hold-position rest, then clear -> no-mission (total=65535) and empty download.
+	// 4. Resume via mission-continue -> ordered #46(0) then #46(1) + complete + hold-position rest, then clear -> no-mission (total=65535) and empty download.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
@@ -1898,17 +1916,29 @@ func qualifyRover2DMissionLifecycle(
 	}, false); err != nil {
 		return err
 	}
-	if err := pollUntil(physicsTimeout, "Rover #2 #46(1) + mission complete", func() (bool, error) {
+	roverStep1Err := pollUntil(physicsTimeout, "Rover #2 #46(1) + mission complete", func() (bool, error) {
+		_, seen0Then1, ordErr := EvaluateOrderedMissionItemReached(obs.events(rover.VehicleID)[roverMissionEventStart:])
+		if ordErr != nil {
+			roverOrderErr = ordErr
+			return true, nil
+		}
+		if !seen0Then1 {
+			return false, nil
+		}
 		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", rover.EntityID)
 		if gErr != nil {
 			return false, gErr
 		}
 		return triples[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateComplete &&
-			asInt(triples[uxsvocab.PredicateMissionReachedSeq]) == 1 &&
+			HasExactInt(triples, uxsvocab.PredicateMissionReachedSeq, 1) &&
 			triples[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
 			triples[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
-	}); err != nil {
-		return err
+	})
+	if roverOrderErr != nil {
+		return roverOrderErr
+	}
+	if roverStep1Err != nil {
+		return roverStep1Err
 	}
 	if err := awaitHorizontalRest(obs, rover.VehicleID, 0.25, physicsTimeout, "Rover #2 mission complete rest", pollUntil); err != nil {
 		return err
@@ -1926,9 +1956,9 @@ func qualifyRover2DMissionLifecycle(
 	}
 	if err := awaitVehiclePredicates(rover.SysID, "cleared no-mission (total=65535, reachedseq=-1)", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNoMission &&
-			asInt(tr[uxsvocab.PredicateMissionTotal]) == 65535 &&
-			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
-			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionTotal, 65535) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionSeq, 0) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionReachedSeq, -1), nil
 	}); err != nil {
 		return err
 	}
@@ -2002,11 +2032,14 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "uploaded not-started 2-waypoint mission", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNotStarted &&
-			asInt(tr[uxsvocab.PredicateMissionTotal]) == 2, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionSeq, 0) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionTotal, 2) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionReachedSeq, -1), nil
 	}); err != nil {
 		return err
 	}
 
+	boatMissionEventStart := len(obs.events(boat.VehicleID))
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
@@ -2089,7 +2122,7 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 		return err
 	}
 
-	// 3. Resume via mission-continue -> reach WP0 (#46(0)) -> reach WP1 (#46(1)) + complete.
+	// 3. Resume via mission-continue -> require observed ordered #46(0) (exact reachedseq == 0) then #46(1) + complete.
 	if _, err := submitCommand(control.CommandRequest{
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
@@ -2097,26 +2130,51 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 	}, false); err != nil {
 		return err
 	}
-	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(0) waypoint 0 reached", func() (bool, error) {
+	var boatOrderErr error
+	boatStep0Err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(0) waypoint 0 reached", func() (bool, error) {
+		seen0, _, ordErr := EvaluateOrderedMissionItemReached(obs.events(boat.VehicleID)[boatMissionEventStart:])
+		if ordErr != nil {
+			boatOrderErr = ordErr
+			return true, nil
+		}
+		if !seen0 {
+			return false, nil
+		}
 		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", boat.EntityID)
 		if gErr != nil {
 			return false, gErr
 		}
-		return asInt(triples[uxsvocab.PredicateMissionReachedSeq]) >= 0, nil
-	}); err != nil {
-		return err
+		return HasExactInt(triples, uxsvocab.PredicateMissionReachedSeq, 0), nil
+	})
+	if boatOrderErr != nil {
+		return boatOrderErr
 	}
-	if err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(1) + mission complete", func() (bool, error) {
+	if boatStep0Err != nil {
+		return boatStep0Err
+	}
+	boatStep1Err := pollUntil(physicsTimeout, "SurfaceBoat #3 #46(1) + mission complete", func() (bool, error) {
+		_, seen0Then1, ordErr := EvaluateOrderedMissionItemReached(obs.events(boat.VehicleID)[boatMissionEventStart:])
+		if ordErr != nil {
+			boatOrderErr = ordErr
+			return true, nil
+		}
+		if !seen0Then1 {
+			return false, nil
+		}
 		triples, gErr := queryEntityTriples(ctx, httpClient, baseURL+"/graph-gateway/graphql", boat.EntityID)
 		if gErr != nil {
 			return false, gErr
 		}
 		return triples[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateComplete &&
-			asInt(triples[uxsvocab.PredicateMissionReachedSeq]) == 1 &&
+			HasExactInt(triples, uxsvocab.PredicateMissionReachedSeq, 1) &&
 			triples[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
 			triples[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
-	}); err != nil {
-		return err
+	})
+	if boatOrderErr != nil {
+		return boatOrderErr
+	}
+	if boatStep1Err != nil {
+		return boatStep1Err
 	}
 
 	// 4. SurfaceBoat-only mission-set-current(seq=-1, reset=1) resets complete -> paused (preserving current seq=1), then clear -> no-mission (65535).
@@ -2131,7 +2189,7 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "mission-set-current(-1, 1) complete -> paused seq=1", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStatePaused &&
-			asInt(tr[uxsvocab.PredicateMissionSeq]) == 1, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionSeq, 1), nil
 	}); err != nil {
 		return err
 	}
@@ -2148,9 +2206,9 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 	}
 	return awaitVehiclePredicates(boat.SysID, "cleared no-mission (total=65535, reachedseq=-1)", func(tr map[string]any) (bool, error) {
 		return tr[uxsvocab.PredicateMissionState] == uxsvocab.MissionStateNoMission &&
-			asInt(tr[uxsvocab.PredicateMissionTotal]) == 65535 &&
-			asInt(tr[uxsvocab.PredicateMissionSeq]) == 0 &&
-			asInt(tr[uxsvocab.PredicateMissionReachedSeq]) == -1, nil
+			HasExactInt(tr, uxsvocab.PredicateMissionTotal, 65535) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionSeq, 0) &&
+			HasExactInt(tr, uxsvocab.PredicateMissionReachedSeq, -1), nil
 	})
 }
 
@@ -2287,17 +2345,56 @@ func allFinite3(v [3]float64) bool {
 	return true
 }
 
-func asInt(v any) int {
+func exactInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case float64:
-		return int(n)
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		return int(n), true
 	case int:
-		return n
+		return n, true
 	case int64:
-		return int(n)
+		return int(n), true
 	default:
-		return 0
+		return 0, false
 	}
+}
+
+// HasExactInt reports whether tr[pred] is present and holds an exact integer equal to want
+// (never treating a missing/nil predicate or fractional float64 as integer 0).
+func HasExactInt(tr map[string]any, pred string, want int) bool {
+	if tr == nil {
+		return false
+	}
+	got, ok := exactInt(tr[pred])
+	return ok && got == want
+}
+
+// EvaluateOrderedMissionItemReached scans WS #1 TransitionEvents in arrival order and reports
+// whether #46 MISSION_ITEM_REACHED(seq=0) and then #46(seq=1) were observed, failing closed
+// if #46(seq=1) arrives without a preceding #46(seq=0).
+func EvaluateOrderedMissionItemReached(events []mavlink.TransitionEvent) (seen0, seen0Then1 bool, err error) {
+	for _, ev := range events {
+		if ev.Kind != mavlink.EventKindMissionItemReached || ev.Mission == nil {
+			continue
+		}
+		switch ev.Mission.ReachedSeq {
+		case 0:
+			seen0 = true
+		case 1:
+			if !seen0 {
+				return false, false, errors.New("sitldrift: observed #46 MISSION_ITEM_REACHED(seq=1) without preceding #46(seq=0)")
+			}
+			seen0Then1 = true
+		}
+	}
+	return seen0, seen0Then1, nil
+}
+
+func asInt(v any) int {
+	n, _ := exactInt(v)
+	return n
 }
 
 func fetchControlStatus(ctx context.Context, client *http.Client, baseURL string) (*control.StatusResult, int, error) {

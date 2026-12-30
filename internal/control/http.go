@@ -287,7 +287,17 @@ func writeControlError[T any](w http.ResponseWriter, status int, code, message s
 }
 
 func writeControlJSON[T any](w http.ResponseWriter, status int, payload Envelope[T]) {
-	encoded, _ := json.Marshal(payload)
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		encoded, _ = json.Marshal(Envelope[struct{}]{
+			OK: false,
+			Error: &ErrorDetail{
+				Code:    "response_encode_error",
+				Message: "failed to serialize control response",
+			},
+		})
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(encoded)

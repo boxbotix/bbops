@@ -102,19 +102,22 @@ type MissionEvent struct {
 // MissionReplyFrame delivers an admitted, pinned-peer #44/#47/#51/#73 vehicle mission
 // transfer reply together with its link/sequence/signing attribution metadata.
 type MissionReplyFrame struct {
-	VehicleKey     string
-	SessionGen     uint64
-	PeerAddr       netip.AddrPort
-	SysID          uint8
-	Seq            uint8
-	LinkEpoch      uint64
-	PacketOrder    uint64
-	SeqGapCount    uint64
-	OrderUncertain bool
-	Signed         bool
-	SigTimestamp   uint64
-	Message        mavcodec.Message
-	ObservedAt     time.Time
+	VehicleKey         string
+	SessionGen         uint64
+	PeerAddr           netip.AddrPort
+	SysID              uint8
+	Seq                uint8
+	LinkEpoch          uint64
+	StreamHeadBefore   uint64
+	PacketOrder        uint64
+	SeqGapCount        uint64
+	OrderUncertain     bool
+	HasUnseenPriorWrap bool
+	PriorWrapOrder     uint64
+	Signed             bool
+	SigTimestamp       uint64
+	Message            mavcodec.Message
+	ObservedAt         time.Time
 }
 
 // TransitionEvent is the Lane 3 edge payload published immediately onto
@@ -845,33 +848,40 @@ func (s *vehicleSession) advanceTelemetrySeq(seq uint8, isHeartbeat bool) {
 		return
 	}
 	back := uint64(uint8(s.lastStreamSeq - seq))
-	if s.seqStreamPos > back && s.seenSeqOrder[seq] == 0 {
+	if s.seqStreamPos > back && s.seenSeqOrder[seq] < s.seqStreamPos-back {
 		s.seenSeqOrder[seq] = s.seqStreamPos - back
 	}
 }
 
-func (s *vehicleSession) evaluateMissionReplySeq(seq uint8) (candPos uint64, orderUncertain bool) {
+func (s *vehicleSession) evaluateMissionReplySeq(seq uint8) (candPos uint64, orderUncertain, hasUnseenPriorWrap bool, priorWrapOrder uint64) {
 	if !s.hasSeqStream {
-		return 1, false
+		return 1, false, false, 0
 	}
 	if s.hasPendingGap && seq == s.pendingGapSeq {
-		return s.pendingGapOrder, true
+		return s.pendingGapOrder, true, false, 0
 	}
 	delta := uint8(seq - s.lastStreamSeq)
 	if delta == 0 {
-		return s.seqStreamPos, false
+		return s.seqStreamPos, false, false, 0
 	}
 	if delta <= 64 {
-		return s.seqStreamPos + uint64(delta), false
+		fwdPos := s.seqStreamPos + uint64(delta)
+		if fwdPos > 256 {
+			prevPos := fwdPos - 256
+			if s.seenSeqOrder[seq] < prevPos {
+				return fwdPos, false, true, prevPos
+			}
+		}
+		return fwdPos, false, false, 0
 	}
 	if s.isUnconfirmedGapDelta(seq, delta, false) {
-		return s.seqStreamPos + uint64(delta), true
+		return s.seqStreamPos + uint64(delta), true, false, 0
 	}
 	back := uint64(uint8(s.lastStreamSeq - seq))
 	if s.seqStreamPos <= back {
-		return 0, true
+		return 0, true, false, 0
 	}
-	return s.seqStreamPos - back, false
+	return s.seqStreamPos - back, false, false, 0
 }
 
 func (s *vehicleSession) evaluateCommandAckSeq(seq uint8, msg mavcodec.CommandAck) (candPos uint64, advanceHead, setGap, recordAckSlot, isDup, uncertain bool) {
@@ -2845,11 +2855,19 @@ func (t *Tracker) applyMissionReply(
 	wasLost := sess.linkLost
 	var events []TransitionEvent
 	urgent := false
+	var streamHeadBefore uint64
 	var candPos uint64
 	var orderUncertain bool
+	var hasUnseenPriorWrap bool
+	var priorWrapOrder uint64
+	var skipStreamAdvance bool
 	if !wasLost {
 		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
-		candPos, orderUncertain = sess.evaluateMissionReplySeq(seq)
+		streamHeadBefore = sess.seqStreamPos
+		candPos, orderUncertain, hasUnseenPriorWrap, priorWrapOrder = sess.evaluateMissionReplySeq(seq)
+		if hasUnseenPriorWrap && sess.hasSeqStream && uint8(seq-sess.lastStreamSeq) > 1 {
+			skipStreamAdvance = true
+		}
 	}
 
 	next := sess.snap
@@ -2862,28 +2880,46 @@ func (t *Tracker) applyMissionReply(
 		sess.rev++
 		urgent = true
 	}
-	sess.recordAcceptedPacket(seq, msgID, normPeer, wallUTC, monoSample)
+	if skipStreamAdvance {
+		if sess.lastPacketAt.IsZero() || !monoSample.Before(sess.lastPacketAt) {
+			sess.lastPacketAt = monoSample
+		}
+		sess.lastSeq = seq
+		sess.lastMsgID = msgID
+		sess.linkLost = false
+		if normPeer.IsValid() {
+			sess.peerAddr = normPeer
+		}
+	} else {
+		sess.recordAcceptedPacket(seq, msgID, normPeer, wallUTC, monoSample)
+	}
 	if wasLost {
+		streamHeadBefore = 0
 		candPos = 1
 		orderUncertain = false
+		hasUnseenPriorWrap = false
+		priorWrapOrder = 0
 		sess.recordAuthorityObservation(t.allocateObsRevLocked(), wallUTC)
 		events = append(events, newLinkTransitionEvent(sess.vkey, sess.sessionGen, next, t.sessionIncarnation(sess), sess.authorityEpoch, sess.obsRev, seq, msgID, EventKindLinkRestored, "link_restored", wallUTC))
 	}
 
 	reply := MissionReplyFrame{
-		VehicleKey:     sess.vkey,
-		SessionGen:     sess.sessionGen,
-		PeerAddr:       normPeer,
-		SysID:          sysid,
-		Seq:            seq,
-		LinkEpoch:      sess.linkEpoch,
-		PacketOrder:    candPos,
-		SeqGapCount:    sess.seqGapCount,
-		OrderUncertain: orderUncertain,
-		Signed:         signed,
-		SigTimestamp:   sigTimestamp,
-		Message:        msg,
-		ObservedAt:     wallUTC,
+		VehicleKey:         sess.vkey,
+		SessionGen:         sess.sessionGen,
+		PeerAddr:           normPeer,
+		SysID:              sysid,
+		Seq:                seq,
+		LinkEpoch:          sess.linkEpoch,
+		StreamHeadBefore:   streamHeadBefore,
+		PacketOrder:        candPos,
+		SeqGapCount:        sess.seqGapCount,
+		OrderUncertain:     orderUncertain,
+		HasUnseenPriorWrap: hasUnseenPriorWrap,
+		PriorWrapOrder:     priorWrapOrder,
+		Signed:             signed,
+		SigTimestamp:       sigTimestamp,
+		Message:            msg,
+		ObservedAt:         wallUTC,
 	}
 	return IngestOutcome{
 		Accepted:      true,
