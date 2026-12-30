@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -366,16 +367,37 @@ func FuzzDecodeVerifiedFrame(f *testing.F) {
 	if err != nil {
 		f.Fatalf("NewSigningKey: %v", err)
 	}
-	seedRaw, err := EncodeSignedFrame(Frame{
-		Sequence:    1,
-		SystemID:    1,
-		ComponentID: 1,
-		Message:     StatusText{Severity: 6, Text: "FUZZ"},
-	}, key, 1, 123456)
-	if err != nil {
-		f.Fatalf("EncodeSignedFrame: %v", err)
+	seedMessages := []Message{
+		Heartbeat{CustomMode: 0xB1001200, Type: 10, Autopilot: 12, BaseMode: 0x81, SystemStatus: 4},
+		SysStatus{Load: 500, ErrorsCount1: 1},
+		AttitudeQuaternion{TimeBootMs: 100, Q1: 1},
+		LocalPositionNED{TimeBootMs: 100, X: 1, Y: 2},
+		GlobalPositionInt{TimeBootMs: 100, Lat: 377749000, Lon: -1224194000, Hdg: 9000},
+		MissionCurrent{Seq: 0, Total: MissionCurrentEmptyTotal, MissionState: MissionStateNoMission},
+		MissionRequestList{TargetSystem: 2, TargetComponent: 1},
+		MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 3},
+		MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		MissionItemReached{Seq: 1},
+		MissionAck{TargetSystem: 255, TargetComponent: 190, Type: MAVMissionAccepted},
+		MissionRequestInt{TargetSystem: 255, TargetComponent: 190, Seq: 1},
+		MissionItemInt{TargetSystem: 2, TargetComponent: 1, Seq: 0, Frame: MAVFrameGlobalRelativeAltInt, Command: MAVCmdNavWaypoint, Autocontinue: 1, Param4: float32(math.NaN()), X: 377749000, Y: -1224194000},
+		CommandLong{TargetSystem: 2, TargetComponent: 1, Command: MAVCmdMissionStart},
+		CommandAck{Command: MAVCmdMissionStart, Result: MAVResultAccepted, TargetSystem: 255, TargetComponent: 190},
+		SetPositionTargetLocalNED{TargetSystem: 2, TargetComponent: 1, CoordinateFrame: MAVFrameLocalNED, TypeMask: 0x07C7, Vx: 1.5},
+		StatusText{Severity: 6, Text: "FUZZ"},
 	}
-	f.Add(seedRaw)
+	for i, msg := range seedMessages {
+		seedRaw, sErr := EncodeSignedFrame(Frame{
+			Sequence:    uint8(i + 1),
+			SystemID:    1,
+			ComponentID: 1,
+			Message:     msg,
+		}, key, 1, uint64(123456+i))
+		if sErr != nil {
+			f.Fatalf("EncodeSignedFrame(%T): %v", msg, sErr)
+		}
+		f.Add(seedRaw)
+	}
 	f.Add([]byte{})
 	f.Add([]byte{0xFD, 1, 0x01, 0, 1, 1, 1, 0, 0, 0})
 

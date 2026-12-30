@@ -751,19 +751,21 @@ func (s *Swarm) canEmitPeriodicMissionCurrentLocked(vs *simVehicle) bool {
 		(vs.linkTier == mavcodec.LinkTierSITLLocal || vs.linkTier == mavcodec.LinkTierDirectBench)
 }
 
-func (s *Swarm) sendAllMissionCurrentsLocked(now time.Time) error {
-	var firstErr error
-	for _, vs := range s.allPeersLocked() {
-		if !s.canEmitPeriodicMissionCurrentLocked(vs) {
-			continue
-		}
-		if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
-			if err := s.sendFrameLocked(vs, curr); err != nil && firstErr == nil {
-				firstErr = err
-			}
-		}
+func (s *Swarm) periodicMissionCurrentDeadlineLocked(vs *simVehicle) (time.Time, bool) {
+	if vs == nil || vs.conn == nil || !s.canEmitPeriodicMissionCurrentLocked(vs) || vs.mission.lastCurrentTxAt.IsZero() {
+		return time.Time{}, false
 	}
-	return firstErr
+	return vs.mission.lastCurrentTxAt.Add(MissionCurrentInterval), true
+}
+
+func (s *Swarm) teleopDeadlineLocked(vs *simVehicle) (time.Time, bool) {
+	if vs == nil || vs.mode != mavcodec.ModeTeleopVelocity || vs.flags.TeleopDeadmanClamped || !vs.hasTeleopRx {
+		return time.Time{}, false
+	}
+	if vs.missionTeleopTakeover {
+		return vs.lastTeleopAt.Add(s.cfg.deadmanTimeout + time.Nanosecond), true
+	}
+	return vs.lastTeleopAt.Add(s.cfg.deadmanTimeout), true
 }
 
 func (s *Swarm) flushPendingMissionLocked(vs *simVehicle, now time.Time) {
@@ -1048,6 +1050,14 @@ func (s *Swarm) SetVehicleLinkTier(sysid uint8, tier mavcodec.LinkTier) error {
 	if tier == mavcodec.LinkTierMeshSupervisory {
 		clearCommandedMotionLocked(vs)
 	}
+	if vs.conn != nil && s.canEmitPeriodicMissionCurrentLocked(vs) {
+		if vs.mission.lastCurrentTxAt.IsZero() {
+			if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+				_ = s.sendFrameLocked(vs, curr)
+			}
+		}
+		s.signalDeadlineWake()
+	}
 	if !s.isHeartbeatSuppressedLocked(vs, now) {
 		return s.sendVehicleHeartbeatLocked(vs)
 	}
@@ -1091,8 +1101,16 @@ func (s *Swarm) SetPeriodicTelemetryPaused(sysid uint8, paused bool) error {
 	s.flushPendingMissionLocked(vs, now)
 	wasPaused := vs.periodicPaused
 	vs.periodicPaused = paused
-	if wasPaused && !paused && !s.isHeartbeatSuppressedLocked(vs, now) {
-		return s.sendVehicleHeartbeatLocked(vs)
+	if wasPaused && !paused {
+		if vs.conn != nil && s.canEmitPeriodicMissionCurrentLocked(vs) {
+			if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+				_ = s.sendFrameLocked(vs, curr)
+			}
+			s.signalDeadlineWake()
+		}
+		if !s.isHeartbeatSuppressedLocked(vs, now) {
+			return s.sendVehicleHeartbeatLocked(vs)
+		}
 	}
 	return nil
 }
@@ -1225,9 +1243,10 @@ func (s *Swarm) PulseCRSFOverride(sysid uint8) error {
 }
 
 // RestoreCompanionTeleop returns sysid to companion control after P1 CRSF override
-// (P3 ModeHoldPosition when holding a paused/completed mission, else P2 ModeTeleopVelocity
-// when armed or ModeDisarmed when disarmed) while preserving its active LinkTier and
-// immediately emits a #0 HEARTBEAT frame.
+// (preserving Running/P3 ModeAutonomousVelocity on a redundant restore while Running,
+// P3 ModeHoldPosition when holding a paused/completed/cleared mission, else P2
+// ModeTeleopVelocity when armed or ModeDisarmed when disarmed) while preserving its
+// active LinkTier and immediately emits a #0 HEARTBEAT frame.
 func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1242,6 +1261,12 @@ func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = true
 	vs.flags.TeleopDeadmanClamped = false
+	vs.suppressHeartbeatUntil = time.Time{}
+	if vs.armed && vs.mission.runnerState == missionRunnerRunning {
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
+		vs.mode = mavcodec.ModeAutonomousVelocity
+		return s.sendVehicleHeartbeatLocked(vs)
+	}
 	vs.missionTeleopTakeover = false
 	if vs.armed && vs.missionHoldOnRelease {
 		vs.authority = mavcodec.AuthorityCompanionAutonomous
@@ -1255,7 +1280,6 @@ func (s *Swarm) RestoreCompanionTeleop(sysid uint8) error {
 		}
 	}
 	clearCommandedMotionLocked(vs)
-	vs.suppressHeartbeatUntil = time.Time{}
 	return s.sendVehicleHeartbeatLocked(vs)
 }
 
@@ -1298,9 +1322,11 @@ func (s *Swarm) TriggerTrunkPull(sysid uint8) error {
 	return s.sendSysStatusLocked(vs)
 }
 
-// RestoreTrunkHealth restores companion trunk health and stationary HoldPosition
-// (P3 when holding a paused/completed mission, else P2 CompanionTeleop when armed,
-// ModeDisarmed when disarmed) and immediately emits a #0 HEARTBEAT frame.
+// RestoreTrunkHealth restores companion trunk health (preserving Running/P3
+// ModeAutonomousVelocity on a redundant restore while Running, P3 ModeHoldPosition
+// when holding a paused/completed/cleared mission, else P2 CompanionTeleop
+// ModeHoldPosition when armed or ModeDisarmed when disarmed) and immediately emits
+// a #0 HEARTBEAT frame.
 func (s *Swarm) RestoreTrunkHealth(sysid uint8) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1315,6 +1341,12 @@ func (s *Swarm) RestoreTrunkHealth(sysid uint8) error {
 	vs.blackoutUntil = time.Time{}
 	vs.flags.CompanionTrunkHealthy = true
 	vs.flags.TeleopDeadmanClamped = false
+	vs.suppressHeartbeatUntil = time.Time{}
+	if vs.armed && vs.mission.runnerState == missionRunnerRunning {
+		vs.authority = mavcodec.AuthorityCompanionAutonomous
+		vs.mode = mavcodec.ModeAutonomousVelocity
+		return s.sendVehicleHeartbeatLocked(vs)
+	}
 	vs.missionTeleopTakeover = false
 	if vs.armed && vs.missionHoldOnRelease {
 		vs.authority = mavcodec.AuthorityCompanionAutonomous
@@ -1328,7 +1360,6 @@ func (s *Swarm) RestoreTrunkHealth(sysid uint8) error {
 		}
 	}
 	clearCommandedMotionLocked(vs)
-	vs.suppressHeartbeatUntil = time.Time{}
 	return s.sendVehicleHeartbeatLocked(vs)
 }
 
@@ -1420,6 +1451,10 @@ func (s *Swarm) runLoop(ctx context.Context) {
 		deadlineCh = deadlineTimer.C
 	}
 
+	s.mu.Lock()
+	armDeadlineLocked(s.cfg.nowFn())
+	s.mu.Unlock()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -1443,7 +1478,6 @@ func (s *Swarm) runLoop(ctx context.Context) {
 			s.mu.Lock()
 			s.checkDeadlinesLocked(now)
 			_ = s.sendAllHeartbeatsLocked(now)
-			_ = s.sendAllMissionCurrentsLocked(now)
 			armDeadlineLocked(now)
 			s.mu.Unlock()
 		case <-kinTicker.C:
@@ -1452,7 +1486,6 @@ func (s *Swarm) runLoop(ctx context.Context) {
 			s.checkDeadlinesLocked(now)
 			s.advanceAllMotionLocked(now)
 			_ = s.sendAllKinematicsLocked(now)
-			_ = s.sendAllMissionCurrentsLocked(now)
 			armDeadlineLocked(now)
 			s.mu.Unlock()
 		}
@@ -1472,11 +1505,14 @@ func (s *Swarm) earliestDeadlineLocked() (time.Time, bool) {
 		if !vs.blackoutUntil.IsZero() {
 			consider(vs.blackoutUntil)
 		}
-		if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
-			consider(vs.lastTeleopAt.Add(s.cfg.deadmanTimeout))
+		if deadmanAt, ok := s.teleopDeadlineLocked(vs); ok {
+			consider(deadmanAt)
 		}
 		if uploadAt, ok := vs.mission.nextUploadDeadline(); ok {
 			consider(uploadAt)
+		}
+		if currAt, ok := s.periodicMissionCurrentDeadlineLocked(vs); ok {
+			consider(currAt)
 		}
 	}
 	return earliest, has
@@ -1511,23 +1547,24 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 	fired := false
 	for {
 		var (
-			nextKind uint8 // 1 = blackout expiry, 2 = teleop deadman expiry, 3 = mission upload retry/timeout
+			nextKind uint8 // 1 = blackout expiry, 2 = teleop deadman expiry, 3 = mission upload retry/timeout, 4 = 1 Hz #42 MISSION_CURRENT
 			nextAt   time.Time
 		)
 		if !vs.blackoutUntil.IsZero() && !now.Before(vs.blackoutUntil) {
 			nextKind = 1
 			nextAt = vs.blackoutUntil
 		}
-		if vs.mode == mavcodec.ModeTeleopVelocity && !vs.flags.TeleopDeadmanClamped && vs.hasTeleopRx {
-			deadmanAt := vs.lastTeleopAt.Add(s.cfg.deadmanTimeout)
-			if !now.Before(deadmanAt) && (nextKind == 0 || deadmanAt.Before(nextAt)) {
-				nextKind = 2
-				nextAt = deadmanAt
-			}
+		if deadmanAt, ok := s.teleopDeadlineLocked(vs); ok && !now.Before(deadmanAt) && (nextKind == 0 || deadmanAt.Before(nextAt)) {
+			nextKind = 2
+			nextAt = deadmanAt
 		}
 		if uploadAt, ok := vs.mission.nextUploadDeadline(); ok && !now.Before(uploadAt) && (nextKind == 0 || uploadAt.Before(nextAt)) {
 			nextKind = 3
 			nextAt = uploadAt
+		}
+		if currAt, ok := s.periodicMissionCurrentDeadlineLocked(vs); ok && !now.Before(currAt) && (nextKind == 0 || currAt.Before(nextAt)) {
+			nextKind = 4
+			nextAt = currAt
 		}
 		if nextKind == 0 {
 			break
@@ -1581,6 +1618,10 @@ func (s *Swarm) checkVehicleDeadlinesLocked(vs *simVehicle, now time.Time) bool 
 		case 3:
 			for _, m := range vs.mission.pollUploadTimers(nextAt) {
 				_ = s.sendFrameLocked(vs, m)
+			}
+		case 4:
+			if curr, ok := vs.mission.pollPeriodicCurrent(now); ok {
+				_ = s.sendFrameLocked(vs, curr)
 			}
 		}
 		fired = true
@@ -1911,12 +1952,7 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 		if vs.poseLess || !targetsThisNode(vs.sysid, msg.TargetSystem, msg.TargetComponent) {
 			return deadlineFired
 		}
-		replies, cleared := vs.mission.handleMissionClearAll(now, peer, msg)
-		if cleared {
-			vs.missionHoldOnRelease = false
-			vs.missionZeroedAuto = false
-			vs.missionTeleopTakeover = false
-		}
+		replies, _ := vs.mission.handleMissionClearAll(now, peer, msg)
 		for _, reply := range replies {
 			_ = s.sendFrameLocked(vs, reply)
 		}
@@ -1951,8 +1987,7 @@ func (s *Swarm) handleInboundFrameWithAuthLocked(vs *simVehicle, frame mavcodec.
 			return deadlineFired
 		}
 		canMissionTakeover := vs.authority == mavcodec.AuthorityCompanionAutonomous &&
-			(vs.mission.runnerState == missionRunnerRunning ||
-				(vs.mission.runnerState == missionRunnerPaused && vs.missionHoldOnRelease))
+			(vs.mission.runnerState == missionRunnerRunning || vs.missionHoldOnRelease)
 		if !vs.armed || (vs.authority != mavcodec.AuthorityCompanionTeleop && !canMissionTakeover) {
 			return deadlineFired
 		}
@@ -2181,7 +2216,7 @@ func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now t
 				extra = append(extra, curr)
 				vs.missionTeleopTakeover = true
 				vs.missionHoldOnRelease = true
-			} else if vs.mission.runnerState == missionRunnerPaused && vs.missionHoldOnRelease {
+			} else if vs.missionHoldOnRelease {
 				vs.missionTeleopTakeover = true
 			}
 			vs.missionZeroedAuto = false
@@ -2207,6 +2242,7 @@ func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now t
 				vs.missionHoldOnRelease = true
 			} else {
 				vs.missionZeroedAuto = false
+				vs.missionHoldOnRelease = false
 				reanchorOrbitLocked(vs)
 			}
 			clearCommandedMotionLocked(vs)
@@ -2265,10 +2301,6 @@ func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now t
 		if !canExecuteMissionLocked(vs) {
 			return mavcodec.MAVResultDenied, nil, false
 		}
-		if msg.Param2 != 0.0 || msg.Param3 != 0.0 || msg.Param4 != 0.0 ||
-			msg.Param5 != 0.0 || msg.Param6 != 0.0 || msg.Param7 != 0.0 {
-			return mavcodec.MAVResultDenied, nil, false
-		}
 		if msg.Param1 == 0.0 {
 			extra, res := vs.mission.pause(now)
 			if res != mavcodec.MAVResultAccepted {
@@ -2316,10 +2348,6 @@ func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now t
 	case mavcodec.MAVCmdDoSetMissionCurrent:
 		advanceVehicleMotionLocked(vs, now)
 		if !canExecuteMissionLocked(vs) {
-			return mavcodec.MAVResultDenied, nil, false
-		}
-		if msg.Param3 != 0.0 || msg.Param4 != 0.0 || msg.Param5 != 0.0 ||
-			msg.Param6 != 0.0 || msg.Param7 != 0.0 {
 			return mavcodec.MAVResultDenied, nil, false
 		}
 		poseOK := !vs.poseLess &&
@@ -2438,7 +2466,7 @@ func applyCommandWithExtraLocked(vs *simVehicle, msg mavcodec.CommandLong, now t
 				}
 				recomputeEffectiveVelLocked(vs)
 			} else {
-				if vs.mode == mavcodec.ModeAutonomousVelocity && len(vs.mission.store) == 0 {
+				if vs.mode == mavcodec.ModeAutonomousVelocity && len(vs.mission.store) == 0 && !vs.missionZeroedAuto {
 					reanchorOrbitLocked(vs)
 				}
 				recomputeEffectiveVelLocked(vs)

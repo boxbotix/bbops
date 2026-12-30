@@ -4413,9 +4413,11 @@ type refMissionModel struct {
 	trunkHealthy     bool
 	holdOnRelease    bool
 	teleopTakeover   bool
+	zeroedAuto       bool
 	hasTeleopRx      bool
 	lastTeleopAt     time.Time
 	blackoutUntil    time.Time
+	lastCurrentTxAt  time.Time
 }
 
 func (r *refMissionModel) currentMsg() mavcodec.MissionCurrent {
@@ -4436,6 +4438,75 @@ func (r *refMissionModel) currentMsg() mavcodec.MissionCurrent {
 	return mavcodec.MissionCurrent{Seq: r.currentSeq, Total: uint16(len(r.store)), MissionState: st}
 }
 
+// refItemsEqualBitwise is an independent test-owned bitwise MissionItemInt comparator
+// (never calling production missionItemMatchesCommitted).
+func refItemsEqualBitwise(a, b mavcodec.MissionItemInt) bool {
+	return a.Seq == b.Seq &&
+		a.MissionType == b.MissionType &&
+		a.Command == b.Command &&
+		a.Frame == b.Frame &&
+		a.TargetSystem == b.TargetSystem &&
+		a.TargetComponent == b.TargetComponent &&
+		a.Current == b.Current &&
+		a.Autocontinue == b.Autocontinue &&
+		a.X == b.X &&
+		a.Y == b.Y &&
+		math.Float32bits(a.Z) == math.Float32bits(b.Z) &&
+		math.Float32bits(a.Param1) == math.Float32bits(b.Param1) &&
+		math.Float32bits(a.Param2) == math.Float32bits(b.Param2) &&
+		math.Float32bits(a.Param3) == math.Float32bits(b.Param3) &&
+		math.Float32bits(a.Param4) == math.Float32bits(b.Param4)
+}
+
+func refMatchesCommittedFinal(incoming, committed mavcodec.MissionItemInt) bool {
+	norm := incoming
+	norm.Current = 0
+	return refItemsEqualBitwise(norm, committed)
+}
+
+// refValidateSpecItem independently encodes bbstack § 2 item validation rules without
+// calling production validateMissionItem.
+func refValidateSpecItem(expectedSeq uint16, it mavcodec.MissionItemInt) (uint8, bool) {
+	if it.MissionType != 0 {
+		return mavcodec.MAVMissionUnsupported, false
+	}
+	if it.Seq != expectedSeq {
+		return mavcodec.MAVMissionInvalidSequence, false
+	}
+	if it.Command != 16 {
+		return mavcodec.MAVMissionUnsupported, false
+	}
+	if it.Frame != 6 && it.Frame != 5 {
+		return mavcodec.MAVMissionUnsupportedFrame, false
+	}
+	if it.X < -900_000_000 || it.X > 900_000_000 {
+		return mavcodec.MAVMissionInvalidParam5X, false
+	}
+	if it.Y < -1_800_000_000 || it.Y > 1_800_000_000 {
+		return mavcodec.MAVMissionInvalidParam6Y, false
+	}
+	if math.IsNaN(float64(it.Z)) || math.IsInf(float64(it.Z), 0) {
+		return mavcodec.MAVMissionInvalidParam7, false
+	}
+	if math.IsNaN(float64(it.Param1)) || math.IsInf(float64(it.Param1), 0) || it.Param1 != 0 {
+		return mavcodec.MAVMissionInvalidParam1, false
+	}
+	p2 := float64(it.Param2)
+	if math.IsNaN(p2) || math.IsInf(p2, 0) || !(p2 == 0 || (p2 >= 0.5 && p2 <= 50.0)) {
+		return mavcodec.MAVMissionInvalidParam2, false
+	}
+	if math.IsNaN(float64(it.Param3)) || math.IsInf(float64(it.Param3), 0) || it.Param3 != 0 {
+		return mavcodec.MAVMissionInvalidParam3, false
+	}
+	if math.IsInf(float64(it.Param4), 0) {
+		return mavcodec.MAVMissionInvalidParam4, false
+	}
+	if it.Autocontinue != 1 {
+		return mavcodec.MAVMissionInvalid, false
+	}
+	return mavcodec.MAVMissionAccepted, true
+}
+
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
 func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
@@ -4444,38 +4515,81 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 		{sysID: 254, compID: 190},
 	}
 
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP sink: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+	txConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP tx: %v", err)
+	}
+	defer func() { _ = txConn.Close() }()
+
+	drainExact := func(sw *Swarm, prevSent uint64) []mavcodec.Message {
+		t.Helper()
+		want := int(sw.Stats().SentDatagrams - prevSent)
+		if want == 0 {
+			return nil
+		}
+		out := make([]mavcodec.Message, 0, want)
+		buf := make([]byte, 512)
+		_ = sink.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		for i := 0; i < want; i++ {
+			n, _, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				t.Fatalf("drainExact(%d/%d): %v", i, want, rErr)
+			}
+			fr, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				t.Fatalf("DecodeFrame(%d/%d): %v", i, want, dErr)
+			}
+			out = append(out, fr.Message)
+		}
+		return out
+	}
+
 	var (
-		commitsSeen          int
-		retriesSeen          int
-		timeoutsSeen         int
-		duplicatesSeen       int
-		repeatAcksSeen       int
-		cancelByStartSeen    int
-		cancelByResumeSeen   int
-		cancelByClearSeen    int
-		deniedKeepStageSeen  int
-		setCurrFailedSeen    int
-		setCurrDeniedSeen    int
-		completedToPauseSeen int
-		teleopTakeoverSeen   int
-		deadmanToHoldSeen    int
-		p1PauseSeen          int
-		p4PauseSeen          int
-		disarmResetSeen      int
+		commitsSeen                 int
+		retriesSeen                 int
+		timeoutsSeen                int
+		duplicatesSeen              int
+		repeatAcksSeen              int
+		coordMismatchRejectedSeen   int
+		cancelByStartSeen           int
+		cancelByResumeSeen          int
+		cancelByClearSeen           int
+		clearPreservedMotionSeen    int
+		deniedKeepStageSeen         int
+		unusedParamsAcceptedSeen    int
+		setCurrFailedSeen           int
+		setCurrDeniedSeen           int
+		completedToPauseSeen        int
+		teleopTakeoverSeen          int
+		takeoverHeldAt300msSeen     int
+		deadmanToHoldSeen           int
+		redundantRestoreRunningSeen int
+		p1PauseSeen                 int
+		p4PauseSeen                 int
+		disarmResetSeen             int
 	)
 
 	for seed := int64(1); seed <= 80; seed++ {
 		rng := rand.New(rand.NewSource(seed * 7919))
 		now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+		curNow := now
 
 		sw := &Swarm{
 			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
 				deadmanTimeout: DefaultDeadmanTimeout,
 				originLLA:      origin,
+				nowFn:          func() time.Time { return curNow },
 			},
-			sysids:    []uint8{2},
-			vehicles:  make(map[uint8]*simVehicle, 1),
-			startedAt: now,
+			sysids:       []uint8{2},
+			vehicles:     make(map[uint8]*simVehicle, 1),
+			deadlineWake: make(chan struct{}, 1),
+			startedAt:    now,
 		}
 		vs := seedVehicleFromSpec(0, PeerSpec{
 			SysID:    2,
@@ -4483,18 +4597,21 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 			LinkTier: mavcodec.LinkTierSITLLocal,
 			Mode:     mavcodec.ModeHoldPosition,
 		})
+		vs.conn = txConn
 		// Place far from waypoints so guidance steps across short clocks don't auto-arrive mid-command test;
 		// explicit synthetic completion action exercises Completed -> Paused transitions deterministically.
 		vs.ned = [3]float64{-500, -500, 0}
 		vs.lastMotionAt = now
+		_, _ = vs.mission.pollPeriodicCurrent(now)
 		sw.vehicles[2] = vs
 
 		ref := &refMissionModel{
-			state:        missionRunnerIdle,
-			armed:        true,
-			authority:    mavcodec.AuthorityCompanionTeleop,
-			mode:         mavcodec.ModeHoldPosition,
-			trunkHealthy: true,
+			state:           missionRunnerIdle,
+			armed:           true,
+			authority:       mavcodec.AuthorityCompanionTeleop,
+			mode:            mavcodec.ModeHoldPosition,
+			trunkHealthy:    true,
+			lastCurrentTxAt: now,
 		}
 
 		advanceDeadlinesRef := func(target time.Time) {
@@ -4509,6 +4626,9 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				}
 				if ref.mode == mavcodec.ModeTeleopVelocity && ref.hasTeleopRx {
 					dAt := ref.lastTeleopAt.Add(DefaultDeadmanTimeout)
+					if ref.teleopTakeover {
+						dAt = dAt.Add(time.Nanosecond)
+					}
 					if !target.Before(dAt) && (kind == 0 || dAt.Before(at)) {
 						kind = 2
 						at = dAt
@@ -4524,6 +4644,13 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					if !target.Before(uAt) && (kind == 0 || uAt.Before(at)) {
 						kind = 3
 						at = uAt
+					}
+				}
+				if !ref.lastCurrentTxAt.IsZero() {
+					cAt := ref.lastCurrentTxAt.Add(MissionCurrentInterval)
+					if !target.Before(cAt) && (kind == 0 || cAt.Before(at)) {
+						kind = 4
+						at = cAt
 					}
 				}
 				if kind == 0 {
@@ -4569,6 +4696,8 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						ref.staging.lastRequestAt = at
 						retriesSeen++
 					}
+				case 4:
+					ref.lastCurrentTxAt = target
 				}
 			}
 		}
@@ -4585,16 +4714,44 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				vs.armed != ref.armed ||
 				vs.authority != ref.authority ||
 				vs.mode != ref.mode ||
-				vs.flags.CompanionTrunkHealthy != ref.trunkHealthy {
-				t.Fatalf("seed=%d step=%d (%s) state mismatch:\n got state=%d seq=%d/%d store=%d stage=%v rep=(%v,%v) armed=%v auth=%d mode=%d trunk=%v\nwant state=%d seq=%d/%d store=%d stage=%v rep=(%v,%v) armed=%v auth=%d mode=%d trunk=%v",
+				vs.flags.CompanionTrunkHealthy != ref.trunkHealthy ||
+				vs.missionHoldOnRelease != ref.holdOnRelease ||
+				vs.missionTeleopTakeover != ref.teleopTakeover ||
+				vs.missionZeroedAuto != ref.zeroedAuto {
+				t.Fatalf("seed=%d step=%d (%s) state mismatch:\n got state=%d seq=%d/%d store=%d stage=%v rep=(%v,%v) armed=%v auth=%d mode=%d trunk=%v holdRel=%v takeover=%v zeroAuto=%v\nwant state=%d seq=%d/%d store=%d stage=%v rep=(%v,%v) armed=%v auth=%d mode=%d trunk=%v holdRel=%v takeover=%v zeroAuto=%v",
 					seed, step, op,
-					vs.mission.runnerState, vs.mission.currentSeq, vs.mission.lastSeq, len(vs.mission.store), vs.mission.staging != nil, vs.mission.hasRepeatAckPeer, vs.mission.repeatAckPeer, vs.armed, vs.authority, vs.mode, vs.flags.CompanionTrunkHealthy,
-					ref.state, ref.currentSeq, ref.lastSeq, len(ref.store), ref.staging != nil, ref.hasRepeatAckPeer, ref.repeatAckPeer, ref.armed, ref.authority, ref.mode, ref.trunkHealthy)
+					vs.mission.runnerState, vs.mission.currentSeq, vs.mission.lastSeq, len(vs.mission.store), vs.mission.staging != nil, vs.mission.hasRepeatAckPeer, vs.mission.repeatAckPeer, vs.armed, vs.authority, vs.mode, vs.flags.CompanionTrunkHealthy, vs.missionHoldOnRelease, vs.missionTeleopTakeover, vs.missionZeroedAuto,
+					ref.state, ref.currentSeq, ref.lastSeq, len(ref.store), ref.staging != nil, ref.hasRepeatAckPeer, ref.repeatAckPeer, ref.armed, ref.authority, ref.mode, ref.trunkHealthy, ref.holdOnRelease, ref.teleopTakeover, ref.zeroedAuto)
 			}
 			for i := range ref.store {
-				if !missionItemMatchesCommitted(vs.mission.store[i].wire, ref.store[i]) || vs.mission.store[i].wire.Current != 0 {
+				if !refItemsEqualBitwise(vs.mission.store[i].wire, ref.store[i]) || vs.mission.store[i].wire.Current != 0 {
 					t.Fatalf("seed=%d step=%d (%s) store[%d] mismatch: got %+v want %+v",
 						seed, step, op, i, vs.mission.store[i].wire, ref.store[i])
+				}
+			}
+			if ref.staging != nil {
+				st := vs.mission.staging
+				if st.peer != ref.staging.peer ||
+					st.expectedCount != ref.staging.expectedCount ||
+					!st.itemStartedAt.Equal(ref.staging.itemStartedAt) ||
+					!st.lastRequestAt.Equal(ref.staging.lastRequestAt) ||
+					len(st.items) != len(ref.staging.items) {
+					t.Fatalf("seed=%d step=%d (%s) staging metadata mismatch:\n got peer=%v exp=%d start=%v last=%v len=%d\nwant peer=%v exp=%d start=%v last=%v len=%d",
+						seed, step, op,
+						st.peer, st.expectedCount, st.itemStartedAt, st.lastRequestAt, len(st.items),
+						ref.staging.peer, ref.staging.expectedCount, ref.staging.itemStartedAt, ref.staging.lastRequestAt, len(ref.staging.items))
+				}
+				for i := range ref.staging.items {
+					if !refItemsEqualBitwise(st.items[i].wire, ref.staging.items[i]) {
+						t.Fatalf("seed=%d step=%d (%s) staging.items[%d] mismatch: got %+v want %+v",
+							seed, step, op, i, st.items[i].wire, ref.staging.items[i])
+					}
+				}
+			}
+			if !ref.armed || ref.mode == mavcodec.ModeHoldPosition || ref.zeroedAuto {
+				if vs.vel != ([3]float64{}) {
+					t.Fatalf("seed=%d step=%d (%s) unexpected nonzero velocity %v in armed=%v mode=%d zeroedAuto=%v",
+						seed, step, op, vs.vel, ref.armed, ref.mode, ref.zeroedAuto)
 				}
 			}
 			if vs.mission.missionCurrentMsg() != ref.currentMsg() {
@@ -4603,14 +4760,30 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 			}
 		}
 
-		for step := 0; step < 140; step++ {
+		findMissionReply := func(msgs []mavcodec.Message) []mavcodec.Message {
+			var filtered []mavcodec.Message
+			for _, m := range msgs {
+				switch m.(type) {
+				case mavcodec.MissionAck, mavcodec.MissionRequestInt, mavcodec.MissionCount, mavcodec.MissionItemInt:
+					filtered = append(filtered, m)
+				}
+			}
+			return filtered
+		}
+		findCommandAck := func(msgs []mavcodec.Message, cmd uint16) (mavcodec.CommandAck, bool) {
+			for _, m := range msgs {
+				if ack, ok := m.(mavcodec.CommandAck); ok && ack.Command == cmd {
+					return ack, true
+				}
+			}
+			return mavcodec.CommandAck{}, false
+		}
+
+		for step := 0; step < 150; step++ {
 			// Pin rover far away so geometric arrival doesn't drift away from state-machine reference model.
 			vs.ned = [3]float64{-500, -500, 0}
 			peer := peers[rng.Intn(len(peers))]
 			choice := rng.Intn(13)
-			// Bias step distribution toward completing staged items when staging is active, starting
-			// missions when Idle with a non-empty store, and avoiding constant store wipes so multi-item
-			// commits, runs, takeovers, completions, and cancellations all fire richly.
 			if ref.staging != nil && len(ref.store) > 0 && rng.Intn(10) < 2 {
 				if ref.state == missionRunnerPaused {
 					choice = 5
@@ -4631,31 +4804,49 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				}
 			} else if ref.state == missionRunnerIdle && len(ref.store) > 0 && ref.staging == nil && rng.Intn(10) < 3 {
 				choice = 4
-			} else if choice == 3 && rng.Intn(5) != 0 {
+			} else if choice == 3 && rng.Intn(4) != 0 {
 				choice = 4 + rng.Intn(9)
 			}
 
 			switch choice {
-			case 0: // Advance clock (100ms, 320ms, 520ms, or 1600ms)
-				durs := []time.Duration{100 * time.Millisecond, 320 * time.Millisecond, 520 * time.Millisecond, 1600 * time.Millisecond}
-				dt := durs[rng.Intn(len(durs))]
+			case 0: // Advance clock (including exact 300ms takeover boundary and 300ms+1ns expiry)
+				var dt time.Duration
+				if ref.teleopTakeover && ref.hasTeleopRx && now.Equal(ref.lastTeleopAt) && rng.Intn(2) == 0 {
+					dt = DefaultDeadmanTimeout // exact 300ms equality: must remain P2!
+				} else if ref.teleopTakeover && ref.hasTeleopRx && now.Equal(ref.lastTeleopAt.Add(DefaultDeadmanTimeout)) {
+					dt = time.Nanosecond // strictly after 300ms: expires to P3 HoldPosition!
+				} else {
+					durs := []time.Duration{100 * time.Millisecond, 300 * time.Millisecond, 301 * time.Millisecond, 520 * time.Millisecond, 1600 * time.Millisecond}
+					dt = durs[rng.Intn(len(durs))]
+				}
+				wasTakeoverAtStart := ref.teleopTakeover && ref.hasTeleopRx && now.Equal(ref.lastTeleopAt) && dt == DefaultDeadmanTimeout
 				now = now.Add(dt)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
 				sw.checkVehicleDeadlinesLocked(vs, now)
 				advanceVehicleMotionLocked(vs, now)
+				_ = drainExact(sw, prevSent)
+				if wasTakeoverAtStart && ref.teleopTakeover && vs.mode == mavcodec.ModeTeleopVelocity && vs.authority == mavcodec.AuthorityCompanionTeleop {
+					takeoverHeldAt300msSeen++
+				}
 				assertMatchesRef(step, "advance_time")
 
-			case 1: // #44 MISSION_COUNT
+			case 1: // #44 MISSION_COUNT dispatched through handleInboundFrameLocked
 				counts := []uint16{0, 1, 2, 3, 129}
 				cnt := counts[rng.Intn(len(counts))]
 				mType := uint8(mavcodec.MAVMissionTypeMission)
 				if rng.Intn(6) == 0 {
 					mType = mavcodec.MAVMissionTypeFence
 				}
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
-				gotOut := vs.mission.handleMissionCount(now, peer, mavcodec.MissionCount{Count: cnt, MissionType: mType})
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.MissionCount{TargetSystem: 2, TargetComponent: 1, Count: cnt, MissionType: mType},
+				}, now)
+				gotOut := findMissionReply(drainExact(sw, prevSent))
 
 				wantAck := -1
 				if mType != mavcodec.MAVMissionTypeMission {
@@ -4686,44 +4877,58 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				}
 				assertMatchesRef(step, "mission_count")
 
-			case 2: // #73 MISSION_ITEM_INT (nextSeq, duplicate < nextSeq, wrong seq, bad field, or repeat-final)
+			case 2: // #73 MISSION_ITEM_INT dispatched through handleInboundFrameLocked (including X-only and Y-only repeat-ACK mutations)
+				curNow = now
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 
 				var item mavcodec.MissionItemInt
-				sub := rng.Intn(8)
+				sub := rng.Intn(10)
 				if ref.staging != nil {
 					nextSeq := uint16(len(ref.staging.items))
 					item = makeWaypointItem(nextSeq, float64(20+int(nextSeq)*15+rng.Intn(5)), float64(rng.Intn(10)), origin)
+					item.TargetSystem = 2
 					item.Current = uint8(rng.Intn(2))
-					if sub == 5 && nextSeq > 0 {
-						// Duplicate seq < nextSeq with altered X
+					switch {
+					case sub == 6 && nextSeq > 0:
 						item.Seq = nextSeq - 1
 						item.X += 12345
 						peer = ref.staging.peer
-					} else if sub == 6 {
-						// Wrong sequence > nextSeq
+					case sub == 7:
 						item.Seq = nextSeq + 1
 						peer = ref.staging.peer
-					} else if sub == 7 {
-						// Invalid param2
+					case sub == 8:
 						item.Param2 = 0.25
 						peer = ref.staging.peer
-					} else if sub <= 4 {
+					case sub <= 5:
 						peer = ref.staging.peer
 					}
-				} else if len(ref.store) > 0 && sub <= 4 {
+				} else if len(ref.store) > 0 && sub <= 6 {
 					item = ref.store[len(ref.store)-1]
 					item.Current = uint8(rng.Intn(2))
-					if sub <= 2 && ref.hasRepeatAckPeer {
+					if ref.hasRepeatAckPeer && sub <= 4 {
 						peer = ref.repeatAckPeer
+						switch sub {
+						case 2: // Mutate ONLY X (lat degE7) -> must NOT match committed final item!
+							item.X += 1
+						case 3: // Mutate ONLY Y (lon degE7) -> must NOT match committed final item!
+							item.Y -= 1
+						case 4: // Mutate ONLY float sign bit (+0.0 -> -0.0) -> must NOT match!
+							item.Param4 = float32(math.Copysign(0, -1))
+						}
 					}
 				} else {
 					item = makeWaypointItem(0, 10, 10, origin)
+					item.TargetSystem = 2
 				}
 
-				gotOut := vs.mission.handleMissionItemInt(now, peer, item, origin)
+				prevSent := sw.Stats().SentDatagrams
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: item,
+				}, now)
+				wireMsgs := drainExact(sw, prevSent)
+				gotOut := findMissionReply(wireMsgs)
+
 				if ref.staging != nil {
 					if ref.staging.peer != peer {
 						if len(gotOut) != 0 {
@@ -4734,7 +4939,7 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						if len(gotOut) != 0 {
 							t.Fatalf("duplicate #73 emitted %+v", gotOut)
 						}
-					} else if errCode, ok := validateMissionItem(uint16(len(ref.staging.items)), item); !ok {
+					} else if errCode, ok := refValidateSpecItem(uint16(len(ref.staging.items)), item); !ok {
 						ref.staging = nil
 						if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionAck).Type != errCode {
 							t.Fatalf("invalid #73 got %+v want ack %d", gotOut, errCode)
@@ -4746,6 +4951,9 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						if uint16(len(ref.staging.items)) < ref.staging.expectedCount {
 							ref.staging.itemStartedAt = now
 							ref.staging.lastRequestAt = now
+							if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionRequestInt).Seq != uint16(len(ref.staging.items)) {
+								t.Fatalf("staging next request got %+v", gotOut)
+							}
 						} else {
 							fin := ref.staging
 							ref.staging = nil
@@ -4756,7 +4964,11 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 								ref.lastSeq = uint16(len(ref.store) - 1)
 								ref.hasRepeatAckPeer = true
 								ref.repeatAckPeer = peer
+								ref.lastCurrentTxAt = now
 								commitsSeen++
+								if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionAccepted {
+									t.Fatalf("commit #73 got %+v, want ACCEPTED", gotOut)
+								}
 							}
 						}
 					}
@@ -4765,34 +4977,45 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					ref.repeatAckPeer == peer &&
 					item.MissionType == mavcodec.MAVMissionTypeMission &&
 					len(ref.store) > 0 &&
-					missionItemMatchesCommitted(item, ref.store[len(ref.store)-1]) {
+					refMatchesCommittedFinal(item, ref.store[len(ref.store)-1]) {
 					repeatAcksSeen++
 					if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionAccepted {
 						t.Fatalf("repeat final ACK got %+v, want ACCEPTED", gotOut)
 					}
-				} else if len(gotOut) != 0 {
-					t.Fatalf("unsolicited #73 got %+v, want empty", gotOut)
+				} else {
+					if ref.state != missionRunnerRunning && ref.hasRepeatAckPeer && ref.repeatAckPeer == peer && len(ref.store) > 0 {
+						coordMismatchRejectedSeen++
+					}
+					if len(gotOut) != 0 {
+						t.Fatalf("seed=%d step=%d unsolicited/mismatched #73 got %+v, want empty (item=%+v committed=%+v)",
+							seed, step, gotOut, item, ref.store)
+					}
 				}
 				assertMatchesRef(step, "mission_item_int")
 
-			case 3: // #45 MISSION_CLEAR_ALL
+			case 3: // #45 MISSION_CLEAR_ALL dispatched through handleInboundFrameLocked (must preserve motion & release flags!)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 				hadStaging := ref.staging != nil
-				out, cleared := vs.mission.handleMissionClearAll(now, peer, mavcodec.MissionClearAll{})
-				if cleared {
-					vs.missionHoldOnRelease = false
-					vs.missionZeroedAuto = false
-					vs.missionTeleopTakeover = false
-				}
+				hadMotionOrReleaseLatch := ref.holdOnRelease || ref.teleopTakeover || ref.zeroedAuto
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+				}, now)
+				wireMsgs := drainExact(sw, prevSent)
+				gotOut := findMissionReply(wireMsgs)
+
 				if ref.state == missionRunnerRunning {
-					if cleared || out[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionDenied {
-						t.Fatalf("clear while Running got (%+v, %v)", out, cleared)
+					if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionDenied {
+						t.Fatalf("clear while Running got %+v, want DENIED", gotOut)
 					}
 				} else {
 					if hadStaging {
 						cancelByClearSeen++
+					}
+					if hadMotionOrReleaseLatch {
+						clearPreservedMotionSeen++
 					}
 					ref.staging = nil
 					ref.hasRepeatAckPeer = false
@@ -4801,102 +5024,127 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					ref.state = missionRunnerIdle
 					ref.currentSeq = 0
 					ref.lastSeq = 0
-					ref.holdOnRelease = false
-					ref.teleopTakeover = false
-					if !cleared || len(out) != 2 || out[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionAccepted {
-						t.Fatalf("clear while stopped got (%+v, %v)", out, cleared)
+					ref.lastCurrentTxAt = now
+					if len(gotOut) != 1 || gotOut[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionAccepted {
+						t.Fatalf("clear while stopped got %+v, want ACCEPTED", gotOut)
 					}
 				}
 				assertMatchesRef(step, "mission_clear")
 
-			case 4: // 300 MAV_CMD_MISSION_START
+			case 4: // 300 MAV_CMD_MISSION_START dispatched through handleInboundFrameLocked (independent §4 bounds, no exactU16)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
-				first := float32(0)
-				if rng.Intn(4) == 0 {
-					first = float32(rng.Intn(4))
+				firstChoices := []int{-1, 0, 0, 0, 1, 2, 3}
+				fChoice := firstChoices[rng.Intn(len(firstChoices))]
+				first := float32(fChoice)
+				if rng.Intn(12) == 0 {
+					first = 0.5
 				}
-				last := float32(0)
+				lastChoice := 0
 				if rng.Intn(3) == 0 {
-					last = float32(rng.Intn(4))
+					lastChoice = rng.Intn(4)
 				}
+				last := float32(lastChoice)
 				extraP3 := float32(0)
 				if rng.Intn(7) == 0 {
 					extraP3 = 1.0
 				}
 				hadStaging := ref.staging != nil
-				res, extra, _ := applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdMissionStart,
-					Param1:  first, Param2: last, Param3: extraP3,
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1,
+						Command: mavcodec.MAVCmdMissionStart,
+						Param1:  first, Param2: last, Param3: extraP3,
+					},
 				}, now)
+				wireMsgs := drainExact(sw, prevSent)
+				ack, hasAck := findCommandAck(wireMsgs, mavcodec.MAVCmdMissionStart)
+				if !hasAck {
+					t.Fatalf("300 missing COMMAND_ACK")
+				}
 
 				ready := ref.armed && ref.trunkHealthy &&
 					ref.authority != mavcodec.AuthorityDirectCRSFOverride &&
 					ref.authority != mavcodec.AuthorityMCUFailsafe
-				cnt := uint16(len(ref.store))
-				fU16, fOK := exactU16(first)
-				lU16 := uint16(0)
-				lOK := false
-				if cnt > 0 {
-					if last == 0 {
-						lU16 = cnt - 1
-						lOK = true
-					} else if lv, ok := exactU16(last); ok && lv >= fU16 && lv < cnt {
-						lU16 = lv
-						lOK = true
-					}
+				cnt := len(ref.store)
+				firstValid := first == float32(fChoice) && fChoice >= 0 && fChoice < cnt
+				effLast := cnt - 1
+				lastValid := cnt > 0
+				if lastChoice != 0 {
+					effLast = lastChoice
+					lastValid = lastChoice >= fChoice && lastChoice < cnt
 				}
-				if ready && extraP3 == 0 && cnt > 0 && fOK && fU16 < cnt && lOK {
+				if ready && extraP3 == 0 && cnt > 0 && firstValid && lastValid {
 					if hadStaging {
 						cancelByStartSeen++
-						if len(extra) != 2 || extra[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionOperationCancelled {
-							t.Fatalf("start cancel staging extra = %+v", extra)
+						mReplies := findMissionReply(wireMsgs)
+						if len(mReplies) != 1 || mReplies[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionOperationCancelled {
+							t.Fatalf("start cancel staging replies = %+v", mReplies)
 						}
 					}
 					ref.staging = nil
 					ref.hasRepeatAckPeer = false
 					ref.repeatAckPeer = missionPeer{}
 					ref.state = missionRunnerRunning
-					ref.currentSeq = fU16
-					ref.lastSeq = lU16
+					ref.currentSeq = uint16(fChoice)
+					ref.lastSeq = uint16(effLast)
 					ref.holdOnRelease = false
 					ref.teleopTakeover = false
+					ref.zeroedAuto = false
 					ref.hasTeleopRx = false
 					ref.lastTeleopAt = time.Time{}
 					ref.authority = mavcodec.AuthorityCompanionAutonomous
 					ref.mode = mavcodec.ModeAutonomousVelocity
-					if res != mavcodec.MAVResultAccepted {
-						t.Fatalf("expected 300 ACCEPTED, got %d", res)
+					ref.lastCurrentTxAt = now
+					if ack.Result != mavcodec.MAVResultAccepted {
+						t.Fatalf("expected 300 ACCEPTED, got %d", ack.Result)
 					}
 				} else {
 					if hadStaging {
 						deniedKeepStageSeen++
 					}
-					if res != mavcodec.MAVResultDenied || len(extra) != 0 {
-						t.Fatalf("expected 300 DENIED, got (%d, %+v)", res, extra)
+					if ack.Result != mavcodec.MAVResultDenied || len(findMissionReply(wireMsgs)) != 0 {
+						t.Fatalf("expected 300 DENIED with 0 mission replies, got (%d, %+v)", ack.Result, wireMsgs)
 					}
 				}
 				assertMatchesRef(step, "mission_start")
 
-			case 5: // 193 MAV_CMD_DO_PAUSE_CONTINUE
+			case 5: // 193 MAV_CMD_DO_PAUSE_CONTINUE dispatched through handleInboundFrameLocked (with nonzero unused finite Param2..Param7)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 				p1Opts := []float32{0.0, 1.0, 2.0}
 				p1 := p1Opts[rng.Intn(len(p1Opts))]
 				if ref.staging != nil && ref.state == missionRunnerPaused && rng.Intn(2) == 0 {
 					p1 = 1.0
 				}
+				unusedP2, unusedP7 := float32(0), float32(0)
+				if rng.Intn(2) == 0 {
+					unusedP2 = 1.0
+					unusedP7 = -7.5
+				}
 				hadStaging := ref.staging != nil
-				res, extra, _ := applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdDoPauseContinue, Param1: p1,
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1,
+						Command: mavcodec.MAVCmdDoPauseContinue,
+						Param1:  p1, Param2: unusedP2, Param7: unusedP7,
+					},
 				}, now)
+				wireMsgs := drainExact(sw, prevSent)
+				ack, _ := findCommandAck(wireMsgs, mavcodec.MAVCmdDoPauseContinue)
 
 				if p1 == 0.0 {
 					if ref.state == missionRunnerRunning || ref.state == missionRunnerPaused {
+						if ref.state == missionRunnerRunning {
+							ref.lastCurrentTxAt = now
+						}
 						ref.state = missionRunnerPaused
 						ref.teleopTakeover = false
+						ref.zeroedAuto = false
 						ref.holdOnRelease = true
 						ref.hasTeleopRx = false
 						ref.lastTeleopAt = time.Time{}
@@ -4906,11 +5154,14 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						if ref.authority != mavcodec.AuthorityDirectCRSFOverride && ref.authority != mavcodec.AuthorityMCUFailsafe {
 							ref.authority = mavcodec.AuthorityCompanionAutonomous
 						}
-						if res != mavcodec.MAVResultAccepted {
-							t.Fatalf("expected 193(0) ACCEPTED, got %d", res)
+						if unusedP2 != 0 {
+							unusedParamsAcceptedSeen++
 						}
-					} else if res != mavcodec.MAVResultDenied {
-						t.Fatalf("expected 193(0) DENIED, got %d", res)
+						if ack.Result != mavcodec.MAVResultAccepted {
+							t.Fatalf("expected 193(0) ACCEPTED (unusedP2=%v), got %d", unusedP2, ack.Result)
+						}
+					} else if ack.Result != mavcodec.MAVResultDenied {
+						t.Fatalf("expected 193(0) DENIED, got %d", ack.Result)
 					}
 				} else if p1 == 1.0 {
 					ready := ref.armed && ref.trunkHealthy &&
@@ -4919,9 +5170,13 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					if ready && ref.state == missionRunnerPaused && len(ref.store) > 0 {
 						if hadStaging {
 							cancelByResumeSeen++
-							if len(extra) != 2 || extra[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionOperationCancelled {
-								t.Fatalf("resume cancel staging extra = %+v", extra)
+							mReplies := findMissionReply(wireMsgs)
+							if len(mReplies) != 1 || mReplies[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionOperationCancelled {
+								t.Fatalf("resume cancel staging replies = %+v", mReplies)
 							}
+						}
+						if unusedP7 != 0 {
+							unusedParamsAcceptedSeen++
 						}
 						ref.staging = nil
 						ref.hasRepeatAckPeer = false
@@ -4929,52 +5184,68 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						ref.state = missionRunnerRunning
 						ref.holdOnRelease = false
 						ref.teleopTakeover = false
+						ref.zeroedAuto = false
 						ref.hasTeleopRx = false
 						ref.lastTeleopAt = time.Time{}
 						ref.authority = mavcodec.AuthorityCompanionAutonomous
 						ref.mode = mavcodec.ModeAutonomousVelocity
-						if res != mavcodec.MAVResultAccepted {
-							t.Fatalf("expected 193(1) ACCEPTED, got %d", res)
+						ref.lastCurrentTxAt = now
+						if ack.Result != mavcodec.MAVResultAccepted {
+							t.Fatalf("expected 193(1) ACCEPTED, got %d", ack.Result)
 						}
 					} else {
 						if hadStaging {
 							deniedKeepStageSeen++
 						}
-						if res != mavcodec.MAVResultDenied || len(extra) != 0 {
-							t.Fatalf("expected 193(1) DENIED, got (%d, %+v)", res, extra)
+						if ack.Result != mavcodec.MAVResultDenied || len(findMissionReply(wireMsgs)) != 0 {
+							t.Fatalf("expected 193(1) DENIED, got (%d, %+v)", ack.Result, wireMsgs)
 						}
 					}
-				} else if res != mavcodec.MAVResultDenied {
-					t.Fatalf("expected 193(2) DENIED, got %d", res)
+				} else if ack.Result != mavcodec.MAVResultDenied {
+					t.Fatalf("expected 193(2) DENIED, got %d", ack.Result)
 				}
 				assertMatchesRef(step, "pause_continue")
 
-			case 6: // 224 MAV_CMD_DO_SET_MISSION_CURRENT
+			case 6: // 224 MAV_CMD_DO_SET_MISSION_CURRENT dispatched through handleInboundFrameLocked (with nonzero unused finite Param3..Param7)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 				seqChoices := []float32{-2, -1, 0, 1, 2, 1.5, 16_777_218, 1e20}
 				p1 := seqChoices[rng.Intn(len(seqChoices))]
 				p2Choices := []float32{0.0, 1.0, 2.0}
 				p2 := p2Choices[rng.Intn(len(p2Choices))]
-				res, _, _ := applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: p1, Param2: p2,
+				unusedP3 := float32(0)
+				if rng.Intn(2) == 0 {
+					unusedP3 = 3.25
+				}
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1,
+						Command: mavcodec.MAVCmdDoSetMissionCurrent,
+						Param1:  p1, Param2: p2, Param3: unusedP3,
+					},
 				}, now)
+				wireMsgs := drainExact(sw, prevSent)
+				ack, _ := findCommandAck(wireMsgs, mavcodec.MAVCmdDoSetMissionCurrent)
 
-				p1F64 := float64(p1)
-				if !(p2 == 0.0 || p2 == 1.0) || math.Trunc(p1F64) != p1F64 {
+				isIntegral := p1 != 1.5
+				if !(p2 == 0.0 || p2 == 1.0) || !isIntegral {
 					setCurrDeniedSeen++
-					if res != mavcodec.MAVResultDenied {
-						t.Fatalf("224(%v,%v) got %d want DENIED", p1, p2, res)
+					if ack.Result != mavcodec.MAVResultDenied {
+						t.Fatalf("224(%v,%v,p3=%v) got %d want DENIED", p1, p2, unusedP3, ack.Result)
 					}
-				} else if len(ref.store) == 0 || p1F64 < -1.0 || p1F64 >= float64(len(ref.store)) {
+				} else if len(ref.store) == 0 || float64(p1) < -1.0 || float64(p1) >= float64(len(ref.store)) {
 					setCurrFailedSeen++
-					if res != mavcodec.MAVResultFailed {
-						t.Fatalf("224(%v,%v) store=%d got %d want FAILED", p1, p2, len(ref.store), res)
+					if ack.Result != mavcodec.MAVResultFailed {
+						t.Fatalf("224(%v,%v,p3=%v) store=%d got %d want FAILED", p1, p2, unusedP3, len(ref.store), ack.Result)
 					}
 				} else {
-					if int(p1F64) >= 0 {
-						sel := uint16(int(p1F64))
+					if unusedP3 != 0 {
+						unusedParamsAcceptedSeen++
+					}
+					if int(p1) >= 0 {
+						sel := uint16(int(p1))
 						ref.currentSeq = sel
 						if sel > ref.lastSeq {
 							ref.lastSeq = sel
@@ -4984,13 +5255,16 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						ref.state = missionRunnerPaused
 						completedToPauseSeen++
 					}
-					if res != mavcodec.MAVResultAccepted {
-						t.Fatalf("224(%v,%v) got %d want ACCEPTED", p1, p2, res)
+					ref.lastCurrentTxAt = now
+					if ack.Result != mavcodec.MAVResultAccepted {
+						t.Fatalf("224(%v,%v,p3=%v) got %d want ACCEPTED", p1, p2, unusedP3, ack.Result)
 					}
 				}
 				assertMatchesRef(step, "set_mission_current")
 
 			case 7: // Simulated final-waypoint arrival when Running -> Completed + P3 HoldPosition
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
 				sw.checkVehicleDeadlinesLocked(vs, now)
 				advanceVehicleMotionLocked(vs, now)
@@ -4999,25 +5273,30 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					ref.currentSeq = ref.lastSeq
 					wpNE := vs.mission.store[vs.mission.currentSeq].posNE
 					vs.ned = [3]float64{wpNE[0], wpNE[1], 0}
-					_, completed, _, _ := vs.mission.stepGuidance(now, wpNE, vs.domain)
+					_, completed, _, msgs := vs.mission.stepGuidance(now, wpNE, vs.domain)
 					if !completed {
 						t.Fatalf("expected arrival completion at target waypoint")
 					}
+					vs.pendingMissionOut = append(vs.pendingMissionOut, msgs...)
 					completeMissionToHoldLocked(vs)
-					vs.pendingMissionOut = nil
-					vs.pendingMissionHB = false
+					sw.flushPendingMissionLocked(vs, now)
 
 					ref.state = missionRunnerCompleted
 					ref.holdOnRelease = true
 					ref.teleopTakeover = false
+					ref.zeroedAuto = false
 					ref.hasTeleopRx = false
 					ref.lastTeleopAt = time.Time{}
 					ref.mode = mavcodec.ModeHoldPosition
 					ref.authority = mavcodec.AuthorityCompanionAutonomous
+					ref.lastCurrentTxAt = now
 				}
+				_ = drainExact(sw, prevSent)
 				assertMatchesRef(step, "synthetic_arrival_complete")
 
-			case 8: // #84 Teleop velocity setpoint
+			case 8: // #84 Teleop velocity setpoint via handleInboundFrameLocked
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
 				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
 					SystemID: peer.sysID, ComponentID: peer.compID,
@@ -5028,17 +5307,21 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						Vx:              1.5, Vy: -0.5,
 					},
 				}, now)
+				_ = drainExact(sw, prevSent)
 				canTakeover := ref.authority == mavcodec.AuthorityCompanionAutonomous &&
-					(ref.state == missionRunnerRunning || (ref.state == missionRunnerPaused && ref.holdOnRelease))
+					(ref.state == missionRunnerRunning || ref.holdOnRelease)
 				if ref.armed && (ref.authority == mavcodec.AuthorityCompanionTeleop || canTakeover) {
 					if ref.state == missionRunnerRunning {
 						ref.state = missionRunnerPaused
 						ref.teleopTakeover = true
 						ref.holdOnRelease = true
+						ref.zeroedAuto = false
+						ref.lastCurrentTxAt = now
 						teleopTakeoverSeen++
 					} else if canTakeover {
 						ref.teleopTakeover = true
 						ref.holdOnRelease = true
+						ref.zeroedAuto = false
 					}
 					ref.authority = mavcodec.AuthorityCompanionTeleop
 					ref.mode = mavcodec.ModeTeleopVelocity
@@ -5047,18 +5330,23 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				}
 				assertMatchesRef(step, "teleop_84")
 
-			case 9: // 17 NAV_LOITER_UNLIM or 176 DO_SET_MODE (Rover words 0xB1001100, 0xB1001200, 0xB1001300)
+			case 9: // 17 NAV_LOITER_UNLIM or 176 DO_SET_MODE (Rover words 0xB1001100, 0xB1001200, 0xB1001300) via handleInboundFrameLocked
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 				which := rng.Intn(4)
 				if which == 0 {
-					_, _, _ = applyCommandWithExtraLocked(vs, mavcodec.CommandLong{Command: mavcodec.MAVCmdNavLoiterUnlim}, now)
+					_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+						SystemID: peer.sysID, ComponentID: peer.compID,
+						Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdNavLoiterUnlim},
+					}, now)
 					if ref.state == missionRunnerRunning {
 						ref.state = missionRunnerPaused
 						ref.holdOnRelease = true
+						ref.lastCurrentTxAt = now
 					}
 					ref.teleopTakeover = false
+					ref.zeroedAuto = false
 					ref.hasTeleopRx = false
 					ref.lastTeleopAt = time.Time{}
 					ref.mode = mavcodec.ModeHoldPosition
@@ -5072,10 +5360,14 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 				} else {
 					words := []uint32{0xB1001100, 0xB1001200, 0xB1001300}
 					w := words[which-1]
-					_, _, _ = applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-						Command: mavcodec.MAVCmdDoSetMode,
-						Param1:  float32(mavcodec.ModeFlagCustomModeEnabled),
-						Param2:  float32(w),
+					_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+						SystemID: peer.sysID, ComponentID: peer.compID,
+						Message: mavcodec.CommandLong{
+							TargetSystem: 2, TargetComponent: 1,
+							Command: mavcodec.MAVCmdDoSetMode,
+							Param1:  float32(mavcodec.ModeFlagCustomModeEnabled),
+							Param2:  float32(w),
+						},
 					}, now)
 					switch w {
 					case 0xB1001100: // Teleop
@@ -5083,10 +5375,12 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 							ref.state = missionRunnerPaused
 							ref.teleopTakeover = true
 							ref.holdOnRelease = true
+							ref.lastCurrentTxAt = now
 							teleopTakeoverSeen++
-						} else if ref.state == missionRunnerPaused && ref.holdOnRelease {
+						} else if ref.holdOnRelease {
 							ref.teleopTakeover = true
 						}
+						ref.zeroedAuto = false
 						ref.mode = mavcodec.ModeTeleopVelocity
 						if ref.authority != mavcodec.AuthorityDirectCRSFOverride && ref.authority != mavcodec.AuthorityMCUFailsafe {
 							ref.authority = mavcodec.AuthorityCompanionTeleop
@@ -5096,6 +5390,7 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 					case 0xB1001200: // Auto
 						if ref.state == missionRunnerRunning {
 							ref.state = missionRunnerPaused
+							ref.lastCurrentTxAt = now
 						}
 						ref.teleopTakeover = false
 						ref.hasTeleopRx = false
@@ -5105,14 +5400,20 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 							ref.authority = mavcodec.AuthorityCompanionAutonomous
 						}
 						if len(ref.store) > 0 {
+							ref.zeroedAuto = true
 							ref.holdOnRelease = true
+						} else {
+							ref.zeroedAuto = false
+							ref.holdOnRelease = false
 						}
 					case 0xB1001300: // Hold
 						if ref.state == missionRunnerRunning {
 							ref.state = missionRunnerPaused
 							ref.holdOnRelease = true
+							ref.lastCurrentTxAt = now
 						}
 						ref.teleopTakeover = false
+						ref.zeroedAuto = false
 						ref.hasTeleopRx = false
 						ref.lastTeleopAt = time.Time{}
 						ref.mode = mavcodec.ModeHoldPosition
@@ -5125,98 +5426,179 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 						}
 					}
 				}
+				_ = drainExact(sw, prevSent)
 				assertMatchesRef(step, "hold_or_set_mode")
 
-			case 10: // P1 CRSF toggle via 31010
+			case 10: // P1 CRSF toggle OR direct RestoreCompanionTeleop hook (including redundant restore while Running!)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
-				crsfOn := ref.authority != mavcodec.AuthorityDirectCRSFOverride
-				p2 := float32(0)
-				if crsfOn {
-					p2 = 1
+				if rng.Intn(3) == 0 {
+					// Direct RestoreCompanionTeleop hook
+					wasRunning := ref.armed && ref.state == missionRunnerRunning
+					if err := sw.RestoreCompanionTeleop(2); err != nil {
+						t.Fatalf("RestoreCompanionTeleop: %v", err)
+					}
+					ref.blackoutUntil = time.Time{}
+					ref.trunkHealthy = true
+					if wasRunning {
+						ref.authority = mavcodec.AuthorityCompanionAutonomous
+						ref.mode = mavcodec.ModeAutonomousVelocity
+						redundantRestoreRunningSeen++
+					} else {
+						ref.teleopTakeover = false
+						ref.hasTeleopRx = false
+						ref.lastTeleopAt = time.Time{}
+						if ref.armed && ref.holdOnRelease {
+							ref.authority = mavcodec.AuthorityCompanionAutonomous
+							ref.mode = mavcodec.ModeHoldPosition
+						} else {
+							ref.authority = mavcodec.AuthorityCompanionTeleop
+							if ref.armed {
+								ref.mode = mavcodec.ModeTeleopVelocity
+							} else {
+								ref.mode = mavcodec.ModeDisarmed
+							}
+						}
+					}
+				} else {
+					crsfOn := ref.authority != mavcodec.AuthorityDirectCRSFOverride
+					p2 := float32(0)
+					if crsfOn {
+						p2 = 1
+					}
+					_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+						SystemID: peer.sysID, ComponentID: peer.compID,
+						Message: mavcodec.CommandLong{
+							TargetSystem: 2, TargetComponent: 1,
+							Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: p2, Param5: -1,
+						},
+					}, now)
+					if crsfOn {
+						if ref.state == missionRunnerRunning {
+							ref.state = missionRunnerPaused
+							ref.holdOnRelease = true
+							ref.lastCurrentTxAt = now
+							p1PauseSeen++
+						} else if ref.teleopTakeover {
+							ref.holdOnRelease = true
+						}
+						ref.teleopTakeover = false
+						ref.zeroedAuto = false
+						ref.hasTeleopRx = false
+						ref.lastTeleopAt = time.Time{}
+						ref.authority = mavcodec.AuthorityDirectCRSFOverride
+						ref.mode = mavcodec.ModeHoldPosition
+					} else if ref.authority == mavcodec.AuthorityDirectCRSFOverride {
+						ref.teleopTakeover = false
+						if ref.armed && ref.holdOnRelease {
+							ref.authority = mavcodec.AuthorityCompanionAutonomous
+							ref.mode = mavcodec.ModeHoldPosition
+						} else {
+							ref.authority = mavcodec.AuthorityCompanionTeleop
+							if ref.armed {
+								ref.mode = mavcodec.ModeTeleopVelocity
+							} else {
+								ref.mode = mavcodec.ModeDisarmed
+							}
+						}
+					}
 				}
-				_, _, _ = applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: p2, Param5: -1,
-				}, now)
-				if crsfOn {
+				_ = drainExact(sw, prevSent)
+				assertMatchesRef(step, "crsf_or_restore_teleop")
+
+			case 11: // P4 Blackout (250ms) OR direct RestoreTrunkHealth hook (including redundant restore while Running!)
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
+				advanceDeadlinesRef(now)
+				if rng.Intn(3) == 0 {
+					wasRunning := ref.armed && ref.state == missionRunnerRunning
+					if err := sw.RestoreTrunkHealth(2); err != nil {
+						t.Fatalf("RestoreTrunkHealth: %v", err)
+					}
+					ref.blackoutUntil = time.Time{}
+					ref.trunkHealthy = true
+					if wasRunning {
+						ref.authority = mavcodec.AuthorityCompanionAutonomous
+						ref.mode = mavcodec.ModeAutonomousVelocity
+						redundantRestoreRunningSeen++
+					} else {
+						ref.teleopTakeover = false
+						ref.hasTeleopRx = false
+						ref.lastTeleopAt = time.Time{}
+						if ref.armed && ref.holdOnRelease {
+							ref.authority = mavcodec.AuthorityCompanionAutonomous
+							ref.mode = mavcodec.ModeHoldPosition
+						} else {
+							ref.authority = mavcodec.AuthorityCompanionTeleop
+							if ref.armed {
+								ref.mode = mavcodec.ModeHoldPosition
+							} else {
+								ref.mode = mavcodec.ModeDisarmed
+							}
+						}
+					}
+				} else {
+					_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+						SystemID: peer.sysID, ComponentID: peer.compID,
+						Message: mavcodec.CommandLong{
+							TargetSystem: 2, TargetComponent: 1,
+							Command: mavcodec.MAVCmdUser1, Param1: 250, Param2: -1, Param5: -1,
+						},
+					}, now)
 					if ref.state == missionRunnerRunning {
 						ref.state = missionRunnerPaused
 						ref.holdOnRelease = true
-						p1PauseSeen++
+						ref.lastCurrentTxAt = now
+						p4PauseSeen++
 					} else if ref.teleopTakeover {
 						ref.holdOnRelease = true
 					}
 					ref.teleopTakeover = false
+					ref.zeroedAuto = false
 					ref.hasTeleopRx = false
 					ref.lastTeleopAt = time.Time{}
-					ref.authority = mavcodec.AuthorityDirectCRSFOverride
+					ref.authority = mavcodec.AuthorityMCUFailsafe
 					ref.mode = mavcodec.ModeHoldPosition
-				} else if ref.authority == mavcodec.AuthorityDirectCRSFOverride {
-					ref.teleopTakeover = false
-					if ref.armed && ref.holdOnRelease {
-						ref.authority = mavcodec.AuthorityCompanionAutonomous
-						ref.mode = mavcodec.ModeHoldPosition
-					} else {
-						ref.authority = mavcodec.AuthorityCompanionTeleop
-						if ref.armed {
-							ref.mode = mavcodec.ModeTeleopVelocity
-						} else {
-							ref.mode = mavcodec.ModeDisarmed
-						}
-					}
+					ref.trunkHealthy = false
+					ref.blackoutUntil = now.Add(250 * time.Millisecond)
 				}
-				assertMatchesRef(step, "crsf_toggle")
+				_ = drainExact(sw, prevSent)
+				assertMatchesRef(step, "blackout_or_restore_trunk")
 
-			case 11: // P4 Blackout (250ms) via 31010
+			case 12: // Disarm / Re-arm via 31010 through handleInboundFrameLocked
+				curNow = now
+				prevSent := sw.Stats().SentDatagrams
 				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
-				_, _, _ = applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdUser1, Param1: 250, Param2: -1, Param5: -1,
-				}, now)
-				if ref.state == missionRunnerRunning {
-					ref.state = missionRunnerPaused
-					ref.holdOnRelease = true
-					p4PauseSeen++
-				} else if ref.teleopTakeover {
-					ref.holdOnRelease = true
-				}
-				ref.teleopTakeover = false
-				ref.hasTeleopRx = false
-				ref.lastTeleopAt = time.Time{}
-				ref.authority = mavcodec.AuthorityMCUFailsafe
-				ref.mode = mavcodec.ModeHoldPosition
-				ref.trunkHealthy = false
-				ref.blackoutUntil = now.Add(250 * time.Millisecond)
-				assertMatchesRef(step, "blackout_250ms")
-
-			case 12: // Disarm / Re-arm via 31010
-				advanceDeadlinesRef(now)
-				sw.checkVehicleDeadlinesLocked(vs, now)
-				advanceVehicleMotionLocked(vs, now)
 				armNext := !ref.armed
 				p5 := float32(0)
 				if armNext {
 					p5 = 1
 				}
-				_, _, _ = applyCommandWithExtraLocked(vs, mavcodec.CommandLong{
-					Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: p5,
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: peer.sysID, ComponentID: peer.compID,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1,
+						Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: p5,
+					},
 				}, now)
+				_ = drainExact(sw, prevSent)
 				ref.armed = armNext
 				if !armNext {
-					if ref.state != missionRunnerIdle {
+					defLast := uint16(0)
+					if len(ref.store) > 0 {
+						defLast = uint16(len(ref.store) - 1)
+					}
+					if ref.state != missionRunnerIdle || ref.currentSeq != 0 || ref.lastSeq != defLast {
 						disarmResetSeen++
+						ref.lastCurrentTxAt = now
 					}
 					ref.state = missionRunnerIdle
 					ref.currentSeq = 0
-					if len(ref.store) > 0 {
-						ref.lastSeq = uint16(len(ref.store) - 1)
-					} else {
-						ref.lastSeq = 0
-					}
+					ref.lastSeq = defLast
 					ref.teleopTakeover = false
 					ref.holdOnRelease = false
+					ref.zeroedAuto = false
 					ref.hasTeleopRx = false
 					ref.lastTeleopAt = time.Time{}
 					ref.mode = mavcodec.ModeDisarmed
@@ -5233,23 +5615,28 @@ func TestMissionControllerAndSwarmHistoryAgainstReferenceModel(t *testing.T) {
 
 	// Prove assertion activation & boundary reach across all interacting transition families.
 	activations := map[string]int{
-		"commits":           commitsSeen,
-		"retries":           retriesSeen,
-		"timeouts":          timeoutsSeen,
-		"duplicates":        duplicatesSeen,
-		"repeatAcks":        repeatAcksSeen,
-		"cancelByStart":     cancelByStartSeen,
-		"cancelByResume":    cancelByResumeSeen,
-		"cancelByClear":     cancelByClearSeen,
-		"deniedKeepStaging": deniedKeepStageSeen,
-		"setCurrFailed":     setCurrFailedSeen,
-		"setCurrDenied":     setCurrDeniedSeen,
-		"completedToPaused": completedToPauseSeen,
-		"teleopTakeover":    teleopTakeoverSeen,
-		"deadmanToHold":     deadmanToHoldSeen,
-		"p1Pause":           p1PauseSeen,
-		"p4Pause":           p4PauseSeen,
-		"disarmReset":       disarmResetSeen,
+		"commits":                 commitsSeen,
+		"retries":                 retriesSeen,
+		"timeouts":                timeoutsSeen,
+		"duplicates":              duplicatesSeen,
+		"repeatAcks":              repeatAcksSeen,
+		"coordMismatchRejected":   coordMismatchRejectedSeen,
+		"cancelByStart":           cancelByStartSeen,
+		"cancelByResume":          cancelByResumeSeen,
+		"cancelByClear":           cancelByClearSeen,
+		"clearPreservedMotion":    clearPreservedMotionSeen,
+		"deniedKeepStaging":       deniedKeepStageSeen,
+		"unusedParamsAccepted":    unusedParamsAcceptedSeen,
+		"setCurrFailed":           setCurrFailedSeen,
+		"setCurrDenied":           setCurrDeniedSeen,
+		"completedToPaused":       completedToPauseSeen,
+		"teleopTakeover":          teleopTakeoverSeen,
+		"takeoverHeldAt300ms":     takeoverHeldAt300msSeen,
+		"deadmanToHold":           deadmanToHoldSeen,
+		"redundantRestoreRunning": redundantRestoreRunningSeen,
+		"p1Pause":                 p1PauseSeen,
+		"p4Pause":                 p4PauseSeen,
+		"disarmReset":             disarmResetSeen,
 	}
 	for name, count := range activations {
 		if count == 0 {
@@ -5284,11 +5671,17 @@ func TestSingleShot224And300And193BoundariesAndPurePursuitGeometry(t *testing.T)
 			{Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: float32(math.Inf(1)), Param2: 0},
 			{Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: 0, Param2: 2.0},
 			{Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: 0, Param2: -1.0},
-			{Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: 0, Param2: 0, Param3: 1.0},
+			{Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: 0, Param2: 0, Param7: float32(math.NaN())},
 		} {
 			if res, _, _ := applyCommandWithExtraLocked(rover, bad, t0); res != mavcodec.MAVResultDenied {
 				t.Fatalf("bad 224 %+v = %d, want DENIED", bad, res)
 			}
+		}
+		// Empty store with nonzero finite unused Param3..Param7 returns MAV_RESULT_FAILED (not DENIED).
+		if res, _, _ := applyCommandWithExtraLocked(rover, mavcodec.CommandLong{
+			Command: mavcodec.MAVCmdDoSetMissionCurrent, Param1: 0, Param2: 0, Param3: 1.0, Param7: -5.0,
+		}, t0); res != mavcodec.MAVResultFailed {
+			t.Fatalf("empty store 224(0,0,param3=1) = %d, want FAILED", res)
 		}
 
 		// Upload 4 waypoints (0..3).
@@ -6017,6 +6410,695 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 			return isAck && ack.Command == mavcodec.MAVCmdDoPauseContinue && ack.Result == mavcodec.MAVResultDenied
 		}); !ok {
 			t.Fatal("Continue (193(1)) after disarm + re-arm was not DENIED")
+		}
+	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestRound1ReviewFindingsClearUnusedParamsRestoresTakeoverBoundaryAnd1HzCadence(t *testing.T) {
+	origin := [3]float64{defaultOriginLatDeg, defaultOriginLonDeg, defaultOriginAltM}
+	base := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+
+	newDispatchedRover := func(t *testing.T) (*Swarm, *simVehicle, *net.UDPConn, *time.Time) {
+		t.Helper()
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sink: %v", err)
+		}
+		t.Cleanup(func() { _ = sink.Close() })
+		txConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP tx: %v", err)
+		}
+		t.Cleanup(func() { _ = txConn.Close() })
+
+		cur := base
+		vs := seedVehicleFromSpec(0, PeerSpec{
+			SysID:    2,
+			Domain:   mavcodec.DomainRover,
+			LinkTier: mavcodec.LinkTierSITLLocal,
+			Mode:     mavcodec.ModeHoldPosition,
+			NED:      &[3]float64{0, 0, 0},
+		})
+		vs.conn = txConn
+		vs.lastMotionAt = cur
+		sw := &Swarm{
+			cfg: resolvedConfig{
+				targetAddr:     sink.LocalAddr().(*net.UDPAddr),
+				deadmanTimeout: DefaultDeadmanTimeout,
+				originLLA:      origin,
+				nowFn:          func() time.Time { return cur },
+			},
+			sysids:       []uint8{2},
+			vehicles:     map[uint8]*simVehicle{2: vs},
+			deadlineWake: make(chan struct{}, 1),
+			startedAt:    cur,
+		}
+		return sw, vs, sink, &cur
+	}
+
+	drainSent := func(t *testing.T, sw *Swarm, sink *net.UDPConn, prevSent uint64) []mavcodec.Message {
+		t.Helper()
+		want := int(sw.Stats().SentDatagrams - prevSent)
+		if want == 0 {
+			return nil
+		}
+		out := make([]mavcodec.Message, 0, want)
+		buf := make([]byte, 512)
+		_ = sink.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		for i := 0; i < want; i++ {
+			n, _, err := sink.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("drainSent(%d/%d): %v", i, want, err)
+			}
+			fr, err := mavcodec.DecodeFrame(buf[:n])
+			if err != nil {
+				t.Fatalf("DecodeFrame(%d/%d): %v", i, want, err)
+			}
+			out = append(out, fr.Message)
+		}
+		return out
+	}
+
+	uploadAndStartN100 := func(t *testing.T, sw *Swarm, vs *simVehicle, sink *net.UDPConn, cur *time.Time) {
+		t.Helper()
+		prev := sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 1},
+		}, *cur)
+		wp := makeWaypointItem(0, 100.0, 0.0, origin)
+		wp.TargetSystem = 2
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190, Message: wp,
+		}, *cur)
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart},
+		}, *cur)
+		_ = drainSent(t, sw, sink, prev)
+	}
+
+	t.Run("Finding 1: Clear preserves zeroed Auto and pending P2/P1/P4 release-to-Hold while subsequent explicit Auto re-anchors at current NED", func(t *testing.T) {
+		// (a) Start Rover N=0->100, advance 5s to N=10, 176(Auto) -> zeroed Auto, Clear (#45), advance 50ms & 1s -> 0 displacement!
+		sw, vs, sink, cur := newDispatchedRover(t)
+		uploadAndStartN100(t, sw, vs, sink, cur)
+
+		*cur = cur.Add(5 * time.Second)
+		prev := sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(uint32(0xB1001200)),
+			},
+		}, *cur)
+		_ = drainSent(t, sw, sink, prev)
+		pausedNED := vs.ned
+		if math.Abs(pausedNED[0]-10.0) > 0.05 || vs.vel != ([3]float64{}) {
+			t.Fatalf("after 5s + 176(Auto): ned=%v vel=%v, want N~10 vel=[0,0,0]", pausedNED, vs.vel)
+		}
+
+		// Clear via inbound dispatcher (#45): must NOT start demo orbit!
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		}, *cur)
+		clrMsgs := drainSent(t, sw, sink, prev)
+		if len(clrMsgs) != 2 || clrMsgs[0].(mavcodec.MissionAck).Type != mavcodec.MAVMissionAccepted ||
+			clrMsgs[1].(mavcodec.MissionCurrent).MissionState != mavcodec.MissionStateNoMission {
+			t.Fatalf("Clear replies = %+v, want ACCEPTED + NO_MISSION", clrMsgs)
+		}
+
+		for _, dt := range []time.Duration{50 * time.Millisecond, time.Second} {
+			*cur = cur.Add(dt)
+			advanceVehicleMotionLocked(vs, *cur)
+			if vs.ned != pausedNED || vs.vel != ([3]float64{}) {
+				t.Fatalf("Clear in zeroed Auto started uncommanded motion after %v: ned=%v (was %v) vel=%v",
+					dt, vs.ned, pausedNED, vs.vel)
+			}
+		}
+
+		// Subsequent explicit no-mission 176(Auto) re-anchors orbit at pausedNED without jump and begins smooth orbit motion.
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1,
+				Command: mavcodec.MAVCmdDoSetMode,
+				Param1:  1, Param2: float32(uint32(0xB1001200)),
+			},
+		}, *cur)
+		_ = drainSent(t, sw, sink, prev)
+		if vs.ned != pausedNED {
+			t.Fatalf("explicit no-mission Auto jumped immediately: %v -> %v", pausedNED, vs.ned)
+		}
+		*cur = cur.Add(50 * time.Millisecond)
+		advanceVehicleMotionLocked(vs, *cur)
+		stepDist := math.Hypot(vs.ned[0]-pausedNED[0], vs.ned[1]-pausedNED[1])
+		if stepDist <= 0.01 || stepDist > 0.40 {
+			t.Fatalf("re-anchored post-clear orbit 50ms step = %.6f m (%v -> %v), want smooth 0.01..0.40 m",
+				stepDist, pausedNED, vs.ned)
+		}
+
+		// (b) Both #84 takeover and 176(Teleop) takeover + Clear at 20ms still hold P2 at 300ms and release to P3 Hold at 301ms!
+		for _, useSetMode := range []bool{false, true} {
+			swT, vsT, sinkT, curT := newDispatchedRover(t)
+			uploadAndStartN100(t, swT, vsT, sinkT, curT)
+			tTakeover := *curT
+			prevT := swT.Stats().SentDatagrams
+			if useSetMode {
+				_ = swT.handleInboundFrameLocked(vsT, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+						Param1: 1, Param2: float32(uint32(0xB1001100)),
+					},
+				}, tTakeover)
+			} else {
+				_ = swT.handleInboundFrameLocked(vsT, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.SetPositionTargetLocalNED{
+						TargetSystem: 2, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+						TypeMask: PositionTargetVelocityYawRateMask, Vx: 0, Vy: 1.0,
+					},
+				}, tTakeover)
+			}
+			// Clear at +20ms
+			*curT = tTakeover.Add(20 * time.Millisecond)
+			_ = swT.handleInboundFrameLocked(vsT, mavcodec.Frame{
+				SystemID: 255, ComponentID: 190,
+				Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+			}, *curT)
+			_ = drainSent(t, swT, sinkT, prevT)
+
+			// At +300ms: still P2 ModeTeleopVelocity
+			*curT = tTakeover.Add(300 * time.Millisecond)
+			swT.checkDeadlinesLocked(*curT)
+			if vsT.authority != mavcodec.AuthorityCompanionTeleop || vsT.mode != mavcodec.ModeTeleopVelocity {
+				t.Fatalf("useSetMode=%v at 300ms after Clear: auth=%d mode=%d, want P2 Teleop", useSetMode, vsT.authority, vsT.mode)
+			}
+			// At +301ms: releases to P3 ModeHoldPosition!
+			*curT = tTakeover.Add(301 * time.Millisecond)
+			prevT = swT.Stats().SentDatagrams
+			swT.checkDeadlinesLocked(*curT)
+			_ = drainSent(t, swT, sinkT, prevT)
+			if vsT.authority != mavcodec.AuthorityCompanionAutonomous || vsT.mode != mavcodec.ModeHoldPosition || vsT.vel != ([3]float64{}) {
+				t.Fatalf("useSetMode=%v at 301ms after Clear: auth=%d mode=%d vel=%v, want P3 Hold vel=0",
+					useSetMode, vsT.authority, vsT.mode, vsT.vel)
+			}
+		}
+
+		// (c) P1 override (hook & 31010) + Clear -> P1 release returns P3 HoldPosition; P4 fault (hook & 31010 blackout) + Clear -> P4 recovery returns P3 HoldPosition.
+		swP1, vsP1, sinkP1, curP1 := newDispatchedRover(t)
+		uploadAndStartN100(t, swP1, vsP1, sinkP1, curP1)
+		_ = swP1.PulseCRSFOverride(2)
+		_ = swP1.handleInboundFrameLocked(vsP1, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		}, *curP1)
+		_ = swP1.RestoreCompanionTeleop(2)
+		if vsP1.authority != mavcodec.AuthorityCompanionAutonomous || vsP1.mode != mavcodec.ModeHoldPosition || vsP1.vel != ([3]float64{}) {
+			t.Fatalf("P1 release after Clear: auth=%d mode=%d vel=%v, want P3 Hold", vsP1.authority, vsP1.mode, vsP1.vel)
+		}
+
+		swP4, vsP4, sinkP4, curP4 := newDispatchedRover(t)
+		uploadAndStartN100(t, swP4, vsP4, sinkP4, curP4)
+		_ = swP4.TriggerTrunkPull(2)
+		_ = swP4.handleInboundFrameLocked(vsP4, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		}, *curP4)
+		_ = swP4.RestoreTrunkHealth(2)
+		if vsP4.authority != mavcodec.AuthorityCompanionAutonomous || vsP4.mode != mavcodec.ModeHoldPosition || vsP4.vel != ([3]float64{}) {
+			t.Fatalf("P4 RestoreTrunkHealth after Clear: auth=%d mode=%d vel=%v, want P3 Hold", vsP4.authority, vsP4.mode, vsP4.vel)
+		}
+
+		swBlk, vsBlk, sinkBlk, curBlk := newDispatchedRover(t)
+		uploadAndStartN100(t, swBlk, vsBlk, sinkBlk, curBlk)
+		prevBlk := swBlk.Stats().SentDatagrams
+		_ = swBlk.handleInboundFrameLocked(vsBlk, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 200, Param2: -1, Param5: -1},
+		}, *curBlk)
+		_ = swBlk.handleInboundFrameLocked(vsBlk, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		}, *curBlk)
+		*curBlk = curBlk.Add(200 * time.Millisecond)
+		swBlk.checkDeadlinesLocked(*curBlk)
+		_ = drainSent(t, swBlk, sinkBlk, prevBlk)
+		if vsBlk.authority != mavcodec.AuthorityCompanionAutonomous || vsBlk.mode != mavcodec.ModeHoldPosition || vsBlk.vel != ([3]float64{}) {
+			t.Fatalf("P4 blackout expiry after Clear: auth=%d mode=%d vel=%v, want P3 Hold", vsBlk.authority, vsBlk.mode, vsBlk.vel)
+		}
+
+		// Wire 31010 CRSF=1 -> Clear -> 31010 CRSF=0 also returns P3 HoldPosition.
+		swCrsf, vsCrsf, sinkCrsf, curCrsf := newDispatchedRover(t)
+		uploadAndStartN100(t, swCrsf, vsCrsf, sinkCrsf, curCrsf)
+		prevCrsf := swCrsf.Stats().SentDatagrams
+		_ = swCrsf.handleInboundFrameLocked(vsCrsf, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: 1, Param5: -1},
+		}, *curCrsf)
+		_ = swCrsf.handleInboundFrameLocked(vsCrsf, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionClearAll{TargetSystem: 2, TargetComponent: 1},
+		}, *curCrsf)
+		_ = swCrsf.handleInboundFrameLocked(vsCrsf, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: 0, Param5: -1},
+		}, *curCrsf)
+		_ = drainSent(t, swCrsf, sinkCrsf, prevCrsf)
+		if vsCrsf.authority != mavcodec.AuthorityCompanionAutonomous || vsCrsf.mode != mavcodec.ModeHoldPosition || vsCrsf.vel != ([3]float64{}) {
+			t.Fatalf("31010 CRSF off after Clear: auth=%d mode=%d vel=%v, want P3 Hold", vsCrsf.authority, vsCrsf.mode, vsCrsf.vel)
+		}
+
+		// Sibling store replacement (#44 + #73) while in zeroed Auto also preserves zeroed Auto without starting demo orbit.
+		swRep, vsRep, sinkRep, curRep := newDispatchedRover(t)
+		uploadAndStartN100(t, swRep, vsRep, sinkRep, curRep)
+		*curRep = curRep.Add(2 * time.Second)
+		prevRep := swRep.Stats().SentDatagrams
+		_ = swRep.handleInboundFrameLocked(vsRep, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode, Param1: 1, Param2: float32(uint32(0xB1001200))},
+		}, *curRep)
+		_ = swRep.handleInboundFrameLocked(vsRep, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 1},
+		}, *curRep)
+		wpRep := makeWaypointItem(0, 60.0, 20.0, origin)
+		wpRep.TargetSystem = 2
+		_ = swRep.handleInboundFrameLocked(vsRep, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190, Message: wpRep,
+		}, *curRep)
+		_ = drainSent(t, swRep, sinkRep, prevRep)
+		nedBeforeRepStep := vsRep.ned
+		*curRep = curRep.Add(50 * time.Millisecond)
+		advanceVehicleMotionLocked(vsRep, *curRep)
+		if vsRep.ned != nedBeforeRepStep || vsRep.vel != ([3]float64{}) {
+			t.Fatalf("store replacement in zeroed Auto started uncommanded motion: %v -> %v vel=%v",
+				nedBeforeRepStep, vsRep.ned, vsRep.vel)
+		}
+	})
+
+	t.Run("Finding 2: 193 and 224 accept nonzero finite unused parameters while keeping finiteness, 300 zero rule, empty 224 FAILED, and signed stop-exempt 193(0)", func(t *testing.T) {
+		sw, vs, sink, cur := newDispatchedRover(t)
+
+		// Empty 224 with nonzero finite Param3..Param7 returns MAV_RESULT_FAILED.
+		prev := sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1,
+				Command: mavcodec.MAVCmdDoSetMissionCurrent,
+				Param1:  0, Param2: 0, Param3: 1.0, Param4: -2.0, Param5: 3.0, Param6: 4.0, Param7: 5.0,
+			},
+		}, *cur)
+		emptyMsgs := drainSent(t, sw, sink, prev)
+		if len(emptyMsgs) == 0 || emptyMsgs[0].(mavcodec.CommandAck).Result != mavcodec.MAVResultFailed {
+			t.Fatalf("empty 224 with nonzero unused params = %+v, want FAILED", emptyMsgs)
+		}
+
+		uploadAndStartN100(t, sw, vs, sink, cur)
+
+		// 300 still enforces Param3..Param7 == 0.0.
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart, Param3: 1.0,
+			},
+		}, *cur)
+		if m := drainSent(t, sw, sink, prev); len(m) == 0 || m[0].(mavcodec.CommandAck).Result != mavcodec.MAVResultDenied {
+			t.Fatalf("300 with Param3=1 = %+v, want DENIED", m)
+		}
+
+		// 193(0) with Param2=1, Param6=9 pauses Running -> Paused (ACCEPTED)!
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue,
+				Param1: 0, Param2: 1, Param6: 9,
+			},
+		}, *cur)
+		pMsgs := drainSent(t, sw, sink, prev)
+		if len(pMsgs) == 0 || pMsgs[0].(mavcodec.CommandAck).Result != mavcodec.MAVResultAccepted || vs.mission.runnerState != missionRunnerPaused {
+			t.Fatalf("193(0, param2=1) = %+v state=%d, want ACCEPTED + Paused", pMsgs, vs.mission.runnerState)
+		}
+
+		// 224(0, 0) with Param3=1, Param7=8 succeeds (ACCEPTED)!
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMissionCurrent,
+				Param1: 0, Param2: 0, Param3: 1, Param7: 8,
+			},
+		}, *cur)
+		if m := drainSent(t, sw, sink, prev); len(m) == 0 || m[0].(mavcodec.CommandAck).Result != mavcodec.MAVResultAccepted {
+			t.Fatalf("224(0, 0, param3=1) = %+v, want ACCEPTED", m)
+		}
+
+		// 193(1) with Param7=1 resumes Paused -> Running (ACCEPTED)!
+		prev = sw.Stats().SentDatagrams
+		_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+			SystemID: 255, ComponentID: 190,
+			Message: mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue,
+				Param1: 1, Param7: 1,
+			},
+		}, *cur)
+		if m := drainSent(t, sw, sink, prev); len(m) == 0 || m[0].(mavcodec.CommandAck).Result != mavcodec.MAVResultAccepted || vs.mission.runnerState != missionRunnerRunning {
+			t.Fatalf("193(1, param7=1) failed to resume Running: msgs=%+v state=%d", m, vs.mission.runnerState)
+		}
+
+		// Non-finite unused Param7=NaN on 193(0) is still DENIED and NOT stop-exempt!
+		badPause := mavcodec.CommandLong{
+			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue,
+			Param1: 0, Param7: float32(math.NaN()),
+		}
+		if exemptFromStartClockBound(mavcodec.DomainRover, badPause) {
+			t.Fatal("193(0) with NaN Param7 must not be exemptFromStartClockBound")
+		}
+		finiteUnusedPause := mavcodec.CommandLong{
+			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue,
+			Param1: 0, Param2: 1.0, Param7: -3.0,
+		}
+		if !exemptFromStartClockBound(mavcodec.DomainRover, finiteUnusedPause) {
+			t.Fatal("193(0) with finite unused Param2=1 must be exemptFromStartClockBound")
+		}
+
+		// Live signed IngressNetworkSigned UDP check: skewed timestamp (> 5s) finite 193(0, Param2=1) is stop-exempt and pauses Running!
+		rawKey := make([]byte, mavcodec.SigningKeySize)
+		for i := range rawKey {
+			rawKey[i] = byte(0x91 + i)
+		}
+		key, _ := mavcodec.NewSigningKey(rawKey)
+		sigSink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP sigSink: %v", err)
+		}
+		defer func() { _ = sigSink.Close() }()
+		var clkMu sync.Mutex
+		sigNow := base
+		swSig, err := Start(context.Background(), Config{
+			TargetAddr:   sigSink.LocalAddr().String(),
+			KinematicsHz: 10.0,
+			HeartbeatHz:  1.0,
+			SigningKey:   key,
+			Now:          func() time.Time { clkMu.Lock(); defer clkMu.Unlock(); return sigNow },
+			Peers: []PeerSpec{{
+				SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal,
+				Mode: mavcodec.ModeHoldPosition, Ingress: IngressNetworkSigned, NED: &[3]float64{0, 0, 0},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Start signed: %v", err)
+		}
+		defer func() { _ = swSig.Stop(context.Background()) }()
+		apSig, _ := swSig.VehicleLocalAddr(2)
+		udpSig := net.UDPAddrFromAddrPort(apSig)
+		clkMu.Lock()
+		sigNow = base.Add(6 * time.Second)
+		clkMu.Unlock()
+		ts6, _ := mavcodec.SigningTimestampFromTime(base.Add(6 * time.Second))
+
+		sendSigned := func(seq uint8, msg mavcodec.Message, ts uint64) {
+			raw, eErr := mavcodec.EncodeSignedFrame(mavcodec.Frame{
+				Sequence: seq, SystemID: 255, ComponentID: 190, Message: msg,
+			}, key, 1, ts)
+			if eErr != nil {
+				t.Fatalf("EncodeSignedFrame: %v", eErr)
+			}
+			_, _ = sigSink.WriteToUDP(raw, udpSig)
+		}
+		awaitSigned := func(match func(mavcodec.Message) bool) {
+			buf := make([]byte, 512)
+			dl := time.Now().Add(800 * time.Millisecond)
+			for time.Now().Before(dl) {
+				_ = sigSink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+				n, _, rErr := sigSink.ReadFromUDP(buf)
+				if rErr != nil {
+					continue
+				}
+				fr, _, dErr := mavcodec.DecodeVerifiedFrame(buf[:n], key)
+				if dErr == nil && match(fr.Message) {
+					return
+				}
+			}
+			t.Fatal("timed out awaiting signed reply")
+		}
+		sendSigned(1, mavcodec.MissionCount{TargetSystem: 2, TargetComponent: 1, Count: 1}, ts6+10)
+		awaitSigned(func(m mavcodec.Message) bool { _, ok := m.(mavcodec.MissionRequestInt); return ok })
+		wp := makeWaypointItem(0, 80, 0, origin)
+		wp.TargetSystem = 2
+		sendSigned(2, wp, ts6+20)
+		awaitSigned(func(m mavcodec.Message) bool {
+			a, ok := m.(mavcodec.MissionAck)
+			return ok && a.Type == mavcodec.MAVMissionAccepted
+		})
+		sendSigned(3, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart}, ts6+30)
+		awaitSigned(func(m mavcodec.Message) bool {
+			a, ok := m.(mavcodec.CommandAck)
+			return ok && a.Command == mavcodec.MAVCmdMissionStart && a.Result == mavcodec.MAVResultAccepted
+		})
+		// Skewed timestamp (+9 s > 5 s bound) finite 193(0, Param2=1) is stop-exempt and ACCEPTED!
+		sendSigned(4, finiteUnusedPause, ts6+900_000)
+		awaitSigned(func(m mavcodec.Message) bool {
+			a, ok := m.(mavcodec.CommandAck)
+			return ok && a.Command == mavcodec.MAVCmdDoPauseContinue && a.Result == mavcodec.MAVResultAccepted
+		})
+	})
+
+	t.Run("Finding 3: Redundant and post-resume RestoreCompanionTeleop and RestoreTrunkHealth preserve Running, P3 Auto heartbeat, and Pure Pursuit motion", func(t *testing.T) {
+		for _, useTrunk := range []bool{false, true} {
+			sw, vs, sink, cur := newDispatchedRover(t)
+			uploadAndStartN100(t, sw, vs, sink, cur)
+
+			// 1. Direct redundant restore right after Start:
+			prev := sw.Stats().SentDatagrams
+			if useTrunk {
+				if err := sw.RestoreTrunkHealth(2); err != nil {
+					t.Fatalf("RestoreTrunkHealth: %v", err)
+				}
+			} else {
+				if err := sw.RestoreCompanionTeleop(2); err != nil {
+					t.Fatalf("RestoreCompanionTeleop: %v", err)
+				}
+			}
+			msgs := drainSent(t, sw, sink, prev)
+			if len(msgs) != 1 {
+				t.Fatalf("useTrunk=%v direct restore msgs = %+v, want 1 HEARTBEAT", useTrunk, msgs)
+			}
+			vh, err := mavcodec.DecodeHeartbeat(msgs[0].(mavcodec.Heartbeat))
+			if err != nil || vh.Custom.ControlAuthority != mavcodec.AuthorityCompanionAutonomous ||
+				vh.Custom.CompanionMode != mavcodec.ModeAutonomousVelocity {
+				t.Fatalf("useTrunk=%v direct restore heartbeat = %+v (err=%v), want P3 Auto", useTrunk, vh, err)
+			}
+			if curr := vs.mission.missionCurrentMsg(); curr.MissionState != mavcodec.MissionStateActive {
+				t.Fatalf("useTrunk=%v direct restore #42 = %+v, want ACTIVE", useTrunk, curr)
+			}
+			*cur = cur.Add(time.Second)
+			advanceVehicleMotionLocked(vs, *cur)
+			if math.Abs(vs.ned[0]-2.0) > 0.05 || vs.authority != mavcodec.AuthorityCompanionAutonomous || vs.mode != mavcodec.ModeAutonomousVelocity {
+				t.Fatalf("useTrunk=%v motion after direct restore: ned=%v auth=%d mode=%d, want N~2.0m P3 Auto",
+					useTrunk, vs.ned, vs.authority, vs.mode)
+			}
+
+			// 2. Paired override/pull -> first restore (P3 Hold, PAUSED) -> 193(1) Resume -> repeated restore while Running:
+			prev = sw.Stats().SentDatagrams
+			if useTrunk {
+				_ = sw.TriggerTrunkPull(2)
+				_ = sw.RestoreTrunkHealth(2)
+			} else {
+				_ = sw.PulseCRSFOverride(2)
+				_ = sw.RestoreCompanionTeleop(2)
+			}
+			if vs.mission.missionCurrentMsg().MissionState != mavcodec.MissionStatePaused ||
+				vs.authority != mavcodec.AuthorityCompanionAutonomous || vs.mode != mavcodec.ModeHoldPosition {
+				t.Fatalf("useTrunk=%v after paired restore: state=%+v auth=%d mode=%d",
+					useTrunk, vs.mission.missionCurrentMsg(), vs.authority, vs.mode)
+			}
+			_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+				SystemID: 255, ComponentID: 190,
+				Message: mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1},
+			}, *cur)
+			_ = drainSent(t, sw, sink, prev)
+			nedBeforeRepeat := vs.ned[0]
+
+			prev = sw.Stats().SentDatagrams
+			if useTrunk {
+				_ = sw.RestoreTrunkHealth(2)
+			} else {
+				_ = sw.RestoreCompanionTeleop(2)
+			}
+			repMsgs := drainSent(t, sw, sink, prev)
+			vh2, err := mavcodec.DecodeHeartbeat(repMsgs[len(repMsgs)-1].(mavcodec.Heartbeat))
+			if err != nil || vh2.Custom.ControlAuthority != mavcodec.AuthorityCompanionAutonomous ||
+				vh2.Custom.CompanionMode != mavcodec.ModeAutonomousVelocity {
+				t.Fatalf("useTrunk=%v repeated restore post-resume heartbeat = %+v, want P3 Auto", useTrunk, vh2)
+			}
+			*cur = cur.Add(time.Second)
+			advanceVehicleMotionLocked(vs, *cur)
+			if math.Abs((vs.ned[0]-nedBeforeRepeat)-2.0) > 0.05 ||
+				vs.mission.missionCurrentMsg().MissionState != mavcodec.MissionStateActive ||
+				vs.authority != mavcodec.AuthorityCompanionAutonomous || vs.mode != mavcodec.ModeAutonomousVelocity {
+				t.Fatalf("useTrunk=%v motion after repeated restore: dN=%.3f #42=%+v auth=%d mode=%d, want +2.0m ACTIVE P3 Auto",
+					useTrunk, vs.ned[0]-nedBeforeRepeat, vs.mission.missionCurrentMsg(), vs.authority, vs.mode)
+			}
+		}
+	})
+
+	t.Run("Finding 4: Mission takeover keeps P2 through exact 300ms boundary, refreshes cleanly at equality, and expires strictly after 300ms", func(t *testing.T) {
+		for _, useSetMode := range []bool{false, true} {
+			sw, vs, sink, cur := newDispatchedRover(t)
+			uploadAndStartN100(t, sw, vs, sink, cur)
+			t0 := *cur
+
+			prev := sw.Stats().SentDatagrams
+			if useSetMode {
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+						Param1: 1, Param2: float32(uint32(0xB1001100)),
+					},
+				}, t0)
+			} else {
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.SetPositionTargetLocalNED{
+						TargetSystem: 2, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+						TypeMask: PositionTargetVelocityYawRateMask, Vx: 1.0,
+					},
+				}, t0)
+			}
+			_ = drainSent(t, sw, sink, prev)
+
+			// At exact 300 ms: still P2 ModeTeleopVelocity with zero expiry frames!
+			*cur = t0.Add(300 * time.Millisecond)
+			prev = sw.Stats().SentDatagrams
+			sw.checkDeadlinesLocked(*cur)
+			if got := drainSent(t, sw, sink, prev); len(got) != 0 {
+				t.Fatalf("useSetMode=%v emitted premature frames at exact 300ms: %+v", useSetMode, got)
+			}
+			if vs.authority != mavcodec.AuthorityCompanionTeleop || vs.mode != mavcodec.ModeTeleopVelocity {
+				t.Fatalf("useSetMode=%v expired early at exact 300ms: auth=%d mode=%d", useSetMode, vs.authority, vs.mode)
+			}
+
+			// Refresh at exact 300 ms equality -> extends P2 cleanly through 600 ms!
+			prev = sw.Stats().SentDatagrams
+			if useSetMode {
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.CommandLong{
+						TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
+						Param1: 1, Param2: float32(uint32(0xB1001100)),
+					},
+				}, *cur)
+			} else {
+				_ = sw.handleInboundFrameLocked(vs, mavcodec.Frame{
+					SystemID: 255, ComponentID: 190,
+					Message: mavcodec.SetPositionTargetLocalNED{
+						TargetSystem: 2, TargetComponent: 1, CoordinateFrame: mavcodec.MAVFrameLocalNED,
+						TypeMask: PositionTargetVelocityYawRateMask, Vx: 1.0,
+					},
+				}, *cur)
+			}
+			_ = drainSent(t, sw, sink, prev)
+
+			*cur = t0.Add(600 * time.Millisecond)
+			sw.checkDeadlinesLocked(*cur)
+			if vs.authority != mavcodec.AuthorityCompanionTeleop || vs.mode != mavcodec.ModeTeleopVelocity {
+				t.Fatalf("useSetMode=%v expired early at refreshed 600ms: auth=%d mode=%d", useSetMode, vs.authority, vs.mode)
+			}
+
+			// Strictly after 600 ms (+1 ns): transitions to P3 ModeHoldPosition!
+			*cur = t0.Add(600*time.Millisecond + time.Nanosecond)
+			prev = sw.Stats().SentDatagrams
+			sw.checkDeadlinesLocked(*cur)
+			expMsgs := drainSent(t, sw, sink, prev)
+			if vs.authority != mavcodec.AuthorityCompanionAutonomous || vs.mode != mavcodec.ModeHoldPosition ||
+				vs.vel != ([3]float64{}) || vs.flags.TeleopDeadmanClamped || len(expMsgs) != 1 {
+				t.Fatalf("useSetMode=%v at 600ms+1ns: auth=%d mode=%d vel=%v clamped=%v msgs=%+v",
+					useSetMode, vs.authority, vs.mode, vs.vel, vs.flags.TeleopDeadmanClamped, expMsgs)
+			}
+		}
+	})
+
+	t.Run("Finding 5: Periodic 1Hz #42 schedules independently of 1.5Hz kinematics and 0.2Hz heartbeat for Start and AddPeer peers", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		sw, err := Start(context.Background(), Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			KinematicsHz: 1.5, // 667 ms (non-aligned with 1.0 s)
+			HeartbeatHz:  0.2, // 5.0 s
+			Peers: []PeerSpec{
+				{SysID: 1, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierSITLLocal, Mode: mavcodec.ModeHoldPosition},
+				{SysID: 2, Domain: mavcodec.DomainRover, LinkTier: mavcodec.LinkTierMeshHighRate, Mode: mavcodec.ModeHoldPosition},
+				{SysID: 3, Domain: mavcodec.DomainQuadcopter, LinkTier: mavcodec.LinkTierDirectBench, Mode: mavcodec.ModeDisarmed, PoseLess: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer func() { _ = sw.Stop(context.Background()) }()
+
+		timesBySysID := make(map[uint8][]time.Time)
+		doneAdd := false
+		startWall := time.Now()
+		buf := make([]byte, 512)
+		for time.Since(startWall) < 3350*time.Millisecond {
+			if !doneAdd && time.Since(startWall) >= 350*time.Millisecond {
+				doneAdd = true
+				if _, aErr := sw.AddPeer(PeerSpec{
+					SysID: 4, Domain: mavcodec.DomainSurfaceBoat, LinkTier: mavcodec.LinkTierDirectBench, Mode: mavcodec.ModeHoldPosition,
+				}); aErr != nil {
+					t.Fatalf("AddPeer(4): %v", aErr)
+				}
+			}
+			_ = sink.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			n, _, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			rxAt := time.Now()
+			fr, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			if _, ok := fr.Message.(mavcodec.MissionCurrent); ok {
+				timesBySysID[fr.SystemID] = append(timesBySysID[fr.SystemID], rxAt)
+			}
+		}
+
+		if len(timesBySysID[2]) != 0 || len(timesBySysID[3]) != 0 {
+			t.Fatalf("excluded peers emitted #42: mesh=%d poseless=%d", len(timesBySysID[2]), len(timesBySysID[3]))
+		}
+		if len(timesBySysID[1]) < 4 {
+			t.Fatalf("initial SitlLocal peer #1 emitted only %d #42 frames in 3.35s (want >= 4 at 1 Hz): %v", len(timesBySysID[1]), timesBySysID[1])
+		}
+		for i := 1; i < 4; i++ {
+			gap := timesBySysID[1][i].Sub(timesBySysID[1][i-1])
+			if gap < 850*time.Millisecond || gap > 1180*time.Millisecond {
+				t.Fatalf("peer #1 #42 interval[%d] = %v, want ~1.0s (not 1.335s / 0.75 Hz)", i, gap)
+			}
+		}
+		if len(timesBySysID[4]) < 3 {
+			t.Fatalf("AddPeer DirectBench peer #4 emitted only %d #42 frames in 3.0s (want >= 3 at 1 Hz): %v", len(timesBySysID[4]), timesBySysID[4])
+		}
+		for i := 1; i < 3; i++ {
+			gap := timesBySysID[4][i].Sub(timesBySysID[4][i-1])
+			if gap < 850*time.Millisecond || gap > 1180*time.Millisecond {
+				t.Fatalf("AddPeer #4 #42 interval[%d] = %v, want ~1.0s", i, gap)
+			}
 		}
 	})
 }
