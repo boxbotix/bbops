@@ -3512,20 +3512,24 @@ func TestMissionRound2SignedClockBoundLatchExpiryAndRetriedUploadRecovery(t *tes
 	if !admitted {
 		t.Fatal("signed Rover #2 did not admit")
 	}
-	advanceWall(5500 * time.Millisecond)
-
-	waitFreshInboundSig := func() {
+	advanceWallAndWaitInboundSig := func(d time.Duration) {
 		t.Helper()
-		prev, _ := tracker.ActuationTarget(2)
-		waitDL := time.Now().Add(2 * time.Second)
+		advanceWall(d)
+		minTicks, tsErr := mavcodec.SigningTimestampFromTime(nowFn().UTC())
+		if tsErr != nil {
+			t.Fatalf("SigningTimestampFromTime: %v", tsErr)
+		}
+		waitDL := time.Now().Add(3 * time.Second)
 		for time.Now().Before(waitDL) {
-			if cur, ok := tracker.ActuationTarget(2); ok && cur.LastInboundSigTimestamp > prev.LastInboundSigTimestamp {
+			if cur, ok := tracker.ActuationTarget(2); ok && cur.LastInboundSigTimestamp >= minTicks {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		t.Fatal("timed out waiting for fresh inbound signed telemetry timestamp")
+		cur, _ := tracker.ActuationTarget(2)
+		t.Fatalf("timed out waiting for LastInboundSigTimestamp >= %d (got %d)", minTicks, cur.LastInboundSigTimestamp)
 	}
+	advanceWallAndWaitInboundSig(5500 * time.Millisecond)
 
 	// 1. Reproduction A (Cancelled download, no packet lost -> recovery past 5 s / 500,000-tick peer clock bound):
 	//    Upload 2 items, cancel one download right after #43 leaves (and also test cancelling right after #51(0) leaves!),
@@ -3551,16 +3555,14 @@ func TestMissionRound2SignedClockBoundLatchExpiryAndRetriedUploadRecovery(t *tes
 
 	// Within < 5 s, an immediate download fails closed with 504; once > 5 s elapses on the peer clock,
 	// three successive downloads AND ClearMission all succeed!
-	advanceWall(6 * time.Second)
-	waitFreshInboundSig()
+	advanceWallAndWaitInboundSig(6 * time.Second)
 	for i := 1; i <= 3; i++ {
 		got, dErr := svc.DownloadMission(ctx, MissionDownloadRequest{SysID: 2})
 		if dErr != nil || got.Count != 2 {
 			t.Fatalf("post-5s DownloadMission #%d after cancelled #43 = (%+v, %v), want 200 OK count=2", i, got, dErr)
 		}
 		if i < 3 {
-			advanceWall(6 * time.Second)
-			waitFreshInboundSig()
+			advanceWallAndWaitInboundSig(6 * time.Second)
 		}
 	}
 
@@ -3574,8 +3576,7 @@ func TestMissionRound2SignedClockBoundLatchExpiryAndRetriedUploadRecovery(t *tes
 	})
 	_, _ = svc.DownloadMission(cancelItemCtx, MissionDownloadRequest{SysID: 2})
 	proxy.setOutFilter(nil)
-	advanceWall(6 * time.Second)
-	waitFreshInboundSig()
+	advanceWallAndWaitInboundSig(6 * time.Second)
 	if got, dErr := svc.DownloadMission(ctx, MissionDownloadRequest{SysID: 2}); dErr != nil || got.Count != 2 {
 		t.Fatalf("post-5s DownloadMission after cancelled #51(1) = (%+v, %v), want 200 OK count=2", got, dErr)
 	}
