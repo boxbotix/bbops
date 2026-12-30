@@ -746,12 +746,32 @@ function isPolygonCoveredByPolyline(
     const lenBC = dist2D(b, c);
     const lenCA = dist2D(c, a);
 
+    const pushOrdered = (t1: Tri, t2: Tri): void => {
+      const c1: LocalPoint2D = {
+        north: (t1[0].north + t1[1].north + t1[2].north) / 3,
+        east: (t1[0].east + t1[1].east + t1[2].east) / 3,
+      };
+      const c2: LocalPoint2D = {
+        north: (t2[0].north + t2[1].north + t2[2].north) / 3,
+        east: (t2[0].east + t2[1].east + t2[2].east) / 3,
+      };
+      // Pop the farther-from-polyline sub-triangle first so uncovered regions fail fast.
+      if (
+        minDistSqToPolyline(c1, polylinePts) >
+        minDistSqToPolyline(c2, polylinePts)
+      ) {
+        stack.push(t2, t1);
+      } else {
+        stack.push(t1, t2);
+      }
+    };
+
     if (lenAB >= lenBC && lenAB >= lenCA) {
-      stack.push([a, midAB, c], [midAB, b, c]);
+      pushOrdered([a, midAB, c], [midAB, b, c]);
     } else if (lenBC >= lenCA) {
-      stack.push([a, b, midBC], [a, midBC, c]);
+      pushOrdered([a, b, midBC], [a, midBC, c]);
     } else {
-      stack.push([a, b, midCA], [midCA, b, c]);
+      pushOrdered([a, b, midCA], [midCA, b, c]);
     }
   }
 
@@ -972,6 +992,14 @@ export function generateConvexLawnmower(
     if (snappedSecond !== null) {
       appendUniqueQuantized(passWaypoints, snappedSecond);
     }
+  }
+
+  if (passWaypoints.length > MAX_MISSION_WAYPOINTS) {
+    return {
+      ok: false,
+      code: "too_many_waypoints",
+      message: `Survey generates at least ${String(passWaypoints.length)} waypoints (0xB1 limit is ${MAX_MISSION_WAYPOINTS}); increase track spacing or reduce area.`,
+    };
   }
 
   const coverageLimitM = input.spacingM * 0.5 + SURVEY_WIRE_TOLERANCE_M;

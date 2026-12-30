@@ -535,13 +535,13 @@ describe("generateConvexLawnmower", () => {
     // 7. Diagonal ultra-thin needle corner whose interior degE7 lattice cannot reach within s/2 + 0.03 m of the tip, plus a sub-lattice cell triangle containing zero degE7 points.
     const diagonalNeedle = nedPolygonToGeo([
       { north: 0, east: 0 },
-      { north: 30, east: 17.13 }, // tilted across both lat_e7 and lon_e7 axes with ~0.03 deg apex
-      { north: 0, east: 0.025 },
+      { north: 20, east: 11.42 }, // tilted across both lat_e7 and lon_e7 axes with ~0.03 deg apex
+      { north: 0, east: 0.015 },
     ]);
     expect(
       generateConvexLawnmower({
         vertices: diagonalNeedle,
-        spacingM: 0.35,
+        spacingM: 0.8,
         headingDeg: 30,
       }),
     ).toMatchObject({ ok: false, code: "infeasible_coverage" });
