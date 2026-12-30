@@ -8,9 +8,13 @@
     type ActuationController,
     COMMIT_UNKNOWN_BANNER_TEXT,
     type ControlClient,
+    type ControlErrorDetail,
+    type DiscreteCommandAction,
     createControlClient,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
+    validateMissionClearResponse,
+    validateMissionUploadResponse,
   } from "$lib/control/actuation.svelte";
   import type { GeoCoord } from "$lib/director/annotations";
   import {
@@ -41,12 +45,18 @@
   export interface MissionCandidateMeta {
     readonly trackCount: number;
     readonly includesBoundaryCircuit: boolean;
+    readonly spacingM: number;
+    readonly headingDeg: number;
   }
 
   export interface MissionCommittedUpdateMeta {
-    readonly kind: "upload" | "clear";
+    readonly kind: "upload" | "clear" | "indeterminate";
     readonly count: number;
-    readonly confirmedAtRev: number;
+    readonly baselineHasMission: boolean;
+    readonly baselineState: UxsMissionState | null;
+    readonly baselineTotal: number | null;
+    readonly baselineMissionObservedAt: string | null;
+    readonly baselineVehicleObservedAt: string | null;
   }
 
   interface Props {
@@ -104,13 +114,17 @@
 
   const resolvedClient = $derived(controlClient ?? createControlClient());
 
-  let spacingInput = $state("10");
-  let headingInput = $state("0");
+  const DEFAULT_SPACING_INPUT = "10";
+  const DEFAULT_HEADING_INPUT = "0";
 
-  const opSeqByKey = new SvelteMap<string, number>();
-  const inFlightTransferByKey = new SvelteMap<
+  let nextTransferToken = 1;
+  const activeTransferByKey = new SvelteMap<
     string,
-    "upload" | "clear" | null
+    { readonly token: number; readonly kind: "upload" | "clear" }
+  >();
+  const surveyParamsByKey = new SvelteMap<
+    string,
+    { readonly spacingInput: string; readonly headingInput: string }
   >();
   const errorByKey = new SvelteMap<string, string | null>();
   const transferNoticeByKey = new SvelteMap<string, string | null>();
@@ -120,14 +134,14 @@
     for (const v of skgStore.vehicles) {
       liveKeys.add(resolveVehicleKey(v));
     }
-    for (const key of opSeqByKey.keys()) {
+    for (const key of activeTransferByKey.keys()) {
       if (!liveKeys.has(key)) {
-        opSeqByKey.delete(key);
+        activeTransferByKey.delete(key);
       }
     }
-    for (const key of inFlightTransferByKey.keys()) {
+    for (const key of surveyParamsByKey.keys()) {
       if (!liveKeys.has(key)) {
-        inFlightTransferByKey.delete(key);
+        surveyParamsByKey.delete(key);
       }
     }
     for (const key of errorByKey.keys()) {
@@ -252,9 +266,22 @@
     return `WP ${missionProgress.reachedSeq + 1}`;
   });
 
+  const activeSpacingInput = $derived(
+    activeVkey !== null
+      ? (surveyParamsByKey.get(activeVkey)?.spacingInput ??
+          DEFAULT_SPACING_INPUT)
+      : DEFAULT_SPACING_INPUT,
+  );
+  const activeHeadingInput = $derived(
+    activeVkey !== null
+      ? (surveyParamsByKey.get(activeVkey)?.headingInput ??
+          DEFAULT_HEADING_INPUT)
+      : DEFAULT_HEADING_INPUT,
+  );
+
   const inFlightTransfer = $derived(
     activeVkey !== null
-      ? (inFlightTransferByKey.get(activeVkey) ?? null)
+      ? (activeTransferByKey.get(activeVkey)?.kind ?? null)
       : null,
   );
   const localError = $derived(
@@ -264,12 +291,12 @@
     if (activeVkey === null) {
       return "No vehicle selected";
     }
+    if (committedWaypoints !== null) {
+      return `Uploaded ${committedWaypoints.length} waypoints (read-back confirmed)`;
+    }
     const explicit = transferNoticeByKey.get(activeVkey);
     if (explicit) {
       return explicit;
-    }
-    if (committedWaypoints !== null) {
-      return `Uploaded ${committedWaypoints.length} waypoints (read-back confirmed)`;
     }
     return "No local plan upload in this session";
   });
@@ -322,9 +349,46 @@
       actuationController.signingMotionGateReason !== null,
   );
 
+  const submittingActionForVehicle = $derived<DiscreteCommandAction | null>(
+    activeVkey === null
+      ? null
+      : typeof actuationController.getSubmittingAction === "function"
+        ? actuationController.getSubmittingAction(activeVkey)
+        : actuationController.activeVehicleKey === activeVkey
+          ? actuationController.submittingAction
+          : null,
+  );
+
+  const hasInFlightCommandForVehicle = $derived(
+    activeVkey === null
+      ? false
+      : typeof actuationController.hasSubmittingAction === "function"
+        ? actuationController.hasSubmittingAction(activeVkey)
+        : submittingActionForVehicle !== null,
+  );
+
+  const hasInFlightStartOrContinueForVehicle = $derived(
+    activeVkey === null
+      ? false
+      : typeof actuationController.hasSubmittingAction === "function"
+        ? actuationController.hasSubmittingAction(activeVkey, [
+            "mission-start",
+            "mission-continue",
+          ])
+        : submittingActionForVehicle === "mission-start" ||
+          submittingActionForVehicle === "mission-continue",
+  );
+
+  const hasInFlightPauseForVehicle = $derived(
+    activeVkey === null
+      ? false
+      : typeof actuationController.hasSubmittingAction === "function"
+        ? actuationController.hasSubmittingAction(activeVkey, ["mission-pause"])
+        : submittingActionForVehicle === "mission-pause",
+  );
+
   const isAnyCommandPendingForVehicle = $derived(
-    actuationController.submittingAction !== null ||
-      latestMissionCommand?.phase === "pending",
+    hasInFlightCommandForVehicle || latestMissionCommand?.phase === "pending",
   );
 
   const hasStoredOrUploadedMission = $derived(
@@ -371,8 +435,7 @@
   );
 
   const hasPendingStartOrContinue = $derived(
-    actuationController.submittingAction === "mission-start" ||
-      actuationController.submittingAction === "mission-continue" ||
+    hasInFlightStartOrContinueForVehicle ||
       (latestMissionCommand?.phase === "pending" &&
         (latestMissionCommand.action === "mission-start" ||
           latestMissionCommand.action === "mission-continue")),
@@ -384,7 +447,7 @@
     Boolean(
       isMissionEligible &&
       liveSafety?.canIssueStandardCommand &&
-      actuationController.submittingAction !== "mission-pause" &&
+      !hasInFlightPauseForVehicle &&
       (missionProgress?.state === "active" ||
         hasPendingStartOrContinue ||
         (!missionProgress?.hasMission && committedWaypoints !== null)),
@@ -405,10 +468,73 @@
     ),
   );
 
-  function nextOpSeq(vkey: string): number {
-    const next = (opSeqByKey.get(vkey) ?? 0) + 1;
-    opSeqByKey.set(vkey, next);
-    return next;
+  function allocateTransferToken(
+    vkey: string,
+    kind: "upload" | "clear",
+  ): number {
+    const token = nextTransferToken;
+    nextTransferToken += 1;
+    activeTransferByKey.set(vkey, { token, kind });
+    return token;
+  }
+
+  function buildCommittedBaselineMeta(
+    kind: "upload" | "clear" | "indeterminate",
+    count: number,
+    vehicle: VehicleEntityState | null,
+  ): MissionCommittedUpdateMeta {
+    const m = vehicle?.mission;
+    const hasMission = m?.hasMission === true;
+    return {
+      kind,
+      count,
+      baselineHasMission: hasMission,
+      baselineState: hasMission ? m!.state : null,
+      baselineTotal: hasMission ? m!.total : null,
+      baselineMissionObservedAt: hasMission
+        ? (m!.missionObservedAt ?? null)
+        : null,
+      baselineVehicleObservedAt: vehicle?.observedAt ?? null,
+    };
+  }
+
+  function isIndeterminateMissionTransferError(
+    err: ControlErrorDetail,
+  ): boolean {
+    return (
+      err.code === "mission_commit_unknown" ||
+      err.code === "network_error" ||
+      err.code === "malformed_response" ||
+      err.code === "link_lost" ||
+      err.status === 0 ||
+      err.status >= 500
+    );
+  }
+
+  function handleSurveyParamInput(
+    field: "spacing" | "heading",
+    rawValue: string,
+  ): void {
+    if (activeVkey === null) {
+      return;
+    }
+    const prev = surveyParamsByKey.get(activeVkey);
+    const nextSpacing =
+      field === "spacing"
+        ? rawValue
+        : (prev?.spacingInput ?? DEFAULT_SPACING_INPUT);
+    const nextHeading =
+      field === "heading"
+        ? rawValue
+        : (prev?.headingInput ?? DEFAULT_HEADING_INPUT);
+    surveyParamsByKey.set(activeVkey, {
+      spacingInput: nextSpacing,
+      headingInput: nextHeading,
+    });
+    errorByKey.delete(activeVkey);
+    if (candidateWaypoints.length > 0) {
+      onStageCandidate([], null);
+    }
   }
 
   function handleKeydown(ev: KeyboardEvent): void {
@@ -430,8 +556,8 @@
     if (!commandableVehicle || activeVkey === null || !isMissionEligible) {
       return;
     }
-    const spacingM = Number(spacingInput);
-    const headingDeg = Number(headingInput);
+    const spacingM = Number(activeSpacingInput);
+    const headingDeg = Number(activeHeadingInput);
     const res = generateConvexLawnmower({
       vertices: draftVertices,
       spacingM,
@@ -449,6 +575,8 @@
     onStageCandidate(res.waypoints, {
       trackCount: res.trackCount,
       includesBoundaryCircuit: res.includesBoundaryCircuit,
+      spacingM,
+      headingDeg,
     });
   }
 
@@ -464,39 +592,49 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
-    const startRev = commandableVehicle.kvRevision;
     const itemsSnapshot = [...candidateWaypoints];
-    const seq = nextOpSeq(targetKey);
-    inFlightTransferByKey.set(targetKey, "upload");
+    const req = {
+      sysid: targetSysId,
+      ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
+      items: itemsSnapshot,
+    };
+    const token = allocateTransferToken(targetKey, "upload");
     errorByKey.delete(targetKey);
     try {
-      const resp = await resolvedClient.uploadMission({
-        sysid: targetSysId,
-        ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
-        items: itemsSnapshot,
-      });
+      const rawResp = await resolvedClient.uploadMission(req);
+      const resp = validateMissionUploadResponse(rawResp, req);
+      const liveVehicle = skgStore.getCommandableVehicle(targetId);
       if (
-        opSeqByKey.get(targetKey) !== seq ||
-        skgStore.getCommandableVehicle(targetId) === null
+        activeTransferByKey.get(targetKey)?.token !== token ||
+        liveVehicle === null ||
+        resolveVehicleKey(liveVehicle) !== targetKey
       ) {
         return;
       }
       if (resp.ok) {
-        transferNoticeByKey.set(
+        transferNoticeByKey.delete(targetKey);
+        onCommittedUpdate(
           targetKey,
-          `Uploaded ${resp.result.count} waypoints (read-back confirmed)`,
+          itemsSnapshot,
+          buildCommittedBaselineMeta("upload", resp.result.count, liveVehicle),
         );
-        onCommittedUpdate(targetKey, itemsSnapshot, {
-          kind: "upload",
-          count: resp.result.count,
-          confirmedAtRev: startRev,
-        });
       } else {
+        if (isIndeterminateMissionTransferError(resp.error)) {
+          transferNoticeByKey.set(
+            targetKey,
+            "Vehicle plan state indeterminate after transfer failure",
+          );
+          onCommittedUpdate(
+            targetKey,
+            null,
+            buildCommittedBaselineMeta("indeterminate", 0, liveVehicle),
+          );
+        }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
       }
     } finally {
-      if (opSeqByKey.get(targetKey) === seq) {
-        inFlightTransferByKey.delete(targetKey);
+      if (activeTransferByKey.get(targetKey)?.token === token) {
+        activeTransferByKey.delete(targetKey);
       }
     }
   }
@@ -513,18 +651,20 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
-    const startRev = commandableVehicle.kvRevision;
-    const seq = nextOpSeq(targetKey);
-    inFlightTransferByKey.set(targetKey, "clear");
+    const req = {
+      sysid: targetSysId,
+      ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
+    };
+    const token = allocateTransferToken(targetKey, "clear");
     errorByKey.delete(targetKey);
     try {
-      const resp = await resolvedClient.clearMission({
-        sysid: targetSysId,
-        ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
-      });
+      const rawResp = await resolvedClient.clearMission(req);
+      const resp = validateMissionClearResponse(rawResp, req);
+      const liveVehicle = skgStore.getCommandableVehicle(targetId);
       if (
-        opSeqByKey.get(targetKey) !== seq ||
-        skgStore.getCommandableVehicle(targetId) === null
+        activeTransferByKey.get(targetKey)?.token !== token ||
+        liveVehicle === null ||
+        resolveVehicleKey(liveVehicle) !== targetKey
       ) {
         return;
       }
@@ -533,17 +673,28 @@
           targetKey,
           "Vehicle plan cleared (read-back confirmed)",
         );
-        onCommittedUpdate(targetKey, null, {
-          kind: "clear",
-          count: 0,
-          confirmedAtRev: startRev,
-        });
+        onCommittedUpdate(
+          targetKey,
+          null,
+          buildCommittedBaselineMeta("clear", 0, liveVehicle),
+        );
       } else {
+        if (isIndeterminateMissionTransferError(resp.error)) {
+          transferNoticeByKey.set(
+            targetKey,
+            "Vehicle plan state indeterminate after transfer failure",
+          );
+          onCommittedUpdate(
+            targetKey,
+            null,
+            buildCommittedBaselineMeta("indeterminate", 0, liveVehicle),
+          );
+        }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
       }
     } finally {
-      if (opSeqByKey.get(targetKey) === seq) {
-        inFlightTransferByKey.delete(targetKey);
+      if (activeTransferByKey.get(targetKey)?.token === token) {
+        activeTransferByKey.delete(targetKey);
       }
     }
   }
@@ -699,7 +850,7 @@
 
         <p class="ms-status" data-testid="mission-draft-summary">
           {#if candidateWaypoints.length > 0}
-            {`${candidateWaypoints.length} waypoints staged (${candidateMeta?.trackCount ?? 0} tracks${candidateMeta?.includesBoundaryCircuit ? " + boundary pass" : ""})`}
+            {`${candidateWaypoints.length} waypoints staged (${candidateMeta?.trackCount ?? 0} tracks${candidateMeta?.includesBoundaryCircuit ? " + boundary pass" : ""}${candidateMeta !== null ? ` · ${candidateMeta.spacingM}m @ ${candidateMeta.headingDeg}°` : ""})`}
           {:else if draftVertices.length === 0}
             Click Draw Area, then click 3+ convex corners on the map.
           {:else}
@@ -717,7 +868,12 @@
               step="0.5"
               data-testid="mission-spacing-input"
               disabled={!isMissionEligible}
-              bind:value={spacingInput}
+              value={activeSpacingInput}
+              oninput={(ev) =>
+                handleSurveyParamInput(
+                  "spacing",
+                  (ev.currentTarget as HTMLInputElement).value,
+                )}
             />
           </label>
           <label class="ms-field" for="{drawerId}-heading">
@@ -730,7 +886,12 @@
               step="5"
               data-testid="mission-heading-input"
               disabled={!isMissionEligible}
-              bind:value={headingInput}
+              value={activeHeadingInput}
+              oninput={(ev) =>
+                handleSurveyParamInput(
+                  "heading",
+                  (ev.currentTarget as HTMLInputElement).value,
+                )}
             />
           </label>
         </div>

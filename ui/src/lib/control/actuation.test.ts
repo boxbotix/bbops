@@ -33,9 +33,11 @@ import {
   COMMIT_UNKNOWN_BANNER_TEXT,
   type ControlClient,
   type ControlCommandRequest,
+  type ControlCommandWireResult,
   type ControlResponse,
   type ControlStatusWireResult,
   type ControlTeleopRequest,
+  type DiscreteCommandAction,
   type DiscreteCommandPhase,
   createActuationController,
   createControlClient,
@@ -12448,6 +12450,312 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       });
       await continuePromise;
       expect(controller.latestCommand?.action).toBe("mission-pause");
+    } finally {
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("validates /control/mission/{upload,clear} wire identity & count at the trust boundary and isolates submittingAction per <vkey> across colliding peers", async () => {
+    const sampleItems = [
+      {
+        seq: 0,
+        frame: "global-relative-alt-int" as const,
+        lat_e7: 377_749_000,
+        lon_e7: -1_224_194_000,
+        alt_m: 0,
+        accept_radius_m: 0,
+        yaw_deg: null,
+      },
+      {
+        seq: 1,
+        frame: "global-relative-alt-int" as const,
+        lat_e7: 377_750_000,
+        lon_e7: -1_224_194_000,
+        alt_m: 0,
+        accept_radius_m: 0,
+        yaw_deg: null,
+      },
+    ];
+
+    // 1. Trust-boundary wire validation for uploadMission and clearMission.
+    let nextWireBody: unknown = {};
+    const validatingClient = createControlClient({
+      baseUrl: "http://127.0.0.1:18080",
+      fetchImpl: (async () =>
+        new Response(JSON.stringify(nextWireBody), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch,
+    });
+
+    const badUploadPayloads: readonly unknown[] = [
+      { ok: true, result: { sysid: 2 } }, // missing vehicle_id & count
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14562-s2",
+          sysid: 2,
+          count: 2,
+        },
+      }, // wrong colliding peer vehicle_id
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 3,
+          count: 2,
+        },
+      }, // wrong sysid
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 2,
+          count: 99,
+        },
+      }, // mismatched count !== req.items.length
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          entity_id:
+            "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
+          sysid: 2,
+          count: 2,
+        },
+      }, // conflicting entity_id vs vehicle_id
+    ];
+    for (const bad of badUploadPayloads) {
+      nextWireBody = bad;
+      const resp = await validatingClient.uploadMission!({
+        sysid: 2,
+        vehicle_id: "v4-127-0-0-1-p14561-s2",
+        items: sampleItems,
+      });
+      expect(resp).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    const badClearPayloads: readonly unknown[] = [
+      { ok: true, result: { sysid: 2 } }, // missing endpoint vehicle_id
+      {
+        ok: true,
+        result: { vehicle_id: "v4-127-0-0-1-p14562-s2", sysid: 2 },
+      }, // wrong colliding peer vehicle_id
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          endpoint: "127.0.0.1:14562",
+          sysid: 2,
+        },
+      }, // conflicting endpoint vs vehicle_id
+    ];
+    for (const bad of badClearPayloads) {
+      nextWireBody = bad;
+      const resp = await validatingClient.clearMission!({
+        sysid: 2,
+        vehicle_id: "v4-127-0-0-1-p14561-s2",
+      });
+      expect(resp).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    // 2. <vkey>-scoped submittingAction / getSubmittingAction / hasSubmittingAction across colliding peers.
+    let clockMs = Date.parse("2026-12-30T15:30:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const peerAKey = "v4-127-0-0-1-p14561-s2";
+    const peerBKey = "v4-127-0-0-1-p14562-s2";
+    const peerAEntityId = `boxbotix.local.robotics.uxs.vehicle.${peerAKey}`;
+    const peerBEntityId = `boxbotix.local.robotics.uxs.vehicle.${peerBKey}`;
+    const obsIso = () => new Date(clockMs - 20).toISOString();
+    let rev = 1;
+    for (const key of [peerAKey, peerBKey]) {
+      const stored = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+        },
+        { vehicleKey: key, observedAt: obsIso() },
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: stored.id,
+          revision: rev++,
+          payload: stored,
+        }),
+      );
+    }
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    const deferredBySeq: Array<{
+      readonly vkey: string | undefined;
+      readonly action: DiscreteCommandAction;
+      resolve: (resp: ControlResponse<ControlCommandWireResult>) => void;
+    }> = [];
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+      client: {
+        async submitTeleop(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              lease_active: false,
+            },
+          };
+        },
+        submitCommand(req) {
+          return new Promise<ControlResponse<ControlCommandWireResult>>(
+            (resolve) => {
+              deferredBySeq.push({
+                vkey: req.vehicle_id,
+                action: req.action,
+                resolve,
+              });
+            },
+          );
+        },
+      },
+    });
+
+    try {
+      const vehA = skgStore.getCommandableVehicle(peerAEntityId)!;
+      const vehB = skgStore.getCommandableVehicle(peerBEntityId)!;
+
+      // Hold mission-pause on peerB (14562), then switch active reconciliation to peerA (14561).
+      controller.reconcileVehicle(vehB);
+      const pauseBPromise = controller.sendDiscreteCommand(
+        vehB,
+        "mission-pause",
+      );
+      expect(controller.submittingAction).toBe("mission-pause");
+      expect(controller.getSubmittingAction?.(peerBKey)).toBe("mission-pause");
+      expect(controller.getSubmittingAction?.(peerAKey)).toBeNull();
+
+      controller.reconcileVehicle(vehA);
+      expect(controller.submittingAction).toBeNull();
+      expect(controller.hasSubmittingAction?.(peerAKey)).toBe(false);
+      expect(
+        controller.hasSubmittingAction?.(peerBKey, ["mission-pause"]),
+      ).toBe(true);
+
+      // Now hold mission-start on peerA (14561) and switch back to peerB (14562):
+      // peerB has only its own mission-pause in flight (no leaked mission-start from peerA),
+      // while peerA preserves same-<vkey> Pause supersession of its in-flight mission-start!
+      const startAPromise = controller.sendDiscreteCommand(
+        vehA,
+        "mission-start",
+      );
+      expect(controller.submittingAction).toBe("mission-start");
+      expect(
+        controller.hasSubmittingAction?.(peerBKey, [
+          "mission-start",
+          "mission-continue",
+        ]),
+      ).toBe(false);
+
+      // Settle peerB's mission-pause first: peerB now has zero in-flight commands even while peerA's mission-start stays pending!
+      deferredBySeq[0]!.resolve({
+        ok: true,
+        result: {
+          command_id: "boxbotix.local.robotics.uxs.command.n1c1",
+          sysid: 2,
+          vehicle_id: peerBKey,
+          cmd_id: 193,
+          action: "mission-pause",
+          phase: "confirmed",
+          ack_result: 0,
+          detail: "paused",
+          issued_ms: clockMs,
+        },
+      });
+      await pauseBPromise;
+
+      controller.reconcileVehicle(vehB);
+      expect(controller.submittingAction).toBeNull();
+      expect(controller.hasSubmittingAction?.(peerBKey)).toBe(false);
+
+      // Switch back to peerA: mission-start is still in flight on peerA, and same-<vkey> mission-pause dispatches immediately.
+      controller.reconcileVehicle(vehA);
+      expect(controller.submittingAction).toBe("mission-start");
+      const pauseAPromise = controller.sendDiscreteCommand(
+        vehA,
+        "mission-pause",
+      );
+      expect(controller.submittingAction).toBe("mission-pause");
+
+      deferredBySeq[2]!.resolve({
+        ok: true,
+        result: {
+          command_id: "boxbotix.local.robotics.uxs.command.n1c3",
+          sysid: 2,
+          vehicle_id: peerAKey,
+          cmd_id: 193,
+          action: "mission-pause",
+          phase: "confirmed",
+          ack_result: 0,
+          detail: "paused",
+          issued_ms: clockMs,
+        },
+      });
+      await pauseAPromise;
+
+      deferredBySeq[1]!.resolve({
+        ok: true,
+        result: {
+          command_id: "boxbotix.local.robotics.uxs.command.n1c2",
+          sysid: 2,
+          vehicle_id: peerAKey,
+          cmd_id: 300,
+          action: "mission-start",
+          phase: "preempted",
+          ack_result: -1,
+          detail: "preempted",
+          issued_ms: clockMs - 5,
+        },
+      });
+      await startAPromise;
+      expect(controller.submittingAction).toBeNull();
     } finally {
       controller.dispose();
       telemetryStore.disconnect();

@@ -125,14 +125,85 @@ function oraclePointToFinitePolylineDistanceM(
 }
 
 /**
- * Samples dense vertices, edge points, and barycentric triangle interior points
- * across `polyCCW` to measure the worst-case distance from any point of the
- * polygon to the finite route polyline.
+ * Exact 1D capsule-boundary root finder along a polygon edge `a -> b`:
+ * collects `t in [0, 1]` where the edge crosses any disk of radius `checkRadiusM`
+ * around a route vertex or any parallel `+/-checkRadiusM` strip boundary of a
+ * route segment, then tests every sorted sub-interval endpoint & midpoint so
+ * narrow boundary coverage gaps cannot slip between uniform samples.
+ */
+function oracleExactEdgeCriticalTs(
+  a: Pt2,
+  b: Pt2,
+  route: readonly Pt2[],
+  checkRadiusM: number,
+): number[] {
+  const ts: number[] = [0, 1];
+  const dn = b.north - a.north;
+  const de = b.east - a.east;
+  const lenSq = dn * dn + de * de;
+  if (lenSq <= 1e-18 || route.length === 0) {
+    return ts;
+  }
+
+  for (const w of route) {
+    const rn = a.north - w.north;
+    const re = a.east - w.east;
+    const halfB = rn * dn + re * de;
+    const c = rn * rn + re * re - checkRadiusM * checkRadiusM;
+    const disc = halfB * halfB - lenSq * c;
+    if (disc >= 0) {
+      const root = Math.sqrt(disc);
+      for (const cand of [(-halfB - root) / lenSq, (-halfB + root) / lenSq]) {
+        if (cand >= 0 && cand <= 1) {
+          ts.push(cand);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i + 1 < route.length; i += 1) {
+    const p = route[i]!;
+    const q = route[i + 1]!;
+    const sn = q.north - p.north;
+    const se = q.east - p.east;
+    const sLen = Math.hypot(sn, se);
+    if (sLen <= 1e-12) continue;
+    const nn = -se / sLen;
+    const ne = sn / sLen;
+    const baseOff = (a.north - p.north) * nn + (a.east - p.east) * ne;
+    const slopeOff = dn * nn + de * ne;
+    if (Math.abs(slopeOff) > 1e-12) {
+      for (const target of [-checkRadiusM, checkRadiusM]) {
+        const cand = (target - baseOff) / slopeOff;
+        if (cand >= 0 && cand <= 1) {
+          ts.push(cand);
+        }
+      }
+    }
+  }
+
+  ts.sort((x, y) => x - y);
+  const out: number[] = [];
+  for (let i = 0; i < ts.length; i += 1) {
+    out.push(ts[i]!);
+    if (i + 1 < ts.length) {
+      out.push((ts[i]! + ts[i + 1]!) * 0.5);
+    }
+  }
+  return out;
+}
+
+/**
+ * Evaluates exact 1D capsule-crossing intervals + dense samples along every
+ * polygon edge alongside barycentric triangle interior points across `polyCCW`
+ * to measure the worst-case distance from any point of the polygon to the
+ * finite route polyline.
  */
 function oracleMaxUncoveredDistanceM(
   polyCCW: readonly Pt2[],
   route: readonly Pt2[],
   barySteps = 22,
+  checkRadiusM?: number,
 ): number {
   let maxDist = 0;
   for (const v of polyCCW) {
@@ -151,6 +222,18 @@ function oracleMaxUncoveredDistanceM(
         maxDist,
         oraclePointToFinitePolylineDistanceM(p, route),
       );
+    }
+    if (checkRadiusM !== undefined && checkRadiusM > 0) {
+      for (const t of oracleExactEdgeCriticalTs(a, b, route, checkRadiusM)) {
+        const p: Pt2 = {
+          north: a.north + (b.north - a.north) * t,
+          east: a.east + (b.east - a.east) * t,
+        };
+        maxDist = Math.max(
+          maxDist,
+          oraclePointToFinitePolylineDistanceM(p, route),
+        );
+      }
     }
   }
   const p0 = polyCCW[0]!;
@@ -410,6 +493,7 @@ describe("generateConvexLawnmower", () => {
         polyInOrigin,
         routePts,
         20,
+        spacingM * 0.5 + SURVEY_WIRE_TOLERANCE_M,
       );
       expect(maxUncoveredM).toBeLessThanOrEqual(
         spacingM * 0.5 + SURVEY_WIRE_TOLERANCE_M,
@@ -558,5 +642,120 @@ describe("generateConvexLawnmower", () => {
         headingDeg: 0,
       }),
     ).toMatchObject({ ok: false, code: "infeasible_coverage" });
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("closes sub-decimeter boundary gaps on slanted trapezoids without uncertified leaf cutoffs and completes 100-120 waypoint surveys without stalling 50 ms teleop leases", async () => {
+    // 1. Slanted trapezoid at [0, 0, 0] with spacing = 1000 m where 2 centered passes alone leave
+    //    t = 0.5000293254852295 along v0 -> v3 at 500.050097 m > 500.03 m.
+    const eqOrigin: readonly [number, number, number] = [0, 0, 0];
+    const trapezoidNed: readonly Pt2[] = [
+      { north: 0, east: 0 },
+      { north: 2000, east: 0 },
+      { north: 2000, east: 1700 },
+      { north: 33.15, east: 1700 },
+    ];
+    const trapGeo = nedPolygonToGeo(trapezoidNed, eqOrigin);
+    const trapRes = generateConvexLawnmower({
+      vertices: trapGeo,
+      spacingM: 1000,
+      headingDeg: 0,
+    });
+    expect(trapRes.ok).toBe(true);
+    if (!trapRes.ok) return;
+
+    expect(trapRes.includesBoundaryCircuit).toBe(true);
+    const trapPolyInOrigin = trapGeo.map((g) => {
+      const ned = llaToLocalNed([g.lat, g.lon, 0], trapRes.originLla)!;
+      return { north: ned[0], east: ned[1] };
+    });
+    const trapRoutePts = waypointsToLocalPts(
+      trapRes.waypoints,
+      trapRes.originLla,
+    );
+    const v0 = trapPolyInOrigin[0]!;
+    const v3 = trapPolyInOrigin[3]!;
+    const tGap = 0.5000293254852295;
+    const gapPoint: Pt2 = {
+      north: v0.north + (v3.north - v0.north) * tGap,
+      east: v0.east + (v3.east - v0.east) * tGap,
+    };
+    const limit1000 = 500 + SURVEY_WIRE_TOLERANCE_M;
+    expect(
+      oraclePointToFinitePolylineDistanceM(gapPoint, trapRoutePts),
+    ).toBeLessThanOrEqual(limit1000);
+    expect(
+      oracleMaxUncoveredDistanceM(
+        oracleOrientCCW(trapPolyInOrigin),
+        trapRoutePts,
+        28,
+        limit1000,
+      ),
+    ).toBeLessThanOrEqual(limit1000);
+
+    // 2. Near-capacity 500x499 m (100 waypoints) and 1000x599 m (120 waypoints) at 10 m spacing:
+    //    must finish well inside a single 240 ms #84 teleop lease window so 50 ms renewals and
+    //    immediate Hold / Escape / Pause dispatch never stall.
+    let renewalCount = 0;
+    let maxRenewalGapMs = 0;
+    let lastTickMs = performance.now();
+    const timer = setInterval(() => {
+      const cur = performance.now();
+      maxRenewalGapMs = Math.max(maxRenewalGapMs, cur - lastTickMs);
+      lastTickMs = cur;
+      renewalCount += 1;
+    }, 20);
+
+    try {
+      for (const [northSpanM, eastSpanM, expectedWps] of [
+        [500, 499, 100],
+        [1000, 599, 120],
+      ] as const) {
+        const boxGeo = nedPolygonToGeo([
+          { north: 0, east: 0 },
+          { north: northSpanM, east: 0 },
+          { north: northSpanM, east: eastSpanM },
+          { north: 0, east: eastSpanM },
+        ]);
+        const t0 = performance.now();
+        const res = generateConvexLawnmower({
+          vertices: boxGeo,
+          spacingM: 10,
+          headingDeg: 0,
+        });
+        const elapsedMs = performance.now() - t0;
+
+        expect(res.ok).toBe(true);
+        if (!res.ok) continue;
+        expect(res.waypoints).toHaveLength(expectedWps);
+        expect(elapsedMs).toBeLessThan(120);
+
+        const polyInOrigin = oracleOrientCCW(
+          boxGeo.map((g) => {
+            const ned = llaToLocalNed([g.lat, g.lon, 0], res.originLla)!;
+            return { north: ned[0], east: ned[1] };
+          }),
+        );
+        const routePts = waypointsToLocalPts(res.waypoints, res.originLla);
+        for (const pt of routePts) {
+          expect(oraclePointInsideConvex(pt, polyInOrigin, 0)).toBe(true);
+        }
+        expect(
+          oracleMaxUncoveredDistanceM(
+            polyInOrigin,
+            routePts,
+            18,
+            5 + SURVEY_WIRE_TOLERANCE_M,
+          ),
+        ).toBeLessThanOrEqual(5 + SURVEY_WIRE_TOLERANCE_M);
+
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    } finally {
+      clearInterval(timer);
+    }
+
+    expect(renewalCount).toBeGreaterThanOrEqual(2);
+    expect(maxRenewalGapMs).toBeLessThan(240);
   });
 });

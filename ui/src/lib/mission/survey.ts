@@ -16,7 +16,7 @@ import {
 } from "../viewport/ned-grid";
 
 export const SURVEY_DEFAULT_FRAME = "global-relative-alt-int" as const;
-export type SurveyMissionFrame = typeof SURVEY_DEFAULT_FRAME | "global-int";
+export type SurveyMissionFrame = typeof SURVEY_DEFAULT_FRAME;
 
 /**
  * Local-plane wire-quantization coverage allowance (meters) accounting for
@@ -32,13 +32,10 @@ const MIN_LAT_E7 = -900_000_000;
 const MAX_LAT_E7 = 900_000_000;
 const MIN_LON_E7 = -1_800_000_000;
 const MAX_LON_E7 = 1_800_000_000;
-const MIN_ACCEPT_RADIUS_M = 0.5;
-const MAX_ACCEPT_RADIUS_M = 50.0;
-const MAX_FLOAT32 = 3.4028234663852886e38;
 const DUP_VERTEX_EPS_M = 1e-9;
 const COLLINEAR_SIN_EPS = 1e-9;
 const TURN_SUM_TOL_RAD = 1e-4;
-const COVERAGE_SUBDIVIDE_MIN_RADIUS_M = 2e-3;
+const INTERVAL_MERGE_EPS = 1e-11;
 
 export interface MissionWaypoint {
   readonly seq: number;
@@ -54,9 +51,6 @@ export interface ConvexLawnmowerInput {
   readonly vertices: readonly GeoCoord[];
   readonly spacingM: number;
   readonly headingDeg: number;
-  readonly frame?: SurveyMissionFrame;
-  readonly altM?: number;
-  readonly acceptRadiusM?: number;
 }
 
 export type SurveyValidationErrorCode =
@@ -91,10 +85,6 @@ interface QuantizedPoint {
   readonly latE7: number;
   readonly lonE7: number;
   readonly local: LocalPoint2D;
-}
-
-function isFiniteFloat32(v: number): boolean {
-  return isFiniteNumber(v) && Math.abs(v) <= MAX_FLOAT32;
 }
 
 function cleanZero(v: number): number {
@@ -630,40 +620,247 @@ function minDistSqToPolyline(
   return best;
 }
 
-function singleCapsuleCoversTriangle(
-  a: LocalPoint2D,
-  b: LocalPoint2D,
-  c: LocalPoint2D,
-  pts: readonly LocalPoint2D[],
-  radiusSq: number,
-): boolean {
-  if (pts.length === 1) {
-    const p0 = pts[0]!;
-    return (
-      distSqPointToSegment(a, p0, p0) <= radiusSq &&
-      distSqPointToSegment(b, p0, p0) <= radiusSq &&
-      distSqPointToSegment(c, p0, p0) <= radiusSq
-    );
+interface OrientedSegment2D {
+  readonly a: LocalPoint2D;
+  readonly b: LocalPoint2D;
+  readonly len: number;
+  readonly uHat: LocalPoint2D;
+  readonly nHat: LocalPoint2D;
+}
+
+function clipScalarLinearRange(
+  lo: number,
+  hi: number,
+  base: number,
+  slope: number,
+  minVal: number,
+  maxVal: number,
+): [number, number] | null {
+  let a = lo;
+  let b = hi;
+  if (Math.abs(slope) <= 1e-15) {
+    return base >= minVal - 1e-12 && base <= maxVal + 1e-12 ? [a, b] : null;
   }
-  for (let i = 0; i + 1 < pts.length; i += 1) {
-    const s0 = pts[i]!;
-    const s1 = pts[i + 1]!;
-    if (
-      distSqPointToSegment(a, s0, s1) <= radiusSq &&
-      distSqPointToSegment(b, s0, s1) <= radiusSq &&
-      distSqPointToSegment(c, s0, s1) <= radiusSq
-    ) {
-      return true;
+  const t1 = (minVal - base) / slope;
+  const t2 = (maxVal - base) / slope;
+  const tLo = Math.min(t1, t2);
+  const tHi = Math.max(t1, t2);
+  if (tLo > a) a = tLo;
+  if (tHi < b) b = tHi;
+  return a <= b ? [a, b] : null;
+}
+
+function segmentDiskInterval(
+  p0: LocalPoint2D,
+  dP: LocalPoint2D,
+  tMin: number,
+  tMax: number,
+  center: LocalPoint2D,
+  radius: number,
+): [number, number] | null {
+  const relN = p0.north - center.north;
+  const relE = p0.east - center.east;
+  const quadA = dP.north * dP.north + dP.east * dP.east;
+  const halfB = relN * dP.north + relE * dP.east;
+  const quadC = relN * relN + relE * relE - radius * radius;
+  if (quadA <= 1e-18) {
+    return quadC <= 0 ? [tMin, tMax] : null;
+  }
+  const disc = halfB * halfB - quadA * quadC;
+  if (disc < 0) {
+    return null;
+  }
+  const root = Math.sqrt(disc);
+  const lo = Math.max(tMin, (-halfB - root) / quadA);
+  const hi = Math.min(tMax, (-halfB + root) / quadA);
+  return lo <= hi ? [lo, hi] : null;
+}
+
+function segmentStripInterval(
+  p0: LocalPoint2D,
+  dP: LocalPoint2D,
+  tMin: number,
+  tMax: number,
+  seg: OrientedSegment2D,
+  radius: number,
+): [number, number] | null {
+  const rel = sub2D(p0, seg.a);
+  const u0 = dot2D(rel, seg.uHat);
+  const du = dot2D(dP, seg.uHat);
+  const uClip = clipScalarLinearRange(tMin, tMax, u0, du, 0, seg.len);
+  if (uClip === null) {
+    return null;
+  }
+  const v0 = dot2D(rel, seg.nHat);
+  const dv = dot2D(dP, seg.nHat);
+  return clipScalarLinearRange(uClip[0], uClip[1], v0, dv, -radius, radius);
+}
+
+function segmentCapsuleInterval(
+  p0: LocalPoint2D,
+  dP: LocalPoint2D,
+  tMin: number,
+  tMax: number,
+  seg: OrientedSegment2D,
+  radius: number,
+): [number, number] | null {
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = Number.NEGATIVE_INFINITY;
+  const strip = segmentStripInterval(p0, dP, tMin, tMax, seg, radius);
+  if (strip !== null) {
+    lo = Math.min(lo, strip[0]);
+    hi = Math.max(hi, strip[1]);
+  }
+  const diskA = segmentDiskInterval(p0, dP, tMin, tMax, seg.a, radius);
+  if (diskA !== null) {
+    lo = Math.min(lo, diskA[0]);
+    hi = Math.max(hi, diskA[1]);
+  }
+  const diskB = segmentDiskInterval(p0, dP, tMin, tMax, seg.b, radius);
+  if (diskB !== null) {
+    lo = Math.min(lo, diskB[0]);
+    hi = Math.max(hi, diskB[1]);
+  }
+  return lo <= hi ? [lo, hi] : null;
+}
+
+function clipLineSegmentToConvexPolygon(
+  p0: LocalPoint2D,
+  dP: LocalPoint2D,
+  polyCCW: readonly LocalPoint2D[],
+): [number, number] | null {
+  let tLo = 0;
+  let tHi = 1;
+  const n = polyCCW.length;
+  for (let i = 0; i < n; i += 1) {
+    const vA = polyCCW[i]!;
+    const vB = polyCCW[(i + 1) % n]!;
+    const edge = sub2D(vB, vA);
+    const c0 = crossEastNorth(edge, sub2D(p0, vA));
+    const dc = crossEastNorth(edge, dP);
+    if (Math.abs(dc) <= 1e-15) {
+      if (c0 < -1e-12) {
+        return null;
+      }
+      continue;
+    }
+    const tHit = -c0 / dc;
+    if (dc > 0) {
+      if (tHit > tLo) tLo = tHit;
+    } else {
+      if (tHit < tHi) tHi = tHit;
+    }
+    if (tLo > tHi) {
+      return null;
     }
   }
-  return false;
+  return tLo <= tHi ? [tLo, tHi] : null;
+}
+
+function isClosedIntervalCovered(
+  lo: number,
+  hi: number,
+  intervals: ReadonlyArray<readonly [number, number]>,
+): boolean {
+  const relevant: Array<[number, number]> = [];
+  for (const [a, b] of intervals) {
+    if (b < lo - INTERVAL_MERGE_EPS || a > hi + INTERVAL_MERGE_EPS) {
+      continue;
+    }
+    relevant.push([Math.max(lo, a), Math.min(hi, b)]);
+  }
+  if (relevant.length === 0) {
+    return false;
+  }
+  relevant.sort((a, b) => a[0] - b[0]);
+  if (relevant[0]![0] > lo + INTERVAL_MERGE_EPS) {
+    return false;
+  }
+  let reach = relevant[0]![1];
+  if (reach >= hi - INTERVAL_MERGE_EPS) {
+    return true;
+  }
+  for (let i = 1; i < relevant.length; i += 1) {
+    const [a, b] = relevant[i]!;
+    if (a > reach + INTERVAL_MERGE_EPS) {
+      return false;
+    }
+    if (b > reach) {
+      reach = b;
+      if (reach >= hi - INTERVAL_MERGE_EPS) {
+        return true;
+      }
+    }
+  }
+  return reach >= hi - INTERVAL_MERGE_EPS;
 }
 
 /**
- * Certifies whether every point in `polyCCW` lies within `maxRadiusM` of the
- * finite polyline `polylinePts` by triangulating `polyCCW`, exploiting capsule
- * convexity to discharge whole triangles in O(segments), and subdividing along
- * longest edges across multi-capsule overlap seams down to millimeter scale.
+ * Solves `aCos * cos(theta) + bSin * sin(theta) >= rhs` for `theta in [-pi, pi]`,
+ * splitting wrapped arcs cleanly at `+/-pi`.
+ */
+function solveCosSinGeq(
+  aCos: number,
+  bSin: number,
+  rhs: number,
+): Array<[number, number]> {
+  const rho = Math.hypot(aCos, bSin);
+  if (rho <= 1e-15) {
+    return rhs <= 0 ? [[-Math.PI, Math.PI]] : [];
+  }
+  const ratio = rhs / rho;
+  if (ratio <= -1) {
+    return [[-Math.PI, Math.PI]];
+  }
+  if (ratio > 1) {
+    return [];
+  }
+  const phi = Math.atan2(bSin, aCos);
+  const alpha = Math.acos(Math.max(-1, Math.min(1, ratio)));
+  const start = phi - alpha;
+  const end = phi + alpha;
+  if (start < -Math.PI) {
+    return [
+      [-Math.PI, end],
+      [start + TWO_PI, Math.PI],
+    ];
+  }
+  if (end > Math.PI) {
+    return [
+      [-Math.PI, end - TWO_PI],
+      [start, Math.PI],
+    ];
+  }
+  return [[start, end]];
+}
+
+function intersectAngularIntervalLists(
+  listA: ReadonlyArray<readonly [number, number]>,
+  listB: ReadonlyArray<readonly [number, number]>,
+): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (const [a0, a1] of listA) {
+    for (const [b0, b1] of listB) {
+      const lo = Math.max(a0, b0);
+      const hi = Math.min(a1, b1);
+      if (lo <= hi) {
+        out.push([lo, hi]);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Exact analytical 1D interval & circular-arc capsule-boundary coverage
+ * certifier (zero uncertified triangle-subdivision cutoffs).
+ *
+ * By convexity of `polyCCW`, `polyCCW` is covered within `maxRadiusM` of
+ * `polylinePts` if every polygon vertex and polygon edge lies within inner
+ * radius `rCover < rBoundary < maxRadiusM` of the polyline, every capsule side
+ * offset segment at radius `rBoundary` clipped to `polyCCW` is covered at
+ * radius `rCover`, and every unique waypoint circle of radius `rBoundary`
+ * clipped to `polyCCW` is covered by incident strips and non-incident capsules.
  */
 function isPolygonCoveredByPolyline(
   polyCCW: readonly LocalPoint2D[],
@@ -673,105 +870,252 @@ function isPolygonCoveredByPolyline(
   if (polylinePts.length === 0 || !(maxRadiusM > 0)) {
     return false;
   }
-  const radiusSq = maxRadiusM * maxRadiusM;
+  const certDelta = Math.min(1e-6, maxRadiusM * 1e-6);
+  const rBoundary = maxRadiusM - certDelta;
+  const rCover = maxRadiusM - 2 * certDelta;
+  if (!(rCover > 0)) {
+    return false;
+  }
+  const rCoverSq = rCover * rCover;
+
+  const segs: OrientedSegment2D[] = [];
+  const uniquePts: LocalPoint2D[] = [];
+  for (const pt of polylinePts) {
+    if (
+      uniquePts.length === 0 ||
+      uniquePts.every((u) => dist2D(u, pt) > DUP_VERTEX_EPS_M)
+    ) {
+      uniquePts.push(pt);
+    }
+  }
+  for (let i = 0; i + 1 < polylinePts.length; i += 1) {
+    const a = polylinePts[i]!;
+    const b = polylinePts[i + 1]!;
+    const len = dist2D(a, b);
+    if (len <= DUP_VERTEX_EPS_M) {
+      continue;
+    }
+    const uHat: LocalPoint2D = {
+      north: (b.north - a.north) / len,
+      east: (b.east - a.east) / len,
+    };
+    const nHat: LocalPoint2D = {
+      north: -uHat.east,
+      east: uHat.north,
+    };
+    segs.push({ a, b, len, uHat, nHat });
+  }
 
   for (const v of polyCCW) {
-    if (minDistSqToPolyline(v, polylinePts) > radiusSq) {
+    if (minDistSqToPolyline(v, polylinePts) > rCoverSq) {
       return false;
     }
   }
-
-  type Tri = readonly [LocalPoint2D, LocalPoint2D, LocalPoint2D];
-  const stack: Tri[] = [];
-  const p0 = polyCCW[0]!;
-  for (let i = 1; i + 1 < polyCCW.length; i += 1) {
-    stack.push([p0, polyCCW[i]!, polyCCW[i + 1]!]);
+  if (segs.length === 0) {
+    return true;
   }
 
-  while (stack.length > 0) {
-    const [a, b, c] = stack.pop()!;
-    if (singleCapsuleCoversTriangle(a, b, c, polylinePts, radiusSq)) {
-      continue;
-    }
-
-    const midAB: LocalPoint2D = {
-      north: (a.north + b.north) * 0.5,
-      east: (a.east + b.east) * 0.5,
-    };
-    const midBC: LocalPoint2D = {
-      north: (b.north + c.north) * 0.5,
-      east: (b.east + c.east) * 0.5,
-    };
-    const midCA: LocalPoint2D = {
-      north: (c.north + a.north) * 0.5,
-      east: (c.east + a.east) * 0.5,
-    };
-    const centroid: LocalPoint2D = {
-      north: (a.north + b.north + c.north) / 3,
-      east: (a.east + b.east + c.east) / 3,
-    };
-
-    const distCentroid = Math.sqrt(minDistSqToPolyline(centroid, polylinePts));
-    if (
-      distCentroid > maxRadiusM ||
-      minDistSqToPolyline(a, polylinePts) > radiusSq ||
-      minDistSqToPolyline(b, polylinePts) > radiusSq ||
-      minDistSqToPolyline(c, polylinePts) > radiusSq ||
-      minDistSqToPolyline(midAB, polylinePts) > radiusSq ||
-      minDistSqToPolyline(midBC, polylinePts) > radiusSq ||
-      minDistSqToPolyline(midCA, polylinePts) > radiusSq
-    ) {
-      return false;
-    }
-
-    // By convexity of |x - centroid|, max_{x in Tri} |x - centroid| is attained
-    // at a vertex, so dist(centroid, P) + rCentroid <= maxRadiusM certifies the
-    // entire triangle across multi-capsule seams without further subdivision.
-    const rCentroid = Math.max(
-      dist2D(a, centroid),
-      dist2D(b, centroid),
-      dist2D(c, centroid),
-    );
-    if (distCentroid + rCentroid <= maxRadiusM) {
-      continue;
-    }
-
-    if (
-      rCentroid <= Math.max(COVERAGE_SUBDIVIDE_MIN_RADIUS_M, maxRadiusM * 1e-3)
-    ) {
-      continue;
-    }
-
-    const lenAB = dist2D(a, b);
-    const lenBC = dist2D(b, c);
-    const lenCA = dist2D(c, a);
-
-    const pushOrdered = (t1: Tri, t2: Tri): void => {
-      const c1: LocalPoint2D = {
-        north: (t1[0].north + t1[1].north + t1[2].north) / 3,
-        east: (t1[0].east + t1[1].east + t1[2].east) / 3,
-      };
-      const c2: LocalPoint2D = {
-        north: (t2[0].north + t2[1].north + t2[2].north) / 3,
-        east: (t2[0].east + t2[1].east + t2[2].east) / 3,
-      };
-      // Pop the farther-from-polyline sub-triangle first so uncovered regions fail fast.
-      if (
-        minDistSqToPolyline(c1, polylinePts) >
-        minDistSqToPolyline(c2, polylinePts)
-      ) {
-        stack.push(t2, t1);
-      } else {
-        stack.push(t1, t2);
+  // 1. Certify 100% 1D interval coverage of every polygon boundary edge.
+  for (let i = 0; i < polyCCW.length; i += 1) {
+    const eA = polyCCW[i]!;
+    const eB = polyCCW[(i + 1) % polyCCW.length]!;
+    const dE = sub2D(eB, eA);
+    const intervals: Array<[number, number]> = [];
+    for (const seg of segs) {
+      const hit = segmentCapsuleInterval(eA, dE, 0, 1, seg, rCover);
+      if (hit !== null) {
+        intervals.push(hit);
       }
-    };
+    }
+    if (!isClosedIntervalCovered(0, 1, intervals)) {
+      return false;
+    }
+  }
 
-    if (lenAB >= lenBC && lenAB >= lenCA) {
-      pushOrdered([a, midAB, c], [midAB, b, c]);
-    } else if (lenBC >= lenCA) {
-      pushOrdered([a, b, midBC], [a, midBC, c]);
-    } else {
-      pushOrdered([a, b, midCA], [midCA, b, c]);
+  // 2. Certify every capsule +/-rBoundary side offset segment clipped to polyCCW.
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i]!;
+    const dSeg = sub2D(seg.b, seg.a);
+    for (const sign of [-1, 1] as const) {
+      const p0: LocalPoint2D = {
+        north: seg.a.north + sign * rBoundary * seg.nHat.north,
+        east: seg.a.east + sign * rBoundary * seg.nHat.east,
+      };
+      const clipped = clipLineSegmentToConvexPolygon(p0, dSeg, polyCCW);
+      if (clipped === null) {
+        continue;
+      }
+      const [tLo, tHi] = clipped;
+      if (tHi - tLo <= INTERVAL_MERGE_EPS) {
+        const mid = (tLo + tHi) * 0.5;
+        const sample: LocalPoint2D = {
+          north: p0.north + mid * dSeg.north,
+          east: p0.east + mid * dSeg.east,
+        };
+        if (minDistSqToPolyline(sample, polylinePts) > rCoverSq) {
+          return false;
+        }
+        continue;
+      }
+      const intervals: Array<[number, number]> = [];
+      for (const other of segs) {
+        const hit = segmentCapsuleInterval(p0, dSeg, tLo, tHi, other, rCover);
+        if (hit !== null) {
+          intervals.push(hit);
+        }
+      }
+      if (!isClosedIntervalCovered(tLo, tHi, intervals)) {
+        return false;
+      }
+    }
+  }
+
+  // 3. Certify every unique waypoint circle (center O, radius rBoundary) clipped to polyCCW.
+  for (const center of uniquePts) {
+    let polyArcs: Array<[number, number]> = [[-Math.PI, Math.PI]];
+    for (let k = 0; k < polyCCW.length && polyArcs.length > 0; k += 1) {
+      const vA = polyCCW[k]!;
+      const vB = polyCCW[(k + 1) % polyCCW.length]!;
+      const edge = sub2D(vB, vA);
+      const baseCross = crossEastNorth(edge, sub2D(center, vA));
+      const halfPlaneArcs = solveCosSinGeq(
+        -rBoundary * edge.north,
+        rBoundary * edge.east,
+        -baseCross,
+      );
+      polyArcs = intersectAngularIntervalLists(polyArcs, halfPlaneArcs);
+    }
+    if (polyArcs.length === 0) {
+      continue;
+    }
+
+    const covArcs: Array<[number, number]> = [];
+    for (const otherCenter of uniquePts) {
+      if (dist2D(center, otherCenter) <= DUP_VERTEX_EPS_M) {
+        continue;
+      }
+      const rel = sub2D(center, otherCenter);
+      const rhs =
+        rel.north * rel.north +
+        rel.east * rel.east +
+        rBoundary * rBoundary -
+        rCoverSq;
+      for (const arc of solveCosSinGeq(
+        -2 * rBoundary * rel.east,
+        -2 * rBoundary * rel.north,
+        rhs,
+      )) {
+        covArcs.push(arc);
+      }
+    }
+
+    for (const seg of segs) {
+      if (dist2D(center, seg.a) <= DUP_VERTEX_EPS_M) {
+        // Incident start of seg: all circle points with 0 <= u(theta) <= seg.len lie in Strip(rBoundary).
+        let inc = solveCosSinGeq(
+          rBoundary * seg.uHat.east,
+          rBoundary * seg.uHat.north,
+          0,
+        );
+        inc = intersectAngularIntervalLists(
+          inc,
+          solveCosSinGeq(
+            -rBoundary * seg.uHat.east,
+            -rBoundary * seg.uHat.north,
+            -seg.len,
+          ),
+        );
+        for (const arc of inc) {
+          covArcs.push(arc);
+        }
+        continue;
+      }
+      if (dist2D(center, seg.b) <= DUP_VERTEX_EPS_M) {
+        // Incident end of seg: all circle points with 0 <= -u_from_b(theta) <= seg.len lie in Strip(rBoundary).
+        let inc = solveCosSinGeq(
+          -rBoundary * seg.uHat.east,
+          -rBoundary * seg.uHat.north,
+          0,
+        );
+        inc = intersectAngularIntervalLists(
+          inc,
+          solveCosSinGeq(
+            rBoundary * seg.uHat.east,
+            rBoundary * seg.uHat.north,
+            -seg.len,
+          ),
+        );
+        for (const arc of inc) {
+          covArcs.push(arc);
+        }
+        continue;
+      }
+
+      const rel = sub2D(center, seg.a);
+      const u0 = dot2D(rel, seg.uHat);
+      const v0 = dot2D(rel, seg.nHat);
+      let stripArcs = solveCosSinGeq(
+        rBoundary * seg.uHat.east,
+        rBoundary * seg.uHat.north,
+        -u0,
+      );
+      if (stripArcs.length === 0) continue;
+      stripArcs = intersectAngularIntervalLists(
+        stripArcs,
+        solveCosSinGeq(
+          -rBoundary * seg.uHat.east,
+          -rBoundary * seg.uHat.north,
+          u0 - seg.len,
+        ),
+      );
+      if (stripArcs.length === 0) continue;
+      stripArcs = intersectAngularIntervalLists(
+        stripArcs,
+        solveCosSinGeq(
+          rBoundary * seg.nHat.east,
+          rBoundary * seg.nHat.north,
+          -rCover - v0,
+        ),
+      );
+      if (stripArcs.length === 0) continue;
+      stripArcs = intersectAngularIntervalLists(
+        stripArcs,
+        solveCosSinGeq(
+          -rBoundary * seg.nHat.east,
+          -rBoundary * seg.nHat.north,
+          v0 - rCover,
+        ),
+      );
+      for (const arc of stripArcs) {
+        covArcs.push(arc);
+      }
+    }
+
+    for (const [arcLo, arcHi] of polyArcs) {
+      if (arcHi - arcLo <= INTERVAL_MERGE_EPS) {
+        const mid = (arcLo + arcHi) * 0.5;
+        const sample: LocalPoint2D = {
+          north: center.north + rBoundary * Math.sin(mid),
+          east: center.east + rBoundary * Math.cos(mid),
+        };
+        const coveredByOther = segs.some((seg) => {
+          const isIncident =
+            dist2D(center, seg.a) <= DUP_VERTEX_EPS_M ||
+            dist2D(center, seg.b) <= DUP_VERTEX_EPS_M;
+          const limSq = isIncident
+            ? (rBoundary - INTERVAL_MERGE_EPS) *
+              (rBoundary - INTERVAL_MERGE_EPS)
+            : rCoverSq;
+          return distSqPointToSegment(sample, seg.a, seg.b) <= limSq;
+        });
+        if (!coveredByOther) {
+          return false;
+        }
+        continue;
+      }
+      if (!isClosedIntervalCovered(arcLo, arcHi, covArcs)) {
+        return false;
+      }
     }
   }
 
@@ -827,38 +1171,6 @@ export function generateConvexLawnmower(
       code: "invalid_parameters",
       message:
         "Track spacing must be a positive finite number and sweep heading must be finite.",
-    };
-  }
-
-  const frame: SurveyMissionFrame = input.frame ?? SURVEY_DEFAULT_FRAME;
-  if (frame !== "global-relative-alt-int" && frame !== "global-int") {
-    return {
-      ok: false,
-      code: "invalid_parameters",
-      message: `Unsupported mission coordinate frame "${String(frame)}".`,
-    };
-  }
-
-  const altM = input.altM ?? 0;
-  if (!isFiniteFloat32(altM)) {
-    return {
-      ok: false,
-      code: "invalid_parameters",
-      message: "Survey altitude must be a finite float32 number.",
-    };
-  }
-
-  const acceptRadiusM = input.acceptRadiusM ?? 0;
-  if (
-    !isFiniteFloat32(acceptRadiusM) ||
-    (acceptRadiusM !== 0 &&
-      (acceptRadiusM < MIN_ACCEPT_RADIUS_M ||
-        acceptRadiusM > MAX_ACCEPT_RADIUS_M))
-  ) {
-    return {
-      ok: false,
-      code: "invalid_parameters",
-      message: "Accept radius must be 0 or within [0.5, 50.0] meters.",
     };
   }
 
@@ -1086,15 +1398,13 @@ export function generateConvexLawnmower(
     };
   }
 
-  const normalizedAlt = cleanZero(Math.fround(altM));
-  const normalizedRadius = cleanZero(Math.fround(acceptRadiusM));
   const waypoints: MissionWaypoint[] = finalQuantized.map((q, idx) => ({
     seq: idx,
-    frame,
+    frame: SURVEY_DEFAULT_FRAME,
     lat_e7: q.latE7,
     lon_e7: q.lonE7,
-    alt_m: normalizedAlt,
-    accept_radius_m: normalizedRadius,
+    alt_m: 0,
+    accept_radius_m: 0,
     yaw_deg: null,
   }));
 

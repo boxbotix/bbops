@@ -267,7 +267,24 @@
   let drawMode = $state<DrawToolMode>("select");
   let draftPoints = $state.raw<readonly GeoCoord[]>([]);
 
-  const MAX_MISSION_DRAFT_VERTICES = 32;
+  interface MissionCommittedEntry {
+    readonly waypoints: readonly MissionWaypoint[];
+    readonly baselineHasMission: boolean;
+    readonly baselineState: string | null;
+    readonly baselineTotal: number | null;
+    readonly baselineMissionObservedAt: string | null;
+    readonly baselineVehicleObservedAt: string | null;
+    readonly acknowledgedBySkg: boolean;
+  }
+
+  function parseIsoTimestampMs(raw: string | null | undefined): number | null {
+    if (typeof raw !== "string" || raw.length === 0) {
+      return null;
+    }
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : null;
+  }
+
   const missionDraftByKey = new SvelteMap<string, readonly GeoCoord[]>();
   const missionCandidateByKey = new SvelteMap<
     string,
@@ -276,13 +293,48 @@
       readonly meta: MissionCandidateMeta;
     }
   >();
-  const missionCommittedByKey = new SvelteMap<
-    string,
-    {
-      readonly waypoints: readonly MissionWaypoint[];
-      readonly confirmedAtRev: number;
+  const missionCommittedByKey = new SvelteMap<string, MissionCommittedEntry>();
+
+  function isCommittedEntryValidForVehicle(
+    committed: MissionCommittedEntry,
+    vehicle: VehicleEntityState | null,
+  ): boolean {
+    if (!vehicle || vehicle.mission?.hasMission !== true) {
+      return true;
     }
-  >();
+    const m = vehicle.mission;
+    const curObsAt = m.missionObservedAt ?? null;
+    const sameAsBaseline =
+      committed.baselineHasMission &&
+      m.state === committed.baselineState &&
+      m.total === committed.baselineTotal &&
+      curObsAt === committed.baselineMissionObservedAt;
+
+    if (m.state === "no-mission") {
+      if (committed.acknowledgedBySkg) {
+        return false;
+      }
+      if (committed.baselineHasMission) {
+        return sameAsBaseline;
+      }
+      const curObsMs = parseIsoTimestampMs(curObsAt);
+      const baseVehObsMs = parseIsoTimestampMs(
+        committed.baselineVehicleObservedAt,
+      );
+      return !(
+        curObsMs !== null &&
+        baseVehObsMs !== null &&
+        curObsMs > baseVehObsMs
+      );
+    }
+    if (m.state !== "unknown") {
+      if (m.total === committed.waypoints.length) {
+        return true;
+      }
+      return !(committed.acknowledgedBySkg || !sameAsBaseline);
+    }
+    return true;
+  }
 
   const selectedMissionEntity = $derived(
     viewportStore.selectedEntityId
@@ -307,11 +359,19 @@
       ? (missionCandidateByKey.get(activeMissionVkey) ?? null)
       : null,
   );
-  const activeMissionCommitted = $derived(
-    activeMissionVkey !== null
-      ? (missionCommittedByKey.get(activeMissionVkey) ?? null)
-      : null,
-  );
+  const activeMissionCommitted = $derived.by(() => {
+    if (activeMissionVkey === null) {
+      return null;
+    }
+    const entry = missionCommittedByKey.get(activeMissionVkey) ?? null;
+    if (
+      entry === null ||
+      !isCommittedEntryValidForVehicle(entry, selectedCommandableMissionVehicle)
+    ) {
+      return null;
+    }
+    return entry;
+  });
 
   $effect(() => {
     if (videoPrimary && missionDrawActive) {
@@ -325,13 +385,31 @@
       const vkey = resolveVehicleKey(v);
       liveKeys.add(vkey);
       const committed = missionCommittedByKey.get(vkey);
-      if (
-        committed !== undefined &&
-        v.mission?.hasMission === true &&
-        v.mission.state === "no-mission" &&
-        v.kvRevision > committed.confirmedAtRev
-      ) {
-        missionCommittedByKey.delete(vkey);
+      if (committed !== undefined && v.mission?.hasMission === true) {
+        if (!isCommittedEntryValidForVehicle(committed, v)) {
+          missionCommittedByKey.delete(vkey);
+        } else {
+          const m = v.mission;
+          if (m.state === "no-mission" && !committed.baselineHasMission) {
+            missionCommittedByKey.set(vkey, {
+              ...committed,
+              baselineHasMission: true,
+              baselineState: "no-mission",
+              baselineTotal: m.total,
+              baselineMissionObservedAt: m.missionObservedAt ?? null,
+            });
+          } else if (
+            m.state !== "no-mission" &&
+            m.state !== "unknown" &&
+            m.total === committed.waypoints.length &&
+            !committed.acknowledgedBySkg
+          ) {
+            missionCommittedByKey.set(vkey, {
+              ...committed,
+              acknowledgedBySkg: true,
+            });
+          }
+        }
       }
     }
     for (const key of missionDraftByKey.keys()) {
@@ -2095,33 +2173,40 @@
       const COMMITTED_REACHED_HEX = "#818cf8";
       const COMMITTED_ACTIVE_RING_HEX = "#a78bfa";
 
+      const isFiniteProj = (
+        p: { x: number; y: number; visible: boolean } | null,
+      ): p is { x: number; y: number; visible: boolean } =>
+        p !== null && Number.isFinite(p.x) && Number.isFinite(p.y);
+
       if (missionDrawerOpen && activeMissionDraftVertices.length > 0) {
-        const draftPts = activeMissionDraftVertices
-          .map((pt) => projectGeoLonLat(pt.lon, pt.lat))
-          .filter(
-            (p): p is { x: number; y: number; visible: boolean } =>
-              p !== null && p.visible,
-          );
-        if (draftPts.length > 0) {
+        const draftPts = activeMissionDraftVertices.map((pt) =>
+          projectGeoLonLat(pt.lon, pt.lat),
+        );
+        const finiteDraftPts = draftPts.filter(isFiniteProj);
+        if (
+          finiteDraftPts.length === activeMissionDraftVertices.length &&
+          finiteDraftPts.length > 0
+        ) {
           ctx2d.save();
           ctx2d.strokeStyle = DRAFT_STROKE_HEX;
           ctx2d.fillStyle = DRAFT_FILL_RGBA;
           ctx2d.lineWidth = 2;
           ctx2d.setLineDash([5, 4]);
-          if (draftPts.length >= 2) {
+          if (finiteDraftPts.length >= 2) {
             ctx2d.beginPath();
-            ctx2d.moveTo(draftPts[0]!.x, draftPts[0]!.y);
-            for (let i = 1; i < draftPts.length; i += 1) {
-              ctx2d.lineTo(draftPts[i]!.x, draftPts[i]!.y);
+            ctx2d.moveTo(finiteDraftPts[0]!.x, finiteDraftPts[0]!.y);
+            for (let i = 1; i < finiteDraftPts.length; i += 1) {
+              ctx2d.lineTo(finiteDraftPts[i]!.x, finiteDraftPts[i]!.y);
             }
-            if (draftPts.length >= 3) {
+            if (finiteDraftPts.length >= 3) {
               ctx2d.closePath();
               ctx2d.fill();
             }
             ctx2d.stroke();
           }
           ctx2d.setLineDash([]);
-          for (const p of draftPts) {
+          for (const p of finiteDraftPts) {
+            if (!p.visible) continue;
             ctx2d.beginPath();
             ctx2d.arc(p.x, p.y, 4, 0, Math.PI * 2);
             ctx2d.fillStyle = DRAFT_STROKE_HEX;
@@ -2136,27 +2221,34 @@
         activeMissionCandidate !== null &&
         activeMissionCandidate.waypoints.length > 0
       ) {
-        const candPts = activeMissionCandidate.waypoints
-          .map((wp) => projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7))
-          .filter(
-            (p): p is { x: number; y: number; visible: boolean } =>
-              p !== null && p.visible,
-          );
-        if (candPts.length > 0) {
+        const candPts = activeMissionCandidate.waypoints.map((wp) =>
+          projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7),
+        );
+        if (candPts.some(isFiniteProj)) {
           ctx2d.save();
           ctx2d.strokeStyle = CANDIDATE_STROKE_HEX;
           ctx2d.lineWidth = 2;
           ctx2d.setLineDash([6, 4]);
           if (candPts.length >= 2) {
             ctx2d.beginPath();
-            ctx2d.moveTo(candPts[0]!.x, candPts[0]!.y);
-            for (let i = 1; i < candPts.length; i += 1) {
-              ctx2d.lineTo(candPts[i]!.x, candPts[i]!.y);
+            let penDown = false;
+            for (const p of candPts) {
+              if (!isFiniteProj(p)) {
+                penDown = false;
+                continue;
+              }
+              if (!penDown) {
+                ctx2d.moveTo(p.x, p.y);
+                penDown = true;
+              } else {
+                ctx2d.lineTo(p.x, p.y);
+              }
             }
             ctx2d.stroke();
           }
           ctx2d.setLineDash([]);
           for (const p of candPts) {
+            if (!isFiniteProj(p) || !p.visible) continue;
             ctx2d.beginPath();
             ctx2d.arc(p.x, p.y, 3, 0, Math.PI * 2);
             ctx2d.fillStyle = CANDIDATE_STROKE_HEX;
@@ -2185,22 +2277,24 @@
             m.state === "not-started")
             ? m.seq
             : -1;
-        const highestReached = isComplete
-          ? committedWps.length - 1
-          : m?.hasMissionReached === true && m.reachedSeq >= 0
+        // Reached progression derives strictly from measured #46 MISSION_ITEM_REACHED
+        // (`uxs.mission.reachedseq`), never inferred from activeSeq - 1 or complete.
+        const highestReached =
+          m?.hasMission === true &&
+          m.state !== "no-mission" &&
+          m.hasMissionReached === true &&
+          m.reachedSeq >= 0
             ? m.reachedSeq
-            : activeSeq > 0
-              ? activeSeq - 1
-              : -1;
+            : -1;
 
         ctx2d.save();
         for (let i = 0; i + 1 < projected.length; i += 1) {
-          const a = projected[i];
-          const b = projected[i + 1];
-          if (!a || !b || (!a.visible && !b.visible)) {
+          const a = projected[i] ?? null;
+          const b = projected[i + 1] ?? null;
+          if (!isFiniteProj(a) || !isFiniteProj(b)) {
             continue;
           }
-          const segReached = isComplete || i + 1 <= highestReached;
+          const segReached = i + 1 <= highestReached;
           ctx2d.beginPath();
           ctx2d.moveTo(a.x, a.y);
           ctx2d.lineTo(b.x, b.y);
@@ -2214,8 +2308,8 @@
         ctx2d.globalAlpha = 1;
 
         for (let idx = 0; idx < projected.length; idx += 1) {
-          const p = projected[idx];
-          if (!p || !p.visible) {
+          const p = projected[idx] ?? null;
+          if (!isFiniteProj(p) || !p.visible) {
             continue;
           }
           const isTarget = !isComplete && idx === activeSeq;
@@ -3094,13 +3188,11 @@
         );
         if (lla) {
           const prev = missionDraftByKey.get(activeMissionVkey) ?? [];
-          if (prev.length < MAX_MISSION_DRAFT_VERTICES) {
-            missionDraftByKey.set(activeMissionVkey, [
-              ...prev,
-              { lat: lla[0], lon: lla[1] },
-            ]);
-            missionCandidateByKey.delete(activeMissionVkey);
-          }
+          missionDraftByKey.set(activeMissionVkey, [
+            ...prev,
+            { lat: lla[0], lon: lla[1] },
+          ]);
+          missionCandidateByKey.delete(activeMissionVkey);
         }
       }
       return;
@@ -4054,7 +4146,17 @@
           if (waypoints !== null && waypoints.length > 0) {
             missionCommittedByKey.set(vkey, {
               waypoints,
-              confirmedAtRev: meta.confirmedAtRev,
+              baselineHasMission: meta.baselineHasMission,
+              baselineState: meta.baselineState,
+              baselineTotal: meta.baselineTotal,
+              baselineMissionObservedAt: meta.baselineMissionObservedAt,
+              baselineVehicleObservedAt: meta.baselineVehicleObservedAt,
+              acknowledgedBySkg:
+                meta.baselineHasMission &&
+                meta.baselineState !== null &&
+                meta.baselineState !== "no-mission" &&
+                meta.baselineState !== "unknown" &&
+                meta.baselineTotal === waypoints.length,
             });
           } else {
             missionCommittedByKey.delete(vkey);
