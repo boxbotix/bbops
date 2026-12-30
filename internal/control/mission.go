@@ -50,6 +50,14 @@ const (
 	minMissionAcceptRadiusM  float32 = 0.5
 	maxMissionAcceptRadiusM  float32 = 50.0
 	unsignedLoopbackDelivery uint64  = 256
+	// signedPeerMissionClockBoundTicks is the 5-second (500,000 * 10 µs) MAVLink v2 signing clock
+	// bound enforced by 0xB1 IngressNetworkSigned peers on MISSION_* frames: once a verified peer
+	// timestamp exceeds an unanswered request's outbound timestamp by > 500,000 ticks, the peer
+	// refuses that request and any earlier reply has SigTimestamp <= stepStartSigTs.
+	signedPeerMissionClockBoundTicks uint64 = 500_000
+	// signedPeerUploadTimeoutTicks is the 1.5-second (150,000 * 10 µs) 0xB1 vehicle upload staging
+	// timeout (MissionUploadTimeout) after which an unclosed upload staging session expires.
+	signedPeerUploadTimeoutTicks uint64 = 150_000
 )
 
 // SignedFrameSender optionally returns the outbound MAVLink v2 signing timestamp stamped on frame.
@@ -275,9 +283,58 @@ type missionSessionState struct {
 	hasUnansweredSignedItem   [MaxMissionWaypoints]bool
 	unansweredSignedItemOutTs [MaxMissionWaypoints]uint64
 	hasUnclosedSignedUpload   bool
+	unclosedSignedUploadOutTs uint64
+
+	hasUnclosedUnsignedUpload      bool
+	unclosedUnsignedUploadEpoch    uint64
+	unclosedUnsignedUploadOrder    uint64
+	unclosedUnsignedUploadExpireAt time.Time
 
 	unansweredUnsignedList []unsignedOutstandingSend
 	unansweredUnsignedItem [MaxMissionWaypoints][]unsignedOutstandingSend
+}
+
+func expireSignedMissionStateLocked(st *missionSessionState, stepStartSigTs uint64) {
+	if st == nil || stepStartSigTs == 0 {
+		return
+	}
+	if st.hasUnansweredSignedList &&
+		st.unansweredSignedListOutTs > 0 &&
+		stepStartSigTs > st.unansweredSignedListOutTs &&
+		stepStartSigTs-st.unansweredSignedListOutTs > signedPeerMissionClockBoundTicks {
+		st.hasUnansweredSignedList = false
+		st.unansweredSignedListOutTs = 0
+	}
+	for i := range st.hasUnansweredSignedItem {
+		if st.hasUnansweredSignedItem[i] &&
+			st.unansweredSignedItemOutTs[i] > 0 &&
+			stepStartSigTs > st.unansweredSignedItemOutTs[i] &&
+			stepStartSigTs-st.unansweredSignedItemOutTs[i] > signedPeerMissionClockBoundTicks {
+			st.hasUnansweredSignedItem[i] = false
+			st.unansweredSignedItemOutTs[i] = 0
+		}
+	}
+	if st.hasUnclosedSignedUpload &&
+		st.unclosedSignedUploadOutTs > 0 &&
+		stepStartSigTs > st.unclosedSignedUploadOutTs &&
+		stepStartSigTs-st.unclosedSignedUploadOutTs > signedPeerMissionClockBoundTicks+signedPeerUploadTimeoutTicks {
+		st.hasUnclosedSignedUpload = false
+		st.unclosedSignedUploadOutTs = 0
+	}
+}
+
+func expireUnsignedUploadStateLocked(st *missionSessionState, linkEpoch, stepStartOrder uint64, monoNow time.Time) {
+	if st == nil || !st.hasUnclosedUnsignedUpload {
+		return
+	}
+	if st.unclosedUnsignedUploadEpoch != linkEpoch ||
+		(stepStartOrder >= st.unclosedUnsignedUploadOrder+unsignedLoopbackDelivery &&
+			!monoNow.Before(st.unclosedUnsignedUploadExpireAt)) {
+		st.hasUnclosedUnsignedUpload = false
+		st.unclosedUnsignedUploadEpoch = 0
+		st.unclosedUnsignedUploadOrder = 0
+		st.unclosedUnsignedUploadExpireAt = time.Time{}
+	}
 }
 
 // OnMissionReplyFrame delivers an admitted station-addressed #44/#47/#51/#73 reply from mavlink.Component
@@ -1244,12 +1301,16 @@ func (s *Service) requestAttributableCount(ctx context.Context, op *missionTrans
 	stepStartSigTs := preTarget.LastInboundSigTimestamp
 	signingActive := preTarget.SigningActive
 
+	monoStart := s.monoNowFn()
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
-	hadPriorUnansweredSigned := st.hasUnansweredSignedList
-	if !signingActive {
+	if signingActive {
+		expireSignedMissionStateLocked(st, stepStartSigTs)
+	} else {
 		st.unansweredUnsignedList = retireExpiredUnsignedSends(st.unansweredUnsignedList, stepLinkEpoch, stepStartOrder)
+		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
+	hadPriorUnansweredSigned := st.hasUnansweredSignedList
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1411,12 +1472,16 @@ func (s *Service) requestAttributableItem(ctx context.Context, op *missionTransf
 	stepStartSigTs := preTarget.LastInboundSigTimestamp
 	signingActive := preTarget.SigningActive
 
+	monoStart := s.monoNowFn()
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
-	hadPriorUnansweredSigned := st.hasUnansweredSignedItem[itemSeq]
-	if !signingActive {
+	if signingActive {
+		expireSignedMissionStateLocked(st, stepStartSigTs)
+	} else {
 		st.unansweredUnsignedItem[itemSeq] = retireExpiredUnsignedSends(st.unansweredUnsignedItem[itemSeq], stepLinkEpoch, stepStartOrder)
+		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
+	hadPriorUnansweredSigned := st.hasUnansweredSignedItem[itemSeq]
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1610,18 +1675,66 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 	stepStartSigTs := target.LastInboundSigTimestamp
 	signingActive := target.SigningActive
 
+	monoStart := s.monoNowFn()
 	s.mu.Lock()
-	hadPriorUnclosedSignedUpload := s.missionSessionLocked(vkey, target.SessionGen, op.peer).hasUnclosedSignedUpload
+	msInit := s.missionSessionLocked(vkey, target.SessionGen, op.peer)
+	if signingActive {
+		expireSignedMissionStateLocked(msInit, stepStartSigTs)
+	} else {
+		expireUnsignedUploadStateLocked(msInit, stepLinkEpoch, stepStartOrder, monoStart)
+	}
+	hadPriorUnclosedSignedUpload := msInit.hasUnclosedSignedUpload
+	hadPriorUnclosedUnsignedUpload := msInit.hasUnclosedUnsignedUpload
 	s.mu.Unlock()
 
 	sentAnyUploadFrame := false
 	uploadStagingClosed := false
-	defer func() {
-		if signingActive && sentAnyUploadFrame && !uploadStagingClosed {
-			s.mu.Lock()
-			s.missionSessionLocked(vkey, target.SessionGen, op.peer).hasUnclosedSignedUpload = true
-			s.mu.Unlock()
+	var lastUploadOutTs uint64
+	lastUploadOrder := stepStartOrder
+	recordUploadSend := func(tgt mavlink.ActuationTarget, outTs uint64) {
+		if outTs > lastUploadOutTs {
+			lastUploadOutTs = outTs
 		}
+		if tgt.PacketOrder > lastUploadOrder {
+			lastUploadOrder = tgt.PacketOrder
+		}
+	}
+	defer func() {
+		if !sentAnyUploadFrame {
+			return
+		}
+		s.mu.Lock()
+		ms := s.missionSessionLocked(vkey, target.SessionGen, op.peer)
+		if signingActive {
+			if uploadStagingClosed {
+				ms.hasUnclosedSignedUpload = false
+				ms.unclosedSignedUploadOutTs = 0
+			} else {
+				ms.hasUnclosedSignedUpload = true
+				if lastUploadOutTs > ms.unclosedSignedUploadOutTs {
+					ms.unclosedSignedUploadOutTs = lastUploadOutTs
+				}
+			}
+		} else {
+			if uploadStagingClosed {
+				ms.hasUnclosedUnsignedUpload = false
+				ms.unclosedUnsignedUploadEpoch = 0
+				ms.unclosedUnsignedUploadOrder = 0
+				ms.unclosedUnsignedUploadExpireAt = time.Time{}
+			} else {
+				ms.hasUnclosedUnsignedUpload = true
+				ms.unclosedUnsignedUploadEpoch = stepLinkEpoch
+				if lastUploadOrder > ms.unclosedUnsignedUploadOrder {
+					ms.unclosedUnsignedUploadOrder = lastUploadOrder
+				}
+				stagingHold := max(2*s.missionStepTimeout, 2*time.Second)
+				exp := s.monoNowFn().Add(stagingHold)
+				if exp.After(ms.unclosedUnsignedUploadExpireAt) {
+					ms.unclosedUnsignedUploadExpireAt = exp
+				}
+			}
+		}
+		s.mu.Unlock()
 	}()
 
 	countFrame := mavcodec.MissionCount{
@@ -1639,6 +1752,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 	if sentTarget.SigningActive {
 		signingActive = true
 	}
+	recordUploadSend(sentTarget, firstCountOutTs)
 	firstCountSendOrder := sentTarget.PacketOrder
 	sentCount44 := 1
 
@@ -1668,10 +1782,12 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			return MissionUploadResult{}, missionCommitUnknownErr("timed out awaiting initial #51 MISSION_REQUEST_INT(0)")
 		case <-retryTicker.C:
 			timer.Stop()
-			if _, _, _, sendErr := s.sendMissionFrame(ctx, op, countFrame); sendErr != nil {
+			retryTgt, outTs, _, sendErr := s.sendMissionFrame(ctx, op, countFrame)
+			if sendErr != nil {
 				retryTicker.Stop()
 				return MissionUploadResult{}, sendErr
 			}
+			recordUploadSend(retryTgt, outTs)
 			sentCount44++
 		case reply = <-op.inbox:
 			timer.Stop()
@@ -1704,7 +1820,9 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 						s.fenceSignedUnansweredOnReply(op, firstCountOutTs, stepStartSigTs, reply)
 					}
 				} else {
-					s.fenceUnsignedOnOrderedReply(op, stepLinkEpoch, firstCountSendOrder, reply, false, -1)
+					if !hadPriorUnclosedUnsignedUpload && sentCount44 == 1 {
+						s.fenceUnsignedOnOrderedReply(op, stepLinkEpoch, firstCountSendOrder, reply, false, -1)
+					}
 				}
 				gotFirstReq = true
 			}
@@ -1713,9 +1831,11 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 	retryTicker.Stop()
 
 	// Answer #51(0) immediately with #73(0).
-	if _, _, _, err := s.sendMissionFrame(ctx, op, wireItems[0]); err != nil {
+	item0Tgt, item0Ts, _, err := s.sendMissionFrame(ctx, op, wireItems[0])
+	if err != nil {
 		return MissionUploadResult{}, err
 	}
+	recordUploadSend(item0Tgt, item0Ts)
 	maxSentSeq := 0
 	sentFinalItemCount := 0
 	if count == 1 {
@@ -1763,9 +1883,11 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			if reqIdx < 0 || reqIdx >= count || reqIdx > maxSentSeq+1 {
 				continue
 			}
-			if _, _, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[reqIdx]); sendErr != nil {
+			itTgt, itTs, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[reqIdx])
+			if sendErr != nil {
 				return MissionUploadResult{}, sendErr
 			}
+			recordUploadSend(itTgt, itTs)
 			if reqIdx == maxSentSeq+1 {
 				maxSentSeq = reqIdx
 				lastProgress = s.monoNowFn()
@@ -1791,6 +1913,27 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 		return normalizedMissionItemsEqual(wireItems, readback), nil
 	}
 
+	markStagingClosedOnTimeoutVerify := func() {
+		if signingActive {
+			if !hadPriorUnclosedSignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
+				uploadStagingClosed = true
+			}
+		} else if !hadPriorUnclosedUnsignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
+			uploadStagingClosed = true
+		}
+	}
+	markStagingClosedOnAckVerify := func() {
+		if signingActive {
+			// On a signed link, verifyCommittedPlan's #43 carries outTs > every Phase-1 #44 retry,
+			// proving inSigningTs >= outTs_list > lastCountOutTs so no #44 retry can open staging later.
+			if !hadPriorUnclosedSignedUpload && sentFinalItemCount == 1 {
+				uploadStagingClosed = true
+			}
+		} else if !hadPriorUnclosedUnsignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
+			uploadStagingClosed = true
+		}
+	}
+
 	for {
 		rem := finalDeadline.Sub(s.monoNowFn())
 		if rem <= 0 {
@@ -1799,9 +1942,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 				return MissionUploadResult{}, rbErr
 			}
 			if matched {
-				if !hadPriorUnclosedSignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
-					uploadStagingClosed = true
-				}
+				markStagingClosedOnTimeoutVerify()
 				return MissionUploadResult{
 					VehicleID: vkey,
 					EntityID:  target.EntityID,
@@ -1828,9 +1969,11 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			timedOut = true
 		case <-finalRetry.C:
 			timer.Stop()
-			if _, _, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[count-1]); sendErr != nil {
+			finTgt, finTs, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[count-1])
+			if sendErr != nil {
 				return MissionUploadResult{}, sendErr
 			}
+			recordUploadSend(finTgt, finTs)
 			sentFinalItemCount++
 		case reply = <-op.inbox:
 			timer.Stop()
@@ -1843,9 +1986,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 				return MissionUploadResult{}, rbErr
 			}
 			if matched {
-				if !hadPriorUnclosedSignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
-					uploadStagingClosed = true
-				}
+				markStagingClosedOnTimeoutVerify()
 				return MissionUploadResult{
 					VehicleID: vkey,
 					EntityID:  target.EntityID,
@@ -1875,9 +2016,11 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 		case mavcodec.MissionRequestInt:
 			reqIdx := int(m.Seq)
 			if reqIdx >= 0 && reqIdx < count {
-				if _, _, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[reqIdx]); sendErr != nil {
+				rTgt, rTs, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[reqIdx])
+				if sendErr != nil {
 					return MissionUploadResult{}, sendErr
 				}
+				recordUploadSend(rTgt, rTs)
 				if reqIdx == count-1 {
 					sentFinalItemCount++
 				}
@@ -1891,9 +2034,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 				return MissionUploadResult{}, rbErr
 			}
 			if matched {
-				if !hadPriorUnclosedSignedUpload && sentCount44 == 1 && sentFinalItemCount == 1 {
-					uploadStagingClosed = true
-				}
+				markStagingClosedOnAckVerify()
 				return MissionUploadResult{
 					VehicleID: vkey,
 					EntityID:  target.EntityID,
@@ -1905,9 +2046,11 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			// Stale/duplicated #47(ACCEPTED) arrived before final #73(count-1) committed:
 			// resend final #73(count-1) immediately while budget remains.
 			if s.monoNowFn().Before(finalDeadline) {
-				if _, _, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[count-1]); sendErr != nil {
+				rsTgt, rsTs, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[count-1])
+				if sendErr != nil {
 					return MissionUploadResult{}, sendErr
 				}
+				recordUploadSend(rsTgt, rsTs)
 				sentFinalItemCount++
 			}
 		}

@@ -209,11 +209,23 @@ func (s *Service) ServeStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func bindShutdownContext(base, shutdownCtx context.Context) (context.Context, func()) {
+	if base == nil {
+		base = context.Background()
+	}
 	if shutdownCtx == nil {
 		return base, func() {}
 	}
 	reqCtx, cancel := context.WithCancel(base)
+	if shutdownCtx.Err() != nil {
+		cancel()
+		return reqCtx, cancel
+	}
 	stopCancel := context.AfterFunc(shutdownCtx, cancel)
+	if shutdownCtx.Err() != nil {
+		stopCancel()
+		cancel()
+		return reqCtx, cancel
+	}
 	return reqCtx, func() {
 		stopCancel()
 		cancel()
