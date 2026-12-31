@@ -1984,4 +1984,181 @@ describe("telemetry.svelte.ts — WS #1 kinematic & transition event store", () 
 
     probe.dispose();
   });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("validates mission_current_edge and mission_item_reached into the 100-event timeline, rejects malformed mission payloads, and preserves per-endpoint linkLost across ring rollover", () => {
+    const rig = new MockWebSocketRig();
+    const store = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: rig.createSocket,
+    });
+    store.connect();
+    rig.latest.serverOpen();
+
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+
+    const sendMissionEvent = (
+      key: string,
+      endpoint: string,
+      seq: number,
+      kind: "mission_current_edge" | "mission_item_reached",
+      mission: unknown,
+      timestamp: number,
+    ) => {
+      rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${key}`,
+          timestamp,
+          payload: {
+            vehicle_key: key,
+            endpoint,
+            sysid: 1,
+            entity_id: `boxbotix.local.robotics.uxs.vehicle.${key}`,
+            domain: "rover",
+            seq: seq % 256,
+            msg_id: kind === "mission_current_edge" ? 42 : 46,
+            kind,
+            reasons: [kind],
+            armed: true,
+            authority: "companion-autonomous",
+            companion_mode: "autonomous-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: false,
+              crsf_link_healthy: true,
+              companion_trunk_healthy: true,
+            },
+            failsafes: 0,
+            ...(mission !== undefined ? { mission } : {}),
+            timestamp,
+          },
+        }),
+      );
+    };
+
+    // Valid #42 and #46 edge frames enter timeline with 0 malformed frames and do NOT pollute safetyEventsSnapshot.
+    sendMissionEvent(
+      keyA,
+      "127.0.0.1:14561",
+      1,
+      "mission_current_edge",
+      { state: "active", seq: 0, total: 4, reached_seq: -1 },
+      1000,
+    );
+    sendMissionEvent(
+      keyB,
+      "127.0.0.1:14562",
+      1,
+      "mission_item_reached",
+      { state: "active", seq: 2, total: 6, reached_seq: 1 },
+      1010,
+    );
+    expect(store.malformedFrameCount).toBe(0);
+    expect(store.events).toHaveLength(2);
+    expect(store.events[0]?.mission).toEqual({
+      state: "active",
+      seq: 0,
+      total: 4,
+      reached_seq: -1,
+    });
+    expect(store.events[1]?.mission).toEqual({
+      state: "active",
+      seq: 2,
+      total: 6,
+      reached_seq: 1,
+    });
+    expect(store.safetyEventsSnapshot?.() ?? []).toHaveLength(0);
+
+    // Malformed mission payloads fail closed and increment malformedFrameCount.
+    const malformedCases: unknown[] = [
+      undefined,
+      null,
+      { state: "invalid-state", seq: 0, total: 4, reached_seq: -1 },
+      { state: "active", seq: -1, total: 4, reached_seq: -1 },
+      { state: "active", seq: 0, total: 65536, reached_seq: -1 },
+      { state: "active", seq: 0, total: 4, reached_seq: -2 },
+    ];
+    for (const [idx, badMission] of malformedCases.entries()) {
+      sendMissionEvent(
+        keyA,
+        "127.0.0.1:14561",
+        10 + idx,
+        "mission_current_edge",
+        badMission,
+        1050 + idx,
+      );
+    }
+    expect(store.malformedFrameCount).toBe(malformedCases.length);
+    expect(store.events).toHaveLength(2);
+
+    // Put keyA into link_lost, then flood > 100 mission events on colliding peer keyB:
+    // keyA's linkLost remains true across ring eviction while ambiguous numeric getLinkState(1) returns undefined.
+    rig.latest.serverMessage(
+      JSON.stringify({
+        type: "data",
+        subject: `bbops.telemetry.events.${keyA}`,
+        timestamp: 2000,
+        payload: {
+          vehicle_key: keyA,
+          endpoint: "127.0.0.1:14561",
+          sysid: 1,
+          entity_id: `boxbotix.local.robotics.uxs.vehicle.${keyA}`,
+          domain: "rover",
+          seq: 25,
+          msg_id: 0,
+          kind: "link_lost",
+          reasons: ["silence_timeout"],
+          armed: true,
+          authority: "companion-autonomous",
+          companion_mode: "hold-position",
+          link_tier: "sitl-local",
+          flags: {
+            clock_sync_locked: true,
+            teleop_deadman_clamped: false,
+            crsf_link_healthy: true,
+            companion_trunk_healthy: true,
+          },
+          failsafes: 0,
+          timestamp: 2000,
+        },
+      }),
+    );
+    for (let i = 0; i < 110; i += 1) {
+      sendMissionEvent(
+        keyB,
+        "127.0.0.1:14562",
+        30 + i,
+        i % 2 === 0 ? "mission_current_edge" : "mission_item_reached",
+        {
+          state: "active",
+          seq: i % 6,
+          total: 6,
+          reached_seq: (i % 6) - 1,
+        },
+        2100 + i,
+      );
+    }
+    expect(store.events).toHaveLength(100);
+    expect(store.events.every((ev) => ev.vehicle_key === keyB)).toBe(true);
+    expect(store.getLinkState(keyA)?.linkLost).toBe(true);
+    expect(store.getLinkState(keyB)?.linkLost).toBe(false);
+    expect(store.getLinkState(1)).toBeUndefined();
+
+    // Newer valid mission event on keyA clears keyA's linkLost cleanly.
+    sendMissionEvent(
+      keyA,
+      "127.0.0.1:14561",
+      200,
+      "mission_current_edge",
+      { state: "paused", seq: 1, total: 4, reached_seq: 0 },
+      4000,
+    );
+    expect(store.getLinkState(keyA)?.linkLost).toBe(false);
+    expect(store.events.at(-1)?.vehicle_key).toBe(keyA);
+
+    store.disconnect();
+  });
 });

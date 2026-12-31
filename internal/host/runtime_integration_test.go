@@ -317,6 +317,44 @@ func TestRuntimeEndToEndSKGAndDualWebSockets(t *testing.T) {
 	if nc == nil {
 		t.Fatal("expected underlying NATS connection")
 	}
+
+	// Confirm both upgraded WebSocket clients have completed post-101 hub registration
+	// before publishing the one-shot ordered seq=1..2 burst on bbops.telemetry.test.
+	// Note: gorilla/websocket latches ReadMessage timeout errors permanently on Conn, so
+	// publish periodic probes from a helper goroutine under one 5s read deadline rather
+	// than polling with short SetReadDeadline timeouts.
+	stopProbes := make(chan struct{})
+	probesDone := make(chan struct{})
+	go func() {
+		defer close(probesDone)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			_ = nc.Publish("bbops.telemetry.ready_probe", []byte(`{"probe":true}`))
+			_ = nc.FlushTimeout(500 * time.Millisecond)
+			select {
+			case <-stopProbes:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	awaitTelemetrySubscriberReady := func(conn *websocket.Conn, label string) {
+		for {
+			frame := readWSFrame(t, conn, 5*time.Second)
+			if frame.Type == "data" && frame.Subject == "bbops.telemetry.ready_probe" {
+				return
+			}
+			t.Fatalf("unexpected pre-test WS #1 frame on %s: %+v", label, frame)
+		}
+	}
+	awaitTelemetrySubscriberReady(telemetryConn, "direct")
+	awaitTelemetrySubscriberReady(frontDoorTelemetryConn, "front-door")
+	close(stopProbes)
+	<-probesDone
+
 	for seq := 1; seq <= 2; seq++ {
 		frameBytes := []byte(fmt.Sprintf(`{"seq":%d,"roll_rad":0.12,"pitch_rad":-0.04}`, seq))
 		if err := nc.Publish("bbops.telemetry.test", frameBytes); err != nil {
@@ -327,9 +365,19 @@ func TestRuntimeEndToEndSKGAndDualWebSockets(t *testing.T) {
 		t.Fatalf("flush telemetry publish: %v", err)
 	}
 
+	readNextTelemetryTestFrame := func(conn *websocket.Conn) wsEnvelope {
+		for {
+			frame := readWSFrame(t, conn, 5*time.Second)
+			if frame.Type == "data" && frame.Subject == "bbops.telemetry.ready_probe" {
+				continue
+			}
+			return frame
+		}
+	}
+
 	for _, conn := range []*websocket.Conn{telemetryConn, frontDoorTelemetryConn} {
 		for wantSeq := 1; wantSeq <= 2; wantSeq++ {
-			frame := readWSFrame(t, conn, 5*time.Second)
+			frame := readNextTelemetryTestFrame(conn)
 			if frame.Type != "data" || frame.Subject != "bbops.telemetry.test" {
 				t.Fatalf("WS #1 frame = %+v, want type=data subject=bbops.telemetry.test", frame)
 			}

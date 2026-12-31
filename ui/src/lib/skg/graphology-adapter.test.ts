@@ -1038,4 +1038,58 @@ describe("SKG topology Graphology adapter, triple inspector, and transition time
       }
     }
   });
+
+  // spec: cop-ui / Latest-wins kinematic store and bounded transition event ring buffer
+  it("formats mission_current_edge and mission_item_reached transition events as non-safety nominal rows", () => {
+    const baseEvent: Omit<TransitionEvent, "kind" | "mission"> = {
+      sysid: 2,
+      entity_id: "boxbotix.local.robotics.uxs.vehicle.2",
+      domain: "rover",
+      seq: 14,
+      msg_id: 42,
+      reasons: ["mission_current_edge"],
+      armed: true,
+      authority: "companion-autonomous",
+      companion_mode: "autonomous-velocity",
+      link_tier: "sitl-local",
+      flags: {
+        clock_sync_locked: true,
+        teleop_deadman_clamped: false,
+        crsf_link_healthy: true,
+        companion_trunk_healthy: true,
+      },
+      failsafes: 0,
+      timestamp: 1_732_500_000_000,
+    };
+
+    const currentRow = formatTransitionEvent({
+      ...baseEvent,
+      kind: "mission_current_edge",
+      mission: { state: "active", seq: 1, total: 4, reached_seq: 0 },
+    });
+    expect(currentRow.severity).toBe("nominal");
+    expect(currentRow.headline).toBe("SYS#2 MISSION");
+    expect(currentRow.detail).toContain("active · WP 2/4");
+    expect(currentRow.detail).toContain("(mission_current_edge)");
+
+    const emptyRow = formatTransitionEvent({
+      ...baseEvent,
+      kind: "mission_current_edge",
+      mission: { state: "no-mission", seq: 0, total: 65535, reached_seq: -1 },
+    });
+    expect(emptyRow.severity).toBe("nominal");
+    expect(emptyRow.detail).toContain("no-mission");
+    expect(emptyRow.detail).not.toContain("65535");
+
+    const reachedRow = formatTransitionEvent({
+      ...baseEvent,
+      msg_id: 46,
+      reasons: ["mission_item_reached"],
+      kind: "mission_item_reached",
+      mission: { state: "active", seq: 2, total: 4, reached_seq: 1 },
+    });
+    expect(reachedRow.severity).toBe("nominal");
+    expect(reachedRow.headline).toBe("SYS#2 WP REACHED");
+    expect(reachedRow.detail).toContain("active · WP 2");
+  });
 });

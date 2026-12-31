@@ -37,6 +37,21 @@ export const LINK_TIERS = [
 ] as const;
 export type LinkTier = (typeof LINK_TIERS)[number];
 
+export const UXS_MISSION_STATES = [
+  "unknown",
+  "no-mission",
+  "not-started",
+  "active",
+  "paused",
+  "complete",
+] as const;
+export type UxsMissionState = (typeof UXS_MISSION_STATES)[number];
+
+export const MISSION_UNREACHED_SEQ = -1;
+export const MISSION_EMPTY_TOTAL = 65535;
+export const MAX_MISSION_WIRE_SEQ = 65535;
+export const MAX_MISSION_WAYPOINTS = 128;
+
 export interface HealthFlags {
   clock_sync_locked: boolean;
   teleop_deadman_clamped: boolean;
@@ -626,6 +641,13 @@ export function isLinkTier(value: unknown): value is LinkTier {
   return (
     typeof value === "string" &&
     (LINK_TIERS as readonly string[]).includes(value)
+  );
+}
+
+export function isUxsMissionState(value: unknown): value is UxsMissionState {
+  return (
+    typeof value === "string" &&
+    (UXS_MISSION_STATES as readonly string[]).includes(value)
   );
 }
 

@@ -1952,4 +1952,196 @@ describe("skg.svelte.ts — WS #2 ENTITY_STATES kv-watch store", () => {
 
     store.disconnect();
   });
+
+  // spec: cop-ui / Gapless ENTITY_STATES SKG store, external contact separation, and GraphQL client
+  it("reconciles single-source uxs.mission.* progress across #42-only, #46-only, Confidence=0.0 reachedseq resets, reconnects, and colliding endpoints without altering stateObservedAt", () => {
+    const rig = new MockWebSocketRig();
+    let nowMs = Date.parse("2026-12-30T12:00:00.000Z");
+    const store = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: rig.createSocket,
+      now: () => nowMs,
+    });
+    store.connect();
+    rig.latest.serverOpen();
+
+    const hbIso = "2026-12-30T11:59:59.500Z";
+    const m1Iso = "2026-12-30T11:59:59.700Z";
+    const m2Iso = "2026-12-30T11:59:59.900Z";
+    const resetIso = "1970-01-01T00:00:00Z";
+
+    const keyA = "v4-127-0-0-1-p14561-s1";
+    const keyB = "v4-127-0-0-1-p14562-s1";
+    const idA = `boxbotix.local.robotics.uxs.vehicle.${keyA}`;
+    const idB = `boxbotix.local.robotics.uxs.vehicle.${keyB}`;
+
+    const baseA = buildVehicleStoredPayload(
+      1,
+      { "uxs.domain.kind": "rover", "uxs.link.tier": "sitl-local" },
+      { vehicleKey: keyA, observedAt: hbIso, updatedAt: hbIso },
+    );
+    const baseB = buildVehicleStoredPayload(
+      1,
+      { "uxs.domain.kind": "surface-boat", "uxs.link.tier": "sitl-local" },
+      { vehicleKey: keyB, observedAt: hbIso, updatedAt: hbIso },
+    );
+
+    // 1. Initial sync: legacy payload without uxs.mission.* defaults to hasMission=false, hasMissionReached=false.
+    rig.latest.serverMessage(putFrame(idA, 1, baseA));
+    rig.latest.serverMessage(putFrame(idB, 2, baseB));
+    rig.latest.serverMessage(syncedFrame(2));
+
+    expect(store.getCommandableVehicle(idA)?.mission).toEqual({
+      hasMission: false,
+      state: "unknown",
+      seq: 0,
+      total: 0,
+      hasMissionReached: false,
+      reachedSeq: -1,
+      missionObservedAt: null,
+      missionReachedObservedAt: null,
+    });
+    expect(store.getCommandableVehicle(idA)?.stateObservedAt).toBe(hbIso);
+
+    // 2. #46-only on peer B (HasMission=false, HasMissionReached=true) keeps peer A isolated.
+    rig.latest.serverMessage(
+      putFrame(idB, 3, {
+        ...baseB,
+        triples: [
+          ...baseB.triples,
+          makeTriple(idB, "uxs.mission.state", "unknown", {
+            timestamp: resetIso,
+            confidence: 0,
+          }),
+          makeTriple(idB, "uxs.mission.seq", 0, {
+            timestamp: resetIso,
+            confidence: 0,
+          }),
+          makeTriple(idB, "uxs.mission.total", 0, {
+            timestamp: resetIso,
+            confidence: 0,
+          }),
+          makeTriple(idB, "uxs.mission.reachedseq", 0, { timestamp: m1Iso }),
+        ],
+      }),
+    );
+    expect(store.getCommandableVehicle(idB)?.mission).toEqual({
+      hasMission: false,
+      state: "unknown",
+      seq: 0,
+      total: 0,
+      hasMissionReached: true,
+      reachedSeq: 0,
+      missionObservedAt: null,
+      missionReachedObservedAt: m1Iso,
+    });
+    expect(store.getCommandableVehicle(idA)?.mission?.hasMissionReached).toBe(
+      false,
+    );
+
+    // 3. #42 + #46 active progress on peer A, then Confidence=0.0 reachedseq=-1 reset on re-upload (not-started)
+    //    must clear hasMissionReached / reachedSeq back to -1 while keeping stateObservedAt at hbIso.
+    rig.latest.serverMessage(
+      putFrame(idA, 4, {
+        ...baseA,
+        triples: [
+          ...baseA.triples,
+          makeTriple(idA, "uxs.mission.state", "active", { timestamp: m1Iso }),
+          makeTriple(idA, "uxs.mission.seq", 2, { timestamp: m1Iso }),
+          makeTriple(idA, "uxs.mission.total", 5, { timestamp: m1Iso }),
+          makeTriple(idA, "uxs.mission.reachedseq", 1, { timestamp: m1Iso }),
+        ],
+      }),
+    );
+    expect(store.getCommandableVehicle(idA)?.mission).toEqual({
+      hasMission: true,
+      state: "active",
+      seq: 2,
+      total: 5,
+      hasMissionReached: true,
+      reachedSeq: 1,
+      missionObservedAt: m1Iso,
+      missionReachedObservedAt: m1Iso,
+    });
+    expect(store.getCommandableVehicle(idA)?.stateObservedAt).toBe(hbIso);
+
+    nowMs += 300;
+    const reuploadedA = {
+      ...baseA,
+      triples: [
+        ...baseA.triples,
+        makeTriple(idA, "uxs.mission.state", "not-started", {
+          timestamp: m2Iso,
+        }),
+        makeTriple(idA, "uxs.mission.seq", 0, { timestamp: m2Iso }),
+        makeTriple(idA, "uxs.mission.total", 3, { timestamp: m2Iso }),
+        makeTriple(idA, "uxs.mission.reachedseq", -1, {
+          timestamp: resetIso,
+          confidence: 0,
+        }),
+      ],
+    };
+    rig.latest.serverMessage(putFrame(idA, 5, reuploadedA));
+    expect(store.getCommandableVehicle(idA)?.mission).toEqual({
+      hasMission: true,
+      state: "not-started",
+      seq: 0,
+      total: 3,
+      hasMissionReached: false,
+      reachedSeq: -1,
+      missionObservedAt: m2Iso,
+      missionReachedObservedAt: null,
+    });
+    expect(store.getCommandableVehicle(idA)?.stateObservedAt).toBe(hbIso);
+
+    // 4. Reconnect snapshot replay preserves mission state across synced barrier without refreshing hbIso.
+    rig.latest.serverDrop(1006);
+    vi.advanceTimersByTime(500);
+    rig.latest.serverOpen();
+    rig.latest.serverMessage(putFrame(idA, 5, reuploadedA));
+    rig.latest.serverMessage(syncedFrame(5));
+    expect(store.getCommandableVehicle(idA)?.mission?.state).toBe(
+      "not-started",
+    );
+    expect(store.getCommandableVehicle(idA)?.mission?.total).toBe(3);
+    expect(store.getCommandableVehicle(idA)?.stateObservedAt).toBe(hbIso);
+
+    // 5. Preserves winning raw sub-millisecond RFC 3339 nanosecond timestamps on missionObservedAt
+    //    and missionReachedObservedAt without Date millisecond truncation.
+    const sameMsEarlier = "2026-12-31T00:34:40.679178111Z";
+    const sameMsWinner = "2026-12-31T00:34:40.679736987Z";
+    const rawReachedNano = "2026-12-31T00:36:46.088574321Z";
+    rig.latest.serverMessage(
+      putFrame(idA, 6, {
+        ...baseA,
+        triples: [
+          ...baseA.triples,
+          makeTriple(idA, "uxs.mission.state", "active", {
+            timestamp: sameMsEarlier,
+          }),
+          makeTriple(idA, "uxs.mission.seq", 1, {
+            timestamp: sameMsWinner,
+          }),
+          makeTriple(idA, "uxs.mission.total", 12, {
+            timestamp: sameMsEarlier,
+          }),
+          makeTriple(idA, "uxs.mission.reachedseq", 0, {
+            timestamp: rawReachedNano,
+          }),
+        ],
+      }),
+    );
+    expect(store.getCommandableVehicle(idA)?.mission).toEqual({
+      hasMission: true,
+      state: "active",
+      seq: 1,
+      total: 12,
+      hasMissionReached: true,
+      reachedSeq: 0,
+      missionObservedAt: sameMsWinner,
+      missionReachedObservedAt: rawReachedNano,
+    });
+
+    store.disconnect();
+  });
 });

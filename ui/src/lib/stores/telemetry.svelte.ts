@@ -11,8 +11,11 @@ import {
   type ControlAuthority,
   type HealthFlags,
   type LinkTier,
+  MAX_MISSION_WIRE_SEQ,
   MAX_TRACKED_VEHICLE_KEYS,
+  MISSION_UNREACHED_SEQ,
   type UxsDomainKind,
+  type UxsMissionState,
   formatVehicleKey,
   isCompanionMode,
   isControlAuthority,
@@ -21,6 +24,7 @@ import {
   isNonNegativeInt,
   isRecord,
   isUxsDomainKind,
+  isUxsMissionState,
   isValidEntityIdString,
   isValidHeadingDeg,
   isValidLatLon,
@@ -46,6 +50,8 @@ export const TRANSITION_EVENT_KINDS = [
   "heartbeat_edge",
   "failsafe_increment",
   "statustext",
+  "mission_current_edge",
+  "mission_item_reached",
   "link_lost",
   "link_restored",
 ] as const;
@@ -84,6 +90,13 @@ export interface StatusTextPayload {
   chunk_seq: number;
 }
 
+export interface MissionEventPayload {
+  state: UxsMissionState;
+  seq: number;
+  total: number;
+  reached_seq: number;
+}
+
 export interface TransitionEvent {
   vehicle_key?: string;
   endpoint?: string;
@@ -105,6 +118,7 @@ export interface TransitionEvent {
   flags: HealthFlags;
   failsafes: number;
   status_text?: StatusTextPayload;
+  mission?: MissionEventPayload;
   timestamp: number;
 }
 
@@ -194,6 +208,32 @@ function parseStatusText(value: unknown): StatusTextPayload | null {
     text: value.text,
     id: value.id,
     chunk_seq: value.chunk_seq,
+  };
+}
+
+function parseMissionEvent(value: unknown): MissionEventPayload | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  if (
+    !isUxsMissionState(value.state) ||
+    !isNonNegativeInt(value.seq) ||
+    value.seq > MAX_MISSION_WIRE_SEQ ||
+    !isNonNegativeInt(value.total) ||
+    value.total > MAX_MISSION_WIRE_SEQ ||
+    typeof value.reached_seq !== "number" ||
+    !Number.isInteger(value.reached_seq) ||
+    !Number.isFinite(value.reached_seq) ||
+    value.reached_seq < MISSION_UNREACHED_SEQ ||
+    value.reached_seq > MAX_MISSION_WIRE_SEQ
+  ) {
+    return null;
+  }
+  return {
+    state: value.state,
+    seq: value.seq,
+    total: value.total,
+    reached_seq: value.reached_seq,
   };
 }
 
@@ -516,6 +556,20 @@ function parseTransitionEventPayload(
     statusText = parsedStatus;
   }
 
+  let mission: MissionEventPayload | undefined;
+  if (payload.mission !== undefined) {
+    const parsedMission = parseMissionEvent(payload.mission);
+    if (!parsedMission) {
+      return null;
+    }
+    mission = parsedMission;
+  } else if (
+    payload.kind === "mission_current_edge" ||
+    payload.kind === "mission_item_reached"
+  ) {
+    return null;
+  }
+
   const event: TransitionEvent = {
     ...(expectedHasEndpoint ? { vehicle_key: expectedKey } : {}),
     ...(expectedEndpoint !== undefined ? { endpoint: expectedEndpoint } : {}),
@@ -548,6 +602,9 @@ function parseTransitionEventPayload(
   }
   if (statusText !== undefined) {
     event.status_text = statusText;
+  }
+  if (mission !== undefined) {
+    event.mission = mission;
   }
   return event;
 }

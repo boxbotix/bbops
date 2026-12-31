@@ -605,6 +605,9 @@
           {telemetryStore}
           {skgStore}
           {viewportStore}
+          {actuationController}
+          {controlClient}
+          {freshnessContext}
           {now}
           {onSyncHash}
         />
@@ -621,6 +624,9 @@
           {telemetryStore}
           {skgStore}
           {viewportStore}
+          {actuationController}
+          {controlClient}
+          {freshnessContext}
           videoPrimary={showPilotLiveVideoSurface}
           surfaceSlot={pilotVideoSurfaceSlot}
           {now}
@@ -674,6 +680,9 @@
         {telemetryStore}
         {skgStore}
         {viewportStore}
+        {actuationController}
+        {controlClient}
+        {freshnessContext}
         videoPrimary={showPilotLiveVideoSurface}
         floatingOverlayInsets={!viewportStore.lightsOut
           ? { leftPx: 334, rightPx: commandableVehicle ? 346 : 4 }
@@ -765,6 +774,9 @@
           {telemetryStore}
           {skgStore}
           {viewportStore}
+          {actuationController}
+          {controlClient}
+          {freshnessContext}
           videoPrimary={showPilotLiveVideoSurface}
           surfaceSlot={pilotVideoSurfaceSlot}
           {now}

@@ -320,9 +320,23 @@
         freshnessContext,
         now?.(),
       );
-    const livePending =
-      controller.submittingAction !== null ||
+    const targetVkey = resolveVehicleKey(latestVehicle);
+    const targetSubmittingAction =
+      typeof controller.getSubmittingAction === "function"
+        ? controller.getSubmittingAction(targetVkey)
+        : controller.activeVehicleKey === null ||
+            controller.activeVehicleKey === targetVkey
+          ? controller.submittingAction
+          : null;
+    const targetHasSubmitting =
+      typeof controller.hasSubmittingAction === "function"
+        ? controller.hasSubmittingAction(targetVkey)
+        : targetSubmittingAction !== null;
+    const targetLatestPending =
+      (controller.activeVehicleKey === null ||
+        controller.activeVehicleKey === targetVkey) &&
       controller.latestCommand?.phase === "pending";
+    const livePending = targetHasSubmitting || targetLatestPending;
     const liveButtons = deriveControlButtonEnablement({
       linkTier: liveSafety.linkTier,
       canIssueStandardCommand: liveSafety.canIssueStandardCommand,
@@ -330,7 +344,7 @@
       authorityPreempted: liveSafety.isHardwarePreempted,
       armed: liveSafety.armed,
       isCommandPending: livePending,
-      submittingAction: controller.submittingAction,
+      submittingAction: targetSubmittingAction,
       signingMotionBlocked: controller.signingMotionGateReason !== null,
     });
     if (action === "arm") {
@@ -974,9 +988,26 @@
     };
   });
 
+  const panelSubmittingAction = $derived(
+    typeof controller.getSubmittingAction === "function"
+      ? controller.getSubmittingAction(vehicleKey)
+      : controller.activeVehicleKey === null ||
+          controller.activeVehicleKey === vehicleKey
+        ? controller.submittingAction
+        : null,
+  );
+
+  const panelHasSubmitting = $derived(
+    typeof controller.hasSubmittingAction === "function"
+      ? controller.hasSubmittingAction(vehicleKey)
+      : panelSubmittingAction !== null,
+  );
+
   const isCommandPending = $derived(
-    controller.submittingAction !== null ||
-      controller.latestCommand?.phase === "pending",
+    panelHasSubmitting ||
+      ((controller.activeVehicleKey === null ||
+        controller.activeVehicleKey === vehicleKey) &&
+        controller.latestCommand?.phase === "pending"),
   );
 
   const resolvedCollisionIndex = $derived(
@@ -998,7 +1029,7 @@
       authorityPreempted: safety.isHardwarePreempted,
       armed: safety.armed,
       isCommandPending,
-      submittingAction: controller.submittingAction,
+      submittingAction: panelSubmittingAction,
       signingMotionBlocked,
     }),
   );

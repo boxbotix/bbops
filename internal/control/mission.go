@@ -199,11 +199,12 @@ type MissionUploadRequest struct {
 
 // MissionUploadResult is returned by UploadMission after same-slot read-back confirms the committed plan.
 type MissionUploadResult struct {
-	VehicleID string `json:"vehicle_id,omitempty"`
-	EntityID  string `json:"entity_id,omitempty"`
-	Endpoint  string `json:"endpoint,omitempty"`
-	SysID     uint8  `json:"sysid"`
-	Count     int    `json:"count"`
+	VehicleID   string `json:"vehicle_id,omitempty"`
+	EntityID    string `json:"entity_id,omitempty"`
+	Endpoint    string `json:"endpoint,omitempty"`
+	SysID       uint8  `json:"sysid"`
+	Count       int    `json:"count"`
+	CommitAfter string `json:"commit_after"`
 }
 
 // MissionDownloadRequest is the JSON payload for POST /control/mission/download.
@@ -1830,7 +1831,13 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 	}
 	retryTicker.Stop()
 
-	// Answer #51(0) immediately with #73(0).
+	// Answer #51(0) immediately with #73(0). Capture commit_after immediately before
+	// the first send of wireItems[count-1] so the vehicle's commit-time #42 observation
+	// stamped by Tracker from the same host clock is never earlier than commit_after.
+	var commitAfter string
+	if count == 1 {
+		commitAfter = s.nowFn().UTC().Format(time.RFC3339Nano)
+	}
 	item0Tgt, item0Ts, _, err := s.sendMissionFrame(ctx, op, wireItems[0])
 	if err != nil {
 		return MissionUploadResult{}, err
@@ -1882,6 +1889,9 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			reqIdx := int(m.Seq)
 			if reqIdx < 0 || reqIdx >= count || reqIdx > maxSentSeq+1 {
 				continue
+			}
+			if reqIdx == count-1 && commitAfter == "" {
+				commitAfter = s.nowFn().UTC().Format(time.RFC3339Nano)
 			}
 			itTgt, itTs, _, sendErr := s.sendMissionFrame(ctx, op, wireItems[reqIdx])
 			if sendErr != nil {
@@ -1944,11 +1954,12 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			if matched {
 				markStagingClosedOnTimeoutVerify()
 				return MissionUploadResult{
-					VehicleID: vkey,
-					EntityID:  target.EntityID,
-					Endpoint:  op.peer.String(),
-					SysID:     sysid,
-					Count:     count,
+					VehicleID:   vkey,
+					EntityID:    target.EntityID,
+					Endpoint:    op.peer.String(),
+					SysID:       sysid,
+					Count:       count,
+					CommitAfter: commitAfter,
 				}, nil
 			}
 			return MissionUploadResult{}, missionCommitUnknownErr("mission upload final ACK timed out and read-back did not match candidate plan")
@@ -1988,11 +1999,12 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			if matched {
 				markStagingClosedOnTimeoutVerify()
 				return MissionUploadResult{
-					VehicleID: vkey,
-					EntityID:  target.EntityID,
-					Endpoint:  op.peer.String(),
-					SysID:     sysid,
-					Count:     count,
+					VehicleID:   vkey,
+					EntityID:    target.EntityID,
+					Endpoint:    op.peer.String(),
+					SysID:       sysid,
+					Count:       count,
+					CommitAfter: commitAfter,
 				}, nil
 			}
 			return MissionUploadResult{}, missionCommitUnknownErr("mission upload final ACK timed out and read-back did not match candidate plan")
@@ -2036,11 +2048,12 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 			if matched {
 				markStagingClosedOnAckVerify()
 				return MissionUploadResult{
-					VehicleID: vkey,
-					EntityID:  target.EntityID,
-					Endpoint:  op.peer.String(),
-					SysID:     sysid,
-					Count:     count,
+					VehicleID:   vkey,
+					EntityID:    target.EntityID,
+					Endpoint:    op.peer.String(),
+					SysID:       sysid,
+					Count:       count,
+					CommitAfter: commitAfter,
 				}, nil
 			}
 			// Stale/duplicated #47(ACCEPTED) arrived before final #73(count-1) committed:

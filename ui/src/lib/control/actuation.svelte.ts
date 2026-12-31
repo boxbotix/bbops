@@ -23,11 +23,13 @@ import {
   resolveDisarmGuardState,
   resolveVehicleEndpoint,
 } from "../hud/view-model";
-import type {
-  CopEntityState,
-  SkgStore,
-  SkgTriple,
-  VehicleEntityState,
+import type { MissionWaypoint } from "../mission/survey";
+import {
+  type CopEntityState,
+  type SkgStore,
+  type SkgTriple,
+  type VehicleEntityState,
+  parseValidatedRfc3339InstantNs,
 } from "../stores/skg.svelte";
 import type {
   TelemetryStore,
@@ -37,11 +39,13 @@ import {
   type CompanionMode,
   type ControlAuthority,
   type LinkTier,
+  MAX_MISSION_WAYPOINTS,
   MAX_TRACKED_VEHICLE_KEYS,
   formatVehicleKey,
   isEndpointVehicleKey,
   isFiniteNumber,
   isRecord,
+  isValidVehicleSysId,
   parseEndpointVehicleKey,
   parseSixPartEntityId,
   parseVehicleEntityId,
@@ -54,6 +58,8 @@ import {
 export const CONTROL_COMMAND_PATH = "/control/command";
 export const CONTROL_TELEOP_PATH = "/control/teleop";
 export const CONTROL_STATUS_PATH = "/control/status";
+export const CONTROL_MISSION_UPLOAD_PATH = "/control/mission/upload";
+export const CONTROL_MISSION_CLEAR_PATH = "/control/mission/clear";
 export const DEFAULT_SIGNING_HOLDOFF_MS = 5000;
 const SIGNING_COUNTDOWN_TICK_MS = 100;
 const SIGNING_STATUS_RETRY_MS = 250;
@@ -82,6 +88,9 @@ export const DISCRETE_COMMAND_ACTIONS = [
   "hold-position",
   "mode-teleop",
   "mode-autonomous",
+  "mission-start",
+  "mission-pause",
+  "mission-continue",
   "sitl-companion-blackout",
   "sitl-crsf-override",
   "sitl-cross-current",
@@ -182,6 +191,33 @@ export type ControlResponse<T> =
   | { readonly ok: true; readonly result: T }
   | { readonly ok: false; readonly error: ControlErrorDetail };
 
+export interface ControlMissionUploadRequest {
+  readonly sysid?: number;
+  readonly vehicle_id?: string;
+  readonly items: readonly MissionWaypoint[];
+}
+
+export interface ControlMissionUploadWireResult {
+  readonly vehicle_id?: string;
+  readonly entity_id?: string;
+  readonly endpoint?: string;
+  readonly sysid: number;
+  readonly count: number;
+  readonly commit_after: string;
+}
+
+export interface ControlMissionClearRequest {
+  readonly sysid?: number;
+  readonly vehicle_id?: string;
+}
+
+export interface ControlMissionClearWireResult {
+  readonly vehicle_id?: string;
+  readonly entity_id?: string;
+  readonly endpoint?: string;
+  readonly sysid: number;
+}
+
 export interface ControlClient {
   submitCommand(
     req: ControlCommandRequest,
@@ -194,6 +230,12 @@ export interface ControlClient {
     sysid?: number,
     vehicleId?: string,
   ): Promise<ControlResponse<ControlStatusWireResult>>;
+  uploadMission?(
+    req: ControlMissionUploadRequest,
+  ): Promise<ControlResponse<ControlMissionUploadWireResult>>;
+  clearMission?(
+    req: ControlMissionClearRequest,
+  ): Promise<ControlResponse<ControlMissionClearWireResult>>;
 }
 
 export interface CreateControlClientOptions {
@@ -315,6 +357,11 @@ export interface ActuationController {
   readonly trackedOptimisticCount?: number;
   readonly latestCommand: VehicleCommandRecord | null;
   readonly preemptionLatch: PreemptionLatch | null;
+  getSubmittingAction?(vkey?: string | null): DiscreteCommandAction | null;
+  hasSubmittingAction?(
+    vkey: string,
+    actions?: readonly DiscreteCommandAction[],
+  ): boolean;
   setFrame(nextFrame: TeleopFrame): void;
   reconcileVehicle(
     vehicle: VehicleEntityState | null,
@@ -480,6 +527,278 @@ async function getControlJson<T>(
   return parseControlJsonResponse<T>(resp);
 }
 
+function malformedMissionResponse(message: string): {
+  readonly ok: false;
+  readonly error: ControlErrorDetail;
+} {
+  return {
+    ok: false,
+    error: {
+      code: "malformed_response",
+      message,
+      status: 502,
+    },
+  };
+}
+
+function validateMissionWireIdentity(
+  raw: unknown,
+  req: { readonly sysid?: number; readonly vehicle_id?: string },
+):
+  | {
+      readonly ok: true;
+      readonly sysid: number;
+      readonly vehicle_id?: string;
+      readonly entity_id?: string;
+      readonly endpoint?: string;
+    }
+  | { readonly ok: false; readonly error: ControlErrorDetail } {
+  if (!isRecord(raw)) {
+    return malformedMissionResponse("Mission response payload is missing.");
+  }
+  if (!isValidVehicleSysId(raw.sysid)) {
+    return malformedMissionResponse(
+      "Mission response contains an invalid or missing sysid.",
+    );
+  }
+  const sysid = raw.sysid;
+  if (req.sysid !== undefined && sysid !== req.sysid) {
+    return malformedMissionResponse(
+      `Mission response sysid ${String(sysid)} does not match requested sysid ${String(req.sysid)}.`,
+    );
+  }
+
+  let resolvedKey: string | null = null;
+  let vehicleId: string | undefined;
+  let entityId: string | undefined;
+  let endpoint: string | undefined;
+
+  if (raw.vehicle_id !== undefined) {
+    if (typeof raw.vehicle_id !== "string" || raw.vehicle_id.length === 0) {
+      return malformedMissionResponse(
+        "Mission response vehicle_id must be a non-empty string.",
+      );
+    }
+    const parsed = parseVehicleKey(raw.vehicle_id);
+    if (parsed === null || parsed.sysid !== sysid) {
+      return malformedMissionResponse(
+        "Mission response vehicle_id is malformed or inconsistent with sysid.",
+      );
+    }
+    resolvedKey = parsed.vehicleKey;
+    vehicleId = parsed.vehicleKey;
+  }
+
+  if (raw.entity_id !== undefined) {
+    if (typeof raw.entity_id !== "string" || raw.entity_id.length === 0) {
+      return malformedMissionResponse(
+        "Mission response entity_id must be a non-empty string.",
+      );
+    }
+    const parsed = parseVehicleEntityId(raw.entity_id);
+    if (
+      parsed === null ||
+      parsed.sysid !== sysid ||
+      (resolvedKey !== null && parsed.vehicleKey !== resolvedKey)
+    ) {
+      return malformedMissionResponse(
+        "Mission response entity_id is malformed or inconsistent with target identity.",
+      );
+    }
+    resolvedKey = parsed.vehicleKey;
+    entityId = raw.entity_id;
+  }
+
+  if (raw.endpoint !== undefined) {
+    if (typeof raw.endpoint !== "string" || raw.endpoint.length === 0) {
+      return malformedMissionResponse(
+        "Mission response endpoint must be a non-empty string.",
+      );
+    }
+    const fromEp = formatVehicleKey(raw.endpoint, sysid);
+    if (fromEp === null || (resolvedKey !== null && fromEp !== resolvedKey)) {
+      return malformedMissionResponse(
+        "Mission response endpoint is malformed or inconsistent with target identity.",
+      );
+    }
+    resolvedKey = fromEp;
+    endpoint = raw.endpoint;
+  }
+
+  if (req.vehicle_id !== undefined) {
+    const reqParsed = parseVehicleKey(req.vehicle_id);
+    if (reqParsed === null) {
+      return malformedMissionResponse(
+        "Requested vehicle_id is not a canonical vehicle key.",
+      );
+    }
+    if (isEndpointVehicleKey(reqParsed.vehicleKey)) {
+      if (resolvedKey === null || resolvedKey !== reqParsed.vehicleKey) {
+        return malformedMissionResponse(
+          `Mission response target ${String(resolvedKey ?? "missing")} does not match requested vehicle_id ${reqParsed.vehicleKey}.`,
+        );
+      }
+    } else if (resolvedKey !== null && !isEndpointVehicleKey(resolvedKey)) {
+      if (resolvedKey !== reqParsed.vehicleKey) {
+        return malformedMissionResponse(
+          `Mission response target ${resolvedKey} does not match requested vehicle_id ${reqParsed.vehicleKey}.`,
+        );
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    sysid,
+    ...(vehicleId !== undefined ? { vehicle_id: vehicleId } : {}),
+    ...(entityId !== undefined ? { entity_id: entityId } : {}),
+    ...(endpoint !== undefined ? { endpoint } : {}),
+  };
+}
+
+const NON_MUTATING_MISSION_PREFLIGHT_CODES: ReadonlySet<string> = new Set([
+  "invalid_json",
+  "request_too_large",
+  "method_not_allowed",
+  "invalid_request",
+  "invalid_vehicle_id",
+  "invalid_sysid",
+  "ambiguous_vehicle_sysid",
+]);
+
+/**
+ * Returns true ONLY when a `/control/mission/{upload,clear}` failure is
+ * guaranteed to have occurred before mutating the vehicle's committed mission
+ * store (pre-flight HTTP decode/validation refusal, concurrent slot busy
+ * `mission_transfer_in_flight`, or active-run `mission_denied`).
+ *
+ * Every other error — including `409 vehicle_link_lost`, `409 authority_preempted`,
+ * `409 vehicle_peer_changed`, `409 signing_holdoff_active`, `409 clock_sync_unlocked`,
+ * `403 supervisory_link_tier`, `403 unsigned_network_mission_unsupported`,
+ * `404 vehicle_not_admitted`, truncated/unreadable `200` bodies (`http_200` /
+ * `malformed_response`), `503 transport_unavailable`, `504 mission_commit_unknown`,
+ * and `0 network_error` — can arise during post-commit read-back verification and
+ * MUST retire prior local route confirmation.
+ */
+export function isDefinitelyNonMutatingMissionRefusal(
+  err: ControlErrorDetail,
+): boolean {
+  if (
+    err.code === "mission_denied" ||
+    err.code === "mission_transfer_in_flight"
+  ) {
+    return true;
+  }
+  if (NON_MUTATING_MISSION_PREFLIGHT_CODES.has(err.code)) {
+    return true;
+  }
+  if (
+    err.status === 400 &&
+    typeof err.code === "string" &&
+    err.code.startsWith("mission_") &&
+    err.code !== "mission_commit_unknown"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates an RFC 3339 timestamp and parses it to exact Unix epoch nanoseconds
+ * reusing `skg.svelte.ts` `parseTripleInstantNs` without `Date` sub-millisecond
+ * truncation. Returns `null` for missing, non-RFC-3339, invalid-calendar, or
+ * non-positive timestamps.
+ */
+export function parseMissionTimestampNs(value: unknown): bigint | null {
+  return parseValidatedRfc3339InstantNs(value);
+}
+
+export function validateMissionUploadResponse(
+  resp: ControlResponse<ControlMissionUploadWireResult>,
+  req: ControlMissionUploadRequest,
+): ControlResponse<ControlMissionUploadWireResult> {
+  if (!resp.ok) {
+    if (resp.error.status >= 200 && resp.error.status < 300) {
+      return malformedMissionResponse(
+        "Mission upload response body is truncated or missing result envelope.",
+      );
+    }
+    return resp;
+  }
+  const raw = resp.result as unknown;
+  const idCheck = validateMissionWireIdentity(raw, req);
+  if (!idCheck.ok) {
+    return idCheck;
+  }
+  const count = isRecord(raw) ? raw.count : undefined;
+  if (
+    typeof count !== "number" ||
+    !Number.isInteger(count) ||
+    count < 1 ||
+    count > MAX_MISSION_WAYPOINTS ||
+    count !== req.items.length
+  ) {
+    return malformedMissionResponse(
+      `Mission upload response count ${String(count)} does not match requested ${String(req.items.length)} waypoints.`,
+    );
+  }
+  const rawCommitAfter = isRecord(raw) ? raw.commit_after : undefined;
+  if (
+    typeof rawCommitAfter !== "string" ||
+    parseMissionTimestampNs(rawCommitAfter) === null
+  ) {
+    return malformedMissionResponse(
+      "Mission upload response contains an invalid or missing commit_after timestamp.",
+    );
+  }
+  return {
+    ok: true,
+    result: {
+      ...(idCheck.vehicle_id !== undefined
+        ? { vehicle_id: idCheck.vehicle_id }
+        : {}),
+      ...(idCheck.entity_id !== undefined
+        ? { entity_id: idCheck.entity_id }
+        : {}),
+      ...(idCheck.endpoint !== undefined ? { endpoint: idCheck.endpoint } : {}),
+      sysid: idCheck.sysid,
+      count,
+      commit_after: rawCommitAfter.trim(),
+    },
+  };
+}
+
+export function validateMissionClearResponse(
+  resp: ControlResponse<ControlMissionClearWireResult>,
+  req: ControlMissionClearRequest,
+): ControlResponse<ControlMissionClearWireResult> {
+  if (!resp.ok) {
+    if (resp.error.status >= 200 && resp.error.status < 300) {
+      return malformedMissionResponse(
+        "Mission clear response body is truncated or missing result envelope.",
+      );
+    }
+    return resp;
+  }
+  const idCheck = validateMissionWireIdentity(resp.result as unknown, req);
+  if (!idCheck.ok) {
+    return idCheck;
+  }
+  return {
+    ok: true,
+    result: {
+      ...(idCheck.vehicle_id !== undefined
+        ? { vehicle_id: idCheck.vehicle_id }
+        : {}),
+      ...(idCheck.entity_id !== undefined
+        ? { entity_id: idCheck.entity_id }
+        : {}),
+      ...(idCheck.endpoint !== undefined ? { endpoint: idCheck.endpoint } : {}),
+      sysid: idCheck.sysid,
+    },
+  };
+}
+
 export function createControlClient(
   options: CreateControlClientOptions = {},
 ): ControlClient {
@@ -516,6 +835,22 @@ export function createControlClient(
         fetchImpl,
         `${baseUrl}${CONTROL_STATUS_PATH}${qs}`,
       );
+    },
+    async uploadMission(req) {
+      const resp = await postControlJson<ControlMissionUploadWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_MISSION_UPLOAD_PATH}`,
+        req,
+      );
+      return validateMissionUploadResponse(resp, req);
+    },
+    async clearMission(req) {
+      const resp = await postControlJson<ControlMissionClearWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_MISSION_CLEAR_PATH}`,
+        req,
+      );
+      return validateMissionClearResponse(resp, req);
     },
   };
 }
@@ -1348,7 +1683,6 @@ export function createActuationController(
     seq: number;
   }
 
-  let submittingAction = $state<DiscreteCommandAction | null>(null);
   let lastError = $state<string | null>(null);
   let lastPreemptLatencyMs = $state<number | null>(null);
   let teleopPacketsSent = $state(0);
@@ -1362,6 +1696,40 @@ export function createActuationController(
       action: DiscreteCommandAction;
     }>
   >([]);
+
+  function getSubmittingActionForKey(
+    vkey?: string | null,
+  ): DiscreteCommandAction | null {
+    const key = vkey === undefined ? activeVehicleKey : vkey;
+    if (!key) {
+      return null;
+    }
+    for (let i = inFlightSubmits.length - 1; i >= 0; i -= 1) {
+      const entry = inFlightSubmits[i]!;
+      if (entry.vkey === key) {
+        return entry.action;
+      }
+    }
+    return null;
+  }
+
+  function hasSubmittingActionForKey(
+    vkey: string,
+    actions?: readonly DiscreteCommandAction[],
+  ): boolean {
+    if (!vkey) {
+      return false;
+    }
+    return inFlightSubmits.some(
+      (entry) =>
+        entry.vkey === vkey &&
+        (actions === undefined || actions.includes(entry.action)),
+    );
+  }
+
+  const submittingAction = $derived<DiscreteCommandAction | null>(
+    getSubmittingActionForKey(activeVehicleKey),
+  );
 
   interface KnownCommandIdentity {
     readonly sysid: number;
@@ -2435,15 +2803,22 @@ export function createActuationController(
     return null;
   }
 
-  function activeHoldoffRemainingMsAt(nowPerf: number): number {
-    if (!signingActive || activeVehicleKey === null) {
+  function holdoffRemainingMsForKeyAt(
+    vkey: string | null,
+    nowPerf: number,
+  ): number {
+    if (!signingActive || vkey === null) {
       return 0;
     }
-    const entry = vehicleSigningStatusByKey.get(activeVehicleKey);
+    const entry = vehicleSigningStatusByKey.get(vkey);
     if (!entry) {
       return 0;
     }
     return Math.max(0, Math.ceil(entry.holdoffDeadlinePerf - nowPerf));
+  }
+
+  function activeHoldoffRemainingMsAt(nowPerf: number): number {
+    return holdoffRemainingMsForKeyAt(activeVehicleKey, nowPerf);
   }
 
   function syncHoldoffCountdownTimer(): void {
@@ -2555,6 +2930,10 @@ export function createActuationController(
     const resolvedKey = vkey ?? activeVehicleKey ?? String(sysid);
     const targetTag = formatControllerTargetTag(sysid, resolvedKey);
     const liveSafety = resolveActiveSafety(resolvedKey);
+    const keySubmittingAction = getSubmittingActionForKey(resolvedKey);
+    const keyCommandPending =
+      hasSubmittingActionForKey(resolvedKey) ||
+      (resolvedKey === activeVehicleKey && latestCommand?.phase === "pending");
     const enabledLabels = liveSafety
       ? deriveControlButtonEnablement({
           linkTier: liveSafety.linkTier,
@@ -2562,9 +2941,8 @@ export function createActuationController(
           canEmergencyDisarm: liveSafety.canEmergencyDisarm,
           authorityPreempted: liveSafety.isHardwarePreempted,
           armed: liveSafety.armed,
-          isCommandPending:
-            submittingAction !== null || latestCommand?.phase === "pending",
-          submittingAction,
+          isCommandPending: keyCommandPending,
+          submittingAction: keySubmittingAction,
           signingMotionBlocked: true,
         }).enabledLabels
       : [];
@@ -2573,9 +2951,9 @@ export function createActuationController(
       case "status_pending":
         return `${targetTag} awaiting current signing warmup status (${availability})`;
       case "warmup_holdoff": {
-        const remSec = (activeHoldoffRemainingMsAt(perfNow()) / 1000).toFixed(
-          1,
-        );
+        const remSec = (
+          holdoffRemainingMsForKeyAt(resolvedKey, perfNow()) / 1000
+        ).toFixed(1);
         return `${targetTag} signed post-connect warmup active (${remSec}s remaining; ${availability})`;
       }
       case "clock_sync_unlocked":
@@ -3604,11 +3982,17 @@ export function createActuationController(
     if (
       action === "arm" ||
       action === "mode-teleop" ||
-      action === "mode-autonomous"
+      action === "mode-autonomous" ||
+      action === "mission-start" ||
+      action === "mission-continue"
     ) {
-      const gateReason = computeSigningMotionGateReason();
+      const gateReason = computeSigningMotionGateReasonForKey(vkey, liveSafety);
       if (gateReason !== null) {
-        const message = signingMotionGateMessage(vehicle.sysid, gateReason);
+        const message = signingMotionGateMessage(
+          vehicle.sysid,
+          gateReason,
+          vkey,
+        );
         lastError = message;
         return {
           ok: false,
@@ -3628,7 +4012,10 @@ export function createActuationController(
       engagedVehicleKey === vkey &&
       (action === "disarm" ||
         action === "hold-position" ||
-        action === "mode-autonomous")
+        action === "mode-autonomous" ||
+        action === "mission-start" ||
+        action === "mission-pause" ||
+        action === "mission-continue")
     ) {
       await disengageTeleop({ sendZero: false });
     }
@@ -3640,7 +4027,6 @@ export function createActuationController(
       ...inFlightSubmits,
       { seq: submitSeq, vkey, sysid: vehicle.sysid, action },
     ];
-    submittingAction = action;
     commandRequestsSent += 1;
 
     const payload: ControlCommandRequest = {
@@ -3806,7 +4192,6 @@ export function createActuationController(
       inFlightSubmits = inFlightSubmits.filter(
         (entry) => entry.seq !== submitSeq,
       );
-      submittingAction = inFlightSubmits.at(-1)?.action ?? null;
     }
   }
 
@@ -3919,6 +4304,8 @@ export function createActuationController(
     get preemptionLatch() {
       return preemptionLatch;
     },
+    getSubmittingAction: getSubmittingActionForKey,
+    hasSubmittingAction: hasSubmittingActionForKey,
     setFrame(nextFrame: TeleopFrame) {
       if (!(TELEOP_FRAMES as readonly string[]).includes(nextFrame)) {
         return;
