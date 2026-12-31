@@ -11,6 +11,7 @@ Track: design (modifies `#76 -> #77` sequence-wrap ACK attribution and emergency
 Issue: #178
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:c901b92360b4
 
 ## Why
 

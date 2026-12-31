@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` matches `ateam state spec-queue` digest across `proposal.md`, `design.md`, and `specs/uxs-control/spec.md` and this hold is removed in the same commit; touches zero gate files).
+- [x] 1.1 Proposal judged (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` matches `ateam state spec-queue` digest across `proposal.md`, `design.md`, and `specs/uxs-control/spec.md` and this hold is removed in the same commit; touches zero gate files).
 
 ## 2. Post-Wrap `#77 COMMAND_ACK` Attribution & Emergency `P4` `Disarm` Preemption Exemption
 
