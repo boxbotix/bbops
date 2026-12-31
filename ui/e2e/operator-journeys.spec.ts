@@ -2270,14 +2270,18 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       { timeout: 12_000 },
     );
 
-    // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces the denial banner.
+    // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces plain-English pause-first guidance with raw wire code in title.
     await page.getByTestId("mission-clear-btn").click();
-    await expect(page.getByTestId("mission-error-banner")).toContainText(
-      "MAV_MISSION_DENIED",
+    await expect(page.getByTestId("mission-error-banner")).toHaveText(
+      "Cannot clear the plan while the mission is running. Click Pause first, then click Clear Plan.",
       { timeout: 5_000 },
     );
+    await expect(page.getByTestId("mission-error-banner")).toHaveAttribute(
+      "title",
+      /MAV_MISSION_DENIED/,
+    );
 
-    // Pause stops Rover #2 at 0.0 m/s and transitions SKG state to Paused.
+    // Pause stops Rover #2 at 0.0 m/s and transitions SKG state to Paused, presenting Resume as primary and Restart mission… closed in a separate row.
     await page.getByTestId("mission-pause-btn").click();
     await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
       timeout: 10_000,
@@ -2285,6 +2289,10 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
       timeout: 5_000,
     });
+    await expect(page.getByTestId("mission-resume-btn")).toBeEnabled();
+    await expect(
+      page.getByTestId("mission-restart-disclosure"),
+    ).not.toHaveAttribute("open", "");
 
     // Resume returns Rover #2 to Active motion.
     await page.getByTestId("mission-resume-btn").click();
