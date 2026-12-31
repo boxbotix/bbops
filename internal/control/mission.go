@@ -179,6 +179,9 @@ func isJSONNumberStart(tok string) bool {
 }
 
 func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
+	if exceedsJSONIntTokenBounds(s, maxInt64JSONTokenLen, maxInt64JSONTokenExp) {
+		return 0, false
+	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() || !r.Num().IsInt64() {
 		return 0, false
@@ -188,6 +191,45 @@ func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+func missionNoSpaceError(count int) *ControlError {
+	return &ControlError{
+		Status:  http.StatusBadRequest,
+		Code:    "mission_no_space",
+		Message: fmt.Sprintf("mission upload waypoint count %d exceeds %d (MAV_MISSION_NO_SPACE)", count, MaxMissionWaypoints),
+	}
+}
+
+type wireMissionWaypoints []MissionWaypoint
+
+func (s *wireMissionWaypoints) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		return err
+	}
+	if len(rawItems) > MaxMissionWaypoints {
+		return missionNoSpaceError(len(rawItems))
+	}
+	decoded := make([]MissionWaypoint, len(rawItems))
+	for i, rawItem := range rawItems {
+		if err := json.Unmarshal(rawItem, &decoded[i]); err != nil {
+			return err
+		}
+	}
+	*s = decoded
+	return nil
+}
+
+type wireMissionUploadRequest struct {
+	VehicleID string               `json:"vehicle_id,omitempty"`
+	SysID     uint8                `json:"sysid,omitempty"`
+	Items     wireMissionWaypoints `json:"items"`
 }
 
 // MissionUploadRequest is the JSON payload for POST /control/mission/upload.
@@ -324,6 +366,41 @@ func expireSignedMissionStateLocked(st *missionSessionState, stepStartSigTs uint
 	}
 }
 
+const signedMissionTicksPerMs uint64 = 100 // 100 * 10 µs MAVLink v2 signing ticks = 1 ms
+
+func signedMissionLockoutRemainingMs(outTs, stepStartSigTs uint64) uint64 {
+	const minClearTicks = signedPeerMissionClockBoundTicks + 1
+	if outTs == 0 || stepStartSigTs == 0 {
+		return (minClearTicks + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+	}
+	if stepStartSigTs > outTs {
+		elapsed := stepStartSigTs - outTs
+		if elapsed > signedPeerMissionClockBoundTicks {
+			return 0
+		}
+		return (minClearTicks - elapsed + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+	}
+	return (outTs - stepStartSigTs + minClearTicks + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+}
+
+func checkSignedListLatchLocked(st *missionSessionState, stepStartSigTs uint64) error {
+	expireSignedMissionStateLocked(st, stepStartSigTs)
+	if !st.hasUnansweredSignedList {
+		return nil
+	}
+	remMs := signedMissionLockoutRemainingMs(st.unansweredSignedListOutTs, stepStartSigTs)
+	return missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #43 MISSION_REQUEST_LIST remains unfenced (%d ms remaining)", remMs))
+}
+
+func checkSignedItemLatchLocked(st *missionSessionState, itemSeq uint16, stepStartSigTs uint64) error {
+	expireSignedMissionStateLocked(st, stepStartSigTs)
+	if !st.hasUnansweredSignedItem[itemSeq] {
+		return nil
+	}
+	remMs := signedMissionLockoutRemainingMs(st.unansweredSignedItemOutTs[itemSeq], stepStartSigTs)
+	return missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #51 MISSION_REQUEST_INT(%d) remains unfenced (%d ms remaining)", itemSeq, remMs))
+}
+
 func expireUnsignedUploadStateLocked(st *missionSessionState, linkEpoch, stepStartOrder uint64, monoNow time.Time) {
 	if st == nil || !st.hasUnclosedUnsignedUpload {
 		return
@@ -401,11 +478,7 @@ func validateMissionWaypoints(sysid uint8, items []MissionWaypoint) ([]mavcodec.
 		}
 	}
 	if len(items) > MaxMissionWaypoints {
-		return nil, &ControlError{
-			Status:  http.StatusBadRequest,
-			Code:    "mission_no_space",
-			Message: fmt.Sprintf("mission upload waypoint count %d exceeds %d (MAV_MISSION_NO_SPACE)", len(items), MaxMissionWaypoints),
-		}
+		return nil, missionNoSpaceError(len(items))
 	}
 
 	out := make([]mavcodec.MissionItemInt, 0, len(items))
@@ -827,7 +900,7 @@ func (s *Service) missionSessionLocked(vkey string, sessionGen uint64, peer neti
 	return st
 }
 
-func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string, reqSysID uint8) (string, uint8, mavlink.ActuationTarget, *missionTransferOp, func(), error) {
+func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string, reqSysID uint8, checkSignedListLatch bool) (string, uint8, mavlink.ActuationTarget, *missionTransferOp, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -873,7 +946,13 @@ func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string,
 			Message: fmt.Sprintf("a mission transfer is already in flight on vehicle sysid %d", sysid),
 		}
 	}
-	_ = s.missionSessionLocked(vkey, target.SessionGen, normPeer)
+	st := s.missionSessionLocked(vkey, target.SessionGen, normPeer)
+	if checkSignedListLatch && target.SigningActive {
+		if latchErr := checkSignedListLatchLocked(st, target.LastInboundSigTimestamp); latchErr != nil {
+			s.mu.Unlock()
+			return "", 0, mavlink.ActuationTarget{}, nil, nil, latchErr
+		}
+	}
 	op := newMissionTransferOp(vkey, sysid, target.SessionGen, normPeer)
 	s.activeMissions[vkey] = op
 	lastHB, seenHB := s.lastGCSHB[vkey]
@@ -1306,12 +1385,14 @@ func (s *Service) requestAttributableCount(ctx context.Context, op *missionTrans
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
 	if signingActive {
-		expireSignedMissionStateLocked(st, stepStartSigTs)
+		if latchErr := checkSignedListLatchLocked(st, stepStartSigTs); latchErr != nil {
+			s.mu.Unlock()
+			return mavcodec.MissionCount{}, latchErr
+		}
 	} else {
 		st.unansweredUnsignedList = retireExpiredUnsignedSends(st.unansweredUnsignedList, stepLinkEpoch, stepStartOrder)
 		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
-	hadPriorUnansweredSigned := st.hasUnansweredSignedList
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1439,10 +1520,6 @@ func (s *Service) requestAttributableCount(ctx context.Context, op *missionTrans
 			}
 		case mavcodec.MissionCount:
 			if signingActive {
-				if hadPriorUnansweredSigned {
-					recordUnconsumedExit(false, mavlink.MissionReplyFrame{})
-					return mavcodec.MissionCount{}, missionCommitUnknownErr("prior unanswered signed #43 MISSION_REQUEST_LIST remains unfenced")
-				}
 				s.fenceSignedUnansweredOnReply(op, firstOutSigTs, stepStartSigTs, reply)
 			} else {
 				s.mu.Lock()
@@ -1477,12 +1554,14 @@ func (s *Service) requestAttributableItem(ctx context.Context, op *missionTransf
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
 	if signingActive {
-		expireSignedMissionStateLocked(st, stepStartSigTs)
+		if latchErr := checkSignedItemLatchLocked(st, itemSeq, stepStartSigTs); latchErr != nil {
+			s.mu.Unlock()
+			return mavcodec.MissionItemInt{}, latchErr
+		}
 	} else {
 		st.unansweredUnsignedItem[itemSeq] = retireExpiredUnsignedSends(st.unansweredUnsignedItem[itemSeq], stepLinkEpoch, stepStartOrder)
 		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
-	hadPriorUnansweredSigned := st.hasUnansweredSignedItem[itemSeq]
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1615,10 +1694,6 @@ func (s *Service) requestAttributableItem(ctx context.Context, op *missionTransf
 				continue
 			}
 			if signingActive {
-				if hadPriorUnansweredSigned {
-					recordUnconsumedExit(false, mavlink.MissionReplyFrame{})
-					return mavcodec.MissionItemInt{}, missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #51 MISSION_REQUEST_INT(%d) remains unfenced", itemSeq))
-				}
 				// Verified #73(itemSeq) answering #51(itemSeq) (with zero prior unanswered #51(itemSeq))
 				// fences earlier unanswered requests with outTs < firstOutSigTs.
 				s.fenceSignedUnansweredOnReply(op, firstOutSigTs, stepStartSigTs, reply)
@@ -1658,7 +1733,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 		return MissionUploadResult{}, err
 	}
 
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, resolvedSysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, resolvedSysID, false)
 	if err != nil {
 		return MissionUploadResult{}, err
 	}
@@ -2076,7 +2151,7 @@ func (s *Service) DownloadMission(ctx context.Context, req MissionDownloadReques
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID, true)
 	if err != nil {
 		return MissionDownloadResult{}, err
 	}
@@ -2110,7 +2185,7 @@ func (s *Service) ClearMission(ctx context.Context, req MissionClearRequest) (Mi
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID, false)
 	if err != nil {
 		return MissionClearResult{}, err
 	}
@@ -2247,14 +2322,18 @@ func (s *Service) ClearMission(ctx context.Context, req MissionClearRequest) (Mi
 
 // ServeMissionUpload handles POST /control/mission/upload (<= 64 KiB JSON body).
 func (s *Service) ServeMissionUpload(w http.ResponseWriter, r *http.Request, shutdownCtx context.Context) {
-	var req MissionUploadRequest
-	if !decodeStrictBodyWithLimit(w, r, MaxMissionUploadBodyBytes, "64 KiB", &req) {
+	var wire wireMissionUploadRequest
+	if !decodeStrictBodyWithLimit(w, r, MaxMissionUploadBodyBytes, "64 KiB", &wire) {
 		return
 	}
 	reqCtx, cleanup := bindShutdownContext(r.Context(), shutdownCtx)
 	defer cleanup()
 
-	res, err := s.UploadMission(reqCtx, req)
+	res, err := s.UploadMission(reqCtx, MissionUploadRequest{
+		VehicleID: wire.VehicleID,
+		SysID:     wire.SysID,
+		Items:     []MissionWaypoint(wire.Items),
+	})
 	if err != nil {
 		writeControlFailure[MissionUploadResult](w, err)
 		return
