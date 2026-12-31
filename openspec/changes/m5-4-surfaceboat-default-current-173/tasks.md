@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest and removes this hold in the same commit; touches zero gate files).
+- [x] 1.1 Proposal approved by judge at `sha256:00077df9d535`.
 
 ## 2. Default `SurfaceBoat` Startup Current, Default-Current Survey Completion Test & Mutation Check
 

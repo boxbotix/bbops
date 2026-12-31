@@ -10,6 +10,7 @@ Track: quick (lowers the unexported synthetic `SurfaceBoat` startup cross-curren
 Issue: #173
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:00077df9d535
 
 ## Why
 
