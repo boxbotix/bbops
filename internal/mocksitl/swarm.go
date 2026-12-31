@@ -678,9 +678,9 @@ func seedVehicleForDomain(index int, sysid uint8, domain mavcodec.VehicleDomain,
 			yawDeg:    normalizeDeg360(math.Atan2(vel[1], vel[0]) * 180.0 / math.Pi),
 			phaseRad:  phase,
 		}
-	default: // SurfaceBoat with deterministic cross-current crab angle
+	default: // SurfaceBoat with deterministic cross-current crab angle (< 1.5 m/s mission cruise)
 		surge := [3]float64{0.0, 3.2, 0.0}
-		current := [2]float64{1.8, 0.0}
+		current := [2]float64{0.5, 0.0}
 		vs = &simVehicle{
 			sysid:           sysid,
 			domain:          mavcodec.DomainSurfaceBoat,
