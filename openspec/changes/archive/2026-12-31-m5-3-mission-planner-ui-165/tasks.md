@@ -36,4 +36,4 @@
 
 ## 6. Post-Approval OpenSpec Archive
 
-- [ ] 6. After cross-provider `Verdict: APPROVE` is recorded on the pull request, archive `openspec/changes/m5-3-mission-planner-ui-165/` to `openspec/changes/archive/<YYYY-MM-DD>-m5-3-mission-planner-ui-165/` in a document-only commit ticking all tasks before auto-merge is armed (premise: `openspec/changes/m5-3-mission-planner-ui-165/tasks.md:1-25`; check: `ateam state spec-check` exits 0 with zero open tasks or warnings; touches zero gate files).
+- [x] 6. After cross-provider `Verdict: APPROVE` is recorded on the pull request, archive `openspec/changes/m5-3-mission-planner-ui-165/` to `openspec/changes/archive/<YYYY-MM-DD>-m5-3-mission-planner-ui-165/` in a document-only commit ticking all tasks before auto-merge is armed (premise: `openspec/changes/m5-3-mission-planner-ui-165/tasks.md:1-25`; check: `ateam state spec-check` exits 0 with zero open tasks or warnings; touches zero gate files).
