@@ -6305,3 +6305,69 @@ func TestTrackerAndComponentMissionIngestAndReplyRouting(t *testing.T) {
 		}
 	})
 }
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestTrackerCommandAckSequenceGapCountParity(t *testing.T) {
+	tracker, err := NewTracker("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+	peer := netip.MustParseAddrPort("127.0.0.1:45299")
+	now := time.Date(2026, 12, 31, 15, 30, 0, 0, time.UTC)
+
+	hb := makeVehicleHB(
+		mavcodec.DomainQuadcopter,
+		true,
+		mavcodec.AuthorityCompanionTeleop,
+		mavcodec.ModeTeleopVelocity,
+		mavcodec.LinkTierSITLLocal,
+		uxsvocab.HealthFlags{
+			ClockSyncLocked:       true,
+			CRSFLinkHealthy:       true,
+			CompanionTrunkHealthy: true,
+		},
+	)
+	if out := tracker.IngestFrame(mavcodec.Frame{Sequence: 40, SystemID: 1, ComponentID: 1, Message: hb}, peer, now); !out.Accepted {
+		t.Fatalf("admit HB rejected: %+v", out)
+	}
+
+	// 1) Sequential #77 at seq=41 (delta=1): SeqGapCount remains 0.
+	now = now.Add(5 * time.Millisecond)
+	_ = tracker.IngestFrame(mavcodec.Frame{
+		Sequence: 41, SystemID: 1, ComponentID: 1,
+		Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+	}, peer, now)
+	if tgt, _ := tracker.ActuationTarget(1); tgt.SeqGapCount != 0 || tgt.PacketOrder != 2 || tgt.LastAckOrder != 2 {
+		t.Fatalf("after sequential #77 at seq=41: tgt=%+v, want SeqGapCount=0 PacketOrder=2 LastAckOrder=2", tgt)
+	}
+
+	// 2) Duplicate #77 at seq=41: suppressed without mutating SeqGapCount or PacketOrder.
+	now = now.Add(2 * time.Millisecond)
+	_ = tracker.IngestFrame(mavcodec.Frame{
+		Sequence: 41, SystemID: 1, ComponentID: 1,
+		Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+	}, peer, now)
+	if tgt, _ := tracker.ActuationTarget(1); tgt.SeqGapCount != 0 || tgt.PacketOrder != 2 {
+		t.Fatalf("after duplicate #77 at seq=41: tgt=%+v, want SeqGapCount=0 PacketOrder=2", tgt)
+	}
+
+	// 3) #77 skipping seq=42 -> arrives at seq=43 (delta=2 in 2..64): SeqGapCount increments 0 -> 1.
+	now = now.Add(5 * time.Millisecond)
+	_ = tracker.IngestFrame(mavcodec.Frame{
+		Sequence: 43, SystemID: 1, ComponentID: 1,
+		Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+	}, peer, now)
+	if tgt, _ := tracker.ActuationTarget(1); tgt.SeqGapCount != 1 || tgt.PacketOrder != 4 || tgt.LastAckOrder != 4 {
+		t.Fatalf("after 1-packet-gap #77 at seq=43: tgt=%+v, want SeqGapCount=1 PacketOrder=4 LastAckOrder=4", tgt)
+	}
+
+	// 4) #77 opening a 65..128 pending gap (seq=115, delta=72): SeqGapCount increments 1 -> 2 and PacketOrder stays 4 (< LastAckOrder=76).
+	now = now.Add(5 * time.Millisecond)
+	_ = tracker.IngestFrame(mavcodec.Frame{
+		Sequence: 115, SystemID: 1, ComponentID: 1,
+		Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultAccepted},
+	}, peer, now)
+	if tgt, _ := tracker.ActuationTarget(1); tgt.SeqGapCount != 2 || tgt.PacketOrder != 4 || tgt.LastAckOrder != 76 {
+		t.Fatalf("after pending-gap #77 at seq=115: tgt=%+v, want SeqGapCount=2 PacketOrder=4 LastAckOrder=76", tgt)
+	}
+}

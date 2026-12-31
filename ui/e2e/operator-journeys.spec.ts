@@ -145,8 +145,6 @@ async function queryVehicleGraphState(
   };
 }
 
-const settledUser1Phase = /^(confirmed|commit_unknown)$/;
-
 async function readCurrentCommandId(
   cmdStatus: Locator,
 ): Promise<string | null> {
@@ -159,7 +157,7 @@ async function awaitSettledCommand(
   cmdStatus: Locator,
   priorCommandId: string | null,
   seenCommandIds: Set<string>,
-  expectedPhase: string | RegExp,
+  expectedPhase: string,
   timeout = 5_000,
 ): Promise<string> {
   let settledId: string | null = null;
@@ -1301,7 +1299,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorArmId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(2);
     expect(commandPosts[1]).toMatchObject({
@@ -1324,7 +1322,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorGroundedDisarmId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(3);
     expect(commandPosts[2]).toMatchObject({
@@ -1673,7 +1671,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorBlackoutId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
       10_000,
     );
     await expect
@@ -1772,7 +1770,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorCrsfInjectId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     await expect(panel).toHaveAttribute(
       "data-authority",
@@ -1827,7 +1825,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorCrsfRestoreId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     await expect(panel).toHaveAttribute("data-authority", "companion-teleop", {
       timeout: 5_000,
@@ -1881,7 +1879,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorCurrentZeroId,
       seenCommandIds,
-      settledUser1Phase,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(7);
     expect(commandPosts[6]).toMatchObject({
@@ -2007,7 +2005,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       cmdStatus,
       priorP4DisarmId,
       seenCommandIds,
-      /^(confirmed|commit_unknown|preempted)$/,
+      "confirmed",
     );
     expect(commandPosts).toHaveLength(3);
     expect(commandPosts[2]).toMatchObject({

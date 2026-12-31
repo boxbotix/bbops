@@ -200,13 +200,9 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(armBtn).toHaveAttribute("data-holding", "true");
   await page.waitForTimeout(680);
   await page.mouse.up();
-  await expect(cmdStatus).toHaveAttribute(
-    "data-phase",
-    /^(confirmed|commit_unknown)$/,
-    {
-      timeout: 10_000,
-    },
-  );
+  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
+    timeout: 10_000,
+  });
   await expect(cmdStatus).toContainText("arm", { timeout: 10_000 });
   await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
     timeout: 10_000,

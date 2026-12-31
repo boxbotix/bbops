@@ -4691,7 +4691,7 @@ func TestServiceSequenceWrapAcceptsGenuineDenialAt255And511Frames(t *testing.T) 
 				t.Fatalf("NewService: %v", err)
 			}
 
-			peer := netip.MustParseAddrPort("127.0.0.1:19943")
+			peer := netip.MustParseAddrPort("192.0.2.1:19943")
 			seq := uint8(0)
 			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
@@ -4803,7 +4803,7 @@ func TestServiceSequenceWrapAcceptsGenuineDenialAt255And511Frames(t *testing.T) 
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19944")
+		peer := netip.MustParseAddrPort("192.0.2.1:19944")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 0, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(10 * time.Millisecond)
@@ -5308,7 +5308,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			t.Fatalf("NewService: %v", err)
 		}
 
-		peer := netip.MustParseAddrPort("127.0.0.1:19951")
+		peer := netip.MustParseAddrPort("192.0.2.1:19951")
 		// Admit disarmed vehicle at seq=0.
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 0, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionAutonomous), peer, now), now)
 
@@ -5416,7 +5416,7 @@ func TestServiceSequenceWrapAmbiguousPositiveAcceptedAckRequiresFreshHeartbeat(t
 			t.Fatalf("NewService: %v", err)
 		}
 
-		peer := netip.MustParseAddrPort("127.0.0.1:19952")
+		peer := netip.MustParseAddrPort("192.0.2.1:19952")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 0, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionAutonomous), peer, now), now)
 
 		now = now.Add(10 * time.Millisecond)
@@ -6345,7 +6345,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19962")
+		peer := netip.MustParseAddrPort("192.0.2.1:19962")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 49, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(5 * time.Millisecond)
@@ -6428,7 +6428,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19963")
+		peer := netip.MustParseAddrPort("192.0.2.1:19963")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 59, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(5 * time.Millisecond)
@@ -6523,7 +6523,7 @@ func TestServiceWrappedAckGuardProtectsDisarmAndSITLVariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19964")
+		peer := netip.MustParseAddrPort("192.0.2.1:19964")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 69, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(5 * time.Millisecond)
@@ -6616,7 +6616,7 @@ func TestServiceSequenceWrapWith64DroppedTelemetryFramesAndReorderGuard(t *testi
 			if err != nil {
 				t.Fatalf("NewService: %v", err)
 			}
-			peer := netip.MustParseAddrPort("127.0.0.1:19965")
+			peer := netip.MustParseAddrPort("192.0.2.1:19965")
 			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 			now = now.Add(5 * time.Millisecond)
@@ -6803,7 +6803,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 			if err != nil {
 				t.Fatalf("NewService: %v", err)
 			}
-			peer := netip.MustParseAddrPort("127.0.0.1:19971")
+			peer := netip.MustParseAddrPort("192.0.2.1:19971")
 			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 			// 1) Disarm #1 denied at seq=42.
@@ -6943,7 +6943,7 @@ func TestServiceRepeatedIdenticalDisarmAcrossWrapPreservesAmbiguityAndResolves(t
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19972")
+		peer := netip.MustParseAddrPort("192.0.2.1:19972")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(5 * time.Millisecond)
@@ -7019,7 +7019,7 @@ func TestServiceStaleOrDuplicateHeartbeatCannotConfirmDisarmWithWrappedArmAck(t 
 		t.Fatalf("NewService: %v", err)
 	}
 
-	peer := netip.MustParseAddrPort("127.0.0.1:19973")
+	peer := netip.MustParseAddrPort("192.0.2.1:19973")
 	// 1) Disarmed birth at seq=58, then Arm confirmed at seq=60.
 	deliverTrackerOutcome(svc, tracker.IngestFrameWithClock(makeTestVehicleHeartbeatFrame(t, 1, 58, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now, monoNow), now)
 	now = now.Add(5 * time.Millisecond)
@@ -7355,7 +7355,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewService 1: %v", err)
 			}
-			peer := netip.MustParseAddrPort("127.0.0.1:19981")
+			peer := netip.MustParseAddrPort("192.0.2.1:19981")
 			deliverTrackerOutcome(svc1, tracker1.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 			// 1) Disarm #1 rejected with DENIED at seq=42.
@@ -7523,7 +7523,7 @@ func TestServiceWrapAckCreditSurvivesRestartAndLinkBlip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewService: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19984")
+		peer := netip.MustParseAddrPort("192.0.2.1:19984")
 		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
 
 		now = now.Add(5 * time.Millisecond)
@@ -7807,7 +7807,7 @@ func TestServiceDuplicateOldDenialAndLegacyUpgradePreserveWrapAckCredit(t *testi
 		if err != nil {
 			t.Fatalf("NewService 1: %v", err)
 		}
-		peer := netip.MustParseAddrPort("127.0.0.1:19991")
+		peer := netip.MustParseAddrPort("192.0.2.1:19991")
 
 		// 1) Disarm #1 -> DENIED at seq=10.
 		deliverTrackerOutcome(svc1, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 9, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
@@ -17399,4 +17399,1000 @@ func TestServiceDual400Vs31010ArmDisarmRecoveryContinuity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestServiceArmAndRepeatedCommandSequenceWrapAttributionAndP4Disarm(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("lossless_loopback_256_and_512_frame_wraps_settle_accepted_arm_disarm_and_denial", func(t *testing.T) {
+		for _, interveningFrames := range []int{255, 511} {
+			t.Run(fmt.Sprintf("intervening_%d_frames", interveningFrames), func(t *testing.T) {
+				tracker, err := mavlink.NewTracker("boxbotix", "bbops")
+				if err != nil {
+					t.Fatalf("NewTracker: %v", err)
+				}
+				store := newFakeCommandStore()
+				now := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+				svc, err := NewService(Options{
+					Org:      "boxbotix",
+					Platform: "bbops",
+					Targets:  tracker,
+					Sender:   &fakeFrameSender{},
+					Store:    store,
+					Now:      func() time.Time { return now },
+					MonoNow:  func() time.Time { return now },
+				})
+				if err != nil {
+					t.Fatalf("NewService: %v", err)
+				}
+				peer := netip.MustParseAddrPort("127.0.0.1:20178")
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+				// 1) Disarm settles PhaseConfirmed at seq=42.
+				now = now.Add(5 * time.Millisecond)
+				disarm1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+				if err != nil {
+					t.Fatalf("SubmitCommand disarm1: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+				}, peer, now), now)
+				if ent, _ := store.get(disarm1.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+					t.Fatalf("disarm1 = %+v, want PhaseConfirmed AckResult=0", ent)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 43, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+				// 2) Emit remaining lossless telemetry frames wrapping back to seq=41 (1 wrap at 255 total, 2 wraps at 511 total).
+				curSeq := uint8(43)
+				for i := 0; i < interveningFrames-1; i++ {
+					curSeq++
+					now = now.Add(2 * time.Millisecond)
+					if out := tracker.IngestFrame(mavcodec.Frame{
+						Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now); !out.Accepted {
+						t.Fatalf("telemetry frame %d rejected", i)
+					}
+				}
+				if curSeq != 41 {
+					t.Fatalf("stream seq before wrapped Arm = %d, want 41", curSeq)
+				}
+
+				// 3) Accepted Arm whose #77 lands on wrapped seq=42 settles directly to PhaseConfirmed (never commit_unknown).
+				now = now.Add(5 * time.Millisecond)
+				arm1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+				if err != nil {
+					t.Fatalf("SubmitCommand arm1: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+				}, peer, now), now)
+				entArm, _ := store.get(arm1.CommandID)
+				if entArm.PhaseState != PhaseConfirmed || entArm.AckResult != int(mavcodec.MAVResultAccepted) ||
+					entArm.AckAccounted != 1 || (entArm.AckPoolMask&ackPoolWrapHeldBit) != 0 {
+					t.Fatalf("wrapped loopback Arm after %d frames = %+v, want PhaseConfirmed AckResult=0 AckAccounted=1 wrapHeld=0", interveningFrames, entArm)
+				}
+
+				// 4) Repeated wrapped negative result (DENIED at seq=44 across another 255 lossless frames) settles PhaseRejected directly.
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 43, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+				now = now.Add(5 * time.Millisecond)
+				hold1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+				if err != nil {
+					t.Fatalf("SubmitCommand hold1: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 44, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultDenied},
+				}, peer, now), now)
+				if ent, _ := store.get(hold1.CommandID); ent.PhaseState != PhaseRejected {
+					t.Fatalf("hold1 = %+v, want PhaseRejected", ent)
+				}
+				curSeq = 44
+				for i := 0; i < 255; i++ {
+					curSeq++
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				}
+				now = now.Add(5 * time.Millisecond)
+				hold2, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+				if err != nil {
+					t.Fatalf("SubmitCommand hold2: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 44, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultDenied},
+				}, peer, now), now)
+				if ent2, _ := store.get(hold2.CommandID); ent2.PhaseState != PhaseRejected || ent2.AckResult != int(mavcodec.MAVResultDenied) {
+					t.Fatalf("wrapped loopback hold2 = %+v, want PhaseRejected AckResult=DENIED", ent2)
+				}
+			})
+		}
+	})
+
+	t.Run("loopback_post_dispatch_1_packet_gap_and_changed_slot_pending_gaps_retain_commit_unknown", func(t *testing.T) {
+		// History A: settled ACK at seq=42 -> lossless lap to seq=40 -> dispatch Arm -> lose seq=41 -> receive #77 at seq=42.
+		// Tracker advances by 2 with LastAckUncertain=false, increments SeqGapCount 0 -> 1, and Service retains PhaseCommitUnknown.
+		t.Run("lost_41_between_dispatch_at_40_and_wrapped_ack_at_42", func(t *testing.T) {
+			tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+			store := newFakeCommandStore()
+			now := time.Date(2026, 12, 31, 15, 5, 0, 0, time.UTC)
+			svc, _ := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: &fakeFrameSender{}, Store: store,
+				Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+			})
+			peer := netip.MustParseAddrPort("127.0.0.1:20179")
+			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+			now = now.Add(5 * time.Millisecond)
+			disarm1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			if err != nil {
+				t.Fatalf("disarm1: %v", err)
+			}
+			now = now.Add(5 * time.Millisecond)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+				Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+			}, peer, now), now)
+			if ent, _ := store.get(disarm1.CommandID); ent.PhaseState != PhaseConfirmed {
+				t.Fatalf("disarm1 = %+v, want PhaseConfirmed", ent)
+			}
+			now = now.Add(5 * time.Millisecond)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 43, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+			// Advance lossless frames 44..255, 0..40 (253 frames after 43 -> ends at seq=40 with SeqGapCount=0).
+			curSeq := uint8(43)
+			for i := 0; i < 253; i++ {
+				curSeq++
+				now = now.Add(2 * time.Millisecond)
+				_ = tracker.IngestFrame(mavcodec.Frame{
+					Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.AttitudeQuaternion{Q1: 1},
+				}, peer, now)
+			}
+			if tgtBefore, _ := tracker.ActuationTarget(1); curSeq != 40 || tgtBefore.SeqGapCount != 0 {
+				t.Fatalf("pre-dispatch state = (seq=%d, gaps=%d), want (40, 0)", curSeq, tgtBefore.SeqGapCount)
+			}
+
+			now = now.Add(5 * time.Millisecond)
+			armRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+			if err != nil {
+				t.Fatalf("SubmitCommand Arm: %v", err)
+			}
+			// Lose packet 41; receive wrapped #77(31010, ACCEPTED) at seq=42!
+			now = now.Add(5 * time.Millisecond)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+				Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+			}, peer, now), now)
+
+			tgtAfter, _ := tracker.ActuationTarget(1)
+			if tgtAfter.LastAckUncertain || tgtAfter.SeqGapCount != 1 {
+				t.Fatalf("tracker after 40 -> 42 #77 gap = (uncertain=%v, gaps=%d), want (false, 1)", tgtAfter.LastAckUncertain, tgtAfter.SeqGapCount)
+			}
+			entArm, _ := store.get(armRes.CommandID)
+			if entArm.PhaseState != PhaseCommitUnknown || entArm.AckResult != UnacknowledgedResult ||
+				entArm.AckAccounted != 1 || (entArm.AckPoolMask&ackPoolWrapHeldBit) == 0 {
+				t.Fatalf("Arm confirmed despite lost seq=41 gap before wrapped seq=42: %+v, want PhaseCommitUnknown wrapHeld=1", entArm)
+			}
+		})
+
+		// History B: changed slot at seq=42 (later cmd=17 overwrites Tracker.seenAckFrames[42] so delta 66 in 65..128
+		// reports LastAckUncertain=false while staging a pending gap that has NOT advanced PacketOrder).
+		// Tested both when the pending gap opens on the #77 itself and when a telemetry packet at seq=42 opened the
+		// pending gap BEFORE dispatch (so SeqGapCount is unchanged between dispatch and receipt).
+		for _, preOpenPendingGap := range []bool{false, true} {
+			name := "changed_slot_delta_66_pending_gap_on_ack"
+			if preOpenPendingGap {
+				name = "changed_slot_delta_66_pre_dispatch_pending_gap_unadvanced_head"
+			}
+			t.Run(name, func(t *testing.T) {
+				tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+				store := newFakeCommandStore()
+				now := time.Date(2026, 12, 31, 15, 10, 0, 0, time.UTC)
+				svc, _ := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: &fakeFrameSender{}, Store: store,
+					Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+				})
+				peer := netip.MustParseAddrPort("127.0.0.1:20180")
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+				// Lap 0: Disarm (cmd=31010) settles ACCEPTED at seq=42 (records 31010 ACCEPTED in seenAckResultMaskBySeq[42]).
+				now = now.Add(5 * time.Millisecond)
+				disarm1, _ := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+				}, peer, now), now)
+				if ent, _ := store.get(disarm1.CommandID); ent.PhaseState != PhaseConfirmed {
+					t.Fatalf("disarm1 = %+v, want PhaseConfirmed", ent)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 43, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+				// Lap 1: advance to seq=41, then HoldPosition (cmd=17) settles ACCEPTED at seq=42, overwriting Tracker.seenAckFrames[42]!
+				curSeq := uint8(43)
+				for i := 0; i < 254; i++ {
+					curSeq++
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				}
+				now = now.Add(5 * time.Millisecond)
+				hold1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition})
+				if err != nil {
+					t.Fatalf("hold1: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdNavLoiterUnlim, Result: mavcodec.MAVResultAccepted},
+				}, peer, now), now)
+				if ent, _ := store.get(hold1.CommandID); ent.PhaseState != PhaseConfirmed {
+					t.Fatalf("hold1 = %+v, want PhaseConfirmed", ent)
+				}
+
+				// Advance 190 telemetry frames to seq=232 so seq=42 is at delta = uint8(42 - 232) = 66 (in 65..128).
+				curSeq = 42
+				for i := 0; i < 190; i++ {
+					curSeq++
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				}
+				if curSeq != 232 {
+					t.Fatalf("curSeq = %d, want 232", curSeq)
+				}
+				if preOpenPendingGap {
+					// Open pending gap at seq=42 BEFORE dispatch so SeqGapCount is already incremented at dispatch.
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				}
+
+				now = now.Add(5 * time.Millisecond)
+				armRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+				if err != nil {
+					t.Fatalf("SubmitCommand Arm: %v", err)
+				}
+				now = now.Add(5 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+					Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+				}, peer, now), now)
+
+				tgtAfter, _ := tracker.ActuationTarget(1)
+				if tgtAfter.LastAckUncertain {
+					t.Fatalf("expected changed-slot delta=66 LastAckUncertain=false, got true")
+				}
+				if tgtAfter.PacketOrder >= tgtAfter.LastAckOrder {
+					t.Fatalf("expected pending gap to leave PacketOrder (%d) < LastAckOrder (%d)", tgtAfter.PacketOrder, tgtAfter.LastAckOrder)
+				}
+				entArm, _ := store.get(armRes.CommandID)
+				if entArm.PhaseState != PhaseCommitUnknown || entArm.AckResult != UnacknowledgedResult {
+					t.Fatalf("%s: Arm falsely confirmed on pending gap (PacketOrder=%d LastAckOrder=%d): %+v",
+						name, tgtAfter.PacketOrder, tgtAfter.LastAckOrder, entArm)
+				}
+			})
+		}
+	})
+
+	t.Run("signed_component_ingress_rejects_replayed_consumed_ack_and_confirms_genuine_wrapped_arm", func(t *testing.T) {
+		srv, err := natsserver.NewServer(&natsserver.Options{
+			Host:      "127.0.0.1",
+			Port:      -1,
+			JetStream: true,
+			StoreDir:  t.TempDir(),
+			NoLog:     true,
+			NoSigs:    true,
+		})
+		if err != nil {
+			t.Fatalf("natsserver.NewServer: %v", err)
+		}
+		srv.Start()
+		t.Cleanup(func() {
+			srv.Shutdown()
+			srv.WaitForShutdown()
+		})
+		if !srv.ReadyForConnections(5 * time.Second) {
+			t.Fatal("embedded NATS not ready")
+		}
+		nc, err := natsclient.NewClient(srv.ClientURL(), natsclient.WithMaxReconnects(0))
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if err := nc.Connect(ctx); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		t.Cleanup(func() { _ = nc.Close(ctx) })
+
+		var clockMu sync.Mutex
+		now := time.Date(2026, 12, 31, 15, 15, 0, 0, time.UTC)
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advanceClock := func(d time.Duration) time.Time {
+			clockMu.Lock()
+			now = now.Add(d)
+			cur := now
+			clockMu.Unlock()
+			return cur
+		}
+
+		rawKey := make([]byte, mavcodec.SigningKeySize)
+		for i := range rawKey {
+			rawKey[i] = byte(0x41 + i)
+		}
+		sigKey, err := mavcodec.NewSigningKey(rawKey)
+		if err != nil {
+			t.Fatalf("NewSigningKey: %v", err)
+		}
+
+		tmpListener, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP(alloc): %v", err)
+		}
+		udpPort := tmpListener.LocalAddr().(*net.UDPAddr).Port
+		_ = tmpListener.Close()
+
+		rawCfg, err := json.Marshal(map[string]any{
+			"skg_hz":          4,
+			"link_timeout_ms": 3000,
+			"ports": map[string]any{
+				"inputs": []map[string]any{
+					{
+						"name":     "mavlink_udp",
+						"external": true,
+						"config": map[string]any{
+							"kind":     "network",
+							"protocol": "udp",
+							"host":     "127.0.0.1",
+							"port":     udpPort,
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Marshal config: %v", err)
+		}
+
+		comp, err := mavlink.NewComponent(rawCfg, component.Dependencies{
+			NATSClient: nc,
+			Platform:   types.PlatformMeta{Org: "boxbotix", Platform: "bbops"},
+		})
+		if err != nil {
+			t.Fatalf("NewComponent: %v", err)
+		}
+		comp.SetWallClock(nowFn)
+		comp.SetMonoClock(nowFn)
+		wmStore, err := mavlink.OpenSigningWatermarkStore(t.TempDir() + "/wm.json")
+		if err != nil {
+			t.Fatalf("OpenSigningWatermarkStore: %v", err)
+		}
+		if err := comp.ConfigureSigning(mavlink.SigningConfig{
+			Key:      sigKey,
+			LinkID:   1,
+			GCSSysID: 255,
+			Store:    wmStore,
+		}); err != nil {
+			t.Fatalf("ConfigureSigning: %v", err)
+		}
+
+		store := newFakeCommandStore()
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  comp,
+			Sender:   comp,
+			Store:    store,
+			Now:      nowFn,
+			MonoNow:  nowFn,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		comp.SetActuationKeyCallbacks(svc.OnTransitionEvent, svc.OnKeyCommandAckFrame, svc.OnSessionEvicted)
+
+		if err := comp.Initialize(); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if err := comp.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = comp.Stop(context.Background()) })
+
+		vehConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		t.Cleanup(func() { _ = vehConn.Close() })
+		destAddr := net.UDPAddrFromAddrPort(comp.BoundAddr())
+
+		sigTs, err := mavcodec.SigningTimestampFromTime(nowFn())
+		if err != nil {
+			t.Fatalf("SigningTimestampFromTime: %v", err)
+		}
+		sendSigned := func(f mavcodec.Frame) []byte {
+			t.Helper()
+			sigTs += 100
+			pkt, encErr := mavcodec.EncodeSignedFrame(f, sigKey, 2, sigTs)
+			if encErr != nil {
+				t.Fatalf("EncodeSignedFrame: %v", encErr)
+			}
+			if _, wErr := vehConn.WriteToUDP(pkt, destAddr); wErr != nil {
+				t.Fatalf("WriteToUDP: %v", wErr)
+			}
+			return pkt
+		}
+		waitAccepted := func(want uint64) {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if comp.Stats().AcceptedFrames >= want {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("timed out waiting for AcceptedFrames >= %d (got %d)", want, comp.Stats().AcceptedFrames)
+		}
+
+		// 1) Admit signed sitl-local vehicle at seq=41 and advance >= 5 s past signing holdoff.
+		_ = sendSigned(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop))
+		waitAccepted(1)
+		_ = advanceClock(5500 * time.Millisecond)
+
+		// 2) Submit Disarm (31010) and confirm via signed #77 at seq=42, retaining rawAck1 bytes.
+		disarm1, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("SubmitCommand Disarm: %v", err)
+		}
+		rawAck1 := sendSigned(mavcodec.Frame{
+			Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+		})
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ent, _ := store.get(disarm1.CommandID); ent.PhaseState == PhaseConfirmed {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if ent, _ := store.get(disarm1.CommandID); ent.PhaseState != PhaseConfirmed {
+			t.Fatalf("signed disarm1 = %+v, want PhaseConfirmed", ent)
+		}
+		_ = sendSigned(makeTestVehicleHeartbeatFrame(t, 1, 43, false, mavcodec.ModeDisarmed, mavcodec.AuthorityCompanionTeleop))
+		waitAccepted(3)
+
+		// 3) Advance signed stream around wrap to seq=35, then submit Arm (31010).
+		curSeq := uint8(43)
+		acceptedGoal := uint64(3)
+		for i := 0; i < 248; i++ {
+			curSeq++
+			_ = advanceClock(2 * time.Millisecond)
+			_ = sendSigned(mavcodec.Frame{
+				Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			})
+			acceptedGoal++
+		}
+		waitAccepted(acceptedGoal)
+		if curSeq != 35 {
+			t.Fatalf("curSeq = %d, want 35", curSeq)
+		}
+
+		armRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionArm})
+		if err != nil {
+			t.Fatalf("SubmitCommand signed Arm: %v", err)
+		}
+
+		// 4) Re-inject the previously consumed signed packet rawAck1 (seq=42) through signed Component ingress:
+		// CheckInboundReplay MUST reject it (incrementing DecodeErrors) without mutating Arm out of PhasePending!
+		decErrBefore := comp.Stats().DecodeErrors
+		if _, wErr := vehConn.WriteToUDP(rawAck1, destAddr); wErr != nil {
+			t.Fatalf("WriteToUDP(rawAck1 replay): %v", wErr)
+		}
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if comp.Stats().DecodeErrors > decErrBefore {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if comp.Stats().DecodeErrors <= decErrBefore {
+			t.Fatalf("expected signed ingress to reject replayed rawAck1 (DecodeErrors stayed %d)", decErrBefore)
+		}
+		if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhasePending {
+			t.Fatalf("replayed consumed signed ACK mutated Arm: %+v, want PhasePending", ent)
+		}
+
+		// 5) Genuine fresh signed #77(31010, ACCEPTED) at wrapped seq=42 (even across skipped seqs 36..41!)
+		// passes replay verification on the same continuous LinkEpoch and settles Arm directly to PhaseConfirmed!
+		_ = sendSigned(mavcodec.Frame{
+			Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+		})
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if ent, _ := store.get(armRes.CommandID); ent.PhaseState != PhasePending {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		entArm, _ := store.get(armRes.CommandID)
+		if entArm.PhaseState != PhaseConfirmed || entArm.AckResult != int(mavcodec.MAVResultAccepted) || entArm.AckAccounted != 1 {
+			t.Fatalf("genuine wrapped signed Arm = %+v, want PhaseConfirmed AckResult=0 AckAccounted=1", entArm)
+		}
+	})
+
+	t.Run("preemption_then_unmatched_wrapped_receipt_preserves_wrap_credit_for_next_same_key_send", func(t *testing.T) {
+		tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+		store := newFakeCommandStore()
+		now := time.Date(2026, 12, 31, 15, 25, 0, 0, time.UTC)
+		svc, _ := NewService(Options{
+			Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: &fakeFrameSender{}, Store: store,
+			Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+		})
+		peer := netip.MustParseAddrPort("127.0.0.1:20181")
+		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 41, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+		// 1) Disarm #1 denied at seq=42.
+		now = now.Add(5 * time.Millisecond)
+		disarm1, _ := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
+		}, peer, now), now)
+		if ent1, _ := store.get(disarm1.CommandID); ent1.PhaseState != PhaseRejected {
+			t.Fatalf("disarm1 = %+v, want PhaseRejected", ent1)
+		}
+
+		// 2) Disarm #2 is preempted by P1 (direct-crsf-override) into detached unacked debt before its #77 arrives.
+		now = now.Add(5 * time.Millisecond)
+		disarm2, _ := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 43, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityDirectCRSFOverride), peer, now), now)
+		if ent2, _ := store.get(disarm2.CommandID); ent2.PhaseState != PhasePreempted {
+			t.Fatalf("disarm2 = %+v, want PhasePreempted", ent2)
+		}
+
+		// 3) Return to companion-teleop at seq=44 and advance lossless telemetry around wrap to seq=41.
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 44, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+		curSeq := uint8(44)
+		for i := 0; i < 253; i++ {
+			curSeq++
+			now = now.Add(2 * time.Millisecond)
+			_ = tracker.IngestFrame(mavcodec.Frame{
+				Sequence: curSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.AttitudeQuaternion{Q1: 1},
+			}, peer, now)
+		}
+
+		// 4) Unmatched wrapped receipt (seq=42, DENIED) arrives while idle (len(matches)==0):
+		// couldBeAccountedDuplicate MUST remain true so detached debt reserves wrapAckCredit=1!
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence: 42, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultDenied},
+		}, peer, now), now)
+
+		// 5) Next same-key send (Disarm #3) followed by delayed ACCEPTED at seq=43 MUST stay PhaseCommitUnknown (never PhaseConfirmed)!
+		now = now.Add(5 * time.Millisecond)
+		disarm3, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+		if err != nil {
+			t.Fatalf("disarm3: %v", err)
+		}
+		now = now.Add(5 * time.Millisecond)
+		deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+			Sequence: 43, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+			Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+		}, peer, now), now)
+		ent3, _ := store.get(disarm3.CommandID)
+		if ent3.PhaseState != PhaseCommitUnknown || ent3.AckResult != UnacknowledgedResult {
+			t.Fatalf("disarm3 falsely confirmed after preemption + unmatched wrapped receipt: %+v, want PhaseCommitUnknown", ent3)
+		}
+	})
+
+	t.Run("p4_mcu_failsafe_exempts_eligible_disarm_at_reservation_and_both_arrival_orders_while_p1_and_link_lost_preempt", func(t *testing.T) {
+		peer := netip.MustParseAddrPort("127.0.0.1:20182")
+
+		// 1) Reservation during store.Create: P4 heartbeat edge keeps eligible Disarm active (1 #76 sent -> confirmed)
+		// while preempting HoldPosition prior to send (0 #76 sent -> PhasePreempted).
+		t.Run("p4_during_reservation_exempts_disarm_and_preempts_hold", func(t *testing.T) {
+			tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+			sender := &fakeFrameSender{}
+			store := newFakeCommandStore()
+			now := time.Date(2026, 12, 31, 15, 30, 0, 0, time.UTC)
+			svc, _ := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: sender, Store: store,
+				Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+			})
+			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 1, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+
+			var holdCreateID string
+			store.afterCreate = func(cmd CommandEntity) {
+				holdCreateID = cmd.ID
+				now = now.Add(2 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 2, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityMCUFailsafe), peer, now), now)
+			}
+			if _, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionHoldPosition}); err == nil {
+				t.Fatal("expected HoldPosition to fail with authority_preempted when P4 hits during Create")
+			}
+			store.afterCreate = nil
+			if entHold, _ := store.get(holdCreateID); entHold.PhaseState != PhasePreempted || sender.countByMsgID(mavcodec.MsgIDCommandLong) != 0 {
+				t.Fatalf("HoldPosition after reservation P4 = (%+v, sent=%d), want PhasePreempted sent=0", entHold, sender.countByMsgID(mavcodec.MsgIDCommandLong))
+			}
+
+			// Now Disarm is submitted and another P4 edge (e.g. CompanionTrunkHealthy/Armed edge under P4) fires during Create!
+			store.afterCreate = func(_ CommandEntity) {
+				now = now.Add(2 * time.Millisecond)
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 3, false, mavcodec.ModeDisarmed, mavcodec.AuthorityMCUFailsafe), peer, now), now)
+			}
+			disarmRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+			store.afterCreate = nil
+			if err != nil {
+				t.Fatalf("eligible Disarm aborted by reservation P4 edge: %v", err)
+			}
+			if got := sender.countByMsgID(mavcodec.MsgIDCommandLong); got != 1 {
+				t.Fatalf("Disarm CommandLong count = %d, want 1", got)
+			}
+			now = now.Add(2 * time.Millisecond)
+			deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+				Sequence: 4, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+				Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+			}, peer, now), now)
+			if ent, _ := store.get(disarmRes.CommandID); ent.PhaseState != PhaseConfirmed || ent.AckResult != int(mavcodec.MAVResultAccepted) {
+				t.Fatalf("Disarm after reservation P4 + ACCEPTED = %+v, want PhaseConfirmed", ent)
+			}
+		})
+
+		// 2) Both P4 arrival orders while in flight:
+		// (a) early #77(ACCEPTED) during SendFrame + queued P4 disarmed heartbeat waiting on egressGate;
+		// (b) P4 disarmed heartbeat arriving first while dispatchSent, followed by #77(ACCEPTED), while active #84 teleop is revoked!
+		for _, ackDuringSend := range []bool{true, false} {
+			name := "p4_heartbeat_before_ack_in_flight"
+			if ackDuringSend {
+				name = "early_ack_during_send_with_queued_p4_heartbeat"
+			}
+			t.Run(name, func(t *testing.T) {
+				tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+				sender := &fakeFrameSender{}
+				store := newFakeCommandStore()
+				now := time.Date(2026, 12, 31, 15, 35, 0, 0, time.UTC)
+				svc, _ := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: sender, Store: store,
+					Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+				})
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 10, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+				if _, err := svc.SubmitTeleop(ctx, TeleopRequest{SysID: 1, Session: "s-p4", Seq: 1, Vx: 1.0, Engage: true}); err != nil {
+					t.Fatalf("SubmitTeleop engage: %v", err)
+				}
+				if !svc.HasActiveLease(1) {
+					t.Fatal("expected active teleop lease before P4")
+				}
+
+				var p4Done chan struct{}
+				if ackDuringSend {
+					p4Done = make(chan struct{})
+					sender.onSend = func(f mavcodec.Frame, _ netip.AddrPort) error {
+						if cl, ok := f.Message.(mavcodec.CommandLong); ok && cl.Command == mavcodec.MAVCmdUser1 {
+							outAck := tracker.IngestFrame(mavcodec.Frame{
+								Sequence: 11, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+								Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+							}, peer, now)
+							deliverTrackerOutcome(svc, outAck, now)
+							outHB := tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 12, false, mavcodec.ModeDisarmed, mavcodec.AuthorityMCUFailsafe), peer, now)
+							go func() {
+								deliverTrackerOutcome(svc, outHB, now)
+								close(p4Done)
+							}()
+							time.Sleep(5 * time.Millisecond)
+						}
+						return nil
+					}
+				}
+
+				disarmRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+				sender.onSend = nil
+				if err != nil {
+					t.Fatalf("SubmitCommand Disarm: %v", err)
+				}
+				if ackDuringSend {
+					<-p4Done
+				} else {
+					now = now.Add(5 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 11, false, mavcodec.ModeDisarmed, mavcodec.AuthorityMCUFailsafe), peer, now), now)
+					if entMid, _ := store.get(disarmRes.CommandID); entMid.PhaseState != PhasePending {
+						t.Fatalf("Disarm preempted by in-flight P4 heartbeat before ACK: %+v, want PhasePending", entMid)
+					}
+					now = now.Add(5 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+						Sequence: 12, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+					}, peer, now), now)
+				}
+
+				if svc.HasActiveLease(1) || !svc.IsPreempted(1) {
+					t.Fatalf("expected P4 to revoke teleop lease and latch preemption: lease=%v preempted=%v", svc.HasActiveLease(1), svc.IsPreempted(1))
+				}
+				entFinal, _ := store.get(disarmRes.CommandID)
+				if entFinal.PhaseState != PhaseConfirmed || entFinal.AckResult != int(mavcodec.MAVResultAccepted) {
+					t.Fatalf("%s: Disarm final = %+v, want PhaseConfirmed AckResult=0", name, entFinal)
+				}
+			})
+		}
+
+		// 3) P1 (direct-crsf-override) and link_lost independently preempt ActionDisarm (both at reservation and in flight).
+		for _, mode := range []string{"p1_during_reservation_pulse", "p1_in_flight", "link_lost_in_flight"} {
+			t.Run(mode, func(t *testing.T) {
+				tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+				sender := &fakeFrameSender{}
+				store := newFakeCommandStore()
+				now := time.Date(2026, 12, 31, 15, 40, 0, 0, time.UTC)
+				svc, _ := NewService(Options{
+					Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: sender, Store: store,
+					Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+				})
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 20, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityMCUFailsafe), peer, now), now)
+
+				var createdID string
+				if mode == "p1_during_reservation_pulse" {
+					store.afterCreate = func(cmd CommandEntity) {
+						createdID = cmd.ID
+						now = now.Add(2 * time.Millisecond)
+						deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 21, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityDirectCRSFOverride), peer, now), now)
+						now = now.Add(2 * time.Millisecond)
+						deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 22, true, mavcodec.ModeTeleopVelocity, mavcodec.AuthorityCompanionTeleop), peer, now), now)
+					}
+					if _, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm}); err == nil {
+						t.Fatal("expected reservation P1 -> P2 pulse to abort Disarm prior to send")
+					}
+					store.afterCreate = nil
+					ent, _ := store.get(createdID)
+					if ent.PhaseState != PhasePreempted || sender.countByMsgID(mavcodec.MsgIDCommandLong) != 0 {
+						t.Fatalf("%s: Disarm = (%+v, sent=%d), want PhasePreempted sent=0", mode, ent, sender.countByMsgID(mavcodec.MsgIDCommandLong))
+					}
+					return
+				}
+
+				disarmRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+				if err != nil {
+					t.Fatalf("SubmitCommand emergency P4 Disarm: %v", err)
+				}
+				switch mode {
+				case "p1_in_flight":
+					now = now.Add(5 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, 21, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityDirectCRSFOverride), peer, now), now)
+				case "link_lost_in_flight":
+					now = now.Add(4 * time.Second)
+					for _, ev := range tracker.EvaluateSilence(now) {
+						svc.OnTransitionEvent(ev)
+					}
+				}
+				ent, _ := store.get(disarmRes.CommandID)
+				if ent.PhaseState != PhasePreempted {
+					t.Fatalf("%s: Disarm = %+v, want PhasePreempted", mode, ent)
+				}
+			})
+		}
+	})
+
+	t.Run("generated_multi_wrap_history_matches_independent_reference_model", func(t *testing.T) {
+		var (
+			sawLoopbackWrapConfirm    int
+			sawLoopbackGapWrapUnknown int
+			sawPendingGapWrapUnknown  int
+			sawNonLoopbackWrapUnknown int
+			sawP4DisarmSurvived       int
+			sawP1DisarmPreempted      int
+		)
+
+		for seed := int64(1); seed <= 24; seed++ {
+			rng := rand.New(rand.NewSource(seed))
+			isLoopback := seed%3 != 0
+			peer := netip.MustParseAddrPort("127.0.0.1:20190")
+			if !isLoopback {
+				peer = netip.MustParseAddrPort("192.0.2.1:20190")
+			}
+
+			tracker, _ := mavlink.NewTracker("boxbotix", "bbops")
+			store := newFakeCommandStore()
+			now := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+			svc, _ := NewService(Options{
+				Org: "boxbotix", Platform: "bbops", Targets: tracker, Sender: &fakeFrameSender{}, Store: store,
+				Now: func() time.Time { return now }, MonoNow: func() time.Time { return now },
+			})
+
+			seq := uint8(1)
+			armed := true
+			auth := mavcodec.AuthorityCompanionTeleop
+			deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, armed, mavcodec.ModeTeleopVelocity, auth), peer, now), now)
+
+			var seenSeqMask [256]uint64
+			for step := 0; step < 36; step++ {
+				// Advance 255 frames (1 full wrap) with optional controlled drops before dispatch so seq collisions occur repeatedly.
+				preDrop := rng.Intn(4) == 0
+				for i := 0; i < 254; i++ {
+					seq++
+					if preDrop && i == 20 {
+						continue
+					}
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				}
+				seq++
+				now = now.Add(2 * time.Millisecond)
+				// Ensure vehicle state allows ActionDisarm (armed companion-teleop or armed mcu-failsafe).
+				auth = mavcodec.AuthorityCompanionTeleop
+				if rng.Intn(3) == 0 {
+					auth = mavcodec.AuthorityMCUFailsafe
+				}
+				armed = true
+				deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, armed, mavcodec.ModeHoldPosition, auth), peer, now), now)
+				// Corroborate pre-dispatch heartbeat with one #31 attitude frame (matching 80 Hz kinematics) so any
+				// wrap-held CompanionTeleop heartbeat resolves before measuring dispatch baseline.
+				seq++
+				now = now.Add(2 * time.Millisecond)
+				_ = tracker.IngestFrame(mavcodec.Frame{
+					Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.AttitudeQuaternion{Q1: 1},
+				}, peer, now)
+
+				tgtAtSend, _ := tracker.ActuationTarget(1)
+
+				now = now.Add(3 * time.Millisecond)
+				cmdRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 1, Action: ActionDisarm})
+				if err != nil {
+					t.Fatalf("seed=%d step=%d SubmitCommand Disarm: %v", seed, step, err)
+				}
+
+				// Optionally inject an in-flight P4 edge before #77 (P1 preemption tested on final step of seed).
+				edgeChoice := rng.Intn(6)
+				if edgeChoice == 1 {
+					seq++
+					now = now.Add(2 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, false, mavcodec.ModeDisarmed, mavcodec.AuthorityMCUFailsafe), peer, now), now)
+					if entMid, _ := store.get(cmdRes.CommandID); entMid.PhaseState != PhasePending {
+						t.Fatalf("seed=%d step=%d P4 edge preempted Disarm: %+v", seed, step, entMid)
+					}
+					sawP4DisarmSurvived++
+				}
+
+				if step == 35 && seed%4 == 0 {
+					seq++
+					now = now.Add(2 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(makeTestVehicleHeartbeatFrame(t, 1, seq, true, mavcodec.ModeHoldPosition, mavcodec.AuthorityDirectCRSFOverride), peer, now), now)
+					if entP1, _ := store.get(cmdRes.CommandID); entP1.PhaseState != PhasePreempted {
+						t.Fatalf("seed=%d final P1 failed to preempt Disarm: %+v", seed, entP1)
+					}
+					sawP1DisarmPreempted++
+					break
+				}
+
+				ackResult := mavcodec.MAVResultAccepted
+				if rng.Intn(3) == 0 {
+					ackResult = mavcodec.MAVResultDenied
+				}
+				resBit := uint64(1) << ackResult
+				postGapKind := rng.Intn(5) // 0,1,2: lossless (+1); 3: +2 gap (lose 1); 4: +65..128 pending gap
+				var ackSeq uint8
+				switch postGapKind {
+				case 3:
+					ackSeq = seq + 2
+				case 4:
+					ackSeq = seq + 70
+					for d := uint8(65); d <= 128; d++ {
+						cand := seq + d
+						if (seenSeqMask[cand] & resBit) != 0 {
+							ackSeq = cand
+							break
+						}
+					}
+				default:
+					ackSeq = seq + 1
+				}
+				hadSameSeqResult := (seenSeqMask[ackSeq] & resBit) != 0
+				seenSeqMask[ackSeq] |= resBit
+
+				now = now.Add(3 * time.Millisecond)
+				outAck := tracker.IngestFrame(mavcodec.Frame{
+					Sequence: ackSeq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+					Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: ackResult},
+				}, peer, now)
+				tgtAtAck, _ := tracker.ActuationTarget(1)
+				deliverTrackerOutcome(svc, outAck, now)
+
+				wantWrapAmbiguous := hadSameSeqResult && (!isLoopback || postGapKind == 3 || postGapKind == 4)
+				if postGapKind == 4 {
+					// Resolve pending gap with next sequential telemetry packet so stream head advances cleanly for next step.
+					seq = ackSeq + 1
+					now = now.Add(2 * time.Millisecond)
+					_ = tracker.IngestFrame(mavcodec.Frame{
+						Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.AttitudeQuaternion{Q1: 1},
+					}, peer, now)
+				} else {
+					seq = ackSeq
+				}
+
+				ent, _ := store.get(cmdRes.CommandID)
+				if wantWrapAmbiguous {
+					if ent.PhaseState != PhaseCommitUnknown || ent.AckResult != UnacknowledgedResult {
+						t.Fatalf("seed=%d step=%d gapKind=%d loopback=%v: got %+v, want PhaseCommitUnknown", seed, step, postGapKind, isLoopback, ent)
+					}
+					if !isLoopback {
+						sawNonLoopbackWrapUnknown++
+					} else if postGapKind == 3 {
+						sawLoopbackGapWrapUnknown++
+					} else if postGapKind == 4 {
+						sawPendingGapWrapUnknown++
+					}
+					// Settle the wrap-held command with a second receipt at an unseen ACCEPTED sequence slot so next step begins with zero unresolved debt!
+					for (seenSeqMask[seq+1] & (uint64(1) << mavcodec.MAVResultAccepted)) != 0 {
+						seq++
+						now = now.Add(2 * time.Millisecond)
+						_ = tracker.IngestFrame(mavcodec.Frame{
+							Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+							Message: mavcodec.AttitudeQuaternion{Q1: 1},
+						}, peer, now)
+					}
+					seq++
+					now = now.Add(2 * time.Millisecond)
+					deliverTrackerOutcome(svc, tracker.IngestFrame(mavcodec.Frame{
+						Sequence: seq, SystemID: 1, ComponentID: mavcodec.CompIDAutopilot1,
+						Message: mavcodec.CommandAck{Command: mavcodec.MAVCmdUser1, Result: mavcodec.MAVResultAccepted},
+					}, peer, now), now)
+					seenSeqMask[seq] |= uint64(1) << mavcodec.MAVResultAccepted
+					if entResolved, _ := store.get(cmdRes.CommandID); entResolved.PhaseState != PhaseConfirmed {
+						t.Fatalf("seed=%d step=%d second receipt failed to settle wrap-held command: %+v", seed, step, entResolved)
+					}
+				} else {
+					wantPhase := PhaseConfirmed
+					if ackResult != mavcodec.MAVResultAccepted {
+						wantPhase = PhaseRejected
+					}
+					if ent.PhaseState != wantPhase || ent.AckResult != int(ackResult) {
+						t.Fatalf("seed=%d step=%d gapKind=%d loopback=%v hadSame=%v ackSeq=%d outAck=%v sendOrder=%d sendGaps=%d ackOrder=%d pktOrder=%d ackGaps=%d ackUnc=%v: got %+v, want phase=%s res=%d",
+							seed, step, postGapKind, isLoopback, hadSameSeqResult, ackSeq, outAck.CommandAck != nil,
+							tgtAtSend.PacketOrder, tgtAtSend.SeqGapCount, tgtAtAck.LastAckOrder, tgtAtAck.PacketOrder, tgtAtAck.SeqGapCount, tgtAtAck.LastAckUncertain,
+							ent, wantPhase, ackResult)
+					}
+					if hadSameSeqResult && isLoopback {
+						sawLoopbackWrapConfirm++
+					}
+				}
+			}
+		}
+
+		if sawLoopbackWrapConfirm == 0 || sawLoopbackGapWrapUnknown == 0 || sawPendingGapWrapUnknown == 0 ||
+			sawNonLoopbackWrapUnknown == 0 || sawP4DisarmSurvived == 0 || sawP1DisarmPreempted == 0 {
+			t.Fatalf("insufficient boundary reach: confirm=%d gapUnknown=%d pendingUnknown=%d nonLoopbackUnknown=%d p4Survived=%d p1Preempt=%d",
+				sawLoopbackWrapConfirm, sawLoopbackGapWrapUnknown, sawPendingGapWrapUnknown, sawNonLoopbackWrapUnknown, sawP4DisarmSurvived, sawP1DisarmPreempted)
+		}
+	})
 }
