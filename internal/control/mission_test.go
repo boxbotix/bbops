@@ -4825,3 +4825,191 @@ func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *tes
 		}
 	})
 }
+
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+func TestMissionUploadTokenBoundsRepeatedItemsAndSizeCapLatency(t *testing.T) {
+	// 1. Exact int64 token byte-length (32 vs 33) and signed decimal exponent (±19 vs ±20) boundaries.
+	acceptedInt64 := []struct {
+		tok  string
+		want int64
+	}{
+		{"-9223372036854775808.00000000000", math.MinInt64}, // exact len == 32
+		{"9223372036854775807.000000000000", math.MaxInt64}, // exact len == 32
+		{"0.1e19", 1_000_000_000_000_000_000},               // exact exp == +19, lowercase 'e'
+		{"0.1E+19", 1_000_000_000_000_000_000},              // exact exp == +19, uppercase 'E' and '+'
+		{"-0.9e19", -9_000_000_000_000_000_000},             // exact exp == +19, negative mantissa
+		{"10000000000000000000e-19", 1},                     // exact exp == -19
+		{"0e-19", 0},                                        // exact exp == -19 on zero
+		{"0E+10", 0},                                        // '0' digit in exponent
+	}
+	for _, tc := range acceptedInt64 {
+		got, ok := parseExactJSONInt64Token(tc.tok, math.MinInt64, math.MaxInt64)
+		if !ok || got != tc.want {
+			t.Fatalf("parseExactJSONInt64Token(%q) = (%d, %v), want (%d, true)", tc.tok, got, ok, tc.want)
+		}
+	}
+	rejectedInt64 := []string{
+		"-9223372036854775808.000000000000", // len == 33 (> 32)
+		"0.0000000000000000000000000000000", // len == 33 (> 32), mathematically 0 if Rat.SetString ran
+		"0e20",                              // exp == +20 (> 19), mathematically 0 if Rat.SetString ran
+		"0E+20",                             // exp == +20 with uppercase 'E' and '+'
+		"0e-20",                             // exp == -20 (< -19), mathematically 0 if Rat.SetString ran
+		"0e29",                              // '9' digit in rejected exponent
+		"1e999999999",
+		"1e-999999999",
+	}
+	for _, tok := range rejectedInt64 {
+		if got, ok := parseExactJSONInt64Token(tok, math.MinInt64, math.MaxInt64); ok || got != 0 {
+			t.Fatalf("parseExactJSONInt64Token(%q) = (%d, %v), want (0, false)", tok, got, ok)
+		}
+	}
+
+	// Set up an admitted healthy Rover target so any upload escaping validation would transmit #44 UDP frames.
+	baseNow := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+	targets := newFakeTargetSource()
+	sender := &fakeFrameSender{}
+	store := newFakeCommandStore()
+	svc, err := NewService(Options{
+		Org:                  "boxbotix",
+		Platform:             "bbops",
+		Targets:              targets,
+		Sender:               sender,
+		Store:                store,
+		Now:                  func() time.Time { return baseNow },
+		TeleopLeaseTTL:       200 * time.Millisecond,
+		GCSHeartbeatInterval: time.Second,
+		MissionRetryInterval: 50 * time.Millisecond,
+		MissionStepTimeout:   250 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	loopPeer := netip.MustParseAddrPort("127.0.0.1:19475")
+	vkey2, err := uxsvocab.FormatVehicleKey(loopPeer, 2)
+	if err != nil {
+		t.Fatalf("FormatVehicleKey: %v", err)
+	}
+	targets.set(mavlink.ActuationTarget{
+		VehicleKey:              vkey2,
+		SessionGen:              1,
+		SysID:                   2,
+		EntityID:                "boxbotix.bbops.robotics.uxs.vehicle." + vkey2,
+		Domain:                  uxsvocab.DomainRover,
+		Authority:               uxsvocab.AuthorityCompanionTeleop,
+		CompanionMode:           uxsvocab.ModeTeleopVelocity,
+		LinkTier:                uxsvocab.LinkTierSITLLocal,
+		Armed:                   true,
+		HasAttitude:             true,
+		PeerAddr:                loopPeer,
+		LinkEpoch:               1,
+		PacketOrder:             10,
+		HeartbeatObservedUnixNs: baseNow.UnixNano(),
+	})
+
+	assertUploadError := func(name, body, wantCode, wantSubstr string, maxElapsed time.Duration) {
+		t.Helper()
+		before := len(sender.snapshot())
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, MissionUploadFrontDoorPath, strings.NewReader(body))
+		start := time.Now()
+		svc.ServeMissionUpload(rec, req, context.Background())
+		elapsed := time.Since(start)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: HTTP status = %d body=%s, want 400", name, rec.Code, rec.Body.String())
+		}
+		var env Envelope[MissionUploadResult]
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.OK || env.Error == nil {
+			t.Fatalf("%s: decode error envelope: err=%v body=%s", name, err, rec.Body.String())
+		}
+		if env.Error.Code != wantCode || (wantSubstr != "" && !strings.Contains(env.Error.Message, wantSubstr)) {
+			t.Fatalf("%s: error = %+v, want code=%q containing %q", name, env.Error, wantCode, wantSubstr)
+		}
+		if maxElapsed > 0 && elapsed >= maxElapsed {
+			t.Fatalf("%s: elapsed = %v, want < %v", name, elapsed, maxElapsed)
+		}
+		if sent := len(sender.snapshot()) - before; sent != 0 {
+			t.Fatalf("%s: transmitted %d UDP frames, want 0", name, sent)
+		}
+	}
+
+	// 2. Pre-decode 128-item cap and null/non-array items handling:
+	//    129 null elements fail with 400 mission_no_space BEFORE MissionWaypoint.UnmarshalJSON runs
+	//    (whereas 1 null element fails MissionWaypoint.UnmarshalJSON with 400 invalid_json).
+	null129 := make([]string, MaxMissionWaypoints+1)
+	for i := range null129 {
+		null129[i] = "null"
+	}
+	assertUploadError("null_items_field", `{"sysid":2,"items":null}`, "mission_invalid", "MAV_MISSION_INVALID", 0)
+	assertUploadError("non_array_items_field", `{"sysid":2,"items":"not-an-array"}`, "invalid_json", "", 0)
+	assertUploadError("single_null_waypoint", `{"sysid":2,"items":[null]}`, "invalid_json", "expected JSON waypoint object", 0)
+	assertUploadError("over_128_null_elements_before_item_decode", `{"sysid":2,"items":[`+strings.Join(null129, ",")+`]}`, "mission_no_space", "MAV_MISSION_NO_SPACE", 0)
+
+	// 3. Repeated "items" fields: strict error from the first occurrence is preserved even when a valid "items" follows.
+	validPlanJSON := `[{"lat_e7":377749000,"lon_e7":-1224194000,"alt_m":0}]`
+	assertUploadError(
+		"repeated_items_null_then_valid",
+		`{"sysid":2,"items":[null],"items":`+validPlanJSON+`}`,
+		"invalid_json",
+		"expected JSON waypoint object",
+		0,
+	)
+	assertUploadError(
+		"repeated_items_129_then_valid",
+		`{"sysid":2,"items":[`+strings.Join(null129, ",")+`],"items":`+validPlanJSON+`}`,
+		"mission_no_space",
+		"MAV_MISSION_NO_SPACE",
+		0,
+	)
+
+	// 4. Exact 64 KiB size-cap (MaxMissionUploadBodyBytes == 65,536) oversized-exponent bodies (< 50 ms):
+	//    (a) > 128 items packed with oversized exponents up to 65,536 bytes -> 400 mission_no_space in < 50 ms.
+	const overCapItem = `{"seq":1e999999999,"lat_e7":1e999999999,"lon_e7":-1e999999999,"alt_m":0}`
+	const prefix = `{"sysid":2,"items":[`
+	const suffix = `]}`
+	var bOver strings.Builder
+	bOver.Grow(MaxMissionUploadBodyBytes)
+	bOver.WriteString(prefix)
+	overCount := 0
+	for {
+		sep := ""
+		if overCount > 0 {
+			sep = ","
+		}
+		if bOver.Len()+len(sep)+len(overCapItem)+len(suffix) > MaxMissionUploadBodyBytes {
+			break
+		}
+		bOver.WriteString(sep)
+		bOver.WriteString(overCapItem)
+		overCount++
+	}
+	if overCount <= MaxMissionWaypoints {
+		t.Fatalf("over-cap 64 KiB builder packed %d items, want > %d", overCount, MaxMissionWaypoints)
+	}
+	bOver.WriteString(strings.Repeat(" ", MaxMissionUploadBodyBytes-bOver.Len()-len(suffix)))
+	bOver.WriteString(suffix)
+	overCapBody64 := bOver.String()
+	if len(overCapBody64) != MaxMissionUploadBodyBytes {
+		t.Fatalf("len(overCapBody64) = %d, want exact %d", len(overCapBody64), MaxMissionUploadBodyBytes)
+	}
+	assertUploadError("size_cap_64kib_over_128_huge_exp", overCapBody64, "mission_no_space", "MAV_MISSION_NO_SPACE", 50*time.Millisecond)
+
+	//    (b) <= 128 items (exact 128 items -> per-item UnmarshalJSON runs on all 384 integer tokens)
+	//        carrying huge exponents and oversized digit runs at exact 65,536 bytes -> 400 in < 50 ms.
+	const withinCapExpItem = `{"seq":1e500000,"lat_e7":1e999999999,"lon_e7":-1e-999999999,"alt_m":0}`
+	longDigits := "1" + strings.Repeat("0", 4096)
+	withinCapLongItem := `{"seq":` + longDigits + `,"lat_e7":` + longDigits + `,"lon_e7":-` + longDigits + `,"alt_m":0}`
+	withinItems := make([]string, MaxMissionWaypoints)
+	withinItems[0] = withinCapLongItem
+	for i := 1; i < MaxMissionWaypoints; i++ {
+		withinItems[i] = withinCapExpItem
+	}
+	rawWithin := prefix + strings.Join(withinItems, ",")
+	if len(rawWithin)+len(suffix) > MaxMissionUploadBodyBytes {
+		t.Fatalf("within-cap payload length %d exceeds %d", len(rawWithin)+len(suffix), MaxMissionUploadBodyBytes)
+	}
+	withinCapBody64 := rawWithin + strings.Repeat(" ", MaxMissionUploadBodyBytes-len(rawWithin)-len(suffix)) + suffix
+	if len(withinCapBody64) != MaxMissionUploadBodyBytes {
+		t.Fatalf("len(withinCapBody64) = %d, want exact %d", len(withinCapBody64), MaxMissionUploadBodyBytes)
+	}
+	assertUploadError("size_cap_64kib_128_items_huge_exp", withinCapBody64, "mission_invalid_sequence", "MAV_MISSION_INVALID_SEQUENCE", 50*time.Millisecond)
+}

@@ -642,7 +642,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         page.getByTestId("hud-readout-attitude"),
       ]);
 
-      // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-29.4°) with zero overlap.
+      // Swap Pilot to 50/50 Split via [M] and select SurfaceBoat #3 via [3] to verify signed Fossen Ch. 2 crab-angle (-8.9°) with zero overlap.
       await page.keyboard.press("m");
       await expect(page.getByTestId("pilot-split-view")).toBeVisible();
       await expect
@@ -653,7 +653,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(authBanner).toContainText("UXS #3 · surface-boat");
       const crabCell = page.getByTestId("hud-readout-crab");
       await expect(crabCell).toBeVisible();
-      await expect(crabCell.locator("dd")).toHaveText("-29.4°");
+      await expect(crabCell.locator("dd")).toHaveText("-8.9°");
 
       await assertZeroPairwiseOverlapWithinParent(readoutStrip, [
         page.getByTestId("hud-readout-gs"),

@@ -179,6 +179,9 @@ func isJSONNumberStart(tok string) bool {
 }
 
 func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
+	if exceedsJSONIntTokenBounds(s, maxInt64JSONTokenLen, maxInt64JSONTokenExp) {
+		return 0, false
+	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() || !r.Num().IsInt64() {
 		return 0, false
@@ -188,6 +191,45 @@ func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+func missionNoSpaceError(count int) *ControlError {
+	return &ControlError{
+		Status:  http.StatusBadRequest,
+		Code:    "mission_no_space",
+		Message: fmt.Sprintf("mission upload waypoint count %d exceeds %d (MAV_MISSION_NO_SPACE)", count, MaxMissionWaypoints),
+	}
+}
+
+type wireMissionWaypoints []MissionWaypoint
+
+func (s *wireMissionWaypoints) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
+		return err
+	}
+	if len(rawItems) > MaxMissionWaypoints {
+		return missionNoSpaceError(len(rawItems))
+	}
+	decoded := make([]MissionWaypoint, len(rawItems))
+	for i, rawItem := range rawItems {
+		if err := json.Unmarshal(rawItem, &decoded[i]); err != nil {
+			return err
+		}
+	}
+	*s = decoded
+	return nil
+}
+
+type wireMissionUploadRequest struct {
+	VehicleID string               `json:"vehicle_id,omitempty"`
+	SysID     uint8                `json:"sysid,omitempty"`
+	Items     wireMissionWaypoints `json:"items"`
 }
 
 // MissionUploadRequest is the JSON payload for POST /control/mission/upload.
@@ -436,11 +478,7 @@ func validateMissionWaypoints(sysid uint8, items []MissionWaypoint) ([]mavcodec.
 		}
 	}
 	if len(items) > MaxMissionWaypoints {
-		return nil, &ControlError{
-			Status:  http.StatusBadRequest,
-			Code:    "mission_no_space",
-			Message: fmt.Sprintf("mission upload waypoint count %d exceeds %d (MAV_MISSION_NO_SPACE)", len(items), MaxMissionWaypoints),
-		}
+		return nil, missionNoSpaceError(len(items))
 	}
 
 	out := make([]mavcodec.MissionItemInt, 0, len(items))
@@ -2284,14 +2322,18 @@ func (s *Service) ClearMission(ctx context.Context, req MissionClearRequest) (Mi
 
 // ServeMissionUpload handles POST /control/mission/upload (<= 64 KiB JSON body).
 func (s *Service) ServeMissionUpload(w http.ResponseWriter, r *http.Request, shutdownCtx context.Context) {
-	var req MissionUploadRequest
-	if !decodeStrictBodyWithLimit(w, r, MaxMissionUploadBodyBytes, "64 KiB", &req) {
+	var wire wireMissionUploadRequest
+	if !decodeStrictBodyWithLimit(w, r, MaxMissionUploadBodyBytes, "64 KiB", &wire) {
 		return
 	}
 	reqCtx, cleanup := bindShutdownContext(r.Context(), shutdownCtx)
 	defer cleanup()
 
-	res, err := s.UploadMission(reqCtx, req)
+	res, err := s.UploadMission(reqCtx, MissionUploadRequest{
+		VehicleID: wire.VehicleID,
+		SysID:     wire.SysID,
+		Items:     []MissionWaypoint(wire.Items),
+	})
 	if err != nil {
 		writeControlFailure[MissionUploadResult](w, err)
 		return
