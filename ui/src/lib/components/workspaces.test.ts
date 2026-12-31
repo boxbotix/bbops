@@ -17244,4 +17244,548 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       skgStore.disconnect();
     }
   });
+
+  // spec: cop-ui / Three-step sans/mono typography, control-role grammar, WCAG 2.2 AA Dark and Daylight themes, target sizing, and single-task narrow layout
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("leads Vehicle toolbar with Mission while keeping Fleet order and single-row focus scroll, preserves MissionPlannerDrawer inputs and in-flight transfer notices across map -> video -> map, and keeps Draw Area and active Pause in view without moving page scroll (#180)", async () => {
+    let clockMs = Date.parse("2026-12-31T18:00:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const roverKey = "v4-127-0-0-1-p14562-s2";
+    const roverId = `boxbotix.local.robotics.uxs.vehicle.${roverKey}`;
+    let rev = 1;
+    const putRover = (missionPredicates: Record<string, unknown>) => {
+      const obsIso = new Date(clockMs - 5).toISOString();
+      const base = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "autonomous-velocity",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 0,
+          ...missionPredicates,
+        },
+        { vehicleKey: roverKey, observedAt: obsIso },
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: base.id,
+          revision: rev++,
+          payload: base,
+        }),
+      );
+    };
+
+    putRover({
+      "uxs.mission.state": "not-started",
+      "uxs.mission.seq": 0,
+      "uxs.mission.total": 4,
+    });
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    const deferredClears: Array<{
+      readonly req: ControlMissionClearRequest;
+      resolve: (
+        resp: Awaited<ReturnType<NonNullable<ControlClient["clearMission"]>>>,
+      ) => void;
+    }> = [];
+
+    const controlClient: ControlClient = {
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            lease_active: !req.stop,
+            expires_ms: clockMs + 240,
+          },
+        };
+      },
+      async submitCommand(req) {
+        return {
+          ok: true,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.r180-${rev++}`,
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            cmd_id: req.action === "mission-start" ? 300 : 193,
+            action: req.action,
+            phase: "confirmed",
+            ack_result: 0,
+            detail: "accepted",
+            issued_ms: clockMs,
+          },
+        };
+      },
+      async uploadMission(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+            count: req.items.length,
+            commit_after: new Date(clockMs).toISOString(),
+          },
+        };
+      },
+      clearMission(req) {
+        return new Promise((resolve) => {
+          deferredClears.push({ req, resolve });
+        });
+      },
+    };
+
+    const origSrcObjectDesc = Object.getOwnPropertyDescriptor(
+      HTMLMediaElement.prototype,
+      "srcObject",
+    );
+    const assignedSrcMap = new WeakMap<HTMLMediaElement, unknown>();
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      configurable: true,
+      get(this: HTMLMediaElement) {
+        return assignedSrcMap.get(this) ?? null;
+      },
+      set(this: HTMLMediaElement, v: unknown) {
+        assignedSrcMap.set(this, v);
+      },
+    });
+    const syntheticStream = { id: "whep-rover-2" } as unknown as MediaStream;
+    const videoStore: VideoStreamStore = {
+      status: "live",
+      hasConfiguredStream: true,
+      mediaStream: syntheticStream,
+      setSurfaceActive() {},
+      reconcileSelection() {},
+      pause() {},
+      resume() {},
+      dispose() {},
+    };
+
+    const scrollIntoViewCalls: HTMLElement[] = [];
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+      scrollIntoViewCalls.push(this);
+    };
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+    viewportStore.selectEntity(roverId);
+    const shellApp = mount(WorkspaceShell, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        videoStore,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    const flushMicro = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    };
+
+    try {
+      // (a) Fleet (CopWorkspace) keeps Show fleet first and omits Mission; Vehicle (PilotWorkspace) puts Mission first and keeps native single-row focus scroll on Draw and Copilot.
+      const fleetToolbarBtns = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>(
+          ".viewport-toolbar-row button.chip",
+        ),
+      );
+      expect(fleetToolbarBtns[0]?.getAttribute("data-testid")).toBe(
+        "show-fleet-btn",
+      );
+      expect(
+        hostEl.querySelector('[data-testid="mission-drawer-toggle"]'),
+      ).toBeNull();
+
+      viewportStore.setWorkspace("pilot");
+      flushSync();
+      // Live WHEP starts PilotWorkspace in video surface mode; switch to Show Map.
+      const surfaceToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="pilot-surface-toggle"]',
+      )!;
+      expect(surfaceToggle.textContent?.trim()).toBe("Show Map");
+      surfaceToggle.click();
+      flushSync();
+
+      const vehicleToolbarBtns = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>(
+          ".viewport-toolbar-row button.chip",
+        ),
+      );
+      expect(vehicleToolbarBtns[0]?.getAttribute("data-testid")).toBe(
+        "mission-drawer-toggle",
+      );
+      expect(vehicleToolbarBtns[1]?.getAttribute("data-testid")).toBe(
+        "show-fleet-btn",
+      );
+
+      scrollIntoViewCalls.length = 0;
+      const drawToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="whiteboard-drawer-toggle"]',
+      )!;
+      const copilotToggle = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="copilot-drawer-toggle"]',
+      )!;
+      drawToggle.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      copilotToggle.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      expect(scrollIntoViewCalls).toEqual([drawToggle, copilotToggle]);
+
+      // (b) map -> video -> map round trip preserves MissionPlannerDrawer instance state:
+      // edited Spacing/Heading, cancels missionDrawActive, and completes an in-flight clearMission with its resulting notice intact.
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      const spacingInput = hostEl.querySelector<HTMLInputElement>(
+        '[data-testid="mission-spacing-input"]',
+      )!;
+      const headingInput = hostEl.querySelector<HTMLInputElement>(
+        '[data-testid="mission-heading-input"]',
+      )!;
+      spacingInput.value = "14.5";
+      spacingInput.dispatchEvent(new Event("input", { bubbles: true }));
+      headingInput.value = "65";
+      headingInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+
+      // Start an in-flight Clear Plan transfer before switching to Show Video.
+      const clearPlanBtn = hostEl.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-clear-btn"]',
+      )!;
+      expect(clearPlanBtn.disabled).toBe(false);
+      clearPlanBtn.click();
+      flushSync();
+      expect(deferredClears).toHaveLength(1);
+      expect(clearPlanBtn.textContent?.trim()).toBe("Clearing…");
+
+      // Switch to Show Video (videoPrimary = true): drawer hides and toggle hides, but component stays mounted!
+      surfaceToggle.click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="pilot-video-element"]'),
+      ).not.toBeNull();
+      expect(hostEl.querySelector('[data-testid="mission-drawer"]')).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="mission-drawer-toggle"]'),
+      ).toBeNull();
+
+      // Resolve the pending transfer while in Show Video, then switch back to Show Map.
+      deferredClears[0]!.resolve({
+        ok: true,
+        result: { sysid: 2, vehicle_id: roverKey },
+      });
+      putRover({
+        "uxs.mission.state": "no-mission",
+        "uxs.mission.seq": 0,
+        "uxs.mission.total": 65535,
+      });
+      await flushMicro();
+
+      surfaceToggle.click();
+      flushSync();
+      const restoredDrawer = hostEl.querySelector<HTMLElement>(
+        '[data-testid="mission-drawer"]',
+      );
+      expect(restoredDrawer).not.toBeNull();
+      expect(
+        hostEl.querySelector<HTMLInputElement>(
+          '[data-testid="mission-spacing-input"]',
+        )?.value,
+      ).toBe("14.5");
+      expect(
+        hostEl.querySelector<HTMLInputElement>(
+          '[data-testid="mission-heading-input"]',
+        )?.value,
+      ).toBe("65");
+      expect(
+        hostEl
+          .querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent?.trim(),
+      ).toBe("Vehicle plan cleared (read-back confirmed)");
+    } finally {
+      unmount(shellApp);
+      hostEl.remove();
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+      if (origSrcObjectDesc) {
+        Object.defineProperty(
+          HTMLMediaElement.prototype,
+          "srcObject",
+          origSrcObjectDesc,
+        );
+      }
+    }
+
+    // (c) Execution-first DOM ordering (origin notice inside survey section) + compact drawing entry keeps Draw Area in view with page stationary, and active Pause stays in view across origin loss and entering Draw Area while active.
+    putRover({
+      "uxs.mission.state": "active",
+      "uxs.mission.seq": 1,
+      "uxs.mission.total": 6,
+    });
+    const sharedController = createActuationController({
+      telemetryStore,
+      skgStore,
+      client: controlClient,
+      now: () => clockMs,
+    });
+
+    const unanchoredHost = document.createElement("div");
+    document.body.appendChild(unanchoredHost);
+    const unanchoredApp = mount(MissionPlannerDrawer, {
+      target: unanchoredHost,
+      props: {
+        open: true,
+        drawerId: "reachability-180-unanchored-drawer",
+        selectedEntity: skgStore.getEntity(roverId),
+        telemetryStore,
+        skgStore,
+        actuationController: sharedController,
+        controlClient,
+        originAnchored: false,
+        drawActive: false,
+        draftVertices: [],
+        candidateWaypoints: [],
+        candidateMeta: null,
+        committedWaypoints: null,
+        onToggleDraw: () => {},
+        onClearDraft: () => {},
+        onStageCandidate: () => {},
+        onCommittedUpdate: () => {},
+        onClose: () => {},
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      const unanchoredDrawer = unanchoredHost.querySelector<HTMLDivElement>(
+        '[data-testid="mission-drawer"]',
+      )!;
+      const progressCard = unanchoredHost.querySelector<HTMLElement>(
+        '[data-testid="mission-progress-card"]',
+      )!;
+      const unanchoredPauseBtn =
+        unanchoredHost.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-pause-btn"]',
+        )!;
+      const originNotice = unanchoredHost.querySelector<HTMLElement>(
+        '[data-testid="mission-origin-reason"]',
+      )!;
+      const unanchoredDrawBtn = unanchoredHost.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-draw-area-btn"]',
+      )!;
+      const unanchoredExecSection = unanchoredPauseBtn.closest<HTMLDivElement>(
+        ".ms-execution-section",
+      )!;
+
+      // Execution precedes origin notice and survey controls even when originAnchored is false.
+      expect(
+        Boolean(
+          progressCard.compareDocumentPosition(unanchoredPauseBtn) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      expect(
+        Boolean(
+          unanchoredPauseBtn.compareDocumentPosition(originNotice) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      expect(
+        Boolean(
+          originNotice.compareDocumentPosition(unanchoredDrawBtn) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+        ),
+      ).toBe(true);
+      expect(unanchoredPauseBtn.disabled).toBe(false);
+      expect(unanchoredDrawBtn.disabled).toBe(true);
+      expect(unanchoredDrawer.classList.contains("pause-pinned")).toBe(true);
+      expect(unanchoredExecSection.classList.contains("sticky-active")).toBe(
+        true,
+      );
+    } finally {
+      unmount(unanchoredApp);
+      unanchoredHost.remove();
+    }
+
+    const canvasHost = document.createElement("div");
+    Object.defineProperty(canvasHost, "clientWidth", { value: 374 });
+    Object.defineProperty(canvasHost, "clientHeight", { value: 360 });
+    document.body.appendChild(canvasHost);
+    const adapter = new NedGridAdapter({
+      widthPx: 374,
+      heightPx: 360,
+      centerNed: [0, 0],
+      zoomPxPerM: 4,
+    });
+    const scrollToSpy = vi
+      .spyOn(window, "scrollTo")
+      .mockImplementation(() => {});
+    const scrollBySpy = vi
+      .spyOn(window, "scrollBy")
+      .mockImplementation(() => {});
+    const canvasApp = mount(TacticalCanvas, {
+      target: canvasHost,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        actuationController: sharedController,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    try {
+      canvasHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      const drawerEl = canvasHost.querySelector<HTMLDivElement>(
+        '[data-testid="mission-drawer"]',
+      )!;
+      const pauseBtn = canvasHost.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-pause-btn"]',
+      )!;
+      const drawAreaBtn = canvasHost.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-draw-area-btn"]',
+      )!;
+      const execSection = pauseBtn.closest<HTMLDivElement>(
+        ".ms-execution-section",
+      )!;
+      expect(drawAreaBtn.disabled).toBe(false);
+
+      // Simulate 390x844 touch compact drawer layout (132px drawer height while pause-pinned & draw-active, 52px sticky execution section, drawAreaBtn at natural offset 210..254).
+      let currentDrawerHeight = 190;
+      Object.defineProperty(drawerEl, "clientHeight", {
+        configurable: true,
+        get: () => currentDrawerHeight,
+      });
+      Object.defineProperty(execSection, "offsetHeight", {
+        configurable: true,
+        get: () => 52,
+      });
+      const makeRect = (top: number, height: number): DOMRect =>
+        ({
+          top,
+          bottom: top + height,
+          left: 6,
+          right: 368,
+          width: 362,
+          height,
+          x: 6,
+          y: top,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      vi.spyOn(drawerEl, "getBoundingClientRect").mockImplementation(() =>
+        makeRect(300, currentDrawerHeight),
+      );
+      vi.spyOn(pauseBtn, "getBoundingClientRect").mockImplementation(() => {
+        const naturalTop = 300 + 110 - drawerEl.scrollTop;
+        const top = execSection.classList.contains("sticky-active")
+          ? Math.max(304, naturalTop)
+          : naturalTop;
+        return makeRect(top, 44);
+      });
+      vi.spyOn(drawAreaBtn, "getBoundingClientRect").mockImplementation(() =>
+        makeRect(300 + 210 - drawerEl.scrollTop, 44),
+      );
+
+      // At scrollTop = 0 while Active, Pause is immediately in view inside drawerEl.
+      expect(pauseBtn.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        drawerEl.getBoundingClientRect().top,
+      );
+      expect(pauseBtn.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+        drawerEl.getBoundingClientRect().bottom,
+      );
+
+      // Enter Draw Area while Active from scrollTop = 0 (below fold) AND from scrollTop = 200 (occluded under the 52px sticky Pause bar): both keep Pause and Draw Area simultaneously unobstructed in view with page scroll stationary!
+      currentDrawerHeight = 132;
+      drawAreaBtn.click();
+      flushSync();
+      await flushMicro();
+
+      expect(drawerEl.classList.contains("draw-active")).toBe(true);
+      let dr = drawerEl.getBoundingClientRect();
+      let pr = pauseBtn.getBoundingClientRect();
+      let dbr = drawAreaBtn.getBoundingClientRect();
+      expect(pr.top).toBeGreaterThanOrEqual(dr.top);
+      expect(pr.bottom).toBeLessThanOrEqual(dr.bottom);
+      expect(dbr.top).toBeGreaterThanOrEqual(dr.top + 52);
+      expect(dbr.bottom).toBeLessThanOrEqual(dr.bottom);
+
+      // Exit Draw Area, scroll down to bottom of survey form (scrollTop = 200, placing drawAreaBtn at y = 310 underneath the 300..352 sticky Pause bar), and re-enter Draw Area -> pulls Draw Area down clear of the sticky Pause bar!
+      drawAreaBtn.click();
+      flushSync();
+      expect(drawerEl.classList.contains("draw-active")).toBe(false);
+      drawerEl.scrollTop = 200;
+      expect(drawAreaBtn.getBoundingClientRect().top).toBeLessThan(dr.top + 52);
+
+      drawAreaBtn.click();
+      flushSync();
+      await flushMicro();
+
+      expect(drawerEl.classList.contains("draw-active")).toBe(true);
+      dr = drawerEl.getBoundingClientRect();
+      pr = pauseBtn.getBoundingClientRect();
+      dbr = drawAreaBtn.getBoundingClientRect();
+      expect(pr.top).toBeGreaterThanOrEqual(dr.top);
+      expect(pr.bottom).toBeLessThanOrEqual(dr.bottom);
+      expect(dbr.top).toBeGreaterThanOrEqual(dr.top + 52);
+      expect(dbr.bottom).toBeLessThanOrEqual(dr.bottom);
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      expect(scrollBySpy).not.toHaveBeenCalled();
+      expect(window.scrollY).toBe(0);
+    } finally {
+      unmount(canvasApp);
+      canvasHost.remove();
+      scrollToSpy.mockRestore();
+      scrollBySpy.mockRestore();
+      sharedController.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
 });
