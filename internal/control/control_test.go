@@ -17401,6 +17401,93 @@ func TestServiceDual400Vs31010ArmDisarmRecoveryContinuity(t *testing.T) {
 	}
 }
 
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+// spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
+func TestExactJSONUint32TokenBoundsAndCommandLatency(t *testing.T) {
+	acceptedUint32 := []struct {
+		tok  string
+		want uint32
+	}{
+		{"4294967295.0000000000000", math.MaxUint32}, // exact len == 24
+		{"0.4294967295e10", math.MaxUint32},          // exact exp == +10, lowercase 'e'
+		{"0.4294967295E+10", math.MaxUint32},         // exact exp == +10, uppercase 'E' and '+'
+		{"10000000000e-10", 1},                       // exact exp == -10
+		{"0e-10", 0},                                 // exact exp == -10 on zero
+	}
+	for _, tc := range acceptedUint32 {
+		got, ok := parseExactJSONUint32Token(tc.tok, math.MaxUint32)
+		if !ok || got != tc.want {
+			t.Fatalf("parseExactJSONUint32Token(%q) = (%d, %v), want (%d, true)", tc.tok, got, ok, tc.want)
+		}
+	}
+
+	rejectedUint32 := []string{
+		"4294967295.00000000000000", // len == 25 (> 24)
+		"0.00000000000000000000000", // len == 25 (> 24, <= 32), mathematically 0 if Rat.SetString ran
+		"0e11",                      // exp == +11 (> 10), mathematically 0 if Rat.SetString ran
+		"0E+11",                     // exp == +11 with uppercase 'E' and '+'
+		"0e-11",                     // exp == -11 (< -10), mathematically 0 if Rat.SetString ran
+		"0e19",                      // exp == +19 (fits int64 bound ±19, exceeds uint32 bound ±10)
+		"1e999999999",
+		"1e-999999999",
+	}
+	for _, tok := range rejectedUint32 {
+		if got, ok := parseExactJSONUint32Token(tok, math.MaxUint32); ok || got != 0 {
+			t.Fatalf("parseExactJSONUint32Token(%q) = (%d, %v), want (0, false)", tok, got, ok)
+		}
+	}
+
+	// Exact 16 KiB size-cap (MaxControlBodyBytes == 16,384) oversized-exponent command requests fail 400 in < 50 ms with 0 UDP.
+	now := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+	for _, action := range []string{ActionSITLCompanionBlackout, ActionSITLCRSFOverride, ActionMissionSetCurrent} {
+		targets := newFakeTargetSource()
+		sender := &fakeFrameSender{}
+		store := newFakeCommandStore()
+		svc, err := NewService(Options{
+			Org:      "boxbotix",
+			Platform: "bbops",
+			Targets:  targets,
+			Sender:   sender,
+			Store:    store,
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		targets.set(mavlink.ActuationTarget{
+			SysID:                   1,
+			EntityID:                "boxbotix.bbops.robotics.uxs.vehicle.1",
+			Domain:                  uxsvocab.DomainRover,
+			Authority:               uxsvocab.AuthorityCompanionTeleop,
+			CompanionMode:           uxsvocab.ModeTeleopVelocity,
+			LinkTier:                uxsvocab.LinkTierSITLLocal,
+			Armed:                   true,
+			PeerAddr:                netip.MustParseAddrPort("127.0.0.1:19651"),
+			HeartbeatObservedUnixNs: now.UnixNano(),
+		})
+		head := `{"sysid":1,"action":"` + action + `","param1":1e999999999`
+		tail := `}`
+		body16 := head + strings.Repeat(" ", MaxControlBodyBytes-len(head)-len(tail)) + tail
+		if len(body16) != MaxControlBodyBytes {
+			t.Fatalf("%s: len(body16) = %d, want exact %d", action, len(body16), MaxControlBodyBytes)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, CommandFrontDoorPath, strings.NewReader(body16))
+		start := time.Now()
+		svc.ServeCommand(rec, req, nil)
+		elapsed := time.Since(start)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_command_param") {
+			t.Fatalf("%s: status=%d body=%s, want 400 invalid_command_param", action, rec.Code, rec.Body.String())
+		}
+		if elapsed >= 50*time.Millisecond {
+			t.Fatalf("%s: elapsed = %v, want < 50ms", action, elapsed)
+		}
+		if got := len(sender.snapshot()); got != 0 {
+			t.Fatalf("%s: transmitted %d UDP frames, want 0", action, got)
+		}
+	}
+}
+
 // spec: uxs-control / ADR-111 non-retrying #76 COMMAND_LONG execution, #77 COMMAND_ACK correlation, and preemption
 func TestServiceArmAndRepeatedCommandSequenceWrapAttributionAndP4Disarm(t *testing.T) {
 	ctx := context.Background()
