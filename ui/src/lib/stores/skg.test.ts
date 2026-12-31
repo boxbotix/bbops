@@ -2106,6 +2106,42 @@ describe("skg.svelte.ts — WS #2 ENTITY_STATES kv-watch store", () => {
     expect(store.getCommandableVehicle(idA)?.mission?.total).toBe(3);
     expect(store.getCommandableVehicle(idA)?.stateObservedAt).toBe(hbIso);
 
+    // 5. Preserves winning raw sub-millisecond RFC 3339 nanosecond timestamps on missionObservedAt
+    //    and missionReachedObservedAt without Date millisecond truncation.
+    const sameMsEarlier = "2026-12-31T00:34:40.679178111Z";
+    const sameMsWinner = "2026-12-31T00:34:40.679736987Z";
+    const rawReachedNano = "2026-12-31T00:36:46.088574321Z";
+    rig.latest.serverMessage(
+      putFrame(idA, 6, {
+        ...baseA,
+        triples: [
+          ...baseA.triples,
+          makeTriple(idA, "uxs.mission.state", "active", {
+            timestamp: sameMsEarlier,
+          }),
+          makeTriple(idA, "uxs.mission.seq", 1, {
+            timestamp: sameMsWinner,
+          }),
+          makeTriple(idA, "uxs.mission.total", 12, {
+            timestamp: sameMsEarlier,
+          }),
+          makeTriple(idA, "uxs.mission.reachedseq", 0, {
+            timestamp: rawReachedNano,
+          }),
+        ],
+      }),
+    );
+    expect(store.getCommandableVehicle(idA)?.mission).toEqual({
+      hasMission: true,
+      state: "active",
+      seq: 1,
+      total: 12,
+      hasMissionReached: true,
+      reachedSeq: 0,
+      missionObservedAt: sameMsWinner,
+      missionReachedObservedAt: rawReachedNano,
+    });
+
     store.disconnect();
   });
 });

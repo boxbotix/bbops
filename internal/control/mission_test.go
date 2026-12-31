@@ -4233,16 +4233,14 @@ func TestMissionUploadCommitAfterAllPathsAndTrackerOrdering(t *testing.T) {
 		return nextSnap
 	}
 
-	// (a) 1-item upload replacing no-mission.
-	time.Sleep(2 * time.Millisecond)
+	// (a) 1-item upload replacing no-mission (zero artificial sleeps).
 	up1, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: oneItem})
 	if err != nil {
 		t.Fatalf("1-item UploadMission: %v", err)
 	}
 	snap1 := assertCommitAfterOrdered("1-item upload", initSnap.MissionObservedUnixNs, up1, 1)
 
-	// (b) 4-item upload with dropped final #47 replacing 1-item Ready.
-	time.Sleep(2 * time.Millisecond)
+	// (b) 4-item upload with dropped final #47 replacing 1-item Ready (zero artificial sleeps).
 	dropNextAcceptedAck.Store(true)
 	up4LostAck, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: fourItems})
 	if err != nil {
@@ -4250,7 +4248,7 @@ func TestMissionUploadCommitAfterAllPathsAndTrackerOrdering(t *testing.T) {
 	}
 	snap4 := assertCommitAfterOrdered("4-item lost-ACK upload", snap1.MissionObservedUnixNs, up4LostAck, 4)
 
-	// (c) Start -> Pause (changing state to "paused") -> equal-count 4-item replacement upload.
+	// (c) Start -> Pause (changing state to "paused") -> equal-count 4-item replacement upload (zero artificial sleeps).
 	startCmd, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 2, Action: ActionMissionStart})
 	if err != nil {
 		t.Fatalf("mission-start: %v", err)
@@ -4268,10 +4266,22 @@ func TestMissionUploadCommitAfterAllPathsAndTrackerOrdering(t *testing.T) {
 		return s.MissionState == "paused" && s.MissionTotal == 4
 	})
 
-	time.Sleep(2 * time.Millisecond)
 	up4Eq, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: fourItems})
 	if err != nil {
 		t.Fatalf("equal-count 4-item replacement UploadMission: %v", err)
 	}
-	_ = assertCommitAfterOrdered("equal-count 4-item replacement after pause", pausedSnap.MissionObservedUnixNs, up4Eq, 4)
+	snap4Eq := assertCommitAfterOrdered("equal-count 4-item replacement after pause", pausedSnap.MissionObservedUnixNs, up4Eq, 4)
+
+	// (d) Immediate back-to-back ClearMission -> UploadMission with zero sleeps.
+	if _, err := svc.ClearMission(ctx, MissionClearRequest{SysID: 2}); err != nil {
+		t.Fatalf("ClearMission before immediate replacement: %v", err)
+	}
+	clearedSnap := awaitRoverMission("cleared no-mission", func(s uxsvocab.VehicleSnapshot) bool {
+		return s.MissionState == "no-mission" && s.MissionObservedUnixNs > snap4Eq.MissionObservedUnixNs
+	})
+	upBackToBack, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: fourItems})
+	if err != nil {
+		t.Fatalf("back-to-back UploadMission after ClearMission: %v", err)
+	}
+	_ = assertCommitAfterOrdered("back-to-back 4-item upload after clear", clearedSnap.MissionObservedUnixNs, upBackToBack, 4)
 }

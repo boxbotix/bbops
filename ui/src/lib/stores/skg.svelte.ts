@@ -685,7 +685,7 @@ const RFC3339_NANO_RE =
   /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/i;
 const utf8Encoder = new TextEncoder();
 
-function parseTripleInstantNs(raw: string): bigint {
+export function parseTripleInstantNs(raw: string): bigint {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return GO_ZERO_TIME_NS;
@@ -706,6 +706,74 @@ function parseTripleInstantNs(raw: string): bigint {
     return GO_ZERO_TIME_NS;
   }
   return BigInt(fallbackMs) * 1_000_000n;
+}
+
+const STRICT_VALIDATED_RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/i;
+
+/**
+ * Validates strict RFC 3339 calendar/time syntax and parses to exact Unix epoch
+ * nanoseconds via `parseTripleInstantNs` without `Date` millisecond truncation.
+ * Returns `null` for missing, non-RFC-3339, invalid-calendar, or non-positive instants.
+ */
+export function parseValidatedRfc3339InstantNs(value: unknown): bigint | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  const match = STRICT_VALIDATED_RFC3339_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 60
+  ) {
+    return null;
+  }
+  if (match[8] !== undefined) {
+    const tzHour = Number(match[9]);
+    const tzMin = Number(match[10]);
+    if (tzHour > 23 || tzMin > 59) {
+      return null;
+    }
+  }
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDayInMonth =
+    month === 2
+      ? isLeapYear
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  if (day > maxDayInMonth) {
+    return null;
+  }
+  const instantNs = parseTripleInstantNs(trimmed);
+  if (instantNs <= 0n) {
+    return null;
+  }
+  return instantNs;
+}
+
+function normalizeKnownMissionTimestamp(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return parseValidatedRfc3339InstantNs(trimmed) !== null ? trimmed : null;
 }
 
 function compareUtf8Lexicographic(a: string, b: string): number {
@@ -1110,7 +1178,7 @@ export function parseCopEntityState(
           )
         : undefined;
       const missionObservedAt = hasMission
-        ? normalizeKnownTimestamp(latestMissionTriple?.timestamp)
+        ? normalizeKnownMissionTimestamp(latestMissionTriple?.timestamp)
         : null;
 
       const rawReachedSeq = missionReachedTriple?.object;
@@ -1119,7 +1187,7 @@ export function parseCopEntityState(
         isNonNegativeInt(rawReachedSeq) &&
         rawReachedSeq <= MAX_MISSION_WIRE_SEQ;
       const missionReachedObservedAt = hasMissionReached
-        ? normalizeKnownTimestamp(missionReachedTriple?.timestamp)
+        ? normalizeKnownMissionTimestamp(missionReachedTriple?.timestamp)
         : null;
 
       const mission: VehicleMissionState = {

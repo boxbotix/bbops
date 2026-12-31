@@ -21,7 +21,7 @@
   import {
     type ActuationController,
     type ControlClient,
-    parseMissionTimestampMs,
+    parseMissionTimestampNs,
   } from "$lib/control/actuation.svelte";
   import {
     ANNOTATION_PALETTE,
@@ -283,30 +283,69 @@
   >();
   const missionCommittedByKey = new SvelteMap<string, MissionCommittedEntry>();
 
+  interface MissionCommittedEvaluation {
+    readonly keepRoute: boolean;
+    readonly attributeProgress: boolean;
+    readonly attributeReached: boolean;
+  }
+
   function evaluateCommittedMissionEntry(
     committed: MissionCommittedEntry,
     vehicle: VehicleEntityState | null,
-  ): { readonly keepRoute: boolean; readonly attributeProgress: boolean } {
-    const commitAfterMs = parseMissionTimestampMs(committed.commitAfter);
-    if (commitAfterMs === null) {
-      return { keepRoute: false, attributeProgress: false };
+  ): MissionCommittedEvaluation {
+    const commitAfterNs = parseMissionTimestampNs(committed.commitAfter);
+    if (commitAfterNs === null) {
+      return {
+        keepRoute: false,
+        attributeProgress: false,
+        attributeReached: false,
+      };
     }
     if (!vehicle || vehicle.poisoned || vehicle.mission?.hasMission !== true) {
-      return { keepRoute: true, attributeProgress: false };
+      return {
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      };
     }
     const m = vehicle.mission;
-    const obsMs = parseMissionTimestampMs(m.missionObservedAt);
-    const isFresh = obsMs !== null && obsMs >= commitAfterMs;
+    const obsNs = parseMissionTimestampNs(m.missionObservedAt);
+    const isFresh = obsNs !== null && obsNs >= commitAfterNs;
     if (!isFresh) {
-      return { keepRoute: true, attributeProgress: false };
+      return {
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      };
     }
     if (m.state === "unknown") {
-      return { keepRoute: true, attributeProgress: false };
+      return {
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      };
     }
     if (m.state === "no-mission" || m.total !== committed.waypoints.length) {
-      return { keepRoute: false, attributeProgress: false };
+      return {
+        keepRoute: false,
+        attributeProgress: false,
+        attributeReached: false,
+      };
     }
-    return { keepRoute: true, attributeProgress: true };
+    const reachedObsNs =
+      m.hasMissionReached === true
+        ? parseMissionTimestampNs(m.missionReachedObservedAt)
+        : null;
+    const isReachedFresh =
+      reachedObsNs !== null &&
+      reachedObsNs >= commitAfterNs &&
+      m.reachedSeq >= 0 &&
+      m.reachedSeq < committed.waypoints.length;
+    return {
+      keepRoute: true,
+      attributeProgress: true,
+      attributeReached: isReachedFresh,
+    };
   }
 
   const selectedMissionEntity = $derived(
@@ -350,6 +389,7 @@
     return {
       entry,
       attributeProgress: evalRes.attributeProgress,
+      attributeReached: evalRes.attributeReached,
     };
   });
   const activeMissionCommitted = $derived(
@@ -359,6 +399,11 @@
     activeMissionEvaluation === null
       ? true
       : activeMissionEvaluation.attributeProgress,
+  );
+  const activeMissionReachedAttributed = $derived(
+    activeMissionEvaluation === null
+      ? true
+      : activeMissionEvaluation.attributeReached,
   );
 
   $effect(() => {
@@ -2237,6 +2282,7 @@
         );
         const m = selectedCommandableMissionVehicle.mission;
         const progressAttributed = activeMissionProgressAttributed;
+        const reachedAttributed = activeMissionReachedAttributed;
         const isComplete =
           progressAttributed &&
           m?.hasMission === true &&
@@ -2250,10 +2296,10 @@
             ? m.seq
             : -1;
         // Reached progression derives strictly from measured #46 MISSION_ITEM_REACHED
-        // (`uxs.mission.reachedseq`) attributed to the confirmed plan, never inferred
-        // from activeSeq - 1, complete, or an unchanged pre-upload mission observation.
+        // (`uxs.mission.reachedseq`) independently fresh (>= commit_after) for the
+        // confirmed plan, never inferred from activeSeq - 1, complete, or a pre-upload #46.
         const highestReached =
-          progressAttributed &&
+          reachedAttributed &&
           m?.hasMission === true &&
           m.state !== "no-mission" &&
           m.hasMissionReached === true &&
@@ -4093,6 +4139,7 @@
         candidateMeta={activeMissionCandidate?.meta ?? null}
         committedWaypoints={activeMissionCommitted?.waypoints ?? null}
         committedProgressAttributed={activeMissionProgressAttributed}
+        committedReachedAttributed={activeMissionReachedAttributed}
         onToggleDraw={(next) => {
           missionDrawActive = next;
         }}

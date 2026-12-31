@@ -43,6 +43,7 @@ import {
   createControlClient,
   extractLatestVehicleCommand,
   isDefinitelyNonMutatingMissionRefusal,
+  parseMissionTimestampNs,
   resolveLiveActuationSafety,
 } from "./actuation.svelte";
 
@@ -12578,7 +12579,8 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       });
     }
 
-    // Valid whole-second and nanosecond RFC 3339 commit_after timestamps succeed.
+    // Valid whole-second and nanosecond RFC 3339 commit_after timestamps succeed
+    // and preserve full nanosecond ordering within a single millisecond.
     for (const goodCommitAfter of [
       "2026-12-30T15:30:00Z",
       "2026-12-30T15:30:00.123456789Z",
@@ -12607,6 +12609,23 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         },
       });
     }
+
+    const oldSameMs = parseMissionTimestampNs("2026-12-31T00:34:40.679178Z")!;
+    const commitSameMs = parseMissionTimestampNs(
+      "2026-12-31T00:34:40.679697Z",
+    )!;
+    const readySameMs = parseMissionTimestampNs("2026-12-31T00:34:40.679736Z")!;
+    expect(oldSameMs < commitSameMs).toBe(true);
+    expect(commitSameMs < readySameMs).toBe(true);
+    expect(
+      parseMissionTimestampNs("2026-12-31T00:34:40.679697001Z")! >
+        parseMissionTimestampNs("2026-12-31T00:34:40.679697000Z")!,
+    ).toBe(true);
+    expect(parseMissionTimestampNs("2026-12-31T00:34:40.679697123Z")).toBe(
+      parseMissionTimestampNs("2026-12-30T18:34:40.679697123-06:00"),
+    );
+    expect(parseMissionTimestampNs("2026-12-31T00:34:40+24:00")).toBeNull();
+    expect(parseMissionTimestampNs("2026-12-31T00:34:40+00:60")).toBeNull();
 
     const badClearPayloads: readonly unknown[] = [
       { ok: true, result: { sysid: 2 } }, // missing endpoint vehicle_id

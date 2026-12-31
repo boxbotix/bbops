@@ -71,6 +71,7 @@
     candidateMeta: MissionCandidateMeta | null;
     committedWaypoints: readonly MissionWaypoint[] | null;
     committedProgressAttributed?: boolean;
+    committedReachedAttributed?: boolean;
     onToggleDraw: (next: boolean) => void;
     onClearDraft: () => void;
     onStageCandidate: (
@@ -102,6 +103,7 @@
     candidateMeta,
     committedWaypoints,
     committedProgressAttributed = true,
+    committedReachedAttributed = committedProgressAttributed,
     onToggleDraw,
     onClearDraft,
     onStageCandidate,
@@ -258,7 +260,11 @@
   });
 
   const missionReachedLabel = $derived.by(() => {
-    if (!missionProgress?.hasMissionReached || missionProgress.reachedSeq < 0) {
+    if (
+      (committedWaypoints !== null && !committedReachedAttributed) ||
+      !missionProgress?.hasMissionReached ||
+      missionProgress.reachedSeq < 0
+    ) {
       return "None";
     }
     return `WP ${missionProgress.reachedSeq + 1}`;
