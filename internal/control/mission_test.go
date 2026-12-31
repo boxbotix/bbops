@@ -3862,3 +3862,416 @@ func TestMissionRound2UnsignedUnclosedUploadSkipsRequest0Fence(t *testing.T) {
 		t.Fatalf("post-expiry unsigned DownloadMission = (%+v, %v), want 200 OK count=1", dlRec, recErr)
 	}
 }
+
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+func TestMissionUploadCommitAfterAllPathsAndTrackerOrdering(t *testing.T) {
+	// 1. Deterministic matrix across all three MissionUploadResult success paths
+	//    ("ack", "lost_ack_select_timeout", "lost_ack_pre_loop_deadline") x {1 item, 3 items},
+	//    proving commit_after is captured immediately before the FIRST send of wireItems[count-1]
+	//    (never earlier on intermediate items, never overwritten on Phase-3 final-item retries,
+	//    and serialized on HTTP POST /control/mission/upload).
+	type successMode string
+	const (
+		modeAck            successMode = "ack"
+		modeSelectTimedOut successMode = "lost_ack_select_timeout"
+		modePreLoopExpired successMode = "lost_ack_pre_loop_deadline"
+	)
+
+	for _, count := range []int{1, 3} {
+		for _, mode := range []successMode{modeAck, modeSelectTimedOut, modePreLoopExpired} {
+			var clockMu sync.Mutex
+			curWall := time.Date(2026, 12, 30, 19, 0, 0, 123_456_789, time.FixedZone("CST", -6*3600))
+			monoBase := time.Now()
+			var extraMono time.Duration
+			wallFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return curWall
+			}
+			monoFn := func() time.Time {
+				clockMu.Lock()
+				extra := extraMono
+				clockMu.Unlock()
+				return monoBase.Add(time.Since(monoBase) + extra)
+			}
+			advanceWall := func(d time.Duration) time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				curWall = curWall.Add(d)
+				return curWall
+			}
+			advanceMono := func(d time.Duration) {
+				clockMu.Lock()
+				extraMono += d
+				clockMu.Unlock()
+			}
+
+			targets := newFakeTargetSource()
+			sender := &fakeFrameSender{}
+			svc, err := NewService(Options{
+				Org:                  "boxbotix",
+				Platform:             "bbops",
+				Targets:              targets,
+				Sender:               sender,
+				Store:                newFakeCommandStore(),
+				Now:                  wallFn,
+				MonoNow:              monoFn,
+				MissionRetryInterval: 15 * time.Millisecond,
+				MissionStepTimeout:   45 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("count=%d mode=%s NewService: %v", count, mode, err)
+			}
+
+			loopPeer := netip.MustParseAddrPort("127.0.0.1:19562")
+			vkey2, _ := uxsvocab.FormatVehicleKey(loopPeer, 2)
+			var pktOrd atomic.Uint64
+			pktOrd.Store(20)
+			refreshTarget := func() {
+				targets.set(mavlink.ActuationTarget{
+					VehicleKey:              vkey2,
+					SessionGen:              1,
+					SysID:                   2,
+					EntityID:                "boxbotix.bbops.robotics.uxs.vehicle." + vkey2,
+					Domain:                  uxsvocab.DomainRover,
+					Authority:               uxsvocab.AuthorityCompanionTeleop,
+					CompanionMode:           uxsvocab.ModeTeleopVelocity,
+					LinkTier:                uxsvocab.LinkTierSITLLocal,
+					Armed:                   true,
+					HasAttitude:             true,
+					PeerAddr:                loopPeer,
+					LinkEpoch:               1,
+					PacketOrder:             pktOrd.Load(),
+					HeartbeatObservedUnixNs: wallFn().UTC().UnixNano(),
+				})
+			}
+			refreshTarget()
+
+			items := make([]MissionWaypoint, count)
+			wireExpect := make([]mavcodec.MissionItemInt, count)
+			for i := 0; i < count; i++ {
+				items[i] = MissionWaypoint{
+					LatE7: 377749000 + int32(i*1000),
+					LonE7: -1224194000 - int32(i*1000),
+					AltM:  0,
+				}
+				wireExpect[i] = mavcodec.MissionItemInt{
+					Seq:             uint16(i),
+					Command:         mavcodec.MAVCmdNavWaypoint,
+					Frame:           mavcodec.MAVFrameGlobalRelativeAltInt,
+					X:               items[i].LatE7,
+					Y:               items[i].LonE7,
+					Z:               0,
+					Param4:          float32(math.NaN()),
+					Autocontinue:    1,
+					TargetSystem:    mavcodec.GCSSystemID,
+					TargetComponent: mavcodec.CompIDMissionPlanner,
+				}
+			}
+
+			var wantFirstFinalSendUTC time.Time
+			var finalSendCalls atomic.Int32
+			var inReadback atomic.Bool
+
+			emitReply := func(msg mavcodec.Message) {
+				ord := pktOrd.Add(1)
+				refreshTarget()
+				go svc.OnMissionReplyFrame(mavlink.MissionReplyFrame{
+					VehicleKey:       vkey2,
+					SessionGen:       1,
+					PeerAddr:         loopPeer,
+					SysID:            2,
+					LinkEpoch:        1,
+					StreamHeadBefore: ord - 1,
+					PacketOrder:      ord,
+					Message:          msg,
+				})
+			}
+
+			sender.mu.Lock()
+			sender.onSend = func(frame mavcodec.Frame, _ netip.AddrPort) error {
+				switch m := frame.Message.(type) {
+				case mavcodec.MissionCount:
+					// Advance wall clock by 11ms after #44 so item 0 is at a distinct instant from #44.
+					advanceWall(11 * time.Millisecond)
+					emitReply(mavcodec.MissionRequestInt{
+						Seq:             0,
+						TargetSystem:    mavcodec.GCSSystemID,
+						TargetComponent: mavcodec.CompIDMissionPlanner,
+					})
+				case mavcodec.MissionItemInt:
+					seq := int(m.Seq)
+					if seq < count-1 {
+						// Advance wall clock by 13ms between intermediate #73 items so each item send has a unique timestamp.
+						advanceWall(13 * time.Millisecond)
+						emitReply(mavcodec.MissionRequestInt{
+							Seq:             uint16(seq + 1),
+							TargetSystem:    mavcodec.GCSSystemID,
+							TargetComponent: mavcodec.CompIDMissionPlanner,
+						})
+						return nil
+					}
+					callNum := finalSendCalls.Add(1)
+					if callNum == 1 {
+						// Snapshot exact wall clock at the moment the FIRST final #73(count-1) is transmitted,
+						// then advance wall clock by 17ms so any Phase-3 retry or read-back timestamp is strictly later.
+						wantFirstFinalSendUTC = wallFn().UTC()
+						advanceWall(17 * time.Millisecond)
+						switch mode {
+						case modeAck:
+							emitReply(mavcodec.MissionAck{
+								Type:            mavcodec.MAVMissionAccepted,
+								TargetSystem:    mavcodec.GCSSystemID,
+								TargetComponent: mavcodec.CompIDMissionPlanner,
+							})
+						case modeSelectTimedOut:
+							// Drop #47 so Phase-3 finalRetry resends wireItems[count-1] and <-timer.C fires!
+						case modePreLoopExpired:
+							// Advance monotonic clock past finalDeadline right after finalDeadline is set?
+							// Note: finalDeadline is computed right after Phase 2 returns from sendMissionFrame;
+							// for count==1 and count>1, finalDeadline uses s.monoNowFn() AFTER sendMissionFrame,
+							// so we trigger rem <= 0 on the second loop iteration after 1 finalRetry tick!
+						}
+					} else {
+						advanceWall(19 * time.Millisecond)
+						if mode == modePreLoopExpired {
+							// Jump monotonic clock past finalDeadline during finalRetry's sendMissionFrame so the
+							// very next loop head hits `if rem <= 0`!
+							advanceMono(svc.missionStepTimeout + 5*time.Millisecond)
+						}
+					}
+				case mavcodec.MissionRequestList:
+					inReadback.Store(true)
+					advanceWall(23 * time.Millisecond)
+					emitReply(mavcodec.MissionCount{
+						Count:           uint16(count),
+						TargetSystem:    mavcodec.GCSSystemID,
+						TargetComponent: mavcodec.CompIDMissionPlanner,
+					})
+				case mavcodec.MissionRequestInt:
+					if inReadback.Load() {
+						idx := int(m.Seq)
+						emitReply(wireExpect[idx])
+					}
+				}
+				return nil
+			}
+			sender.mu.Unlock()
+
+			bodyBytes, err := json.Marshal(MissionUploadRequest{
+				SysID: 2,
+				Items: items,
+			})
+			if err != nil {
+				t.Fatalf("Marshal request: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			httpReq := httptest.NewRequest(http.MethodPost, MissionUploadFrontDoorPath, bytes.NewReader(bodyBytes))
+			svc.ServeMissionUpload(rec, httpReq, context.Background())
+			if rec.Code != http.StatusOK {
+				t.Fatalf("count=%d mode=%s status=%d body=%s, want 200", count, mode, rec.Code, rec.Body.String())
+			}
+			var env Envelope[MissionUploadResult]
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || !env.OK || env.Result == nil {
+				t.Fatalf("count=%d mode=%s unmarshal envelope: err=%v body=%s", count, mode, err, rec.Body.String())
+			}
+			res := *env.Result
+			if res.Count != count {
+				t.Fatalf("count=%d mode=%s res.Count=%d, want %d", count, mode, res.Count, count)
+			}
+			if !strings.HasSuffix(res.CommitAfter, "Z") {
+				t.Fatalf("count=%d mode=%s res.CommitAfter=%q must be UTC RFC3339Nano ending with Z", count, mode, res.CommitAfter)
+			}
+			gotCommitAfter, err := time.Parse(time.RFC3339Nano, res.CommitAfter)
+			if err != nil {
+				t.Fatalf("count=%d mode=%s time.Parse(RFC3339Nano, %q): %v", count, mode, res.CommitAfter, err)
+			}
+			if !gotCommitAfter.Equal(wantFirstFinalSendUTC) {
+				t.Fatalf("count=%d mode=%s CommitAfter=%s, want exact pre-first-final-#73 instant %s (finalSendCalls=%d)",
+					count, mode, gotCommitAfter.Format(time.RFC3339Nano), wantFirstFinalSendUTC.Format(time.RFC3339Nano), finalSendCalls.Load())
+			}
+			if (mode == modeSelectTimedOut || mode == modePreLoopExpired) && finalSendCalls.Load() < 2 {
+				t.Fatalf("count=%d mode=%s expected >=2 final #73 sends to prove retry preserves initial CommitAfter, got %d",
+					count, mode, finalSendCalls.Load())
+			}
+		}
+	}
+
+	// 2. Live mocksitl.Start + mavlink.Tracker integration:
+	//    commit_after is strictly after prior #42 observations and <= the replacement's #42 observation
+	//    whenever that #42 observation changed, across 1-item upload, 4-item lost-ACK replacement, and
+	//    Start->Pause->4-item equal-count replacement.
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	tracker, err := mavlink.NewTracker("boxbotix", "bbops")
+	if err != nil {
+		t.Fatalf("NewTracker: %v", err)
+	}
+	proxy := &interceptingMissionUDPProxy{conn: sink}
+	store := newFakeCommandStore()
+	svc, err := NewService(Options{
+		Org:                  "boxbotix",
+		Platform:             "bbops",
+		Targets:              tracker,
+		Sender:               proxy,
+		Store:                store,
+		CommandAckTimeout:    1500 * time.Millisecond,
+		MissionRetryInterval: 60 * time.Millisecond,
+		MissionStepTimeout:   350 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	var dropNextAcceptedAck atomic.Bool
+	rxDone := make(chan struct{})
+	go func() {
+		defer close(rxDone)
+		buf := make([]byte, 1024)
+		for {
+			n, addr, rErr := sink.ReadFromUDPAddrPort(buf)
+			if rErr != nil {
+				return
+			}
+			frame, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil || frame.SystemID != 2 {
+				continue
+			}
+			if ack, isAck := frame.Message.(mavcodec.MissionAck); isAck &&
+				ack.Type == mavcodec.MAVMissionAccepted &&
+				dropNextAcceptedAck.CompareAndSwap(true, false) {
+				continue
+			}
+			now := time.Now().UTC()
+			out := tracker.IngestFrame(frame, addr, now)
+			deliverTrackerOutcome(svc, out, now)
+		}
+	}()
+
+	swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		Vehicles:     3,
+		KinematicsHz: 50.0,
+		HeartbeatHz:  10.0,
+	})
+	if err != nil {
+		t.Fatalf("mocksitl.Start: %v", err)
+	}
+	defer func() {
+		_ = swarm.Stop(context.Background())
+		_ = sink.Close()
+		<-rxDone
+	}()
+
+	awaitRoverMission := func(label string, pred func(uxsvocab.VehicleSnapshot) bool) uxsvocab.VehicleSnapshot {
+		t.Helper()
+		dl := time.Now().Add(3 * time.Second)
+		for time.Now().Before(dl) {
+			if tgt, ok := tracker.ActuationTarget(2); ok && !tgt.CurrentLinkHbUnconfirmed && tgt.PeerAddr.IsValid() {
+				if snap, sOK := tracker.Snapshot(2); sOK && snap.HasAttitude && snap.HasMission && pred(snap) {
+					return snap
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for Rover #2 mission snapshot (%s)", label)
+		return uxsvocab.VehicleSnapshot{}
+	}
+
+	initSnap := awaitRoverMission("initial no-mission", func(s uxsvocab.VehicleSnapshot) bool {
+		return s.MissionState == "no-mission"
+	})
+
+	armRes, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 2, Action: ActionArm})
+	if err != nil {
+		t.Fatalf("Arm Rover #2: %v", err)
+	}
+	awaitConfirmed := func(label, cmdID string) {
+		t.Helper()
+		dl := time.Now().Add(2500 * time.Millisecond)
+		for time.Now().Before(dl) {
+			svc.Advance(ctx, time.Now().UTC())
+			if ent, ok := store.get(cmdID); ok && ent.PhaseState == PhaseConfirmed {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s confirmation", label)
+	}
+	awaitConfirmed("arm", armRes.CommandID)
+
+	oneItem := []MissionWaypoint{{LatE7: 377749000, LonE7: -1224194000, AltM: 0}}
+	fourItems := []MissionWaypoint{
+		{LatE7: 377749000, LonE7: -1224194000, AltM: 0},
+		{LatE7: 377750000, LonE7: -1224194000, AltM: 0},
+		{LatE7: 377750000, LonE7: -1224193000, AltM: 0},
+		{LatE7: 377749000, LonE7: -1224193000, AltM: 0},
+	}
+
+	assertCommitAfterOrdered := func(label string, prevObsNs int64, res MissionUploadResult, wantTotal int) uxsvocab.VehicleSnapshot {
+		t.Helper()
+		ca, pErr := time.Parse(time.RFC3339Nano, res.CommitAfter)
+		if pErr != nil {
+			t.Fatalf("%s: parse CommitAfter %q: %v", label, res.CommitAfter, pErr)
+		}
+		if ca.UnixNano() <= prevObsNs {
+			t.Fatalf("%s: CommitAfter (%d) <= prior #42 MissionObservedUnixNs (%d)", label, ca.UnixNano(), prevObsNs)
+		}
+		nextSnap := awaitRoverMission(label, func(s uxsvocab.VehicleSnapshot) bool {
+			return s.MissionState == "not-started" && s.MissionTotal == wantTotal && s.MissionObservedUnixNs > prevObsNs
+		})
+		if ca.UnixNano() > nextSnap.MissionObservedUnixNs {
+			t.Fatalf("%s: CommitAfter (%d) > replacement #42 MissionObservedUnixNs (%d)", label, ca.UnixNano(), nextSnap.MissionObservedUnixNs)
+		}
+		return nextSnap
+	}
+
+	// (a) 1-item upload replacing no-mission.
+	time.Sleep(2 * time.Millisecond)
+	up1, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: oneItem})
+	if err != nil {
+		t.Fatalf("1-item UploadMission: %v", err)
+	}
+	snap1 := assertCommitAfterOrdered("1-item upload", initSnap.MissionObservedUnixNs, up1, 1)
+
+	// (b) 4-item upload with dropped final #47 replacing 1-item Ready.
+	time.Sleep(2 * time.Millisecond)
+	dropNextAcceptedAck.Store(true)
+	up4LostAck, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: fourItems})
+	if err != nil {
+		t.Fatalf("4-item lost-ACK UploadMission: %v", err)
+	}
+	snap4 := assertCommitAfterOrdered("4-item lost-ACK upload", snap1.MissionObservedUnixNs, up4LostAck, 4)
+
+	// (c) Start -> Pause (changing state to "paused") -> equal-count 4-item replacement upload.
+	startCmd, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 2, Action: ActionMissionStart})
+	if err != nil {
+		t.Fatalf("mission-start: %v", err)
+	}
+	awaitConfirmed("mission-start", startCmd.CommandID)
+	_ = awaitRoverMission("active 4-item", func(s uxsvocab.VehicleSnapshot) bool {
+		return s.MissionState == "active" && s.MissionTotal == 4 && s.MissionObservedUnixNs > snap4.MissionObservedUnixNs
+	})
+	pauseCmd, err := svc.SubmitCommand(ctx, CommandRequest{SysID: 2, Action: ActionMissionPause})
+	if err != nil {
+		t.Fatalf("mission-pause: %v", err)
+	}
+	awaitConfirmed("mission-pause", pauseCmd.CommandID)
+	pausedSnap := awaitRoverMission("paused 4-item", func(s uxsvocab.VehicleSnapshot) bool {
+		return s.MissionState == "paused" && s.MissionTotal == 4
+	})
+
+	time.Sleep(2 * time.Millisecond)
+	up4Eq, err := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: fourItems})
+	if err != nil {
+		t.Fatalf("equal-count 4-item replacement UploadMission: %v", err)
+	}
+	_ = assertCommitAfterOrdered("equal-count 4-item replacement after pause", pausedSnap.MissionObservedUnixNs, up4Eq, 4)
+}

@@ -49,22 +49,10 @@
     readonly headingDeg: number;
   }
 
-  export interface MissionObservationBaseline {
-    readonly hasMission: boolean;
-    readonly state: UxsMissionState | null;
-    readonly seq: number | null;
-    readonly total: number | null;
-    readonly missionObservedAt: string | null;
-    readonly hasMissionReached: boolean;
-    readonly reachedSeq: number | null;
-    readonly reachedObservedAt: string | null;
-    readonly vehicleObservedAt: string | null;
-  }
-
   export interface MissionCommittedUpdateMeta {
     readonly kind: "upload" | "clear" | "indeterminate";
     readonly count: number;
-    readonly preUpload: MissionObservationBaseline;
+    readonly commitAfter?: string;
   }
 
   interface Props {
@@ -491,38 +479,6 @@
     return token;
   }
 
-  function captureMissionObservationBaseline(
-    vehicle: VehicleEntityState | null,
-  ): MissionObservationBaseline {
-    const m = vehicle?.mission;
-    const hasMission = m?.hasMission === true;
-    return {
-      hasMission,
-      state: hasMission ? m!.state : null,
-      seq: hasMission ? m!.seq : null,
-      total: hasMission ? m!.total : null,
-      missionObservedAt: hasMission ? (m!.missionObservedAt ?? null) : null,
-      hasMissionReached: hasMission ? m!.hasMissionReached : false,
-      reachedSeq: hasMission ? m!.reachedSeq : null,
-      reachedObservedAt: hasMission
-        ? (m!.missionReachedObservedAt ?? null)
-        : null,
-      vehicleObservedAt: vehicle?.observedAt ?? null,
-    };
-  }
-
-  function buildCommittedUpdateMeta(
-    kind: "upload" | "clear" | "indeterminate",
-    count: number,
-    preUpload: MissionObservationBaseline,
-  ): MissionCommittedUpdateMeta {
-    return {
-      kind,
-      count,
-      preUpload,
-    };
-  }
-
   function handleSurveyParamInput(
     field: "spacing" | "heading",
     rawValue: string,
@@ -614,8 +570,6 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
-    const preUploadBaseline =
-      captureMissionObservationBaseline(commandableVehicle);
     const itemsSnapshot = [...candidateWaypoints];
     const req = {
       sysid: targetSysId,
@@ -638,11 +592,10 @@
           targetKey,
           "Vehicle plan state indeterminate after transfer",
         );
-        onCommittedUpdate(
-          targetKey,
-          null,
-          buildCommittedUpdateMeta("indeterminate", 0, preUploadBaseline),
-        );
+        onCommittedUpdate(targetKey, null, {
+          kind: "indeterminate",
+          count: 0,
+        });
         if (!resp.ok) {
           errorByKey.set(
             targetKey,
@@ -653,26 +606,21 @@
       }
       if (resp.ok) {
         transferNoticeByKey.delete(targetKey);
-        onCommittedUpdate(
-          targetKey,
-          itemsSnapshot,
-          buildCommittedUpdateMeta(
-            "upload",
-            resp.result.count,
-            preUploadBaseline,
-          ),
-        );
+        onCommittedUpdate(targetKey, itemsSnapshot, {
+          kind: "upload",
+          count: resp.result.count,
+          commitAfter: resp.result.commit_after,
+        });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
           transferNoticeByKey.set(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure",
           );
-          onCommittedUpdate(
-            targetKey,
-            null,
-            buildCommittedUpdateMeta("indeterminate", 0, preUploadBaseline),
-          );
+          onCommittedUpdate(targetKey, null, {
+            kind: "indeterminate",
+            count: 0,
+          });
         }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
       }
@@ -695,8 +643,6 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
-    const preClearBaseline =
-      captureMissionObservationBaseline(commandableVehicle);
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
@@ -717,11 +663,10 @@
           targetKey,
           "Vehicle plan state indeterminate after transfer",
         );
-        onCommittedUpdate(
-          targetKey,
-          null,
-          buildCommittedUpdateMeta("indeterminate", 0, preClearBaseline),
-        );
+        onCommittedUpdate(targetKey, null, {
+          kind: "indeterminate",
+          count: 0,
+        });
         if (!resp.ok) {
           errorByKey.set(
             targetKey,
@@ -735,22 +680,20 @@
           targetKey,
           "Vehicle plan cleared (read-back confirmed)",
         );
-        onCommittedUpdate(
-          targetKey,
-          null,
-          buildCommittedUpdateMeta("clear", 0, preClearBaseline),
-        );
+        onCommittedUpdate(targetKey, null, {
+          kind: "clear",
+          count: 0,
+        });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
           transferNoticeByKey.set(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure",
           );
-          onCommittedUpdate(
-            targetKey,
-            null,
-            buildCommittedUpdateMeta("indeterminate", 0, preClearBaseline),
-          );
+          onCommittedUpdate(targetKey, null, {
+            kind: "indeterminate",
+            count: 0,
+          });
         }
         errorByKey.set(targetKey, `${resp.error.message} (${resp.error.code})`);
       }

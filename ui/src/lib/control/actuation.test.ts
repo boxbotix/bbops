@@ -12161,6 +12161,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
                 vehicle_id: "v4-127-0-0-1-p14561-s2",
                 sysid: 2,
                 count: 2,
+                commit_after: "2026-12-30T15:00:00.123456789Z",
               },
             }),
             { status: 200, headers: { "Content-Type": "application/json" } },
@@ -12209,6 +12210,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         vehicle_id: "v4-127-0-0-1-p14561-s2",
         sysid: 2,
         count: 2,
+        commit_after: "2026-12-30T15:00:00.123456789Z",
       },
     });
     expect(seenRequests[0]?.url).toBe(
@@ -12492,14 +12494,16 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         })) as typeof fetch,
     });
 
+    const validCommitAfter = "2026-12-30T15:30:00.123456789Z";
     const badUploadPayloads: readonly unknown[] = [
-      { ok: true, result: { sysid: 2 } }, // missing vehicle_id & count
+      { ok: true, result: { sysid: 2, commit_after: validCommitAfter } }, // missing vehicle_id & count
       {
         ok: true,
         result: {
           vehicle_id: "v4-127-0-0-1-p14562-s2",
           sysid: 2,
           count: 2,
+          commit_after: validCommitAfter,
         },
       }, // wrong colliding peer vehicle_id
       {
@@ -12508,6 +12512,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           vehicle_id: "v4-127-0-0-1-p14561-s2",
           sysid: 3,
           count: 2,
+          commit_after: validCommitAfter,
         },
       }, // wrong sysid
       {
@@ -12516,6 +12521,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           vehicle_id: "v4-127-0-0-1-p14561-s2",
           sysid: 2,
           count: 99,
+          commit_after: validCommitAfter,
         },
       }, // mismatched count !== req.items.length
       {
@@ -12526,8 +12532,38 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             "boxbotix.local.robotics.uxs.vehicle.v4-127-0-0-1-p14562-s2",
           sysid: 2,
           count: 2,
+          commit_after: validCommitAfter,
         },
       }, // conflicting entity_id vs vehicle_id
+      {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 2,
+          count: 2,
+        },
+      }, // missing commit_after
+      ...[
+        null,
+        1798653600000,
+        "",
+        "   ",
+        "1",
+        "Tuesday 2026",
+        "2026/12/30 15:30:00Z",
+        "2026-02-30T15:30:00Z",
+        "2026-13-01T15:30:00Z",
+        "2026-12-30T25:00:00Z",
+        "0001-01-01T00:00:00Z",
+      ].map((badCommitAfter) => ({
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 2,
+          count: 2,
+          commit_after: badCommitAfter,
+        },
+      })),
     ];
     for (const bad of badUploadPayloads) {
       nextWireBody = bad;
@@ -12539,6 +12575,36 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(resp).toMatchObject({
         ok: false,
         error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    // Valid whole-second and nanosecond RFC 3339 commit_after timestamps succeed.
+    for (const goodCommitAfter of [
+      "2026-12-30T15:30:00Z",
+      "2026-12-30T15:30:00.123456789Z",
+    ]) {
+      nextWireBody = {
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 2,
+          count: 2,
+          commit_after: goodCommitAfter,
+        },
+      };
+      const resp = await validatingClient.uploadMission!({
+        sysid: 2,
+        vehicle_id: "v4-127-0-0-1-p14561-s2",
+        items: sampleItems,
+      });
+      expect(resp).toEqual({
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14561-s2",
+          sysid: 2,
+          count: 2,
+          commit_after: goodCommitAfter,
+        },
       });
     }
 

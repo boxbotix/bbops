@@ -202,6 +202,7 @@ export interface ControlMissionUploadWireResult {
   readonly endpoint?: string;
   readonly sysid: number;
   readonly count: number;
+  readonly commit_after: string;
 }
 
 export interface ControlMissionClearRequest {
@@ -701,6 +702,59 @@ export function isDefinitelyNonMutatingMissionRefusal(
   return false;
 }
 
+const STRICT_MISSION_RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+/**
+ * Parses an RFC 3339 timestamp to epoch milliseconds (truncating sub-millisecond
+ * fractional digits via `Date.parse`, matching `skg.svelte.ts` `normalizeKnownTimestamp`).
+ * Returns `null` for missing, non-RFC-3339, invalid-calendar, or non-positive timestamps.
+ */
+export function parseMissionTimestampMs(value: unknown): number | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  const match = STRICT_MISSION_RFC3339_RE.exec(trimmed);
+  if (!match) {
+    return null;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 60
+  ) {
+    return null;
+  }
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDayInMonth =
+    month === 2
+      ? isLeapYear
+        ? 29
+        : 28
+      : month === 4 || month === 6 || month === 9 || month === 11
+        ? 30
+        : 31;
+  if (day > maxDayInMonth) {
+    return null;
+  }
+  const epochMs = Date.parse(trimmed);
+  if (!Number.isFinite(epochMs) || epochMs <= 0) {
+    return null;
+  }
+  return epochMs;
+}
+
 export function validateMissionUploadResponse(
   resp: ControlResponse<ControlMissionUploadWireResult>,
   req: ControlMissionUploadRequest,
@@ -730,6 +784,15 @@ export function validateMissionUploadResponse(
       `Mission upload response count ${String(count)} does not match requested ${String(req.items.length)} waypoints.`,
     );
   }
+  const rawCommitAfter = isRecord(raw) ? raw.commit_after : undefined;
+  if (
+    typeof rawCommitAfter !== "string" ||
+    parseMissionTimestampMs(rawCommitAfter) === null
+  ) {
+    return malformedMissionResponse(
+      "Mission upload response contains an invalid or missing commit_after timestamp.",
+    );
+  }
   return {
     ok: true,
     result: {
@@ -742,6 +805,7 @@ export function validateMissionUploadResponse(
       ...(idCheck.endpoint !== undefined ? { endpoint: idCheck.endpoint } : {}),
       sysid: idCheck.sysid,
       count,
+      commit_after: rawCommitAfter.trim(),
     },
   };
 }
