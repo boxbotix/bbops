@@ -101,9 +101,50 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+const (
+	// maxUint32JSONTokenLen bounds validated JSON number tokens for uint32 (24 bytes).
+	maxUint32JSONTokenLen = 24
+	// maxUint32JSONTokenExp bounds |exponent| on validated JSON number tokens for uint32 (±10).
+	maxUint32JSONTokenExp = 10
+
+	// maxInt64JSONTokenLen bounds validated JSON number tokens for int64 (32 bytes).
+	maxInt64JSONTokenLen = 32
+	// maxInt64JSONTokenExp bounds |exponent| on validated JSON number tokens for int64 (±19).
+	maxInt64JSONTokenExp = 19
+)
+
+// exceedsJSONIntTokenBounds reports whether an already validated JSON number token exceeds
+// maxLen bytes or carries a signed decimal exponent after e/E outside ±maxAbsExp.
+func exceedsJSONIntTokenBounds(s string, maxLen, maxAbsExp int) bool {
+	if len(s) > maxLen {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != 'e' && s[i] != 'E' {
+			continue
+		}
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		absExp := 0
+		for ; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+			absExp = absExp*10 + int(s[i]-'0')
+			if absExp > maxAbsExp {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
 // parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
 // integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
 func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
+	if exceedsJSONIntTokenBounds(s, maxUint32JSONTokenLen, maxUint32JSONTokenExp) {
+		return 0, false
+	}
 	r, ok := new(big.Rat).SetString(s)
 	if !ok || !r.IsInt() || !r.Num().IsUint64() || r.Num().Uint64() > uint64(maxVal) {
 		return 0, false
@@ -260,6 +301,11 @@ func decodeStrictBodyWithLimit(w http.ResponseWriter, r *http.Request, maxBytes 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(target); err != nil {
+		var ce *ControlError
+		if errors.As(err, &ce) {
+			writeControlFailure[struct{}](w, ce)
+			return false
+		}
 		writeControlError[struct{}](w, http.StatusBadRequest, "invalid_json", err.Error())
 		return false
 	}
