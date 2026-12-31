@@ -2427,8 +2427,9 @@ func TestMissionRound1SignedFencingClearAttackAndNegativeAckPreservation(t *test
 	//  - Clear A holds signed #47(ACCEPTED, T_v1) and timeout-verification signed #44(count=0, T_v2) while withholding
 	//    telemetry, then times out with 504 (recording hasUnansweredSignedList = true).
 	//  - An external signed link (linkID=8) commits a 1-item mission onto the live Swarm peer (count == 1).
-	//  - Clear B drops all outbound traffic and releases T_v1 at Clear B's #45 and T_v2 at Clear B's #43:
-	//    Clear B MUST fail closed with 504 mission_commit_unknown while the live peer still holds count == 1!
+	//  - Clear B drops all outbound traffic and releases T_v1 (plus T_v2) on Clear B's #45:
+	//    Clear B's verification requestAttributableCount refuses before sending any #43 and fails closed with
+	//    504 mission_commit_unknown while the live peer still holds count == 1!
 	t.Run("signed_swarm_clear_a_to_clear_b_attack_fails_closed_504", func(t *testing.T) {
 		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 		if err != nil {
@@ -2646,31 +2647,34 @@ func TestMissionRound1SignedFencingClearAttackAndNegativeAckPreservation(t *test
 			t.Fatal("external signed 1-item upload to live Swarm peer did not commit before Clear B")
 		}
 
-		// Step 3 (Clear B): drop ALL outbound frames from svc and release heldAckT1 on #45 and heldCount0T2 on #43!
-		var releasedT1, releasedT2 atomic.Int32
+		// Step 3 (Clear B): drop ALL outbound frames from svc and release heldAckT1 + heldCount0T2 on #45;
+		// because Clear A latched hasUnansweredSignedList, Clear B's verification count step MUST fail before sending #43!
+		var releasedHeld, sentListB atomic.Int32
 		proxy.setOutFilter(func(frame mavcodec.Frame, peer netip.AddrPort) (bool, []mavcodec.Frame) {
 			switch frame.Message.(type) {
 			case mavcodec.MissionClearAll:
-				if releasedT1.CompareAndSwap(0, 1) {
-					go processRawDatagram(heldAckT1, peer)
+				if releasedHeld.CompareAndSwap(0, 1) {
+					go func() {
+						processRawDatagram(heldAckT1, peer)
+						processRawDatagram(heldCount0T2, peer)
+					}()
 				}
 			case mavcodec.MissionRequestList:
-				if releasedT2.CompareAndSwap(0, 1) {
-					go processRawDatagram(heldCount0T2, peer)
-				}
+				sentListB.Add(1)
 			}
 			return true, nil // Drop ALL Clear B outbound frames!
 		})
 		_, clearBErr := svc.ClearMission(ctx, MissionClearRequest{SysID: 2})
 		proxy.setOutFilter(nil)
 		setRawInHook(nil)
-		if releasedT1.Load() != 1 || releasedT2.Load() != 1 {
-			t.Fatalf("Clear B release counters = (t1=%d t2=%d), want (1, 1)", releasedT1.Load(), releasedT2.Load())
+		if releasedHeld.Load() != 1 || sentListB.Load() != 0 {
+			t.Fatalf("Clear B counters = (released=%d sentListB=%d), want (1, 0)", releasedHeld.Load(), sentListB.Load())
 		}
 		var cbCE *ControlError
 		if !errors.As(clearBErr, &cbCE) || cbCE.Status != http.StatusGatewayTimeout || cbCE.Code != "mission_commit_unknown" {
 			t.Fatalf("Clear B with Clear A's held signed #47 + #44(0) err = %v, want 504 mission_commit_unknown", clearBErr)
 		}
+		_ = parseLockoutRemainingMs(t, cbCE.Message)
 		// Once telemetry resumes, periodic #42 MISSION_CURRENT confirms the live Swarm peer still holds MissionTotal == 1!
 		postClearBDL := time.Now().Add(2 * time.Second)
 		stillTotal1 := false
@@ -4284,4 +4288,540 @@ func TestMissionUploadCommitAfterAllPathsAndTrackerOrdering(t *testing.T) {
 		t.Fatalf("back-to-back UploadMission after ClearMission: %v", err)
 	}
 	_ = assertCommitAfterOrdered("back-to-back 4-item upload after clear", clearedSnap.MissionObservedUnixNs, upBackToBack, 4)
+}
+
+func parseLockoutRemainingMs(t *testing.T, msg string) uint64 {
+	t.Helper()
+	const suffix = " ms remaining)"
+	end := strings.LastIndex(msg, suffix)
+	if end < 0 {
+		t.Fatalf("error message %q lacks %q wait hint", msg, suffix)
+	}
+	start := strings.LastIndex(msg[:end], "(")
+	if start < 0 {
+		t.Fatalf("error message %q lacks opening '(' before %q", msg, suffix)
+	}
+	var ms uint64
+	raw := msg[start+1 : end]
+	if raw == "" {
+		t.Fatalf("error message %q has empty ms value", msg)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			t.Fatalf("error message %q has non-digit remaining wait %q", msg, raw)
+		}
+		ms = ms*10 + uint64(raw[i]-'0')
+	}
+	return ms
+}
+
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+func TestSignedMissionLockoutRemainingMsBoundaries(t *testing.T) {
+	// Protocol § 3.3 generated-check record:
+	// Decision: named boundary examples here + real signed UDP sequence history in
+	// TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout (no fuzz loop).
+	// Rationale: signedMissionLockoutRemainingMs is a total 2-integer piecewise subtraction over
+	// signedPeerMissionClockBoundTicks (500,000 * 10 µs = 5 s) with 4 branches whose exact partition
+	// edges (0, stepStartSigTs < outTs, stepStartSigTs == outTs, 1..500,000-tick ceiling rounding,
+	// and > 500,000 expiry) are exhaustively exercised against hand-derived literal expectations
+	// and cross-checked with expireSignedMissionStateLocked.
+	cases := []struct {
+		name           string
+		outTs          uint64
+		stepStartSigTs uint64
+		wantMs         uint64
+		wantExpired    bool
+	}{
+		{name: "zero_out_ts_fallback", outTs: 0, stepStartSigTs: 900_000, wantMs: 5001, wantExpired: false},
+		{name: "zero_inbound_ts_fallback", outTs: 900_000, stepStartSigTs: 0, wantMs: 5001, wantExpired: false},
+		{name: "outbound_ahead_by_50ms", outTs: 1_005_000, stepStartSigTs: 1_000_000, wantMs: 5051, wantExpired: false},
+		{name: "equal_timestamps_zero_elapsed", outTs: 1_000_000, stepStartSigTs: 1_000_000, wantMs: 5001, wantExpired: false},
+		{name: "one_tick_elapsed_exact_5000ms", outTs: 1_000_000, stepStartSigTs: 1_000_001, wantMs: 5000, wantExpired: false},
+		{name: "two_seconds_elapsed_3001ms", outTs: 1_000_000, stepStartSigTs: 1_200_000, wantMs: 3001, wantExpired: false},
+		{name: "four_seconds_elapsed_1001ms", outTs: 1_000_000, stepStartSigTs: 1_400_000, wantMs: 1001, wantExpired: false},
+		{name: "exact_500000_tick_bound_still_locked_1ms", outTs: 1_000_000, stepStartSigTs: 1_500_000, wantMs: 1, wantExpired: false},
+		{name: "strict_500001_tick_expired_0ms", outTs: 1_000_000, stepStartSigTs: 1_500_001, wantMs: 0, wantExpired: true},
+	}
+
+	for _, tc := range cases {
+		if got := signedMissionLockoutRemainingMs(tc.outTs, tc.stepStartSigTs); got != tc.wantMs {
+			t.Fatalf("%s: signedMissionLockoutRemainingMs(%d, %d) = %d, want %d", tc.name, tc.outTs, tc.stepStartSigTs, got, tc.wantMs)
+		}
+		st := &missionSessionState{
+			hasUnansweredSignedList:   true,
+			unansweredSignedListOutTs: tc.outTs,
+		}
+		expireSignedMissionStateLocked(st, tc.stepStartSigTs)
+		if expired := !st.hasUnansweredSignedList; expired != tc.wantExpired {
+			t.Fatalf("%s: expireSignedMissionStateLocked expired=%v, want %v", tc.name, expired, tc.wantExpired)
+		}
+	}
+}
+
+// spec: uxs-control / Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
+func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *testing.T) {
+	t.Run("real_signed_udp_clear_retried_upload_refused_downloads_and_lease_loop_zero_udp", func(t *testing.T) {
+		sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+
+		sigKey, err := mavcodec.NewSigningKey(bytes.Repeat([]byte{0x6C}, mavcodec.SigningKeySize))
+		if err != nil {
+			t.Fatalf("NewSigningKey: %v", err)
+		}
+
+		var clockMu sync.Mutex
+		var wallOffset time.Duration
+		nowFn := func() time.Time {
+			clockMu.Lock()
+			off := wallOffset
+			clockMu.Unlock()
+			return time.Now().UTC().Add(off)
+		}
+		advanceWall := func(d time.Duration) {
+			clockMu.Lock()
+			wallOffset += d
+			clockMu.Unlock()
+		}
+
+		signer := newTestPacketSigner(sigKey, 9, nowFn)
+		tracker, err := mavlink.NewTracker("boxbotix", "bbops")
+		if err != nil {
+			t.Fatalf("NewTracker: %v", err)
+		}
+		tracker.SetSigningActive(true)
+		proxy := &interceptingMissionUDPProxy{conn: sink, signer: signer}
+		svc, err := NewService(Options{
+			Org:                  "boxbotix",
+			Platform:             "bbops",
+			Targets:              tracker,
+			Sender:               proxy,
+			Store:                newFakeCommandStore(),
+			Now:                  nowFn,
+			MonoNow:              nowFn,
+			TickInterval:         10 * time.Millisecond,
+			GCSHeartbeatInterval: time.Second,
+			MissionRetryInterval: 50 * time.Millisecond,
+			MissionStepTimeout:   450 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		if err := svc.Start(ctx); err != nil {
+			t.Fatalf("svc.Start: %v", err)
+		}
+		defer func() { _ = svc.Stop(context.Background()) }()
+
+		var inMu sync.Mutex
+		var dropInFilter func(frame mavcodec.Frame) bool
+		setDropInFilter := func(fn func(frame mavcodec.Frame) bool) {
+			inMu.Lock()
+			dropInFilter = fn
+			inMu.Unlock()
+		}
+
+		rxDone := make(chan struct{})
+		go func() {
+			defer close(rxDone)
+			buf := make([]byte, 1024)
+			for {
+				n, addr, rErr := sink.ReadFromUDPAddrPort(buf)
+				if rErr != nil {
+					return
+				}
+				pkt := append([]byte(nil), buf[:n]...)
+				frame, sig, decErr := mavcodec.DecodeVerifiedFrame(pkt, sigKey)
+				if decErr != nil {
+					continue
+				}
+				inMu.Lock()
+				flt := dropInFilter
+				inMu.Unlock()
+				if flt != nil && flt(frame) {
+					continue
+				}
+				normAddr := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+				if !signer.checkInbound(frame.SystemID, frame.ComponentID, sig.LinkID, sig.Timestamp) {
+					continue
+				}
+				now := nowFn()
+				out := tracker.IngestSignedFrameWithClock(frame, normAddr, now, now, true, sig.Timestamp)
+				if out.Accepted {
+					signer.commitInbound(frame.SystemID, frame.ComponentID, sig.LinkID, sig.Timestamp)
+					deliverTrackerOutcome(svc, out, now)
+				}
+			}
+		}()
+
+		swarm, err := mocksitl.Start(ctx, mocksitl.Config{
+			TargetAddr:   sink.LocalAddr().String(),
+			SigningKey:   sigKey,
+			KinematicsHz: 50.0,
+			HeartbeatHz:  10.0,
+			Now:          nowFn,
+			Peers: []mocksitl.PeerSpec{
+				{
+					SysID:    2,
+					Domain:   mavcodec.DomainRover,
+					LinkTier: mavcodec.LinkTierDirectBench,
+					Mode:     mavcodec.ModeHoldPosition,
+					Ingress:  mocksitl.IngressNetworkSigned,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("mocksitl.Start signed: %v", err)
+		}
+		defer func() {
+			_ = swarm.Stop(context.Background())
+			_ = sink.Close()
+			<-rxDone
+		}()
+
+		dl := time.Now().Add(3 * time.Second)
+		admitted := false
+		for time.Now().Before(dl) {
+			if tgt, ok := tracker.ActuationTarget(2); ok && !tgt.CurrentLinkHbUnconfirmed && tgt.ClockSyncLocked {
+				admitted = true
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !admitted {
+			t.Fatal("signed Rover #2 did not admit")
+		}
+		advanceWallAndWaitInboundSig := func(d time.Duration) {
+			t.Helper()
+			advanceWall(d)
+			minTicks, tsErr := mavcodec.SigningTimestampFromTime(nowFn().UTC())
+			if tsErr != nil {
+				t.Fatalf("SigningTimestampFromTime: %v", tsErr)
+			}
+			waitDL := time.Now().Add(3 * time.Second)
+			for time.Now().Before(waitDL) {
+				if cur, ok := tracker.ActuationTarget(2); ok && cur.LastInboundSigTimestamp >= minTicks {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cur, _ := tracker.ActuationTarget(2)
+			t.Fatalf("timed out waiting for LastInboundSigTimestamp >= %d (got %d)", minTicks, cur.LastInboundSigTimestamp)
+		}
+		advanceWallAndWaitInboundSig(5500 * time.Millisecond)
+
+		tgt0, ok := tracker.ActuationTarget(2)
+		if !ok {
+			t.Fatal("expected admitted Rover #2 target")
+		}
+		vkey := tgt0.VehicleKey
+
+		// 1. ClearMission with 1 dropped #44(0) retries #43 on an empty store and latches hasUnansweredSignedList at t0.
+		var droppedClear44 atomic.Int32
+		setDropInFilter(func(frame mavcodec.Frame) bool {
+			if mc, isCount := frame.Message.(mavcodec.MissionCount); isCount && mc.Count == 0 && droppedClear44.CompareAndSwap(0, 1) {
+				return true
+			}
+			return false
+		})
+		if _, err := svc.ClearMission(ctx, MissionClearRequest{SysID: 2}); err != nil {
+			t.Fatalf("ClearMission with 1 dropped #44(0): %v", err)
+		}
+		setDropInFilter(nil)
+
+		svc.mu.Lock()
+		st0 := svc.missionSessions[vkey]
+		if st0 == nil || !st0.hasUnansweredSignedList || st0.unansweredSignedListOutTs == 0 {
+			svc.mu.Unlock()
+			t.Fatalf("expected hasUnansweredSignedList latched after retried-#43 clear, got %+v", st0)
+		}
+		latchedOutTs0 := st0.unansweredSignedListOutTs
+		svc.mu.Unlock()
+
+		// 2. UploadMission with 1 dropped #51(0) retries #44 (skipping Phase-1 single-#44 fence), commits 2 items on
+		//    the vehicle, and fails Phase-3 verification before sending any #43 without extending latchedOutTs0.
+		twoItems := []MissionWaypoint{
+			{LatE7: 377751000, LonE7: -1224191000, AltM: 2},
+			{LatE7: 377752000, LonE7: -1224192000, AltM: 4},
+		}
+		var droppedUpload51 atomic.Int32
+		setDropInFilter(func(frame mavcodec.Frame) bool {
+			if reqInt, isReq := frame.Message.(mavcodec.MissionRequestInt); isReq && reqInt.Seq == 0 && droppedUpload51.CompareAndSwap(0, 1) {
+				return true
+			}
+			return false
+		})
+		beforeUploadIdx := len(proxy.sentSnapshot())
+		_, upErr := svc.UploadMission(ctx, MissionUploadRequest{SysID: 2, Items: twoItems})
+		setDropInFilter(nil)
+
+		var upCE *ControlError
+		if !errors.As(upErr, &upCE) || upCE.Status != http.StatusGatewayTimeout || upCE.Code != "mission_commit_unknown" ||
+			!strings.Contains(upCE.Message, "prior unanswered signed #43 MISSION_REQUEST_LIST remains unfenced") {
+			t.Fatalf("retried-#44 UploadMission after latched clear err = %v, want 504 mission_commit_unknown naming prior unanswered signed #43", upErr)
+		}
+		remUploadMs := parseLockoutRemainingMs(t, upCE.Message)
+		if remUploadMs == 0 || remUploadMs > 5100 {
+			t.Fatalf("UploadMission verification remaining wait = %d ms, want 1..5100", remUploadMs)
+		}
+		for _, rec := range proxy.sentSnapshot()[beforeUploadIdx:] {
+			if _, isList := rec.frame.Message.(mavcodec.MissionRequestList); isList {
+				t.Fatal("UploadMission verification sent #43 MISSION_REQUEST_LIST while signed list latch was active")
+			}
+		}
+		svc.mu.Lock()
+		if gotOutTs := svc.missionSessions[vkey].unansweredSignedListOutTs; gotOutTs != latchedOutTs0 {
+			svc.mu.Unlock()
+			t.Fatalf("UploadMission verification mutated unansweredSignedListOutTs = %d, want %d", gotOutTs, latchedOutTs0)
+		}
+		// Seed an overdue lastGCSHB timestamp prior to +2 s to prove overdue heartbeat + active lease loop emits zero UDP.
+		svc.lastGCSHB[vkey] = nowFn().Add(-2 * time.Second)
+		svc.mu.Unlock()
+
+		// 3. At +2 s (overdue lastGCSHB, active 10 ms lease loop, zero other active traffic):
+		//    standalone DownloadMission fails before activeMissions registration or heartbeat work with zero UDP datagrams.
+		advanceWallAndWaitInboundSig(2 * time.Second)
+		// Allow lease loop to settle idle cleanup before measuring the refused DownloadMission attempt.
+		time.Sleep(25 * time.Millisecond)
+		svc.mu.Lock()
+		svc.lastGCSHB[vkey] = nowFn().Add(-2 * time.Second)
+		svc.mu.Unlock()
+
+		before2s := len(proxy.sentSnapshot())
+		_, dl2Err := svc.DownloadMission(ctx, MissionDownloadRequest{SysID: 2})
+		time.Sleep(35 * time.Millisecond)
+		after2s := len(proxy.sentSnapshot())
+		if after2s != before2s {
+			t.Fatalf("overdue-heartbeat refused DownloadMission at +2 s sent %d UDP frames (%+v), want 0", after2s-before2s, proxy.sentSnapshot()[before2s:])
+		}
+		var dl2CE *ControlError
+		if !errors.As(dl2Err, &dl2CE) || dl2CE.Status != http.StatusGatewayTimeout || dl2CE.Code != "mission_commit_unknown" {
+			t.Fatalf("+2 s DownloadMission err = %v, want 504 mission_commit_unknown", dl2Err)
+		}
+		rem2sMs := parseLockoutRemainingMs(t, dl2CE.Message)
+		if rem2sMs >= remUploadMs || rem2sMs < 2000 || rem2sMs > 3500 {
+			t.Fatalf("+2 s remaining wait = %d ms (after %d ms), want strictly decreasing in 2000..3500", rem2sMs, remUploadMs)
+		}
+
+		// 4. At +4 s (cold lastGCSHB deleted, active 10 ms lease loop, zero other active traffic):
+		//    standalone DownloadMission AND direct requestAttributableCount send zero UDP datagrams and keep latchedOutTs0.
+		advanceWallAndWaitInboundSig(2 * time.Second)
+		time.Sleep(25 * time.Millisecond)
+		svc.mu.Lock()
+		delete(svc.lastGCSHB, vkey)
+		svc.mu.Unlock()
+
+		before4s := len(proxy.sentSnapshot())
+		_, dl4Err := svc.DownloadMission(ctx, MissionDownloadRequest{SysID: 2})
+		time.Sleep(35 * time.Millisecond)
+		after4s := len(proxy.sentSnapshot())
+		if after4s != before4s {
+			t.Fatalf("cold-heartbeat refused DownloadMission at +4 s sent %d UDP frames (%+v), want 0", after4s-before4s, proxy.sentSnapshot()[before4s:])
+		}
+		var dl4CE *ControlError
+		if !errors.As(dl4Err, &dl4CE) || dl4CE.Status != http.StatusGatewayTimeout || dl4CE.Code != "mission_commit_unknown" {
+			t.Fatalf("+4 s DownloadMission err = %v, want 504 mission_commit_unknown", dl4Err)
+		}
+		rem4sMs := parseLockoutRemainingMs(t, dl4CE.Message)
+		if rem4sMs >= rem2sMs || rem4sMs < 200 || rem4sMs > 1500 {
+			t.Fatalf("+4 s remaining wait = %d ms (after %d ms), want strictly decreasing in 200..1500", rem4sMs, rem2sMs)
+		}
+
+		curTgt4s, _ := tracker.ActuationTarget(2)
+		directOp := newMissionTransferOp(vkey, 2, curTgt4s.SessionGen, normalizeControlPeer(curTgt4s.PeerAddr))
+		beforeDirect := len(proxy.sentSnapshot())
+		_, directCountErr := svc.requestAttributableCount(ctx, directOp)
+		if len(proxy.sentSnapshot()) != beforeDirect {
+			t.Fatalf("direct requestAttributableCount at +4 s sent %d UDP frames, want 0", len(proxy.sentSnapshot())-beforeDirect)
+		}
+		var dcCE *ControlError
+		if !errors.As(directCountErr, &dcCE) || dcCE.Status != http.StatusGatewayTimeout || dcCE.Code != "mission_commit_unknown" {
+			t.Fatalf("direct requestAttributableCount at +4 s err = %v, want 504 mission_commit_unknown", directCountErr)
+		}
+		_ = parseLockoutRemainingMs(t, dcCE.Message)
+
+		svc.mu.Lock()
+		if gotOutTs := svc.missionSessions[vkey].unansweredSignedListOutTs; gotOutTs != latchedOutTs0 {
+			svc.mu.Unlock()
+			t.Fatalf("+4 s refused attempts mutated unansweredSignedListOutTs = %d, want %d", gotOutTs, latchedOutTs0)
+		}
+		svc.mu.Unlock()
+
+		// 5. At +6 s from t0 (only 2 s after the +4 s refused attempts, which previously re-armed the 5 s lockout):
+		//    the original latch has expired past 500,000 ticks and DownloadMission immediately reads back the 2 committed items!
+		advanceWallAndWaitInboundSig(2 * time.Second)
+		got6s, dl6Err := svc.DownloadMission(ctx, MissionDownloadRequest{SysID: 2})
+		if dl6Err != nil || got6s.Count != 2 {
+			t.Fatalf("+6 s DownloadMission after +2 s/+4 s refused attempts = (%+v, %v), want 200 OK count=2", got6s, dl6Err)
+		}
+	})
+
+	t.Run("latched_signed_item_step_sends_zero_udp_without_extending_lockout_and_count_still_fences_item_latch", func(t *testing.T) {
+		baseNow := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
+		targets := newFakeTargetSource()
+		var outTsSeq atomic.Uint64
+		outTsSeq.Store(10_000)
+		var sentCount atomic.Int32
+		sender := &fakeSignedFrameSender{
+			nextTs: func() uint64 { return outTsSeq.Add(100) },
+		}
+		svc, err := NewService(Options{
+			Org:                  "boxbotix",
+			Platform:             "bbops",
+			Targets:              targets,
+			Sender:               sender,
+			Store:                newFakeCommandStore(),
+			Now:                  func() time.Time { return baseNow.Add(10 * time.Second) },
+			MonoNow:              func() time.Time { return baseNow.Add(10 * time.Second) },
+			MissionRetryInterval: 200 * time.Millisecond,
+			MissionStepTimeout:   80 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+
+		peer := netip.MustParseAddrPort("192.168.50.9:14550")
+		vkey, _ := uxsvocab.FormatVehicleKey(peer, 2)
+		var inSigTs atomic.Uint64
+		inSigTs.Store(10_000)
+		setTarget := func() {
+			targets.set(mavlink.ActuationTarget{
+				VehicleKey:              vkey,
+				SessionGen:              1,
+				SysID:                   2,
+				EntityID:                "boxbotix.bbops.robotics.uxs.vehicle." + vkey,
+				Domain:                  uxsvocab.DomainRover,
+				Authority:               uxsvocab.AuthorityCompanionAutonomous,
+				LinkTier:                uxsvocab.LinkTierDirectBench,
+				Armed:                   true,
+				HasAttitude:             true,
+				SigningActive:           true,
+				ClockSyncLocked:         true,
+				LinkConnectedAt:         baseNow,
+				LastInboundSigTimestamp: inSigTs.Load(),
+				PeerAddr:                peer,
+				LinkEpoch:               1,
+				PacketOrder:             10,
+			})
+		}
+		setTarget()
+
+		sender.setOnSend(func(_ mavcodec.Frame) {
+			sentCount.Add(1)
+		})
+
+		// 1. Time out requestAttributableItem(seq=1) once so hasUnansweredSignedItem[1] latches at outTs = 10,100.
+		op := newMissionTransferOp(vkey, 2, 1, peer)
+		if _, err := svc.requestAttributableItem(context.Background(), op, 1); err == nil {
+			t.Fatal("expected unanswered signed #51(1) step to time out")
+		}
+		svc.mu.Lock()
+		latchedItemTs := svc.missionSessions[vkey].unansweredSignedItemOutTs[1]
+		if !svc.missionSessions[vkey].hasUnansweredSignedItem[1] || latchedItemTs != 10_100 {
+			svc.mu.Unlock()
+			t.Fatalf("expected hasUnansweredSignedItem[1] latched at 10100, got %+v", svc.missionSessions[vkey])
+		}
+		svc.mu.Unlock()
+
+		// 2. Refused requestAttributableItem(seq=1) attempts at +2 s (210,100 -> 3001 ms) and +4 s (410,100 -> 1001 ms)
+		//    send zero UDP frames and do not extend latchedItemTs (10,100).
+		for _, probe := range []struct {
+			inTs   uint64
+			wantMs string
+		}{
+			{inTs: 210_100, wantMs: "(3001 ms remaining)"},
+			{inTs: 410_100, wantMs: "(1001 ms remaining)"},
+		} {
+			inSigTs.Store(probe.inTs)
+			setTarget()
+			before := sentCount.Load()
+			_, itemErr := svc.requestAttributableItem(context.Background(), op, 1)
+			if got := sentCount.Load() - before; got != 0 {
+				t.Fatalf("inTs=%d refused requestAttributableItem sent %d UDP frames, want 0", probe.inTs, got)
+			}
+			var ce *ControlError
+			if !errors.As(itemErr, &ce) || ce.Status != http.StatusGatewayTimeout || ce.Code != "mission_commit_unknown" ||
+				!strings.Contains(ce.Message, "prior unanswered signed #51 MISSION_REQUEST_INT(1) remains unfenced "+probe.wantMs) {
+				t.Fatalf("inTs=%d requestAttributableItem err = %v, want 504 naming %s", probe.inTs, itemErr, probe.wantMs)
+			}
+			svc.mu.Lock()
+			if gotTs := svc.missionSessions[vkey].unansweredSignedItemOutTs[1]; gotTs != latchedItemTs {
+				svc.mu.Unlock()
+				t.Fatalf("inTs=%d refused requestAttributableItem mutated latch ts = %d, want %d", probe.inTs, gotTs, latchedItemTs)
+			}
+			svc.mu.Unlock()
+		}
+
+		// 3. Advancing to latchedItemTs + 500,001 (510,201) expires the item latch without waiting 5 s from the +4 s probe.
+		inSigTs.Store(latchedItemTs + signedPeerMissionClockBoundTicks + 1)
+		setTarget()
+		svc.mu.Lock()
+		svc.activeMissions[vkey] = op
+		svc.mu.Unlock()
+		sender.setOnSend(func(frame mavcodec.Frame) {
+			sentCount.Add(1)
+			if req, ok := frame.Message.(mavcodec.MissionRequestInt); ok && req.Seq == 1 {
+				ts := inSigTs.Add(10)
+				setTarget()
+				go svc.OnMissionReplyFrame(mavlink.MissionReplyFrame{
+					VehicleKey: vkey, SessionGen: 1, PeerAddr: peer, SysID: 2,
+					LinkEpoch: 1, PacketOrder: 11, Signed: true, SigTimestamp: ts,
+					Message: mavcodec.MissionItemInt{
+						Seq: 1, Command: mavcodec.MAVCmdNavWaypoint, Frame: mavcodec.MAVFrameGlobalRelativeAltInt,
+						X: 377752000, Y: -1224192000, Z: 4, Param4: float32(math.NaN()), Autocontinue: 1,
+						TargetSystem: mavcodec.GCSSystemID, TargetComponent: mavcodec.CompIDMissionPlanner,
+					},
+				})
+			}
+		})
+		gotItem, recErr := svc.requestAttributableItem(context.Background(), op, 1)
+		svc.mu.Lock()
+		delete(svc.activeMissions, vkey)
+		svc.mu.Unlock()
+		if recErr != nil || gotItem.Seq != 1 {
+			t.Fatalf("post-expiry requestAttributableItem(1) = (%+v, %v), want seq=1", gotItem, recErr)
+		}
+
+		// 4. A #51 item latch alone MUST NOT block standalone DownloadMission at entry:
+		//    its earlier #43 -> #44 exchange fences and clears the item latch so the 2-item download succeeds.
+		svc.mu.Lock()
+		st := svc.missionSessionLocked(vkey, 1, peer)
+		st.hasUnansweredSignedItem[1] = true
+		st.unansweredSignedItemOutTs[1] = outTsSeq.Load()
+		svc.mu.Unlock()
+
+		sender.setOnSend(func(frame mavcodec.Frame) {
+			sentCount.Add(1)
+			ts := inSigTs.Add(10)
+			setTarget()
+			switch m := frame.Message.(type) {
+			case mavcodec.MissionRequestList:
+				go svc.OnMissionReplyFrame(mavlink.MissionReplyFrame{
+					VehicleKey: vkey, SessionGen: 1, PeerAddr: peer, SysID: 2,
+					LinkEpoch: 1, PacketOrder: 12, Signed: true, SigTimestamp: ts,
+					Message: mavcodec.MissionCount{
+						Count: 2, TargetSystem: mavcodec.GCSSystemID, TargetComponent: mavcodec.CompIDMissionPlanner,
+					},
+				})
+			case mavcodec.MissionRequestInt:
+				go svc.OnMissionReplyFrame(mavlink.MissionReplyFrame{
+					VehicleKey: vkey, SessionGen: 1, PeerAddr: peer, SysID: 2,
+					LinkEpoch: 1, PacketOrder: 13 + uint64(m.Seq), Signed: true, SigTimestamp: ts,
+					Message: mavcodec.MissionItemInt{
+						Seq: m.Seq, Command: mavcodec.MAVCmdNavWaypoint, Frame: mavcodec.MAVFrameGlobalRelativeAltInt,
+						X: 377751000 + int32(m.Seq)*1000, Y: -1224191000, Z: 2, Param4: float32(math.NaN()), Autocontinue: 1,
+						TargetSystem: mavcodec.GCSSystemID, TargetComponent: mavcodec.CompIDMissionPlanner,
+					},
+				})
+			}
+		})
+		dlRes, dlErr := svc.DownloadMission(context.Background(), MissionDownloadRequest{SysID: 2})
+		if dlErr != nil || dlRes.Count != 2 {
+			t.Fatalf("standalone DownloadMission with only #51(1) latched = (%+v, %v), want 200 OK count=2", dlRes, dlErr)
+		}
+	})
 }
