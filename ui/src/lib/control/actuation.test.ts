@@ -31,6 +31,11 @@ import {
 import { handleViewportHotkey } from "../viewport/hotkeys";
 import {
   COMMIT_UNKNOWN_BANNER_TEXT,
+  CONTROL_MISSION_DOWNLOAD_PATH,
+  MAX_MISSION_LAT_E7,
+  MAX_MISSION_LON_E7,
+  MIN_MISSION_LAT_E7,
+  MIN_MISSION_LON_E7,
   type ControlClient,
   type ControlCommandRequest,
   type ControlCommandWireResult,
@@ -39,12 +44,15 @@ import {
   type ControlTeleopRequest,
   type DiscreteCommandAction,
   type DiscreteCommandPhase,
+  buildRestoredMissionEntry,
   createActuationController,
   createControlClient,
+  evaluateCommittedMissionEntry,
   extractLatestVehicleCommand,
   isDefinitelyNonMutatingMissionRefusal,
   parseMissionTimestampNs,
   resolveLiveActuationSafety,
+  validateMissionDownloadResponse,
 } from "./actuation.svelte";
 
 const realPerfNow = performance.now.bind(performance);
@@ -12939,6 +12947,491 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
       expect(isDefinitelyNonMutatingMissionRefusal(potentiallyMutated)).toBe(
         false,
       );
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("validates POST /control/mission/download wire identity, 0..=128 sequential waypoints, inclusive [-900000000,900000000] / [-1800000000,1800000000] lat_e7/lon_e7 bounds, and restored-route freshness floors", async () => {
+    const recordedCalls: Array<{
+      readonly url: string;
+      readonly method: string;
+      readonly body: unknown;
+    }> = [];
+    let nextStatus = 200;
+    let nextBodyText = "";
+
+    const client = createControlClient({
+      baseUrl: "http://127.0.0.1:18080",
+      fetchImpl: (async (input, init) => {
+        recordedCalls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          body:
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        });
+        return new Response(nextBodyText, {
+          status: nextStatus,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    const vkeyA = "v4-127-0-0-1-p14561-s2";
+    const reqA = { sysid: 2, vehicle_id: vkeyA } as const;
+
+    // 1. Empty store (count = 0, items = []) round-trips cleanly.
+    nextStatus = 200;
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        entity_id: `boxbotix.local.robotics.uxs.vehicle.${vkeyA}`,
+        endpoint: "127.0.0.1:14561",
+        sysid: 2,
+        count: 0,
+        items: [],
+      },
+    });
+    const emptyResp = await client.downloadMission!(reqA);
+    expect(recordedCalls.at(-1)).toEqual({
+      url: `http://127.0.0.1:18080${CONTROL_MISSION_DOWNLOAD_PATH}`,
+      method: "POST",
+      body: reqA,
+    });
+    expect(emptyResp).toEqual({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        entity_id: `boxbotix.local.robotics.uxs.vehicle.${vkeyA}`,
+        endpoint: "127.0.0.1:14561",
+        sysid: 2,
+        count: 0,
+        items: [],
+      },
+    });
+
+    // 2. Exact inclusive lat_e7 / lon_e7 endpoints (-900000000, 900000000, -1800000000, 1800000000),
+    //    both supported coordinate frames, Go omitempty accept_radius_m, [0.5, 50.0] accept_radius_m bounds,
+    //    and null / finite yaw_deg succeed.
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 2,
+        items: [
+          {
+            seq: 0,
+            frame: "global-relative-alt-int",
+            lat_e7: MIN_MISSION_LAT_E7,
+            lon_e7: MIN_MISSION_LON_E7,
+            alt_m: 0,
+            yaw_deg: null, // accept_radius_m omitted as Go json:",omitempty" emits for 0
+          },
+          {
+            seq: 1,
+            frame: "global-int",
+            lat_e7: MAX_MISSION_LAT_E7,
+            lon_e7: MAX_MISSION_LON_E7,
+            alt_m: 12.5,
+            accept_radius_m: 50,
+            yaw_deg: -180,
+          },
+        ],
+      },
+    });
+    const boundaryOkResp = await client.downloadMission!(reqA);
+    expect(boundaryOkResp).toEqual({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 2,
+        items: [
+          {
+            seq: 0,
+            frame: "global-relative-alt-int",
+            lat_e7: -900_000_000,
+            lon_e7: -1_800_000_000,
+            alt_m: 0,
+            accept_radius_m: 0,
+            yaw_deg: null,
+          },
+          {
+            seq: 1,
+            frame: "global-int",
+            lat_e7: 900_000_000,
+            lon_e7: 1_800_000_000,
+            alt_m: 12.5,
+            accept_radius_m: 50,
+            yaw_deg: -180,
+          },
+        ],
+      },
+    });
+
+    // Also verify accept_radius_m = 0.5 lower positive bound and 128-item capacity ceiling.
+    const maxCapItems = Array.from({ length: 128 }, (_, idx) => ({
+      seq: idx,
+      frame: "global-relative-alt-int" as const,
+      lat_e7: 377_749_000 + idx,
+      lon_e7: -1_224_194_000 + idx,
+      alt_m: 0,
+      accept_radius_m: idx === 0 ? 0.5 : 0,
+      yaw_deg: idx % 2 === 0 ? null : 90,
+    }));
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 128,
+        items: maxCapItems,
+      },
+    });
+    const maxCapResp = await client.downloadMission!(reqA);
+    expect(maxCapResp.ok).toBe(true);
+    if (maxCapResp.ok) {
+      expect(maxCapResp.result.count).toBe(128);
+      expect(maxCapResp.result.items).toHaveLength(128);
+    }
+
+    // 3. One unit outside each geographic limit (-900000001, 900000001, -1800000001, 1800000001),
+    //    fractional coordinates, count > 128, mismatched count/items, non-sequential seq,
+    //    unsupported frame, bad accept_radius_m / yaw_deg, wrong peer identity, and truncated 200 fail closed (502).
+    const baseValidWp = {
+      seq: 0,
+      frame: "global-relative-alt-int",
+      lat_e7: 377_749_000,
+      lon_e7: -1_224_194_000,
+      alt_m: 0,
+      accept_radius_m: 0,
+      yaw_deg: null,
+    };
+    const badDownloadBodies: readonly string[] = [
+      "{truncated",
+      JSON.stringify({ ok: true }),
+      JSON.stringify({
+        ok: true,
+        result: { sysid: 2, count: 0, items: [] }, // missing endpoint vehicle_id
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14562-s2",
+          sysid: 2,
+          count: 0,
+          items: [],
+        }, // wrong colliding peer
+      }),
+      JSON.stringify({
+        ok: true,
+        result: { vehicle_id: vkeyA, sysid: 2, count: -1, items: [] },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 129,
+          items: Array.from({ length: 129 }, (_, idx) => ({
+            ...baseValidWp,
+            seq: idx,
+          })),
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 2,
+          items: [baseValidWp],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, seq: 1 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, frame: "local-ned" }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: MIN_MISSION_LAT_E7 - 1 }], // -900000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: MAX_MISSION_LAT_E7 + 1 }], // 900000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lon_e7: MIN_MISSION_LON_E7 - 1 }], // -1800000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lon_e7: MAX_MISSION_LON_E7 + 1 }], // 1800000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: 377_749_000.5 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, accept_radius_m: 0.49 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, accept_radius_m: 50.01 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, yaw_deg: "north" }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [
+            {
+              seq: 0,
+              frame: "global-relative-alt-int",
+              lat_e7: 377_749_000,
+              lon_e7: -1_224_194_000,
+              alt_m: 0,
+            }, // missing yaw_deg (undefined instead of null/number)
+          ],
+        },
+      }),
+    ];
+
+    for (const badBody of badDownloadBodies) {
+      nextStatus = 200;
+      nextBodyText = badBody;
+      const resp = await client.downloadMission!(reqA);
+      expect(resp).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    // Direct validateMissionDownloadResponse check on synthetic 200 failure envelope.
+    expect(
+      validateMissionDownloadResponse(
+        {
+          ok: false,
+          error: { code: "http_200", message: "empty", status: 200 },
+        },
+        reqA,
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "malformed_response", status: 502 },
+    });
+
+    // 4. Restored-route freshness floor derivation across paused (reachedObs < missionObs),
+    //    not-started (withholds pre-ready reachedseq), and mismatched-total SKG lag.
+    const twoWps = boundaryOkResp.ok ? boundaryOkResp.result.items : [];
+    expect(twoWps).toHaveLength(2);
+
+    const skgRig = new MockWebSocketRig();
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:18082/ws",
+      createSocket: skgRig.createSocket,
+    });
+    skgStore.connect();
+    skgRig.latest.serverOpen();
+
+    const putMissionEntity = (
+      rev: number,
+      state: string,
+      seq: number,
+      total: number,
+      obsIso: string,
+      reachedSeq?: number,
+      reachedIso?: string,
+    ): VehicleEntityState => {
+      const base = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.mission.state": state,
+          "uxs.mission.seq": seq,
+          "uxs.mission.total": total,
+          ...(reachedSeq !== undefined
+            ? { "uxs.mission.reachedseq": reachedSeq }
+            : {}),
+        },
+        { vehicleKey: vkeyA, observedAt: obsIso },
+      );
+      const patchedTriples = base.triples.map((t) => {
+        if (t.predicate === "uxs.mission.reachedseq" && reachedIso) {
+          return { ...t, timestamp: reachedIso };
+        }
+        if (t.predicate.startsWith("uxs.mission.")) {
+          return { ...t, timestamp: obsIso };
+        }
+        return t;
+      });
+      skgRig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: base.id,
+          revision: rev,
+          payload: { ...base, triples: patchedTriples },
+        }),
+      );
+      if (rev === 1) {
+        skgRig.latest.serverMessage(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      return skgStore.getCommandableVehicle(base.id)!;
+    };
+
+    try {
+      // (a) Paused where #46 reached WP 1 at .100Z BEFORE #42 paused at .250Z: both attribute!
+      const pausedVeh = putMissionEntity(
+        1,
+        "paused",
+        1,
+        2,
+        "2026-12-31T12:00:10.250000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const pausedEntry = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        pausedVeh.mission,
+      );
+      expect(pausedEntry.commitAfter).toBe("2026-12-31T12:00:10.250000000Z");
+      expect(pausedEntry.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      expect(evaluateCommittedMissionEntry(pausedEntry, pausedVeh)).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: true,
+      });
+
+      // (b) Ready ("not-started") with stale pre-ready reachedseq at .100Z withholds reached attribution!
+      const readyVeh = putMissionEntity(
+        2,
+        "not-started",
+        0,
+        2,
+        "2026-12-31T12:00:12.000000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const readyEntry = buildRestoredMissionEntry(
+        twoWps,
+        readyVeh.mission,
+        readyVeh.mission,
+      );
+      expect(evaluateCommittedMissionEntry(readyEntry, readyVeh)).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: false,
+      });
+
+      // (c) Lagging SKG still showing old 6-waypoint plan at .500000000Z when download returned 2 waypoints:
+      //     keeps the 2-waypoint route with progress withheld until fresh 2-waypoint #42 (>= .500000001Z) arrives!
+      const stale6Veh = putMissionEntity(
+        3,
+        "active",
+        4,
+        6,
+        "2026-12-31T12:00:20.500000000Z",
+        3,
+        "2026-12-31T12:00:20.400000000Z",
+      );
+      const aheadEntry = buildRestoredMissionEntry(
+        twoWps,
+        stale6Veh.mission,
+        stale6Veh.mission,
+      );
+      expect(aheadEntry.commitAfter).toBe("2026-12-31T12:00:20.500000001Z");
+      expect(evaluateCommittedMissionEntry(aheadEntry, stale6Veh)).toEqual({
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      });
+
+      const caughtUp2Veh = putMissionEntity(
+        4,
+        "not-started",
+        0,
+        2,
+        "2026-12-31T12:00:20.500000005Z",
+      );
+      expect(evaluateCommittedMissionEntry(aheadEntry, caughtUp2Veh)).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: false,
+      });
+    } finally {
+      skgStore.disconnect();
     }
   });
 });

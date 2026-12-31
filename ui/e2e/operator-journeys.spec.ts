@@ -2137,10 +2137,51 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
   // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
   // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
-  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, active-clear denial, pause, resume, and clear", async ({
+  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, mid-run reload route restoration, active-clear denial, pause, resume, and clear", async ({
     copStack,
   }) => {
     const { page, info } = copStack;
+
+    let missionDownloadRequests = 0;
+    page.on("request", (req) => {
+      try {
+        if (
+          req.method() === "POST" &&
+          new URL(req.url()).pathname === "/control/mission/download"
+        ) {
+          missionDownloadRequests += 1;
+        }
+      } catch {
+        // Ignore non-URL request events.
+      }
+    });
+
+    const countReachedRoutePixels = async (): Promise<number> =>
+      page.evaluate(() => {
+        const hud =
+          document.querySelector<HTMLCanvasElement>(".safety-hud-canvas");
+        const ctx = hud?.getContext("2d");
+        if (!hud || !ctx || hud.width === 0 || hud.height === 0) {
+          return 0;
+        }
+        const { data } = ctx.getImageData(0, 0, hud.width, hud.height);
+        let hits = 0;
+        for (let i = 0; i + 3 < data.length; i += 4) {
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          const a = data[i + 3] ?? 0;
+          if (
+            a >= 160 &&
+            Math.abs(r - 129) <= 12 &&
+            Math.abs(g - 140) <= 12 &&
+            Math.abs(b - 248) <= 12
+          ) {
+            hits += 1;
+          }
+        }
+        return hits;
+      });
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0`);
@@ -2169,6 +2210,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       page.getByTestId("mission-domain-denial-reason"),
     ).toContainText("Quadcopter");
     await expect(page.getByTestId("mission-draw-area-btn")).toBeDisabled();
+    await expect(page.getByTestId("mission-read-btn")).toBeDisabled();
 
     // 2. Rover #2 (default mesh-high-rate): verify explicit sitl-local tier denial.
     await page
@@ -2201,9 +2243,10 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("mission-tier-denial-reason")).toHaveCount(0);
     await expect(page.getByTestId("mission-draw-area-btn")).toBeEnabled();
 
-    // 4. Select sitl-local Rover #2, stop near NED [0, 0, 0], draw a 24m x 24m convex area on TacticalCanvas,
-    //    generate a 90-deg sweep at 8 m spacing, upload, start, observe #42/#46 SKG progress + active-clear denial,
-    //    pause at 0.0 m/s, resume, pause, and clear.
+    // 4. Select sitl-local Rover #2, stop near NED [0, 35, 0], draw a 24m x 24m convex area on TacticalCanvas,
+    //    generate a 90-deg sweep at 8 m spacing, upload, start, observe #42/#46 SKG progress, reload mid-run
+    //    and re-select Rover #2 to verify one-shot route restoration + live progress continuity, then verify
+    //    active-clear denial, pause at 0.0 m/s, resume, pause, and clear.
     await page
       .locator(
         `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
@@ -2257,6 +2300,16 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       "read-back confirmed",
       { timeout: 10_000 },
     );
+    const uploadedStatusText = await page
+      .getByTestId("mission-transfer-status")
+      .innerText();
+    const uploadedMatch =
+      /Uploaded (\d+) waypoints \(read-back confirmed\)/.exec(
+        uploadedStatusText,
+      );
+    expect(uploadedMatch).not.toBeNull();
+    const uploadedCount = Number(uploadedMatch![1]);
+    expect(uploadedCount).toBeGreaterThanOrEqual(2);
     await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
       timeout: 10_000,
     });
@@ -2269,6 +2322,52 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       "None",
       { timeout: 12_000 },
     );
+    expect(missionDownloadRequests).toBe(0);
+
+    // 5. Switch selection to Quadcopter #1, reload the page mid-run so all in-memory UI mission state is lost,
+    //    confirm zero startup download fan-out while Rover #2 is unselected, then re-select Rover #2 and verify
+    //    automatic single-shot route restoration on TacticalCanvas + live #42/#46 progress continuity.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+
+    await page.reload();
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("tactical-viewport")).toHaveAttribute(
+      "data-origin-anchored",
+      "true",
+      { timeout: 10_000 },
+    );
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    expect(missionDownloadRequests).toBe(0);
+    expect(await countReachedRoutePixels()).toBe(0);
+
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await page.getByTestId("mission-drawer-toggle").click();
+    await expect(page.getByTestId("mission-drawer")).toBeVisible();
+    await expect(page.getByTestId("mission-transfer-status")).toHaveText(
+      `Restored ${uploadedCount} waypoints from vehicle (read-back confirmed)`,
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active");
+    await expect(page.getByTestId("mission-reached-progress")).not.toHaveText(
+      "None",
+    );
+    await expect
+      .poll(countReachedRoutePixels, { timeout: 5_000 })
+      .toBeGreaterThan(0);
+    expect(missionDownloadRequests).toBe(1);
 
     // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces the denial banner.
     await page.getByTestId("mission-clear-btn").click();
@@ -2306,6 +2405,8 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("mission-reached-progress")).toHaveText(
       "None",
     );
+    await expect.poll(countReachedRoutePixels, { timeout: 5_000 }).toBe(0);
+    expect(missionDownloadRequests).toBe(1);
 
     assertZeroUnexpectedBrowserErrors(
       copStack.pageErrors,

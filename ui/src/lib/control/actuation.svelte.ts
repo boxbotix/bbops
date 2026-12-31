@@ -2,7 +2,7 @@
 // Copyright (c) 2026 boxbotix
 
 import { untrack } from "svelte";
-import { SvelteMap, SvelteSet } from "svelte/reactivity";
+import { SvelteDate, SvelteMap, SvelteSet } from "svelte/reactivity";
 import type {
   DisarmGuardState,
   FleetFreshnessContext,
@@ -59,7 +59,20 @@ export const CONTROL_COMMAND_PATH = "/control/command";
 export const CONTROL_TELEOP_PATH = "/control/teleop";
 export const CONTROL_STATUS_PATH = "/control/status";
 export const CONTROL_MISSION_UPLOAD_PATH = "/control/mission/upload";
+export const CONTROL_MISSION_DOWNLOAD_PATH = "/control/mission/download";
 export const CONTROL_MISSION_CLEAR_PATH = "/control/mission/clear";
+export const MISSION_WIRE_COORDINATE_FRAMES = [
+  "global-relative-alt-int",
+  "global-int",
+] as const;
+export type MissionWireCoordinateFrame =
+  (typeof MISSION_WIRE_COORDINATE_FRAMES)[number];
+export const MIN_MISSION_LAT_E7 = -900_000_000;
+export const MAX_MISSION_LAT_E7 = 900_000_000;
+export const MIN_MISSION_LON_E7 = -1_800_000_000;
+export const MAX_MISSION_LON_E7 = 1_800_000_000;
+export const MIN_MISSION_ACCEPT_RADIUS_M = 0.5;
+export const MAX_MISSION_ACCEPT_RADIUS_M = 50.0;
 export const DEFAULT_SIGNING_HOLDOFF_MS = 5000;
 const SIGNING_COUNTDOWN_TICK_MS = 100;
 const SIGNING_STATUS_RETRY_MS = 250;
@@ -191,6 +204,10 @@ export type ControlResponse<T> =
   | { readonly ok: true; readonly result: T }
   | { readonly ok: false; readonly error: ControlErrorDetail };
 
+export interface MissionWireWaypoint extends Omit<MissionWaypoint, "frame"> {
+  readonly frame: MissionWireCoordinateFrame;
+}
+
 export interface ControlMissionUploadRequest {
   readonly sysid?: number;
   readonly vehicle_id?: string;
@@ -204,6 +221,20 @@ export interface ControlMissionUploadWireResult {
   readonly sysid: number;
   readonly count: number;
   readonly commit_after: string;
+}
+
+export interface ControlMissionDownloadRequest {
+  readonly sysid?: number;
+  readonly vehicle_id?: string;
+}
+
+export interface ControlMissionDownloadWireResult {
+  readonly vehicle_id?: string;
+  readonly entity_id?: string;
+  readonly endpoint?: string;
+  readonly sysid: number;
+  readonly count: number;
+  readonly items: readonly MissionWireWaypoint[];
 }
 
 export interface ControlMissionClearRequest {
@@ -233,6 +264,9 @@ export interface ControlClient {
   uploadMission?(
     req: ControlMissionUploadRequest,
   ): Promise<ControlResponse<ControlMissionUploadWireResult>>;
+  downloadMission?(
+    req: ControlMissionDownloadRequest,
+  ): Promise<ControlResponse<ControlMissionDownloadWireResult>>;
   clearMission?(
     req: ControlMissionClearRequest,
   ): Promise<ControlResponse<ControlMissionClearWireResult>>;
@@ -768,6 +802,145 @@ export function validateMissionUploadResponse(
   };
 }
 
+function cleanMissionZero(v: number): number {
+  return Object.is(v, -0) ? 0 : v;
+}
+
+export function validateMissionDownloadResponse(
+  resp: ControlResponse<ControlMissionDownloadWireResult>,
+  req: ControlMissionDownloadRequest,
+): ControlResponse<ControlMissionDownloadWireResult> {
+  if (!resp.ok) {
+    if (resp.error.status >= 200 && resp.error.status < 300) {
+      return malformedMissionResponse(
+        "Mission download response body is truncated or missing result envelope.",
+      );
+    }
+    return resp;
+  }
+  const raw = resp.result as unknown;
+  const idCheck = validateMissionWireIdentity(raw, req);
+  if (!idCheck.ok) {
+    return idCheck;
+  }
+  const count = isRecord(raw) ? raw.count : undefined;
+  if (
+    typeof count !== "number" ||
+    !Number.isInteger(count) ||
+    count < 0 ||
+    count > MAX_MISSION_WAYPOINTS
+  ) {
+    return malformedMissionResponse(
+      `Mission download response count ${String(count)} must be an integer in [0..${MAX_MISSION_WAYPOINTS}].`,
+    );
+  }
+  const rawItems = isRecord(raw) ? raw.items : undefined;
+  if (!Array.isArray(rawItems) || rawItems.length !== count) {
+    return malformedMissionResponse(
+      `Mission download response items length ${Array.isArray(rawItems) ? String(rawItems.length) : "missing"} does not match count ${String(count)}.`,
+    );
+  }
+  const items: MissionWireWaypoint[] = [];
+  for (let idx = 0; idx < count; idx += 1) {
+    const rawItem: unknown = rawItems[idx];
+    if (!isRecord(rawItem)) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} is not an object.`,
+      );
+    }
+    if (
+      typeof rawItem.seq !== "number" ||
+      !Number.isInteger(rawItem.seq) ||
+      rawItem.seq !== idx
+    ) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has non-sequential seq ${String(rawItem.seq)}.`,
+      );
+    }
+    if (
+      rawItem.frame !== "global-relative-alt-int" &&
+      rawItem.frame !== "global-int"
+    ) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has unsupported frame ${String(rawItem.frame)}.`,
+      );
+    }
+    if (
+      typeof rawItem.lat_e7 !== "number" ||
+      !Number.isInteger(rawItem.lat_e7) ||
+      rawItem.lat_e7 < MIN_MISSION_LAT_E7 ||
+      rawItem.lat_e7 > MAX_MISSION_LAT_E7
+    ) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has out-of-range lat_e7 ${String(rawItem.lat_e7)}.`,
+      );
+    }
+    if (
+      typeof rawItem.lon_e7 !== "number" ||
+      !Number.isInteger(rawItem.lon_e7) ||
+      rawItem.lon_e7 < MIN_MISSION_LON_E7 ||
+      rawItem.lon_e7 > MAX_MISSION_LON_E7
+    ) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has out-of-range lon_e7 ${String(rawItem.lon_e7)}.`,
+      );
+    }
+    if (!isFiniteNumber(rawItem.alt_m)) {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has non-finite alt_m ${String(rawItem.alt_m)}.`,
+      );
+    }
+    let acceptRadiusM = 0;
+    if (rawItem.accept_radius_m !== undefined) {
+      if (
+        !isFiniteNumber(rawItem.accept_radius_m) ||
+        (rawItem.accept_radius_m !== 0 &&
+          (rawItem.accept_radius_m < MIN_MISSION_ACCEPT_RADIUS_M ||
+            rawItem.accept_radius_m > MAX_MISSION_ACCEPT_RADIUS_M))
+      ) {
+        return malformedMissionResponse(
+          `Mission download waypoint ${idx} has invalid accept_radius_m ${String(rawItem.accept_radius_m)}.`,
+        );
+      }
+      acceptRadiusM = cleanMissionZero(rawItem.accept_radius_m);
+    }
+    let yawDeg: number | null;
+    if (rawItem.yaw_deg === null) {
+      yawDeg = null;
+    } else if (isFiniteNumber(rawItem.yaw_deg)) {
+      yawDeg = cleanMissionZero(rawItem.yaw_deg);
+    } else {
+      return malformedMissionResponse(
+        `Mission download waypoint ${idx} has invalid yaw_deg ${String(rawItem.yaw_deg)}.`,
+      );
+    }
+    items.push({
+      seq: idx,
+      frame: rawItem.frame,
+      lat_e7: rawItem.lat_e7,
+      lon_e7: rawItem.lon_e7,
+      alt_m: cleanMissionZero(rawItem.alt_m),
+      accept_radius_m: acceptRadiusM,
+      yaw_deg: yawDeg,
+    });
+  }
+  return {
+    ok: true,
+    result: {
+      ...(idCheck.vehicle_id !== undefined
+        ? { vehicle_id: idCheck.vehicle_id }
+        : {}),
+      ...(idCheck.entity_id !== undefined
+        ? { entity_id: idCheck.entity_id }
+        : {}),
+      ...(idCheck.endpoint !== undefined ? { endpoint: idCheck.endpoint } : {}),
+      sysid: idCheck.sysid,
+      count,
+      items,
+    },
+  };
+}
+
 export function validateMissionClearResponse(
   resp: ControlResponse<ControlMissionClearWireResult>,
   req: ControlMissionClearRequest,
@@ -795,6 +968,439 @@ export function validateMissionClearResponse(
         : {}),
       ...(idCheck.endpoint !== undefined ? { endpoint: idCheck.endpoint } : {}),
       sysid: idCheck.sysid,
+    },
+  };
+}
+
+export type MissionTransferKind = "upload" | "download" | "clear";
+export type MissionRouteSource = "upload" | "download";
+
+export interface MissionCommittedEntry {
+  readonly waypoints: readonly MissionWireWaypoint[];
+  readonly commitAfter: string;
+  readonly reachedCommitAfter?: string;
+  readonly source: MissionRouteSource;
+}
+
+export interface MissionCommittedEvaluation {
+  readonly keepRoute: boolean;
+  readonly attributeProgress: boolean;
+  readonly attributeReached: boolean;
+}
+
+export function formatMissionTimestampNs(epochNs: bigint): string {
+  const clampedNs = epochNs > 0n ? epochNs : 1n;
+  const sec = clampedNs / 1_000_000_000n;
+  const nanos = clampedNs % 1_000_000_000n;
+  const isoSec = new SvelteDate(Number(sec) * 1000).toISOString().slice(0, 19);
+  return `${isoSec}.${nanos.toString().padStart(9, "0")}Z`;
+}
+
+export function hasStoredSkgMissionPlan(
+  vehicle: VehicleEntityState | null | undefined,
+): boolean {
+  return Boolean(
+    vehicle !== null &&
+    vehicle !== undefined &&
+    !vehicle.poisoned &&
+    vehicle.mission?.hasMission === true &&
+    vehicle.mission.state !== "no-mission" &&
+    vehicle.mission.state !== "unknown" &&
+    vehicle.mission.total >= 1 &&
+    vehicle.mission.total <= MAX_MISSION_WAYPOINTS,
+  );
+}
+
+export function isVehicle2DSitlMissionEligible(
+  vehicle: VehicleEntityState | null | undefined,
+  effectiveLinkTier?: LinkTier | null,
+): boolean {
+  if (!vehicle || vehicle.poisoned) {
+    return false;
+  }
+  const domainOk =
+    vehicle.domain === "rover" || vehicle.domain === "surface-boat";
+  const tier = effectiveLinkTier ?? vehicle.linkTier;
+  return domainOk && tier === "sitl-local";
+}
+
+export function evaluateCommittedMissionEntry(
+  committed: MissionCommittedEntry,
+  vehicle: VehicleEntityState | null,
+): MissionCommittedEvaluation {
+  const commitAfterNs = parseMissionTimestampNs(committed.commitAfter);
+  if (commitAfterNs === null) {
+    return {
+      keepRoute: false,
+      attributeProgress: false,
+      attributeReached: false,
+    };
+  }
+  const reachedFloorNs =
+    parseMissionTimestampNs(
+      committed.reachedCommitAfter ?? committed.commitAfter,
+    ) ?? commitAfterNs;
+  if (!vehicle || vehicle.poisoned || vehicle.mission?.hasMission !== true) {
+    return {
+      keepRoute: true,
+      attributeProgress: false,
+      attributeReached: false,
+    };
+  }
+  const m = vehicle.mission;
+  const obsNs = parseMissionTimestampNs(m.missionObservedAt);
+  const isFresh = obsNs !== null && obsNs >= commitAfterNs;
+  if (!isFresh) {
+    return {
+      keepRoute: true,
+      attributeProgress: false,
+      attributeReached: false,
+    };
+  }
+  if (m.state === "unknown") {
+    return {
+      keepRoute: true,
+      attributeProgress: false,
+      attributeReached: false,
+    };
+  }
+  if (m.state === "no-mission" || m.total !== committed.waypoints.length) {
+    return {
+      keepRoute: false,
+      attributeProgress: false,
+      attributeReached: false,
+    };
+  }
+  const reachedObsNs =
+    m.state !== "not-started" && m.hasMissionReached === true
+      ? parseMissionTimestampNs(m.missionReachedObservedAt)
+      : null;
+  const isReachedFresh =
+    reachedObsNs !== null &&
+    reachedObsNs >= reachedFloorNs &&
+    m.reachedSeq >= 0 &&
+    m.reachedSeq < committed.waypoints.length;
+  return {
+    keepRoute: true,
+    attributeProgress: true,
+    attributeReached: isReachedFresh,
+  };
+}
+
+export function buildRestoredMissionEntry(
+  items: readonly MissionWireWaypoint[],
+  startMission: VehicleEntityState["mission"] | null | undefined,
+  endMission: VehicleEntityState["mission"] | null | undefined,
+): MissionCommittedEntry {
+  const count = items.length;
+  const endObsNs =
+    endMission?.hasMission === true
+      ? parseMissionTimestampNs(endMission.missionObservedAt)
+      : null;
+  const endMatchesPlan =
+    endMission?.hasMission === true &&
+    endMission.state !== "no-mission" &&
+    endMission.state !== "unknown" &&
+    endMission.total === count &&
+    endObsNs !== null;
+
+  if (endMatchesPlan && endMission?.missionObservedAt) {
+    const commitAfter = endMission.missionObservedAt.trim();
+    const endReachedNs =
+      endMission.state !== "not-started" &&
+      endMission.hasMissionReached === true &&
+      endMission.reachedSeq >= 0 &&
+      endMission.reachedSeq < count
+        ? parseMissionTimestampNs(endMission.missionReachedObservedAt)
+        : null;
+    const reachedCommitAfter =
+      endReachedNs !== null &&
+      endObsNs !== null &&
+      endReachedNs < endObsNs &&
+      endMission.missionReachedObservedAt
+        ? endMission.missionReachedObservedAt.trim()
+        : commitAfter;
+    return {
+      waypoints: items,
+      commitAfter,
+      reachedCommitAfter,
+      source: "download",
+    };
+  }
+
+  let staleFloorNs = 0n;
+  for (const cand of [
+    startMission?.missionObservedAt,
+    startMission?.missionReachedObservedAt,
+    endMission?.missionObservedAt,
+    endMission?.missionReachedObservedAt,
+  ]) {
+    const parsed = parseMissionTimestampNs(cand);
+    if (parsed !== null && parsed > staleFloorNs) {
+      staleFloorNs = parsed;
+    }
+  }
+  const fenceIso = formatMissionTimestampNs(
+    staleFloorNs > 0n ? staleFloorNs + 1n : 1n,
+  );
+  return {
+    waypoints: items,
+    commitAfter: fenceIso,
+    reachedCommitAfter: fenceIso,
+    source: "download",
+  };
+}
+
+export interface DownloadVehiclePlanParams {
+  readonly vehicle: VehicleEntityState;
+  readonly skgStore: SkgStore;
+  readonly client: ControlClient;
+  readonly manual: boolean;
+}
+
+export interface MissionPlanStore {
+  getCommitted(vkey: string): MissionCommittedEntry | null;
+  setCommitted(vkey: string, entry: MissionCommittedEntry | null): void;
+  getInFlightTransfer(vkey: string): MissionTransferKind | null;
+  beginTransfer(vkey: string, kind: MissionTransferKind): number;
+  isCurrentTransfer(vkey: string, token: number): boolean;
+  endTransfer(vkey: string, token: number): void;
+  getTransferNotice(vkey: string): string | null;
+  setTransferNotice(vkey: string, notice: string | null): void;
+  getTransferError(vkey: string): string | null;
+  setTransferError(vkey: string, error: string | null): void;
+  isAutoReadLatched(vkey: string): boolean;
+  setAutoReadLatched(vkey: string, latched: boolean): void;
+  reconcileVehicles(vehicles: readonly VehicleEntityState[]): void;
+  downloadPlan(params: DownloadVehiclePlanParams): Promise<void>;
+}
+
+export function createMissionPlanStore(): MissionPlanStore {
+  let nextTransferToken = 1;
+  const committedByKey = new SvelteMap<string, MissionCommittedEntry>();
+  const activeTransferByKey = new SvelteMap<
+    string,
+    { readonly token: number; readonly kind: MissionTransferKind }
+  >();
+  const transferNoticeByKey = new SvelteMap<string, string>();
+  const transferErrorByKey = new SvelteMap<string, string>();
+  const autoReadLatchedByKey = new SvelteSet<string>();
+
+  function beginTransfer(vkey: string, kind: MissionTransferKind): number {
+    const token = nextTransferToken;
+    nextTransferToken += 1;
+    activeTransferByKey.set(vkey, { token, kind });
+    return token;
+  }
+
+  function isCurrentTransfer(vkey: string, token: number): boolean {
+    return activeTransferByKey.get(vkey)?.token === token;
+  }
+
+  function endTransfer(vkey: string, token: number): void {
+    if (activeTransferByKey.get(vkey)?.token === token) {
+      activeTransferByKey.delete(vkey);
+    }
+  }
+
+  return {
+    getCommitted(vkey) {
+      return committedByKey.get(vkey) ?? null;
+    },
+    setCommitted(vkey, entry) {
+      if (entry !== null) {
+        committedByKey.set(vkey, entry);
+      } else {
+        committedByKey.delete(vkey);
+      }
+    },
+    getInFlightTransfer(vkey) {
+      return activeTransferByKey.get(vkey)?.kind ?? null;
+    },
+    beginTransfer,
+    isCurrentTransfer,
+    endTransfer,
+    getTransferNotice(vkey) {
+      return transferNoticeByKey.get(vkey) ?? null;
+    },
+    setTransferNotice(vkey, notice) {
+      if (notice !== null && notice.length > 0) {
+        transferNoticeByKey.set(vkey, notice);
+      } else {
+        transferNoticeByKey.delete(vkey);
+      }
+    },
+    getTransferError(vkey) {
+      return transferErrorByKey.get(vkey) ?? null;
+    },
+    setTransferError(vkey, error) {
+      if (error !== null && error.length > 0) {
+        transferErrorByKey.set(vkey, error);
+      } else {
+        transferErrorByKey.delete(vkey);
+      }
+    },
+    isAutoReadLatched(vkey) {
+      return autoReadLatchedByKey.has(vkey);
+    },
+    setAutoReadLatched(vkey, latched) {
+      if (latched) {
+        autoReadLatchedByKey.add(vkey);
+      } else {
+        autoReadLatchedByKey.delete(vkey);
+      }
+    },
+    reconcileVehicles(vehicles) {
+      // eslint-disable-next-line svelte/prefer-svelte-reactivity
+      const liveKeys = new Set<string>();
+      for (const v of vehicles) {
+        const vkey = resolveVehicleKey(v);
+        liveKeys.add(vkey);
+        const committed = committedByKey.get(vkey);
+        if (committed !== undefined && !v.poisoned) {
+          if (!evaluateCommittedMissionEntry(committed, v).keepRoute) {
+            committedByKey.delete(vkey);
+          }
+        }
+        if (
+          !v.poisoned &&
+          v.mission?.hasMission === true &&
+          v.mission.state === "no-mission" &&
+          !activeTransferByKey.has(vkey) &&
+          autoReadLatchedByKey.has(vkey)
+        ) {
+          autoReadLatchedByKey.delete(vkey);
+        }
+      }
+      for (const key of committedByKey.keys()) {
+        if (!liveKeys.has(key)) {
+          committedByKey.delete(key);
+        }
+      }
+      for (const key of activeTransferByKey.keys()) {
+        if (!liveKeys.has(key)) {
+          activeTransferByKey.delete(key);
+        }
+      }
+      for (const key of transferNoticeByKey.keys()) {
+        if (!liveKeys.has(key)) {
+          transferNoticeByKey.delete(key);
+        }
+      }
+      for (const key of transferErrorByKey.keys()) {
+        if (!liveKeys.has(key)) {
+          transferErrorByKey.delete(key);
+        }
+      }
+      for (const key of autoReadLatchedByKey) {
+        if (!liveKeys.has(key)) {
+          autoReadLatchedByKey.delete(key);
+        }
+      }
+    },
+    async downloadPlan({ vehicle, skgStore, client, manual }) {
+      if (typeof client.downloadMission !== "function" || vehicle.poisoned) {
+        return;
+      }
+      const targetKey = resolveVehicleKey(vehicle);
+      if (activeTransferByKey.has(targetKey)) {
+        return;
+      }
+      if (!manual) {
+        if (
+          committedByKey.has(targetKey) ||
+          autoReadLatchedByKey.has(targetKey)
+        ) {
+          return;
+        }
+        autoReadLatchedByKey.add(targetKey);
+      }
+      const targetId = vehicle.id;
+      const targetSysId = vehicle.sysid;
+      const startMission = vehicle.mission ?? null;
+      const req: ControlMissionDownloadRequest = {
+        sysid: targetSysId,
+        ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
+      };
+      const token = beginTransfer(targetKey, "download");
+      transferErrorByKey.delete(targetKey);
+      try {
+        const rawResp = await client.downloadMission(req);
+        const resp = validateMissionDownloadResponse(rawResp, req);
+        if (!isCurrentTransfer(targetKey, token)) {
+          return;
+        }
+        const liveVehicle = skgStore.getCommandableVehicle(targetId);
+        const targetUsable =
+          liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
+        if (!targetUsable) {
+          autoReadLatchedByKey.add(targetKey);
+          committedByKey.delete(targetKey);
+          transferNoticeByKey.set(
+            targetKey,
+            "Vehicle plan read-back indeterminate — not retried automatically",
+          );
+          if (!resp.ok) {
+            transferErrorByKey.set(
+              targetKey,
+              `${resp.error.message} (${resp.error.code})`,
+            );
+          }
+          return;
+        }
+        if (resp.ok) {
+          if (resp.result.items.length === 0) {
+            autoReadLatchedByKey.add(targetKey);
+            committedByKey.delete(targetKey);
+            transferNoticeByKey.set(
+              targetKey,
+              hasStoredSkgMissionPlan(liveVehicle)
+                ? "Vehicle plan read-back indeterminate (vehicle reported 0 waypoints) — not retried automatically"
+                : "Vehicle reported no stored plan (0 waypoints)",
+            );
+            return;
+          }
+          const nextEntry = buildRestoredMissionEntry(
+            resp.result.items,
+            startMission,
+            liveVehicle.mission,
+          );
+          if (evaluateCommittedMissionEntry(nextEntry, liveVehicle).keepRoute) {
+            transferNoticeByKey.delete(targetKey);
+            committedByKey.set(targetKey, nextEntry);
+          } else {
+            autoReadLatchedByKey.add(targetKey);
+            committedByKey.delete(targetKey);
+            transferNoticeByKey.set(
+              targetKey,
+              "Vehicle plan read-back indeterminate — not retried automatically",
+            );
+          }
+        } else {
+          autoReadLatchedByKey.add(targetKey);
+          const isIndeterminate =
+            resp.error.code === "mission_commit_unknown" ||
+            resp.error.code === "malformed_response";
+          if (
+            isIndeterminate ||
+            !isDefinitelyNonMutatingMissionRefusal(resp.error)
+          ) {
+            committedByKey.delete(targetKey);
+          }
+          transferNoticeByKey.set(
+            targetKey,
+            isIndeterminate
+              ? "Vehicle plan read-back indeterminate — not retried automatically"
+              : "Vehicle plan read-back failed — not retried automatically",
+          );
+          transferErrorByKey.set(
+            targetKey,
+            `${resp.error.message} (${resp.error.code})`,
+          );
+        }
+      } finally {
+        endTransfer(targetKey, token);
+      }
     },
   };
 }
@@ -843,6 +1449,14 @@ export function createControlClient(
         req,
       );
       return validateMissionUploadResponse(resp, req);
+    },
+    async downloadMission(req) {
+      const resp = await postControlJson<ControlMissionDownloadWireResult>(
+        fetchImpl,
+        `${baseUrl}${CONTROL_MISSION_DOWNLOAD_PATH}`,
+        req,
+      );
+      return validateMissionDownloadResponse(resp, req);
     },
     async clearMission(req) {
       const resp = await postControlJson<ControlMissionClearWireResult>(
