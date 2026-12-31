@@ -14,4 +14,4 @@
 
 ## 4. Post-Approval OpenSpec Archive
 
-- [ ] 4.1 After independent cross-provider `Verdict: APPROVE`, promote `specs/uxs-control/spec.md` to `openspec/specs/uxs-control/spec.md` and archive `openspec/changes/m5-4-signed-mission-lockout-176` to `openspec/changes/archive/<YYYY-MM-DD>-m5-4-signed-mission-lockout-176/` in one document-only commit before arming auto-merge on the coordinator's release message (premise: `.agents/protocol.md:29`, `.agents/contracts/developer.md:19,25`; check: `ateam state spec-check` and `task merge:check -- <pr>` exit 0; touches zero gate files).
+- [x] 4.1 After independent cross-provider `Verdict: APPROVE`, promote `specs/uxs-control/spec.md` to `openspec/specs/uxs-control/spec.md` and archive `openspec/changes/m5-4-signed-mission-lockout-176` to `openspec/changes/archive/<YYYY-MM-DD>-m5-4-signed-mission-lockout-176/` in one document-only commit before arming auto-merge on the coordinator's release message (premise: `.agents/protocol.md:29`, `.agents/contracts/developer.md:19,25`; check: `ateam state spec-check` and `task merge:check -- <pr>` exit 0; touches zero gate files).
