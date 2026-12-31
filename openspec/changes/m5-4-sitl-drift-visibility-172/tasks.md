@@ -1,0 +1,17 @@
+# Tasks: Make live bbstack SITL drift failures visible and align local pin and spec guarantees (#172)
+
+## 1. Proposal Approval & Owner Secret Prerequisite
+
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23,61-65`, `openspec/config.yaml:4-16`; check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` matching `ateam state spec-queue`, removes this hold in the same commit, and sets repository Actions secret `BBSTACK_READ_TOKEN` in `boxbotix/bbops`; planned gate file in Task 3.1: `.github/workflows/bbstack-sitl-drift.yml`).
+
+## 2. Dynamic `scripts/demo-sitl.sh` Pin Verification & Live Qualification Log Alignment
+
+- [ ] 2.1 Update `scripts/demo-sitl.sh` to extract `UpstreamBBStackCommit` dynamically from `internal/mocksitl/swarm.go` (failing closed if malformed), name the current pin in missing-`BBSTACK_DIR` errors, and warn on stderr naming both revisions when `BBSTACK_DIR`'s `HEAD` differs from `UpstreamBBStackCommit` or cannot be resolved before continuing; add `rover_mission=%v boat_mission=%v` to `TestLiveBBStackSITLContractQualification`'s summary log and add `scripts/demo-sitl.sh` pin/mismatch subprocess tests in `internal/sitldrift/qualify_test.go` (premise: `scripts/demo-sitl.sh:4-12`, `internal/mocksitl/swarm.go:29`, `internal/sitldrift/qualify_test.go:1967-1999`; check: `GOTOOLCHAIN=auto go test -race -count=1 ./internal/sitldrift` and `ateam test-spec` exit 0; touches zero gate files).
+
+## 3. Failed-`compare` Single Tracking Issue Upsert, Runbook Alignment & Live Workflow Evidence
+
+- [ ] 3.1 Update `.github/workflows/bbstack-sitl-drift.yml` (gate file) so `compare` (`permissions: { contents: read, issues: write }`, keeping `qualify` strictly `contents: read`) runs an `if: ${{ failure() }}` `report-failure` step (`curl` + `jq` against GitHub REST Issues API, zero third-party Actions) that opens or updates in place one single open `bug`-labeled tracking issue (`<!-- bbops-sitl-drift-tracker -->`), verify `report-failure` across create, deduplicated in-place update, closed-issue ignore, PR filtering, pagination, JSON escaping, and HTTP failure fail-closed cases in `internal/sitldrift/qualify_test.go`, update `docs/BBSTACK_SITL.md`, and run one `workflow_dispatch` execution of `bbstack-sitl-drift.yml` (with `BBSTACK_READ_TOKEN` configured) verifying green mission-stage qualification at pinned `mocksitl.UpstreamBBStackCommit` and linking the run on `#172` and the PR (premise: `.github/workflows/bbstack-sitl-drift.yml:22-31,266-354`, `internal/sitldrift/qualify_test.go:1541-1915`, `docs/BBSTACK_SITL.md:37,79`; check: `task verify`, `ateam doctor --check`, and live `bbstack-sitl-drift.yml` `pinned` leg covering mission stages exit 0; modifies gate file `.github/workflows/bbstack-sitl-drift.yml`).
+
+## 4. Archive & Gate-File Close
+
+- [ ] 4.1 After independent cross-provider `Verdict: APPROVE`, promote `specs/host-runtime/spec.md` and archive `openspec/changes/m5-4-sitl-drift-visibility-172` to `openspec/changes/archive/<YYYY-MM-DD>-m5-4-sitl-drift-visibility-172/` in one document-only commit, wait for green `Required` and `Merge check` after coordinator release, obtain direct owner confirmation for the live PR head SHA (`gate-change-approved: <owner-approved-sha>`), and squash-merge with `--match-head-commit <owner-approved-sha>` (premise: `.agents/protocol.md:29,61-65`, `.agents/contracts/developer.md:29`; check: `ateam state spec-check` and `ateam review gate --required-checks 'Required,Merge check'` exit 0; PR merged and worktree pruned).
