@@ -209,7 +209,7 @@ func TestStartStackStreamsMultiDomainTelemetryEdgesAndPathSearch(t *testing.T) {
 			}
 		} else if strings.HasPrefix(env.Subject, "bbops.telemetry.") {
 			var tf mavlink.TelemetryFrame
-			if err := json.Unmarshal(env.Payload, &tf); err == nil && tf.SysID == 3 && tf.HasLocalPos && tf.NEDVel[0] > 1.0 && tf.NEDVel[1] > 1.0 {
+			if err := json.Unmarshal(env.Payload, &tf); err == nil && tf.SysID == 3 && tf.HasLocalPos && tf.NEDVel[0] > 0.3 && tf.NEDVel[0] < 1.0 && tf.NEDVel[1] > 1.0 {
 				sawBoatKinematics = true
 			}
 		}
@@ -670,5 +670,118 @@ func TestStackClosedLoopActuationTeleopDeadmanAndSITLFaults(t *testing.T) {
 	}
 	if !sawModeConfirmed || modeAckResult != 0 {
 		t.Fatalf("acknowledged mode-teleop on /ws/graph: sawConfirmed=%v ackresult=%d, want true, 0", sawModeConfirmed, modeAckResult)
+	}
+
+	// 4. Default-current SurfaceBoat #3 completes a 2-leg (East cross-current + South head-current) 2D survey
+	// on e2eharness without any sitl-cross-current override (#173):
+	if err := stack.SetVehicleLinkTier(3, "sitl-local"); err != nil {
+		t.Fatalf("SetVehicleLinkTier(3, sitl-local): %v", err)
+	}
+	if err := stack.SetVehicleLocalKinematics(3, [3]float64{0, 0, 0}, [3]float64{0, 0, 0}); err != nil {
+		t.Fatalf("SetVehicleLocalKinematics(3): %v", err)
+	}
+	sawBoatSITL := false
+	graphDeadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(graphDeadline) && !sawBoatSITL {
+		_ = graphConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, gRaw, readErr := graphConn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read /ws/graph boat sitl-local: %v", readErr)
+		}
+		var gEnv struct {
+			Type    string `json:"type"`
+			Key     string `json:"key"`
+			Payload struct {
+				Triples []struct {
+					Predicate string `json:"predicate"`
+					Object    any    `json:"object"`
+				} `json:"triples"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(gRaw, &gEnv) == nil && gEnv.Type == "put" && gEnv.Key == info.Vehicles.SurfaceBoat {
+			for _, tr := range gEnv.Payload.Triples {
+				if tr.Predicate == "uxs.link.tier" && tr.Object == "sitl-local" {
+					sawBoatSITL = true
+				}
+			}
+		}
+	}
+	if !sawBoatSITL {
+		t.Fatal("SurfaceBoat #3 did not converge to sitl-local on /ws/graph")
+	}
+
+	harnessOrigin := [3]float64{37.7749, -122.4194, 10.0}
+	wpEastLLA, err := mocksitl.LocalNEDToLLA([3]float64{0, 6, 0}, harnessOrigin)
+	if err != nil {
+		t.Fatalf("LocalNEDToLLA East: %v", err)
+	}
+	wpSouthLLA, err := mocksitl.LocalNEDToLLA([3]float64{-6, 6, 0}, harnessOrigin)
+	if err != nil {
+		t.Fatalf("LocalNEDToLLA South: %v", err)
+	}
+	uploadPayload, err := json.Marshal(map[string]any{
+		"sysid": 3,
+		"items": []map[string]any{
+			{
+				"lat_e7": int32(math.Round(wpEastLLA[0] * 1e7)),
+				"lon_e7": int32(math.Round(wpEastLLA[1] * 1e7)),
+				"alt_m":  0,
+			},
+			{
+				"lat_e7": int32(math.Round(wpSouthLLA[0] * 1e7)),
+				"lon_e7": int32(math.Round(wpSouthLLA[1] * 1e7)),
+				"alt_m":  0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Marshal mission upload: %v", err)
+	}
+	status, upRaw := postJSON("/control/mission/upload", string(uploadPayload))
+	if status != http.StatusOK {
+		t.Fatalf("POST /control/mission/upload boat = %d %s", status, string(upRaw))
+	}
+	status, startRaw := postJSON("/control/command", `{"sysid":3,"action":"mission-start"}`)
+	if status != http.StatusOK {
+		t.Fatalf("POST mission-start boat = %d %s", status, string(startRaw))
+	}
+
+	sawBoatComplete := false
+	sawBoatReachedLast := false
+	graphDeadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(graphDeadline) && (!sawBoatComplete || !sawBoatReachedLast) {
+		_ = graphConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, gRaw, readErr := graphConn.ReadMessage()
+		if readErr != nil {
+			t.Fatalf("read /ws/graph boat survey completion: %v", readErr)
+		}
+		var gEnv struct {
+			Type    string `json:"type"`
+			Key     string `json:"key"`
+			Payload struct {
+				Triples []struct {
+					Predicate string `json:"predicate"`
+					Object    any    `json:"object"`
+				} `json:"triples"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(gRaw, &gEnv) != nil || gEnv.Type != "put" || gEnv.Key != info.Vehicles.SurfaceBoat {
+			continue
+		}
+		for _, tr := range gEnv.Payload.Triples {
+			switch tr.Predicate {
+			case "uxs.mission.state":
+				if tr.Object == "complete" {
+					sawBoatComplete = true
+				}
+			case "uxs.mission.reachedseq":
+				if v, ok := tr.Object.(float64); ok && int(v) == 1 {
+					sawBoatReachedLast = true
+				}
+			}
+		}
+	}
+	if !sawBoatComplete || !sawBoatReachedLast {
+		t.Fatalf("default-current SurfaceBoat #3 survey on e2eharness: sawComplete=%v sawReachedLast=%v", sawBoatComplete, sawBoatReachedLast)
 	}
 }
