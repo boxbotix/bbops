@@ -11,6 +11,7 @@ Track: quick (adds client-side `POST /control/mission/download` validation, sess
 Issue: #182
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:de9f962dbb6f
 
 ## Why
 
