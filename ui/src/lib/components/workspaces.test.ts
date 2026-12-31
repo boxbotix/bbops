@@ -17465,14 +17465,77 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       copilotToggle.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
       expect(scrollIntoViewCalls).toEqual([drawToggle, copilotToggle]);
 
-      // (b) map -> video -> map round trip preserves MissionPlannerDrawer instance state:
-      // edited Spacing/Heading, cancels missionDrawActive, and completes an in-flight clearMission with its resulting notice intact.
+      // (b) Sibling close/drawer paths and map -> video -> map round trip cancel active missionDrawActive
+      // while controller-scoped MissionPlannerDrawer preserves edited Spacing/Heading and completes in-flight clearMission with its resulting notice intact.
+      expect(
+        hostEl
+          .querySelector('[data-testid="tactical-viewport"]')
+          ?.getAttribute("data-origin-anchored"),
+      ).toBe("true");
       hostEl
         .querySelector<HTMLButtonElement>(
           '[data-testid="mission-drawer-toggle"]',
         )!
         .click();
       flushSync();
+
+      const armDrawAreaAndVerify = () => {
+        const btn = hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!;
+        expect(btn.disabled).toBe(false);
+        btn.click();
+        flushSync();
+        expect(btn.getAttribute("aria-pressed")).toBe("true");
+        expect(
+          hostEl
+            .querySelector('[data-testid="mission-drawer"]')
+            ?.getAttribute("data-draw-active"),
+        ).toBe("true");
+      };
+
+      // Sibling drawer open (Layers & View) cancels active Draw Area.
+      armDrawAreaAndVerify();
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="layers-view-toggle"]')!
+        .click();
+      flushSync();
+      expect(hostEl.querySelector('[data-testid="mission-drawer"]')).toBeNull();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="mission-draw-area-btn"]')
+          ?.getAttribute("aria-pressed"),
+      ).toBe("false");
+
+      // Explicit Close cancels active Draw Area.
+      armDrawAreaAndVerify();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-close"]',
+        )!
+        .click();
+      flushSync();
+      expect(hostEl.querySelector('[data-testid="mission-drawer"]')).toBeNull();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl
+          .querySelector('[data-testid="mission-draw-area-btn"]')
+          ?.getAttribute("aria-pressed"),
+      ).toBe("false");
+
+      // Re-arm Draw Area before map -> video -> map round trip.
+      armDrawAreaAndVerify();
 
       const spacingInput = hostEl.querySelector<HTMLInputElement>(
         '[data-testid="mission-spacing-input"]',
@@ -17486,7 +17549,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       headingInput.dispatchEvent(new Event("input", { bubbles: true }));
       flushSync();
 
-      // Start an in-flight Clear Plan transfer before switching to Show Video.
+      // Start an in-flight Clear Plan transfer while Draw Area is still pressed before switching to Show Video.
       const clearPlanBtn = hostEl.querySelector<HTMLButtonElement>(
         '[data-testid="mission-clear-btn"]',
       )!;
@@ -17495,8 +17558,13 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
       expect(deferredClears).toHaveLength(1);
       expect(clearPlanBtn.textContent?.trim()).toBe("Clearing…");
+      expect(
+        hostEl
+          .querySelector('[data-testid="mission-draw-area-btn"]')
+          ?.getAttribute("aria-pressed"),
+      ).toBe("true");
 
-      // Switch to Show Video (videoPrimary = true): drawer hides and toggle hides, but component stays mounted!
+      // Switch to Show Video (videoPrimary = true): drawer hides and toggle hides, but component stays mounted and cancels missionDrawActive!
       surfaceToggle.click();
       flushSync();
       expect(
@@ -17525,6 +17593,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-drawer"]',
       );
       expect(restoredDrawer).not.toBeNull();
+      expect(restoredDrawer?.getAttribute("data-draw-active")).toBe("false");
+      expect(
+        hostEl
+          .querySelector('[data-testid="mission-draw-area-btn"]')
+          ?.getAttribute("aria-pressed"),
+      ).toBe("false");
       expect(
         hostEl.querySelector<HTMLInputElement>(
           '[data-testid="mission-spacing-input"]',
@@ -17686,6 +17760,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       const drawerEl = canvasHost.querySelector<HTMLDivElement>(
         '[data-testid="mission-drawer"]',
       )!;
+      const closeBtn = canvasHost.querySelector<HTMLButtonElement>(
+        '[data-testid="mission-drawer-close"]',
+      )!;
+      const liveProgressCard = canvasHost.querySelector<HTMLElement>(
+        '[data-testid="mission-progress-card"]',
+      )!;
       const pauseBtn = canvasHost.querySelector<HTMLButtonElement>(
         '[data-testid="mission-pause-btn"]',
       )!;
@@ -17697,7 +17777,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       )!;
       expect(drawAreaBtn.disabled).toBe(false);
 
-      // Simulate 390x844 touch compact drawer layout (132px drawer height while pause-pinned & draw-active, 52px sticky execution section, drawAreaBtn at natural offset 210..254).
+      // Simulate 390x844 touch compact drawer layout (132px drawer height while pause-pinned & draw-active, 52px top+bottom sticky execution section, closeBtn at 6..50, drawAreaBtn at natural offset 210..254).
       let currentDrawerHeight = 190;
       Object.defineProperty(drawerEl, "clientHeight", {
         configurable: true,
@@ -17722,10 +17802,17 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       vi.spyOn(drawerEl, "getBoundingClientRect").mockImplementation(() =>
         makeRect(300, currentDrawerHeight),
       );
+      vi.spyOn(closeBtn, "getBoundingClientRect").mockImplementation(() =>
+        makeRect(300 + 6 - drawerEl.scrollTop, 44),
+      );
+      vi.spyOn(liveProgressCard, "getBoundingClientRect").mockImplementation(
+        () => makeRect(300 + 58 - drawerEl.scrollTop, 54),
+      );
       vi.spyOn(pauseBtn, "getBoundingClientRect").mockImplementation(() => {
-        const naturalTop = 300 + 110 - drawerEl.scrollTop;
+        const naturalTop = 300 + 116 - drawerEl.scrollTop;
+        const maxStickyTop = 300 + currentDrawerHeight - 48;
         const top = execSection.classList.contains("sticky-active")
-          ? Math.max(304, naturalTop)
+          ? Math.min(maxStickyTop, Math.max(304, naturalTop))
           : naturalTop;
         return makeRect(top, 44);
       });
@@ -17755,6 +17842,53 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(pr.bottom).toBeLessThanOrEqual(dr.bottom);
       expect(dbr.top).toBeGreaterThanOrEqual(dr.top + 52);
       expect(dbr.bottom).toBeLessThanOrEqual(dr.bottom);
+
+      // While remaining in compact draw-active (132px), check top (scrollTop = 0), middle (scrollTop = 60), and bottom (scrollTop = 200):
+      // Pause remains inside [dr.top, dr.bottom] across all scroll positions, and at scrollTop = 0 Close sits unobstructed above bottom-clamped Pause!
+      for (const pos of [0, 60, 200] as const) {
+        drawerEl.scrollTop = pos;
+        dr = drawerEl.getBoundingClientRect();
+        pr = pauseBtn.getBoundingClientRect();
+        expect(pr.top).toBeGreaterThanOrEqual(dr.top);
+        expect(pr.bottom).toBeLessThanOrEqual(dr.bottom);
+      }
+      drawerEl.scrollTop = 0;
+      const closeAtTop = closeBtn.getBoundingClientRect();
+      pr = pauseBtn.getBoundingClientRect();
+      expect(closeAtTop.top).toBeGreaterThanOrEqual(dr.top);
+      expect(closeAtTop.bottom).toBeLessThanOrEqual(pr.top);
+
+      // Focusing pre-execution content at scrollTop = 0 (occluded behind bottom-pinned Pause) and from scrollTop = 100 (above top) aligns it into the clear band above Pause.
+      drawerEl.scrollTop = 0;
+      liveProgressCard.dispatchEvent(
+        new FocusEvent("focusin", { bubbles: true }),
+      );
+      expect(
+        liveProgressCard.getBoundingClientRect().top,
+      ).toBeGreaterThanOrEqual(dr.top);
+      expect(
+        liveProgressCard.getBoundingClientRect().bottom,
+      ).toBeLessThanOrEqual(dr.bottom - 52);
+
+      drawerEl.scrollTop = 100;
+      liveProgressCard.dispatchEvent(
+        new FocusEvent("focusin", { bubbles: true }),
+      );
+      expect(
+        liveProgressCard.getBoundingClientRect().top,
+      ).toBeGreaterThanOrEqual(dr.top);
+      expect(
+        liveProgressCard.getBoundingClientRect().bottom,
+      ).toBeLessThanOrEqual(pauseBtn.getBoundingClientRect().top);
+
+      drawerEl.scrollTop = 180;
+      closeBtn.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      expect(closeBtn.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        dr.top,
+      );
+      expect(closeBtn.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+        drawerEl.getBoundingClientRect().bottom - 52,
+      );
 
       // Exit Draw Area, scroll down to bottom of survey form (scrollTop = 200, placing drawAreaBtn at y = 310 underneath the 300..352 sticky Pause bar), and re-enter Draw Area -> pulls Draw Area down clear of the sticky Pause bar!
       drawAreaBtn.click();

@@ -4000,7 +4000,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
           mobilePage.getByTestId("tactical-viewport"),
         ).toHaveAttribute("data-origin-anchored", "true", { timeout: 5_000 });
 
-        // 3. Scroll down to survey section and enter Draw Area while Active: sticky Pause AND Draw Area are BOTH in view simultaneously without scrolling!
+        // 3. Scroll down to survey section and enter Draw Area while Active: sticky Pause AND Draw Area are BOTH in view simultaneously without scrolling,
+        //    and Pause remains in view and hit-testable across top (scrollTop = 0), middle, and bottom drawer scroll positions while Close, progress, and survey controls remain reachable!
         await mDrawer.evaluate((el) => {
           el.scrollTop = el.scrollHeight;
         });
@@ -4029,7 +4030,137 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
           disarmInViewport: true,
         });
 
-        // Tap Pause directly without any scroll -> mission pauses cleanly, then clear plan!
+        // Top scroll (scrollTop = 0) in compact draw-active: Close AND bottom-pinned Pause are both visible and unobstructed!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const topScrollCheck = await mobilePage.evaluate(() => {
+          const drawer = document.querySelector<HTMLElement>(
+            '[data-testid="mission-drawer"]',
+          )!;
+          const closeBtn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-drawer-close"]',
+          )!;
+          const pauseBtn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-pause-btn"]',
+          )!;
+          const dr = drawer.getBoundingClientRect();
+          const cr = closeBtn.getBoundingClientRect();
+          const pr = pauseBtn.getBoundingClientRect();
+          const closeHit = document.elementFromPoint(
+            cr.left + cr.width / 2,
+            cr.top + cr.height / 2,
+          );
+          return {
+            scrollTop: drawer.scrollTop,
+            closeInView: cr.top >= dr.top - 1 && cr.bottom <= dr.bottom + 1,
+            closeHitUnobstructed:
+              closeHit === closeBtn || Boolean(closeBtn.contains(closeHit)),
+            closeAbovePause: cr.bottom <= pr.top + 1,
+          };
+        });
+        expect(topScrollCheck).toEqual({
+          scrollTop: 0,
+          closeInView: true,
+          closeHitUnobstructed: true,
+          closeAbovePause: true,
+        });
+
+        // Middle scroll in compact draw-active: progress card AND Pause are both visible!
+        await mDrawer.evaluate((el) => {
+          const progress = el.querySelector<HTMLElement>(
+            '[data-testid="mission-progress-card"]',
+          )!;
+          el.scrollTop = Math.max(1, progress.offsetTop - 6);
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const midScrollCheck = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const stateR = document
+            .querySelector<HTMLElement>('[data-testid="mission-state-label"]')!
+            .getBoundingClientRect();
+          const pr = document
+            .querySelector<HTMLElement>('[data-testid="mission-pause-btn"]')!
+            .getBoundingClientRect();
+          return {
+            stateInView:
+              stateR.top >= dr.top - 1 && stateR.bottom <= pr.top + 1,
+          };
+        });
+        expect(midScrollCheck.stateInView).toBe(true);
+
+        // Bottom scroll (scrollTop = scrollHeight) in compact draw-active: top-pinned Pause AND bottom survey buttons are both visible!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const bottomScrollCheck = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const genR = document
+            .querySelector<HTMLElement>('[data-testid="mission-generate-btn"]')!
+            .getBoundingClientRect();
+          const pr = document
+            .querySelector<HTMLElement>('[data-testid="mission-pause-btn"]')!
+            .getBoundingClientRect();
+          return {
+            generateInViewBelowPause:
+              genR.top >= pr.bottom - 1 && genR.bottom <= dr.bottom + 1,
+          };
+        });
+        expect(bottomScrollCheck.generateInViewBelowPause).toBe(true);
+
+        // Return to scrollTop = 0 in compact draw-active and tap Pause directly without any scroll -> mission pauses cleanly,
+        // verify Resume -> Active also pins Pause immediately, then Pause -> Clear Plan!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        await mobilePage.getByTestId("mission-pause-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Paused",
+          { timeout: 10_000 },
+        );
+        await mobilePage.getByTestId("mission-resume-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Active",
+          { timeout: 10_000 },
+        );
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
         await mobilePage.getByTestId("mission-pause-btn").click();
         await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
           "Paused",

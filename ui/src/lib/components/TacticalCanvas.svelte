@@ -4548,7 +4548,7 @@
       max-height: min(
         134px,
         max(
-          112px,
+          116px,
           calc(
             (
                 var(--tactical-canvas-h, 240px) -

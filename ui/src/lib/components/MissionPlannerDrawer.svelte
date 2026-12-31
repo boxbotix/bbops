@@ -526,12 +526,20 @@
     }
     const stickyH =
       canPause && executionSectionEl ? executionSectionEl.offsetHeight : 0;
+    const isBeforeSticky = Boolean(
+      stickyH > 0 &&
+      executionSectionEl &&
+      target.compareDocumentPosition(executionSectionEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    const topInset = isBeforeSticky ? 0 : stickyH;
+    const bottomInset = isBeforeSticky ? stickyH : 0;
     const clientH = drawerEl.clientHeight;
     const drawerRect = drawerEl.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     if (clientH > 0 && drawerRect.height > 0 && targetRect.height > 0) {
-      const visibleTop = drawerRect.top + stickyH + 2;
-      const visibleBottom = drawerRect.bottom - 2;
+      const visibleTop = drawerRect.top + topInset + 2;
+      const visibleBottom = drawerRect.bottom - bottomInset - 2;
       if (targetRect.top < visibleTop) {
         drawerEl.scrollTop = Math.max(
           0,
@@ -550,13 +558,16 @@
     }
     const targetH = target.offsetHeight;
     if (clientH > 0) {
-      if (offsetTop < drawerEl.scrollTop + stickyH) {
-        drawerEl.scrollTop = Math.max(0, offsetTop - stickyH - 4);
-      } else if (offsetTop + targetH > drawerEl.scrollTop + clientH) {
-        drawerEl.scrollTop = offsetTop + targetH - clientH + 4;
+      if (offsetTop < drawerEl.scrollTop + topInset) {
+        drawerEl.scrollTop = Math.max(0, offsetTop - topInset - 4);
+      } else if (
+        offsetTop + targetH >
+        drawerEl.scrollTop + clientH - bottomInset
+      ) {
+        drawerEl.scrollTop = offsetTop + targetH - clientH + bottomInset + 4;
       }
     } else if (offsetTop > 0) {
-      drawerEl.scrollTop = Math.max(0, offsetTop - stickyH - 4);
+      drawerEl.scrollTop = Math.max(0, offsetTop - topInset - 4);
     }
   }
 
@@ -945,22 +956,22 @@
             {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
           </button>
         </div>
-
-        {#if latestMissionCommand && latestMissionCommand.phase !== "rejected" && latestMissionCommand.phase !== "commit_unknown"}
-          <p
-            class="ms-cmd-status"
-            data-testid="mission-command-status"
-            role="status"
-          >
-            {#if latestMissionCommand.phase === "preempted"}
-              Superseded: {latestMissionCommand.detail ||
-                latestMissionCommand.action}
-            {:else}
-              {latestMissionCommand.action}: {latestMissionCommand.phase}
-            {/if}
-          </p>
-        {/if}
       </div>
+
+      {#if latestMissionCommand && latestMissionCommand.phase !== "rejected" && latestMissionCommand.phase !== "commit_unknown"}
+        <p
+          class="ms-cmd-status"
+          data-testid="mission-command-status"
+          role="status"
+        >
+          {#if latestMissionCommand.phase === "preempted"}
+            Superseded: {latestMissionCommand.detail ||
+              latestMissionCommand.action}
+          {:else}
+            {latestMissionCommand.action}: {latestMissionCommand.phase}
+          {/if}
+        </p>
+      {/if}
 
       {#if commitUnknownActive}
         <p
@@ -1116,6 +1127,10 @@
     gap: 8px;
   }
 
+  .mission-drawer > * {
+    flex-shrink: 0;
+  }
+
   .drawer-head {
     display: flex;
     align-items: center;
@@ -1201,14 +1216,17 @@
 
   .mission-drawer.pause-pinned {
     scroll-padding-top: 56px;
+    scroll-padding-bottom: 56px;
   }
 
   .ms-execution-section.sticky-active {
     position: sticky;
     top: 0;
+    bottom: 0;
     z-index: 2;
     padding-block: 4px;
     background: var(--ui-surface-secondary, #101726);
+    border-top: 1px solid var(--ui-border-subtle, #243248);
     border-bottom: 1px solid var(--ui-border-subtle, #243248);
   }
 
