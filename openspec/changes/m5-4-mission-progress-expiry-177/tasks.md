@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest and removes this hold in the same commit; touches zero gate files).
+- [x] 1.1 Proposal approved by judge at `sha256:6020e081843f` (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest and removes this hold in the same commit; touches zero gate files).
 
 ## 2. Live 3-Second `#42` Progress Expiry, Re-Run `reachedseq` Resets & `#46` Bounds Guard
 
