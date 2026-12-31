@@ -11,6 +11,7 @@ Track: quick (adjusts internal `TacticalCanvas.svelte` and `MissionPlannerDrawer
 Issue: #180
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:ca11f9ddefc3
 
 ## Why
 
