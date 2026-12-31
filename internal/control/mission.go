@@ -366,6 +366,41 @@ func expireSignedMissionStateLocked(st *missionSessionState, stepStartSigTs uint
 	}
 }
 
+const signedMissionTicksPerMs uint64 = 100 // 100 * 10 µs MAVLink v2 signing ticks = 1 ms
+
+func signedMissionLockoutRemainingMs(outTs, stepStartSigTs uint64) uint64 {
+	const minClearTicks = signedPeerMissionClockBoundTicks + 1
+	if outTs == 0 || stepStartSigTs == 0 {
+		return (minClearTicks + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+	}
+	if stepStartSigTs > outTs {
+		elapsed := stepStartSigTs - outTs
+		if elapsed > signedPeerMissionClockBoundTicks {
+			return 0
+		}
+		return (minClearTicks - elapsed + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+	}
+	return (outTs - stepStartSigTs + minClearTicks + signedMissionTicksPerMs - 1) / signedMissionTicksPerMs
+}
+
+func checkSignedListLatchLocked(st *missionSessionState, stepStartSigTs uint64) error {
+	expireSignedMissionStateLocked(st, stepStartSigTs)
+	if !st.hasUnansweredSignedList {
+		return nil
+	}
+	remMs := signedMissionLockoutRemainingMs(st.unansweredSignedListOutTs, stepStartSigTs)
+	return missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #43 MISSION_REQUEST_LIST remains unfenced (%d ms remaining)", remMs))
+}
+
+func checkSignedItemLatchLocked(st *missionSessionState, itemSeq uint16, stepStartSigTs uint64) error {
+	expireSignedMissionStateLocked(st, stepStartSigTs)
+	if !st.hasUnansweredSignedItem[itemSeq] {
+		return nil
+	}
+	remMs := signedMissionLockoutRemainingMs(st.unansweredSignedItemOutTs[itemSeq], stepStartSigTs)
+	return missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #51 MISSION_REQUEST_INT(%d) remains unfenced (%d ms remaining)", itemSeq, remMs))
+}
+
 func expireUnsignedUploadStateLocked(st *missionSessionState, linkEpoch, stepStartOrder uint64, monoNow time.Time) {
 	if st == nil || !st.hasUnclosedUnsignedUpload {
 		return
@@ -865,7 +900,7 @@ func (s *Service) missionSessionLocked(vkey string, sessionGen uint64, peer neti
 	return st
 }
 
-func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string, reqSysID uint8) (string, uint8, mavlink.ActuationTarget, *missionTransferOp, func(), error) {
+func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string, reqSysID uint8, checkSignedListLatch bool) (string, uint8, mavlink.ActuationTarget, *missionTransferOp, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -911,7 +946,13 @@ func (s *Service) beginMissionTransfer(ctx context.Context, reqVehicleID string,
 			Message: fmt.Sprintf("a mission transfer is already in flight on vehicle sysid %d", sysid),
 		}
 	}
-	_ = s.missionSessionLocked(vkey, target.SessionGen, normPeer)
+	st := s.missionSessionLocked(vkey, target.SessionGen, normPeer)
+	if checkSignedListLatch && target.SigningActive {
+		if latchErr := checkSignedListLatchLocked(st, target.LastInboundSigTimestamp); latchErr != nil {
+			s.mu.Unlock()
+			return "", 0, mavlink.ActuationTarget{}, nil, nil, latchErr
+		}
+	}
 	op := newMissionTransferOp(vkey, sysid, target.SessionGen, normPeer)
 	s.activeMissions[vkey] = op
 	lastHB, seenHB := s.lastGCSHB[vkey]
@@ -1344,12 +1385,14 @@ func (s *Service) requestAttributableCount(ctx context.Context, op *missionTrans
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
 	if signingActive {
-		expireSignedMissionStateLocked(st, stepStartSigTs)
+		if latchErr := checkSignedListLatchLocked(st, stepStartSigTs); latchErr != nil {
+			s.mu.Unlock()
+			return mavcodec.MissionCount{}, latchErr
+		}
 	} else {
 		st.unansweredUnsignedList = retireExpiredUnsignedSends(st.unansweredUnsignedList, stepLinkEpoch, stepStartOrder)
 		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
-	hadPriorUnansweredSigned := st.hasUnansweredSignedList
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1477,10 +1520,6 @@ func (s *Service) requestAttributableCount(ctx context.Context, op *missionTrans
 			}
 		case mavcodec.MissionCount:
 			if signingActive {
-				if hadPriorUnansweredSigned {
-					recordUnconsumedExit(false, mavlink.MissionReplyFrame{})
-					return mavcodec.MissionCount{}, missionCommitUnknownErr("prior unanswered signed #43 MISSION_REQUEST_LIST remains unfenced")
-				}
 				s.fenceSignedUnansweredOnReply(op, firstOutSigTs, stepStartSigTs, reply)
 			} else {
 				s.mu.Lock()
@@ -1515,12 +1554,14 @@ func (s *Service) requestAttributableItem(ctx context.Context, op *missionTransf
 	s.mu.Lock()
 	st := s.missionSessionLocked(op.vkey, op.sessionGen, op.peer)
 	if signingActive {
-		expireSignedMissionStateLocked(st, stepStartSigTs)
+		if latchErr := checkSignedItemLatchLocked(st, itemSeq, stepStartSigTs); latchErr != nil {
+			s.mu.Unlock()
+			return mavcodec.MissionItemInt{}, latchErr
+		}
 	} else {
 		st.unansweredUnsignedItem[itemSeq] = retireExpiredUnsignedSends(st.unansweredUnsignedItem[itemSeq], stepLinkEpoch, stepStartOrder)
 		expireUnsignedUploadStateLocked(st, stepLinkEpoch, stepStartOrder, monoStart)
 	}
-	hadPriorUnansweredSigned := st.hasUnansweredSignedItem[itemSeq]
 	s.mu.Unlock()
 
 	var stepSendOrders []uint64
@@ -1653,10 +1694,6 @@ func (s *Service) requestAttributableItem(ctx context.Context, op *missionTransf
 				continue
 			}
 			if signingActive {
-				if hadPriorUnansweredSigned {
-					recordUnconsumedExit(false, mavlink.MissionReplyFrame{})
-					return mavcodec.MissionItemInt{}, missionCommitUnknownErr(fmt.Sprintf("prior unanswered signed #51 MISSION_REQUEST_INT(%d) remains unfenced", itemSeq))
-				}
 				// Verified #73(itemSeq) answering #51(itemSeq) (with zero prior unanswered #51(itemSeq))
 				// fences earlier unanswered requests with outTs < firstOutSigTs.
 				s.fenceSignedUnansweredOnReply(op, firstOutSigTs, stepStartSigTs, reply)
@@ -1696,7 +1733,7 @@ func (s *Service) UploadMission(ctx context.Context, req MissionUploadRequest) (
 		return MissionUploadResult{}, err
 	}
 
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, resolvedSysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, resolvedSysID, false)
 	if err != nil {
 		return MissionUploadResult{}, err
 	}
@@ -2114,7 +2151,7 @@ func (s *Service) DownloadMission(ctx context.Context, req MissionDownloadReques
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID, true)
 	if err != nil {
 		return MissionDownloadResult{}, err
 	}
@@ -2148,7 +2185,7 @@ func (s *Service) ClearMission(ctx context.Context, req MissionClearRequest) (Mi
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID)
+	vkey, sysid, target, op, cleanup, err := s.beginMissionTransfer(ctx, req.VehicleID, req.SysID, false)
 	if err != nil {
 		return MissionClearResult{}, err
 	}
