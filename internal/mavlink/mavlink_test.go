@@ -6865,14 +6865,470 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 		}
 	})
 
+	t.Run("post-expiry #42 reset history survives across live sweeps, all 12 non-#42 packet paths, link_lost, and eviction", func(t *testing.T) {
+		base := time.Date(2026, 12, 31, 13, 30, 0, 0, time.UTC)
+
+		type expiryTrigger struct {
+			name    string
+			sweep   bool
+			viaLost bool
+			msg     mavcodec.Message
+		}
+		non42Msgs := []struct {
+			name string
+			msg  mavcodec.Message
+		}{
+			{name: "msg0_heartbeat", msg: hbRover},
+			{name: "msg1_sys_status", msg: mavcodec.SysStatus{Load: 250}},
+			{name: "msg31_attitude_quaternion", msg: mavcodec.AttitudeQuaternion{Q1: 1}},
+			{name: "msg32_local_position_ned", msg: mavcodec.LocalPositionNED{X: 2, Y: 3, Z: 0}},
+			{name: "msg33_global_position_int", msg: mavcodec.GlobalPositionInt{Lat: 377749000, Lon: -1224194000, Alt: 10000, Hdg: 18000}},
+			{name: "msg44_mission_count", msg: mavcodec.MissionCount{Count: 3, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner}},
+			{name: "msg46_mission_item_reached", msg: mavcodec.MissionItemReached{Seq: 1}},
+			{name: "msg47_mission_ack", msg: mavcodec.MissionAck{Type: mavcodec.MAVMissionAccepted, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner}},
+			{name: "msg51_mission_request_int", msg: mavcodec.MissionRequestInt{Seq: 0, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner}},
+			{name: "msg73_mission_item_int", msg: mavcodec.MissionItemInt{Seq: 0, Command: mavcodec.MAVCmdNavWaypoint, Frame: mavcodec.MAVFrameGlobalRelativeAltInt, TargetSystem: DefaultGCSSysID, TargetComponent: mavcodec.CompIDMissionPlanner}},
+			{name: "msg77_command_ack", msg: mavcodec.CommandAck{Command: mavcodec.MAVCmdMissionStart, Result: mavcodec.MAVResultAccepted, TargetSystem: DefaultGCSSysID}},
+			{name: "msg253_statustext", msg: mavcodec.StatusText{Severity: 6, Text: "mesh"}},
+		}
+		triggers := make([]expiryTrigger, 0, 1+2*len(non42Msgs))
+		triggers = append(triggers, expiryTrigger{name: "live_sweep_supervisory", sweep: true})
+		for _, nm := range non42Msgs {
+			triggers = append(triggers,
+				expiryTrigger{name: "live_3s_" + nm.name, msg: nm.msg},
+				expiryTrigger{name: "post_4s_link_lost_" + nm.name, viaLost: true, msg: nm.msg},
+			)
+		}
+
+		driveExpiry := func(tr *Tracker, seq *uint8, last42At time.Time, trig expiryTrigger) time.Time {
+			t.Helper()
+			if trig.sweep {
+				tExp := last42At.Add(3 * time.Second)
+				if evs := tr.EvaluateSilence(tExp); len(evs) != 0 {
+					t.Fatalf("%s unexpected link_lost: %+v", trig.name, evs)
+				}
+				return tExp
+			}
+			if trig.viaLost {
+				tLost := last42At.Add(4 * time.Second)
+				if evs := tr.EvaluateSilence(tLost); len(evs) != 1 || evs[0].Kind != EventKindLinkLost {
+					t.Fatalf("%s expected link_lost at +4s, got %+v", trig.name, evs)
+				}
+				tExp := tLost.Add(100 * time.Millisecond)
+				(*seq)++
+				out := tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: *seq, Message: trig.msg,
+				}, peer, tExp, tExp)
+				if !out.Accepted {
+					t.Fatalf("%s post-loss restore rejected: %+v", trig.name, out)
+				}
+				return tExp
+			}
+			tKeep := last42At.Add(1500 * time.Millisecond)
+			(*seq)++
+			if out := tr.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 2, ComponentID: 1, Sequence: *seq, Message: hbRover,
+			}, peer, tKeep, tKeep); !out.Accepted {
+				t.Fatalf("%s +1.5s keepalive HB rejected: %+v", trig.name, out)
+			}
+			tExp := last42At.Add(3 * time.Second)
+			(*seq)++
+			if out := tr.IngestFrameWithClock(mavcodec.Frame{
+				SystemID: 2, ComponentID: 1, Sequence: *seq, Message: trig.msg,
+			}, peer, tExp, tExp); !out.Accepted {
+				t.Fatalf("%s +3s expiry packet rejected: %+v", trig.name, out)
+			}
+			return tExp
+		}
+
+		// 1. Completion -> 3s/4s expiry -> new partial run at later seq=2 > reachedseq=1 (ACTIVE(2/3) and PAUSED(2/3)):
+		//    Old reachedseq=1 MUST reset to -1 across every expiry path!
+		for _, trig := range triggers {
+			for _, resumeRaw := range []struct {
+				wire  uint8
+				vocab string
+			}{
+				{wire: mavcodec.MissionStateActive, vocab: uxsvocab.MissionStateActive},
+				{wire: mavcodec.MissionStatePaused, vocab: uxsvocab.MissionStatePaused},
+			} {
+				tr, err := NewTracker("boxbotix", "bbops")
+				if err != nil {
+					t.Fatalf("%s/%s NewTracker: %v", trig.name, resumeRaw.vocab, err)
+				}
+				admitHB := hbRover
+				if trig.sweep {
+					admitHB = hbSupervisory
+				}
+				seq := uint8(1)
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: seq, Message: admitHB}, peer, base, base)
+				t1 := base.Add(50 * time.Millisecond)
+				seq++
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateActive},
+				}, peer, t1, t1)
+				t2 := t1.Add(50 * time.Millisecond)
+				seq++
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionItemReached{Seq: 1},
+				}, peer, t2, t2)
+				t3 := t2.Add(50 * time.Millisecond)
+				seq++
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateComplete},
+				}, peer, t3, t3)
+				snapPreExp, _ := tr.SnapshotByKey(vkey)
+				merged := graph.ReplaceBySource(nil, snapPreExp.Triples()).Triples
+
+				tExp := driveExpiry(tr, &seq, t3, trig)
+				snapExp, _ := tr.SnapshotByKey(vkey)
+				if snapExp.HasMission || !snapExp.HasMissionReached || snapExp.MissionReachedSeq != 1 {
+					t.Fatalf("%s/%s after expiry = %+v, want HasMission=false + HasMissionReached=true (1)", trig.name, resumeRaw.vocab, snapExp)
+				}
+				repExp := graph.ReplaceBySource(merged, snapExp.Triples())
+				if len(repExp.Stale) != 0 {
+					t.Fatalf("%s/%s ReplaceBySource(exp) stale: %+v", trig.name, resumeRaw.vocab, repExp.Stale)
+				}
+				merged = repExp.Triples
+
+				tResume := tExp.Add(100 * time.Millisecond)
+				seq++
+				outResume := tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 2, Total: 3, MissionState: resumeRaw.wire},
+				}, peer, tResume, tResume)
+				if !outResume.Accepted || !outResume.UrgentSKGSync || len(outResume.Events) != 1 ||
+					outResume.Events[0].Kind != EventKindMissionCurrentEdge ||
+					outResume.Events[0].Mission == nil ||
+					*outResume.Events[0].Mission != (MissionEvent{State: resumeRaw.vocab, Seq: 2, Total: 3, ReachedSeq: -1}) {
+					t.Fatalf("%s/%s post-expiry COMPLETE->%s(2/3) outcome = %+v, want 1 urgent mission_current_edge with ReachedSeq=-1",
+						trig.name, resumeRaw.vocab, resumeRaw.vocab, outResume)
+				}
+				snapRes, _ := tr.SnapshotByKey(vkey)
+				if !snapRes.HasMission ||
+					snapRes.MissionState != resumeRaw.vocab ||
+					snapRes.MissionSeq != 2 ||
+					snapRes.MissionTotal != 3 ||
+					snapRes.MissionObservedUnixNs != tResume.UnixNano() ||
+					snapRes.HasMissionReached ||
+					snapRes.MissionReachedSeq != -1 ||
+					snapRes.MissionReachedObservedUnixNs != tResume.UnixNano() {
+					t.Fatalf("%s/%s post-expiry COMPLETE->%s(2/3) snapshot = %+v, want reachedseq=-1 @ tResume",
+						trig.name, resumeRaw.vocab, resumeRaw.vocab, snapRes)
+				}
+				repRes := graph.ReplaceBySource(merged, snapRes.Triples())
+				if len(repRes.Stale) != 0 {
+					t.Fatalf("%s/%s ReplaceBySource(resume) stale: %+v", trig.name, resumeRaw.vocab, repRes.Stale)
+				}
+				for _, trp := range repRes.Triples {
+					if trp.Predicate == uxsvocab.PredicateMissionReachedSeq &&
+						(trp.Confidence != 0.0 || trp.Object != -1 || !trp.Timestamp.Equal(tResume)) {
+						t.Fatalf("%s/%s reachedseq triple = %+v, want -1 @ Confidence=0 Timestamp=%v", trig.name, resumeRaw.vocab, trp, tResume)
+					}
+					if trp.Predicate == uxsvocab.PredicateMissionState &&
+						(trp.Confidence != 1.0 || trp.Object != resumeRaw.vocab || !trp.Timestamp.Equal(tResume)) {
+						t.Fatalf("%s/%s state triple = %+v, want %s @ Confidence=1 Timestamp=%v", trig.name, resumeRaw.vocab, trp, resumeRaw.vocab, tResume)
+					}
+				}
+				bRes, _ := tr.BuildPeriodicBatch(nil)
+				conf := map[string]ConfirmedRevision{vkey: {SessionGen: bRes[0].SessionGen, Rev: bRes[0].Rev}}
+
+				tRepeat := tResume.Add(time.Second)
+				seq++
+				outRepeat := tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 2, Total: 3, MissionState: resumeRaw.wire},
+				}, peer, tRepeat, tRepeat)
+				if !outRepeat.Accepted || outRepeat.UrgentSKGSync || len(outRepeat.Events) != 0 {
+					t.Fatalf("%s/%s steady repeat outcome = %+v, want quiet", trig.name, resumeRaw.vocab, outRepeat)
+				}
+				if bRep, bErr := tr.BuildPeriodicBatch(conf); bErr != nil || len(bRep) != 0 {
+					t.Fatalf("%s/%s steady repeat bumped rev: (%+v, %v)", trig.name, resumeRaw.vocab, bRep, bErr)
+				}
+			}
+		}
+
+		// 2. Identical ACTIVE(1/3) or PAUSED(1/3) after #46(1) and 3s/4s expiry:
+		//    Reachedseq=1 and its original timestamp MUST survive reacquisition across every expiry path!
+		for _, trig := range triggers {
+			for _, holdRaw := range []struct {
+				wire  uint8
+				vocab string
+			}{
+				{wire: mavcodec.MissionStateActive, vocab: uxsvocab.MissionStateActive},
+				{wire: mavcodec.MissionStatePaused, vocab: uxsvocab.MissionStatePaused},
+			} {
+				tr, err := NewTracker("boxbotix", "bbops")
+				if err != nil {
+					t.Fatalf("%s/%s NewTracker: %v", trig.name, holdRaw.vocab, err)
+				}
+				admitHB := hbRover
+				if trig.sweep {
+					admitHB = hbSupervisory
+				}
+				seq := uint8(1)
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: seq, Message: admitHB}, peer, base, base)
+				t1 := base.Add(50 * time.Millisecond)
+				seq++
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: holdRaw.wire},
+				}, peer, t1, t1)
+				t2 := t1.Add(50 * time.Millisecond)
+				seq++
+				_ = tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionItemReached{Seq: 1},
+				}, peer, t2, t2)
+				snapPreExp, _ := tr.SnapshotByKey(vkey)
+				merged := graph.ReplaceBySource(nil, snapPreExp.Triples()).Triples
+
+				tExp := driveExpiry(tr, &seq, t1, trig)
+				wantReachedObs := t2
+				if _, is46 := trig.msg.(mavcodec.MissionItemReached); is46 {
+					wantReachedObs = tExp
+				}
+				snapExp, _ := tr.SnapshotByKey(vkey)
+				if snapExp.HasMission || !snapExp.HasMissionReached || snapExp.MissionReachedSeq != 1 {
+					t.Fatalf("%s/%s after expiry = %+v, want HasMission=false + reachedseq=1", trig.name, holdRaw.vocab, snapExp)
+				}
+				repExp := graph.ReplaceBySource(merged, snapExp.Triples())
+				if len(repExp.Stale) != 0 {
+					t.Fatalf("%s/%s ReplaceBySource(exp) stale: %+v", trig.name, holdRaw.vocab, repExp.Stale)
+				}
+				merged = repExp.Triples
+
+				tReacq := tExp.Add(100 * time.Millisecond)
+				seq++
+				outReacq := tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: holdRaw.wire},
+				}, peer, tReacq, tReacq)
+				if !outReacq.Accepted || !outReacq.UrgentSKGSync || len(outReacq.Events) != 1 ||
+					outReacq.Events[0].Kind != EventKindMissionCurrentEdge ||
+					outReacq.Events[0].Mission == nil ||
+					*outReacq.Events[0].Mission != (MissionEvent{State: holdRaw.vocab, Seq: 1, Total: 3, ReachedSeq: 1}) {
+					t.Fatalf("%s/%s identical %s(1/3) after expiry outcome = %+v, want 1 urgent mission_current_edge with ReachedSeq=1",
+						trig.name, holdRaw.vocab, holdRaw.vocab, outReacq)
+				}
+				snapReacq, _ := tr.SnapshotByKey(vkey)
+				if !snapReacq.HasMission ||
+					snapReacq.MissionState != holdRaw.vocab ||
+					snapReacq.MissionSeq != 1 ||
+					snapReacq.MissionTotal != 3 ||
+					snapReacq.MissionObservedUnixNs != tReacq.UnixNano() ||
+					!snapReacq.HasMissionReached ||
+					snapReacq.MissionReachedSeq != 1 ||
+					snapReacq.MissionReachedObservedUnixNs != wantReachedObs.UnixNano() {
+					t.Fatalf("%s/%s identical %s(1/3) after expiry snapshot = %+v, want retained reachedseq=1 @ %v",
+						trig.name, holdRaw.vocab, holdRaw.vocab, snapReacq, wantReachedObs)
+				}
+				repReacq := graph.ReplaceBySource(merged, snapReacq.Triples())
+				if len(repReacq.Stale) != 0 {
+					t.Fatalf("%s/%s ReplaceBySource(reacq) stale: %+v", trig.name, holdRaw.vocab, repReacq.Stale)
+				}
+				for _, trp := range repReacq.Triples {
+					if trp.Predicate == uxsvocab.PredicateMissionReachedSeq &&
+						(trp.Confidence != 1.0 || trp.Object != 1 || !trp.Timestamp.Equal(wantReachedObs)) {
+						t.Fatalf("%s/%s reachedseq triple = %+v, want 1 @ Confidence=1 Timestamp=%v", trig.name, holdRaw.vocab, trp, wantReachedObs)
+					}
+					if trp.Predicate == uxsvocab.PredicateMissionState &&
+						(trp.Confidence != 1.0 || trp.Object != holdRaw.vocab || !trp.Timestamp.Equal(tReacq)) {
+						t.Fatalf("%s/%s state triple = %+v, want %s @ Confidence=1 Timestamp=%v", trig.name, holdRaw.vocab, trp, holdRaw.vocab, tReacq)
+					}
+				}
+				bReacq, _ := tr.BuildPeriodicBatch(nil)
+				conf := map[string]ConfirmedRevision{vkey: {SessionGen: bReacq[0].SessionGen, Rev: bReacq[0].Rev}}
+
+				tRepeat := tReacq.Add(time.Second)
+				seq++
+				outRepeat := tr.IngestFrameWithClock(mavcodec.Frame{
+					SystemID: 2, ComponentID: 1, Sequence: seq,
+					Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: holdRaw.wire},
+				}, peer, tRepeat, tRepeat)
+				if !outRepeat.Accepted || outRepeat.UrgentSKGSync || len(outRepeat.Events) != 0 {
+					t.Fatalf("%s/%s steady repeat outcome = %+v, want quiet", trig.name, holdRaw.vocab, outRepeat)
+				}
+				if bRep, bErr := tr.BuildPeriodicBatch(conf); bErr != nil || len(bRep) != 0 {
+					t.Fatalf("%s/%s steady repeat bumped rev: (%+v, %v)", trig.name, holdRaw.vocab, bRep, bErr)
+				}
+			}
+		}
+
+		// 3. Controls: changed tuple at equality after expiry (state change, seq change, total change, UNKNOWN->ACTIVE) resets,
+		//    actual UNKNOWN(0/2) -> expiry -> UNKNOWN(0/2) retains, #46-first before any #42 distinguishes ACTIVE/PAUSED vs UNKNOWN/COMPLETE,
+		//    and MaxVehicleSessions linkLost eviction clears lastMission* history on re-admission.
+		eqAfterExpControls := []struct {
+			name      string
+			first     mavcodec.MissionCurrent
+			reached   uint16
+			afterExp  mavcodec.MissionCurrent
+			wantReset bool
+		}{
+			{
+				name:      "total_changed_at_equality_after_expiry",
+				first:     mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateActive},
+				reached:   1,
+				afterExp:  mavcodec.MissionCurrent{Seq: 1, Total: 4, MissionState: mavcodec.MissionStateActive},
+				wantReset: true,
+			},
+			{
+				name:      "state_changed_active_to_paused_at_equality_after_expiry",
+				first:     mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateActive},
+				reached:   1,
+				afterExp:  mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStatePaused},
+				wantReset: true,
+			},
+			{
+				name:      "seq_changed_2_to_1_at_equality_after_expiry",
+				first:     mavcodec.MissionCurrent{Seq: 2, Total: 3, MissionState: mavcodec.MissionStateActive},
+				reached:   1,
+				afterExp:  mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateActive},
+				wantReset: true,
+			},
+			{
+				name:      "actual_unknown_to_active_at_equality_after_expiry",
+				first:     mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateUnknown},
+				reached:   0,
+				afterExp:  mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateActive},
+				wantReset: true,
+			},
+			{
+				name:      "actual_unknown_to_identical_unknown_after_expiry_retains",
+				first:     mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateUnknown},
+				reached:   0,
+				afterExp:  mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateUnknown},
+				wantReset: false,
+			},
+		}
+		for _, ctl := range eqAfterExpControls {
+			trC, _ := NewTracker("boxbotix", "bbops")
+			_ = trC.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hbSupervisory}, peer, base, base)
+			tC1 := base.Add(50 * time.Millisecond)
+			_ = trC.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 2, Message: ctl.first}, peer, tC1, tC1)
+			tC2 := tC1.Add(50 * time.Millisecond)
+			_ = trC.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 3, Message: mavcodec.MissionItemReached{Seq: ctl.reached}}, peer, tC2, tC2)
+			tCExp := tC1.Add(3 * time.Second)
+			_ = trC.EvaluateSilence(tCExp)
+			tC3 := tCExp.Add(100 * time.Millisecond)
+			_ = trC.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 4, Message: ctl.afterExp}, peer, tC3, tC3)
+			sC, _ := trC.SnapshotByKey(vkey)
+			if ctl.wantReset && (sC.HasMissionReached || sC.MissionReachedSeq != -1) {
+				t.Fatalf("%s expected reachedseq reset, got %+v", ctl.name, sC)
+			}
+			if !ctl.wantReset && (!sC.HasMissionReached || sC.MissionReachedSeq != int(ctl.reached)) {
+				t.Fatalf("%s expected reachedseq=%d retained, got %+v", ctl.name, ctl.reached, sC)
+			}
+		}
+
+		// #46-first before any #42 (lastMissionState == ""): first #42 ACTIVE(0/2) resets #46(0), while UNKNOWN(0/2) and COMPLETE(0/1) retain #46(0).
+		for _, f46 := range []struct {
+			name      string
+			first42   mavcodec.MissionCurrent
+			wantReset bool
+		}{
+			{name: "46first_then_active_eq", first42: mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateActive}, wantReset: true},
+			{name: "46first_then_paused_eq", first42: mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStatePaused}, wantReset: true},
+			{name: "46first_then_unknown_eq", first42: mavcodec.MissionCurrent{Seq: 0, Total: 2, MissionState: mavcodec.MissionStateUnknown}, wantReset: false},
+			{name: "46first_then_complete_eq", first42: mavcodec.MissionCurrent{Seq: 0, Total: 1, MissionState: mavcodec.MissionStateComplete}, wantReset: false},
+		} {
+			trF, _ := NewTracker("boxbotix", "bbops")
+			_ = trF.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hbRover}, peer, base, base)
+			_ = trF.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 2, Message: mavcodec.MissionItemReached{Seq: 0}}, peer, base.Add(10*time.Millisecond), base.Add(10*time.Millisecond))
+			_ = trF.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 3, Message: f46.first42}, peer, base.Add(20*time.Millisecond), base.Add(20*time.Millisecond))
+			sF, _ := trF.SnapshotByKey(vkey)
+			if f46.wantReset != (!sF.HasMissionReached && sF.MissionReachedSeq == -1) {
+				t.Fatalf("%s snapshot = %+v, wantReset=%v", f46.name, sF, f46.wantReset)
+			}
+		}
+
+		// Eviction at MaxVehicleSessions + re-admission starts with clean #42 history (prior COMPLETE does not reset #46-first->ACTIVE(2/3) on new sessionGen).
+		trEv, _ := NewTracker("boxbotix", "bbops")
+		_ = trEv.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hbRover}, peer, base, base)
+		_ = trEv.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 2, ComponentID: 1, Sequence: 2,
+			Message: mavcodec.MissionCurrent{Seq: 1, Total: 3, MissionState: mavcodec.MissionStateComplete},
+		}, peer, base.Add(10*time.Millisecond), base.Add(10*time.Millisecond))
+		_ = trEv.EvaluateSilence(base.Add(4 * time.Second))
+		tChurn := base.Add(5 * time.Second)
+		for i := 0; i < MaxVehicleSessions; i++ {
+			churnPeer := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, byte(1 + i/250), byte(1 + i%250)}), 20000+uint16(i))
+			_ = trEv.IngestFrameWithClock(mavcodec.Frame{SystemID: 3, ComponentID: 1, Sequence: 1, Message: hbRover}, churnPeer, tChurn, tChurn)
+		}
+		// Mark one churn peer linkLost so peer can re-admit under a fresh sessionGen.
+		firstChurn := netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 1, 1}), 20000)
+		_, _ = trEv.evaluateSilenceSysIDAt(0, tChurn, tChurn)
+		firstKey, _ := uxsvocab.FormatVehicleKey(firstChurn, 3)
+		_, _ = trEv.evaluateSilenceKeyAt(firstKey, tChurn.Add(4*time.Second), tChurn.Add(4*time.Second))
+		tReadmit := tChurn.Add(5 * time.Second)
+		_ = trEv.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 1, Message: hbRover}, peer, tReadmit, tReadmit)
+		_ = trEv.IngestFrameWithClock(mavcodec.Frame{SystemID: 2, ComponentID: 1, Sequence: 2, Message: mavcodec.MissionItemReached{Seq: 1}}, peer, tReadmit.Add(10*time.Millisecond), tReadmit.Add(10*time.Millisecond))
+		_ = trEv.IngestFrameWithClock(mavcodec.Frame{
+			SystemID: 2, ComponentID: 1, Sequence: 3,
+			Message: mavcodec.MissionCurrent{Seq: 2, Total: 3, MissionState: mavcodec.MissionStateActive},
+		}, peer, tReadmit.Add(20*time.Millisecond), tReadmit.Add(20*time.Millisecond))
+		if sReadmit, _ := trEv.SnapshotByKey(vkey); !sReadmit.HasMissionReached || sReadmit.MissionReachedSeq != 1 {
+			t.Fatalf("evicted/re-admitted session leaked prior COMPLETE history: %+v", sReadmit)
+		}
+	})
+
 	t.Run("generated history check against independent reference model", func(t *testing.T) {
+		type wire42Report struct {
+			rawState uint8
+			seq      uint16
+			total    uint16
+		}
+		wireStateLabel := func(raw uint8) (string, bool) {
+			switch raw {
+			case 0:
+				return "unknown", true
+			case 1:
+				return "no-mission", true
+			case 2:
+				return "not-started", true
+			case 3:
+				return "active", true
+			case 4:
+				return "paused", true
+			case 5:
+				return "complete", true
+			default:
+				return "", false
+			}
+		}
+		// Requirement-derived reset oracle over consecutive accepted wire #42 reports,
+		// independent of production helpers and independent of whether the prior report is currently displayed.
+		specResetReached := func(acceptedHistory []wire42Report, cur wire42Report, hasReached bool, reachedSeq int) bool {
+			if cur.rawState == 1 || cur.rawState == 2 {
+				return true
+			}
+			targetsRun := cur.rawState == 3 || cur.rawState == 4
+			if len(acceptedHistory) > 0 && acceptedHistory[len(acceptedHistory)-1].rawState == 5 && targetsRun {
+				return true
+			}
+			if !hasReached {
+				return false
+			}
+			if int(cur.seq) < reachedSeq {
+				return true
+			}
+			if int(cur.seq) == reachedSeq && targetsRun {
+				return len(acceptedHistory) == 0 || acceptedHistory[len(acceptedHistory)-1] != cur
+			}
+			return false
+		}
+
 		var (
-			sawLiveExpiry          int
-			sawLinkLostPreserved   int
-			sawUnknownRetained     int
-			sawSeqLessReset        int
-			sawEqChangedReset      int
-			sawOutOfBounds46Ignore int
+			sawLiveExpiry                      int
+			sawLinkLostPreserved               int
+			sawUnknownRetained                 int
+			sawSeqLessReset                    int
+			sawEqChangedReset                  int
+			sawOutOfBounds46Ignore             int
+			sawPostExpiryCompleteLaterSeqReset int
+			sawPostExpiryIdenticalEqRetain     int
 		)
 		base := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
 		tiers := []mavcodec.LinkTier{
@@ -6892,7 +7348,7 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 			10 * time.Second,
 		}
 
-		for seed := uint64(1); seed <= 24; seed++ {
+		for seed := uint64(1); seed <= 32; seed++ {
 			rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
 			tr, err := NewTracker("boxbotix", "bbops")
 			if err != nil {
@@ -6912,26 +7368,26 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 				t.Fatalf("seed %d admit: %+v", seed, out)
 			}
 
-			// Independent reference model derived directly from the mavlink-ingest spec scenario.
-			refLinkTier := uxsvocab.LinkTierSITLLocal
+			refLinkTier := "sitl-local"
 			refLinkLost := false
 			refLastPacketAt := now
-			refHasMission := false
-			refState := uxsvocab.MissionStateUnknown
-			refSeq := 0
-			refTotal := 0
+			refDisplayHasMission := false
+			refDisplayState := "unknown"
+			refDisplaySeq := 0
+			refDisplayTotal := 0
 			refMissionObsNs := now.UnixNano()
 			refLast42At := time.Time{}
+			var accepted42 []wire42Report
 			refHasReached := false
-			refReachedSeq := uxsvocab.MissionUnreachedSeq
+			refReachedSeq := -1
 			refReachedObsNs := now.UnixNano()
 
-			refExpireIfStale := func(ts time.Time) bool {
-				if refHasMission && ts.Sub(refLast42At) >= 3*time.Second {
-					refHasMission = false
-					refState = uxsvocab.MissionStateUnknown
-					refSeq = 0
-					refTotal = 0
+			refExpireDisplayOnly := func(ts time.Time) bool {
+				if refDisplayHasMission && ts.Sub(refLast42At) >= 3*time.Second {
+					refDisplayHasMission = false
+					refDisplayState = "unknown"
+					refDisplaySeq = 0
+					refDisplayTotal = 0
 					if ts.UnixNano() > refMissionObsNs {
 						refMissionObsNs = ts.UnixNano()
 					}
@@ -6945,24 +7401,24 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 			initSnap, _ := tr.SnapshotByKey(vkey)
 			mergedTriples = graph.ReplaceBySource(nil, initSnap.Triples()).Triples
 
-			for step := 0; step < 80; step++ {
+			for step := 0; step < 100; step++ {
 				now = now.Add(deltas[rng.IntN(len(deltas))])
 				op := rng.IntN(5)
 				switch op {
 				case 0: // EvaluateSilence
 					evs := tr.EvaluateSilence(now)
 					thresh := 3 * time.Second
-					if refLinkTier == uxsvocab.LinkTierMeshSupervisory {
+					if refLinkTier == "mesh-supervisory" {
 						thresh = 10 * time.Second
 					}
 					if !refLinkLost {
 						if now.Sub(refLastPacketAt) < thresh {
-							if refExpireIfStale(now) {
+							if refExpireDisplayOnly(now) {
 								sawLiveExpiry++
 							}
 						} else {
 							refLinkLost = true
-							if refHasMission {
+							if refDisplayHasMission {
 								sawLinkLostPreserved++
 							}
 							if len(evs) != 1 || evs[0].Kind != EventKindLinkLost {
@@ -6985,64 +7441,91 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 					if !out.Accepted {
 						t.Fatalf("seed %d step %d HB rejected: %+v", seed, step, out)
 					}
-					if refExpireIfStale(now) {
+					if refExpireDisplayOnly(now) {
 						sawLiveExpiry++
 					}
 					tierStr, _ := tier.VocabString()
 					refLinkTier = tierStr
 					refLinkLost = false
 					refLastPacketAt = now
-				case 2: // #42 MISSION_CURRENT (0..6)
-					rawState := uint8(rng.IntN(7))
-					wpSeq := uint16(rng.IntN(4))
-					tot := totals[rng.IntN(len(totals))]
-					if rawState == mavcodec.MissionStateNoMission && rng.IntN(2) == 0 {
-						tot = mavcodec.MissionCurrentEmptyTotal
+				case 2: // #42 MISSION_CURRENT (including post-expiry identical repeats and post-COMPLETE later-seq transitions)
+					var rep wire42Report
+					if !refDisplayHasMission && len(accepted42) > 0 && rng.IntN(2) == 0 {
+						prev42 := accepted42[len(accepted42)-1]
+						if prev42.rawState == 5 && rng.IntN(2) == 0 {
+							nextState := uint8(3 + rng.IntN(2))
+							rep = wire42Report{rawState: nextState, seq: prev42.seq + 1, total: max(prev42.total, prev42.seq+2)}
+						} else {
+							rep = prev42
+						}
+					} else {
+						rep = wire42Report{
+							rawState: uint8(rng.IntN(7)),
+							seq:      uint16(rng.IntN(4)),
+							total:    totals[rng.IntN(len(totals))],
+						}
+						if rep.rawState == mavcodec.MissionStateNoMission && rng.IntN(2) == 0 {
+							rep.total = mavcodec.MissionCurrentEmptyTotal
+						}
 					}
 					seq++
 					out := tr.IngestFrameWithClock(mavcodec.Frame{
 						SystemID: 2, ComponentID: 1, Sequence: seq,
-						Message: mavcodec.MissionCurrent{Seq: wpSeq, Total: tot, MissionState: rawState},
+						Message: mavcodec.MissionCurrent{Seq: rep.seq, Total: rep.total, MissionState: rep.rawState},
 					}, peer, now, now)
-					if rawState > 5 {
+					stStr, validState := wireStateLabel(rep.rawState)
+					if !validState {
 						if out.Accepted || !out.CountedError {
-							t.Fatalf("seed %d step %d invalid #42(%d) = %+v", seed, step, rawState, out)
+							t.Fatalf("seed %d step %d invalid #42(%d) = %+v", seed, step, rep.rawState, out)
 						}
 						break
 					}
-					stStr, _ := missionWireStateToVocab(rawState)
 					wasLost := refLinkLost
-					prevTupleSame := refHasMission && refState == stStr && refSeq == int(wpSeq) && refTotal == int(tot)
-					isActOrPause := stStr == uxsvocab.MissionStateActive || stStr == uxsvocab.MissionStatePaused
-					resetR := stStr == uxsvocab.MissionStateNoMission ||
-						stStr == uxsvocab.MissionStateNotStarted ||
-						(refState == uxsvocab.MissionStateComplete && isActOrPause) ||
-						(refHasReached && (int(wpSeq) < refReachedSeq ||
-							(int(wpSeq) == refReachedSeq && !prevTupleSame && isActOrPause)))
-					if refHasReached && stStr == uxsvocab.MissionStateUnknown && !resetR {
+					wasDisplayed := refDisplayHasMission
+					hadPrior := len(accepted42) > 0
+					var priorRep wire42Report
+					if hadPrior {
+						priorRep = accepted42[len(accepted42)-1]
+					}
+					priorReached := refReachedSeq
+					resetR := specResetReached(accepted42, rep, refHasReached, refReachedSeq)
+
+					if refHasReached && rep.rawState == 0 && !resetR {
 						sawUnknownRetained++
 					}
-					if refHasReached && int(wpSeq) < refReachedSeq {
+					if refHasReached && int(rep.seq) < priorReached {
 						sawSeqLessReset++
 					}
-					if refHasReached && int(wpSeq) == refReachedSeq && !prevTupleSame && isActOrPause {
+					if refHasReached && int(rep.seq) == priorReached && (rep.rawState == 3 || rep.rawState == 4) && (!hadPrior || priorRep != rep) {
 						sawEqChangedReset++
 					}
+					if !wasDisplayed && hadPrior && priorRep.rawState == 5 && (rep.rawState == 3 || rep.rawState == 4) && refHasReached && int(rep.seq) > priorReached {
+						sawPostExpiryCompleteLaterSeqReset++
+					}
+					if !wasDisplayed && hadPrior && priorRep == rep && (rep.rawState == 3 || rep.rawState == 4) && refHasReached && int(rep.seq) == priorReached && !resetR {
+						sawPostExpiryIdenticalEqRetain++
+					}
+
+					accepted42 = append(accepted42, rep)
 					nextHasR := refHasReached
 					if resetR {
 						nextHasR = false
-						refReachedSeq = uxsvocab.MissionUnreachedSeq
+						refReachedSeq = -1
 						if refHasReached && now.UnixNano() > refReachedObsNs {
 							refReachedObsNs = now.UnixNano()
 						}
 					}
-					changed := !refHasMission || refState != stStr || refSeq != int(wpSeq) || refTotal != int(tot) || (refHasReached != nextHasR)
+					displayChanged := !refDisplayHasMission ||
+						refDisplayState != stStr ||
+						refDisplaySeq != int(rep.seq) ||
+						refDisplayTotal != int(rep.total) ||
+						(refHasReached != nextHasR)
 					refHasReached = nextHasR
-					if changed {
-						refHasMission = true
-						refState = stStr
-						refSeq = int(wpSeq)
-						refTotal = int(tot)
+					if displayChanged {
+						refDisplayHasMission = true
+						refDisplayState = stStr
+						refDisplaySeq = int(rep.seq)
+						refDisplayTotal = int(rep.total)
 						if now.UnixNano() > refMissionObsNs {
 							refMissionObsNs = now.UnixNano()
 						}
@@ -7054,25 +7537,28 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 					if wasLost {
 						wantEdges++
 					}
-					if changed {
+					if displayChanged {
 						wantEdges++
 					}
-					if len(out.Events) != wantEdges || out.UrgentSKGSync != (wasLost || changed) {
+					if len(out.Events) != wantEdges || out.UrgentSKGSync != (wasLost || displayChanged) {
 						t.Fatalf("seed %d step %d #42 events=%+v urgent=%v, want edges=%d urgent=%v",
-							seed, step, out.Events, out.UrgentSKGSync, wantEdges, wasLost || changed)
+							seed, step, out.Events, out.UrgentSKGSync, wantEdges, wasLost || displayChanged)
 					}
 				case 3: // #46 MISSION_ITEM_REACHED
 					rSeq := []uint16{0, 1, 2, 3, 65535}[rng.IntN(5)]
+					if refDisplayHasMission && refDisplayTotal > 0 && refDisplayTotal < 65535 && rng.IntN(2) == 0 {
+						rSeq = uint16(min(refDisplaySeq, refDisplayTotal-1))
+					}
 					seq++
 					out := tr.IngestFrameWithClock(mavcodec.Frame{
 						SystemID: 2, ComponentID: 1, Sequence: seq,
 						Message: mavcodec.MissionItemReached{Seq: rSeq},
 					}, peer, now, now)
-					effHasMission := refHasMission
+					effHasMission := refDisplayHasMission
 					if !refLinkLost && effHasMission && now.Sub(refLast42At) >= 3*time.Second {
 						effHasMission = false
 					}
-					inBounds := !effHasMission || (refState != uxsvocab.MissionStateNoMission && refTotal != uxsvocab.MissionEmptyTotal && int(rSeq) < refTotal)
+					inBounds := !effHasMission || (refDisplayState != "no-mission" && refDisplayTotal != 65535 && int(rSeq) < refDisplayTotal)
 					if !inBounds {
 						sawOutOfBounds46Ignore++
 						if out.Accepted || out.CountedError || len(out.Events) != 0 {
@@ -7080,7 +7566,7 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 						}
 						break
 					}
-					if refExpireIfStale(now) {
+					if refExpireDisplayOnly(now) {
 						sawLiveExpiry++
 					}
 					refHasReached = true
@@ -7100,7 +7586,7 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 					if !out.Accepted {
 						t.Fatalf("seed %d step %d non-#42 packet rejected: %+v", seed, step, out)
 					}
-					if refExpireIfStale(now) {
+					if refExpireDisplayOnly(now) {
 						sawLiveExpiry++
 					}
 					refLinkLost = false
@@ -7111,10 +7597,10 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 				if !ok {
 					t.Fatalf("seed %d step %d missing snapshot", seed, step)
 				}
-				if gotSnap.HasMission != refHasMission ||
-					gotSnap.MissionState != refState ||
-					gotSnap.MissionSeq != refSeq ||
-					gotSnap.MissionTotal != refTotal ||
+				if gotSnap.HasMission != refDisplayHasMission ||
+					gotSnap.MissionState != refDisplayState ||
+					gotSnap.MissionSeq != refDisplaySeq ||
+					gotSnap.MissionTotal != refDisplayTotal ||
 					gotSnap.MissionObservedUnixNs != refMissionObsNs ||
 					gotSnap.HasMissionReached != refHasReached ||
 					gotSnap.MissionReachedSeq != refReachedSeq ||
@@ -7122,7 +7608,7 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 					tr.IsLinkLostByKey(vkey) != refLinkLost {
 					t.Fatalf("seed %d step %d mismatch:\ngot =%+v (lost=%v)\nwant=(has=%v state=%s seq=%d tot=%d obs=%d hasR=%v rSeq=%d rObs=%d lost=%v)",
 						seed, step, gotSnap, tr.IsLinkLostByKey(vkey),
-						refHasMission, refState, refSeq, refTotal, refMissionObsNs, refHasReached, refReachedSeq, refReachedObsNs, refLinkLost)
+						refDisplayHasMission, refDisplayState, refDisplaySeq, refDisplayTotal, refMissionObsNs, refHasReached, refReachedSeq, refReachedObsNs, refLinkLost)
 				}
 				rep := graph.ReplaceBySource(mergedTriples, gotSnap.Triples())
 				if len(rep.Stale) != 0 {
@@ -7132,9 +7618,11 @@ func TestTrackerMissionProgressExpiryResetAndBounds(t *testing.T) {
 			}
 		}
 		if sawLiveExpiry == 0 || sawLinkLostPreserved == 0 || sawUnknownRetained == 0 ||
-			sawSeqLessReset == 0 || sawEqChangedReset == 0 || sawOutOfBounds46Ignore == 0 {
-			t.Fatalf("generated history missed required boundary branch: expiry=%d lostPres=%d unkRet=%d seqLess=%d eqChg=%d oob46=%d",
-				sawLiveExpiry, sawLinkLostPreserved, sawUnknownRetained, sawSeqLessReset, sawEqChangedReset, sawOutOfBounds46Ignore)
+			sawSeqLessReset == 0 || sawEqChangedReset == 0 || sawOutOfBounds46Ignore == 0 ||
+			sawPostExpiryCompleteLaterSeqReset == 0 || sawPostExpiryIdenticalEqRetain == 0 {
+			t.Fatalf("generated history missed required boundary branch: expiry=%d lostPres=%d unkRet=%d seqLess=%d eqChg=%d oob46=%d postExpComp=%d postExpIdent=%d",
+				sawLiveExpiry, sawLinkLostPreserved, sawUnknownRetained, sawSeqLessReset, sawEqChangedReset, sawOutOfBounds46Ignore,
+				sawPostExpiryCompleteLaterSeqReset, sawPostExpiryIdenticalEqRetain)
 		}
 	})
 

@@ -364,6 +364,9 @@ type vehicleSession struct {
 	seenSeqOrder                    [256]uint64
 	lastPacketAt                    time.Time
 	lastMissionCurrentAt            time.Time
+	lastMissionState                string
+	lastMissionSeq                  int
+	lastMissionTotal                int
 	linkConnectedAt                 time.Time
 	lastSeq                         uint8
 	lastMsgID                       uint32
@@ -2773,12 +2776,12 @@ func (t *Tracker) applyMissionCurrent(sysid, seq uint8, msg mavcodec.MissionCurr
 	}
 
 	prev := sess.snap
-	changedMissionTuple := prev.MissionState != stateStr ||
-		prev.MissionSeq != int(msg.Seq) ||
-		prev.MissionTotal != int(msg.Total)
+	changedMissionTuple := sess.lastMissionState != stateStr ||
+		sess.lastMissionSeq != int(msg.Seq) ||
+		sess.lastMissionTotal != int(msg.Total)
 	resetReached := stateStr == uxsvocab.MissionStateNoMission ||
 		stateStr == uxsvocab.MissionStateNotStarted ||
-		(prev.MissionState == uxsvocab.MissionStateComplete && isActiveOrPausedMissionState(stateStr)) ||
+		(sess.lastMissionState == uxsvocab.MissionStateComplete && isActiveOrPausedMissionState(stateStr)) ||
 		(prev.HasMissionReached && (int(msg.Seq) < prev.MissionReachedSeq ||
 			(int(msg.Seq) == prev.MissionReachedSeq && changedMissionTuple && isActiveOrPausedMissionState(stateStr))))
 
@@ -2826,6 +2829,9 @@ func (t *Tracker) applyMissionCurrent(sysid, seq uint8, msg mavcodec.MissionCurr
 		urgent = true
 	}
 
+	sess.lastMissionState = stateStr
+	sess.lastMissionSeq = int(msg.Seq)
+	sess.lastMissionTotal = int(msg.Total)
 	if !monoSample.Before(sess.lastMissionCurrentAt) {
 		sess.lastMissionCurrentAt = monoSample
 	}
