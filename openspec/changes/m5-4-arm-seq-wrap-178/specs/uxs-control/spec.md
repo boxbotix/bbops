@@ -22,15 +22,15 @@
 - **AND** `mission-pause` transmits immediately when `mission-continue` is `pending` on shared `cmdID = 193`, moving the unacknowledged `mission-continue` to `commit_unknown` with pool ambiguity accounting so neither command falsely confirms from an ambiguous `#77 (193)` while stopping the vehicle
 
 #### Scenario: Hardware CRSF override or MCU failsafe edge immediately preempts active teleop and pending commands
-- **WHEN** a vehicle has an active `#84` teleop lease and an in-flight `pending` operator `#76` command when `internal/mavlink` ingests a `#0 HEARTBEAT` edge transitioning `ControlAuthority` to `direct-crsf-override` or `mcu-failsafe` (including emergency `disarm` and `#77` receipts arriving during `SendFrame`)
-- **THEN** `internal/control` synchronously revokes the `#84` teleop lease, reconciles any already-received `#77` before releasing the per-vehicle send gate, transitions in-flight operator commands to `preempted` via CAS except eligible emergency `disarm` on non-`link_lost` `mcu-failsafe` edges, and blocks new teleop nudges until explicit `companion-teleop` re-engagement
+- **WHEN** a vehicle has an active `#84` teleop lease and a reserved or in-flight `pending` operator `#76` command (including eligible emergency `disarm` versus non-`disarm` commands) when `internal/mavlink` ingests a `#0 HEARTBEAT` edge for `direct-crsf-override`, `mcu-failsafe`, or `link_lost`
+- **THEN** `internal/control` synchronously revokes the `#84` teleop lease, preserves existing early-ACK processing and `direct-crsf-override`/`link_lost` preemption, transitions operator commands to `preempted` via CAS except eligible `disarm` on non-`link_lost` `mcu-failsafe` edges, and blocks new teleop nudges until explicit `companion-teleop` re-engagement
 
 #### Scenario: Matching disarmed telemetry or wrapped prior ACK does not establish acceptance of Disarm
-- **WHEN** `Disarm` times out, or encounters a duplicate/wrap-ambiguous prior `Arm` `#77 COMMAND_ACK` on an unsigned non-loopback peer, across an unsigned `65..128`-packet drop gap, or after an unresolved unacknowledged prior command, and a fresh `#0 HEARTBEAT` reports the vehicle disarmed
-- **THEN** live vehicle telemetry updates to disarmed, the `Disarm` command remains `commit_unknown`, and zero `#76` retransmissions occur
+- **WHEN** `Disarm` times out, or encounters a wrapped `#77 COMMAND_ACK` on an unsigned non-loopback peer, after a sequence gap or unconfirmed pending gap since dispatch, or with unresolved prior-command/credit debt (including after preemption plus an unmatched wrapped receipt), and a fresh `#0 HEARTBEAT` reports disarmed
+- **THEN** live vehicle telemetry updates to disarmed, duplicate/wrap-credit accounting stays intact, the `Disarm` command remains `commit_unknown`, and zero `#76` retransmissions occur
 
 #### Scenario: Unambiguous on-time or late COMMAND_ACK resolves command acceptance without claiming physical completion
-- **WHEN** an in-flight `pending` or timed-out `commit_unknown` command receives an accepted or negative `#77 COMMAND_ACK` attributable under target/peer continuity, sequence/order, and pool uncertainty fences (including `>= 256`-frame wraps with zero unresolved prior commands when post-dispatch signed watermarks or non-gap OS-loopback stream ordering exclude duplicates)
+- **WHEN** a sole eligible `pending` or timed-out `commit_unknown` command with intact continuity, reset, and prior-command fences receives `#77 COMMAND_ACK` (including `>= 256`-frame wraps on the same continuous link excluded from replay by verified signed ingress or by forward, confirmed-head, zero-gap direct-loopback `SeqGapCount` continuity)
 - **THEN** `internal/control` transitions the command to `confirmed` or `rejected` respectively with the concrete `MAV_RESULT`, without claiming physical motion or disarm completion
 
 #### Scenario: Restart and peer return preserve open command uncertainty without mutating terminal rows
