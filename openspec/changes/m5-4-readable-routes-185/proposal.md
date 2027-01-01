@@ -12,6 +12,7 @@ Track: quick (updates mission route rendering, screen-space label placement, can
 Issue: #185
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:c8069759af15
 
 ## Why
 
