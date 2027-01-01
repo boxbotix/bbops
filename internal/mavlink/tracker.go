@@ -2456,10 +2456,14 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 	wasLost := sess.linkLost
 	var events []TransitionEvent
 	urgent := false
-	var candPos uint64
+	var candPos, prevStreamPos uint64
+	var hadSeqStream, hadPendingGap bool
 	var advanceHead, setGap, recordAckSlot, isDupAck, ackUncertain bool
 	if !wasLost {
 		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+		hadSeqStream = sess.hasSeqStream
+		hadPendingGap = sess.hasPendingGap
+		prevStreamPos = sess.seqStreamPos
 		candPos, advanceHead, setGap, recordAckSlot, isDupAck, ackUncertain = sess.evaluateCommandAckSeq(seq, msg)
 	}
 	expireStaleMissionLocked(sess, wallUTC, monoSample)
@@ -2493,6 +2497,9 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 			Events:        events,
 			UrgentSKGSync: urgent,
 		}
+	}
+	if !wasLost && hadSeqStream && ((setGap && !hadPendingGap) || (advanceHead && candPos > prevStreamPos+1)) {
+		sess.seqGapCount++
 	}
 	if setGap {
 		if !sess.hasPendingGap {
