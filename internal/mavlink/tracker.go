@@ -110,18 +110,15 @@ type MissionReplyFrame struct {
 	SessionGen         uint64
 	PeerAddr           netip.AddrPort
 	SysID              uint8
-	Seq                uint8
 	LinkEpoch          uint64
 	StreamHeadBefore   uint64
 	PacketOrder        uint64
-	SeqGapCount        uint64
 	OrderUncertain     bool
 	HasUnseenPriorWrap bool
 	PriorWrapOrder     uint64
 	Signed             bool
 	SigTimestamp       uint64
 	Message            mavcodec.Message
-	ObservedAt         time.Time
 }
 
 // TransitionEvent is the Lane 3 edge payload published immediately onto
@@ -202,7 +199,6 @@ type ActuationTarget struct {
 	LatestHeartbeatReceiptRev uint64
 	LinkEpoch                 uint64
 	PacketOrder               uint64
-	SeqGapCount               uint64
 	LastInboundSigTimestamp   uint64
 	LastAckOrder              uint64
 	LastAckSeq                uint64
@@ -341,7 +337,6 @@ type vehicleSession struct {
 	hasSeqStream                    bool
 	lastStreamSeq                   uint8
 	seqStreamPos                    uint64
-	seqGapCount                     uint64
 	lastInboundSigTs                uint64
 	hasPendingGap                   bool
 	pendingGapSeq                   uint8
@@ -832,16 +827,12 @@ func (s *vehicleSession) advanceTelemetrySeq(seq uint8, isHeartbeat bool) {
 		return
 	}
 	if delta <= 64 {
-		if delta > 1 {
-			s.seqGapCount++
-		}
 		s.seqStreamPos += uint64(delta)
 		s.lastStreamSeq = seq
 		s.seenSeqOrder[seq] = s.seqStreamPos
 		return
 	}
 	if s.isUnconfirmedGapDelta(seq, delta, isHeartbeat) {
-		s.seqGapCount++
 		s.hasPendingGap = true
 		s.pendingGapSeq = seq
 		s.pendingGapOrder = s.seqStreamPos + uint64(delta)
@@ -999,7 +990,6 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 		s.hasLifePendingGap = false
 		s.hasSeqStream = false
 		s.seqStreamPos = 0
-		s.seqGapCount = 0
 		s.clearPendingGap()
 		s.lastAckOrder = 0
 		s.lastAckSeq = 0
@@ -3011,18 +3001,15 @@ func (t *Tracker) applyMissionReply(
 		SessionGen:         sess.sessionGen,
 		PeerAddr:           normPeer,
 		SysID:              sysid,
-		Seq:                seq,
 		LinkEpoch:          sess.linkEpoch,
 		StreamHeadBefore:   streamHeadBefore,
 		PacketOrder:        candPos,
-		SeqGapCount:        sess.seqGapCount,
 		OrderUncertain:     orderUncertain,
 		HasUnseenPriorWrap: hasUnseenPriorWrap,
 		PriorWrapOrder:     priorWrapOrder,
 		Signed:             signed,
 		SigTimestamp:       sigTimestamp,
 		Message:            msg,
-		ObservedAt:         wallUTC,
 	}
 	return IngestOutcome{
 		Accepted:      true,
@@ -3312,7 +3299,6 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	sess.hasLifePendingGap = false
 	sess.hasSeqStream = false
 	sess.seqStreamPos = 0
-	sess.seqGapCount = 0
 	sess.clearPendingGap()
 	sess.lastAckOrder = 0
 	sess.lastAckSeq = 0
@@ -3488,7 +3474,6 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		LatestHeartbeatReceiptRev: sess.hbReceiptSeq,
 		LinkEpoch:                 sess.linkEpoch,
 		PacketOrder:               sess.seqStreamPos,
-		SeqGapCount:               sess.seqGapCount,
 		LastInboundSigTimestamp:   sess.lastInboundSigTs,
 		LastAckOrder:              uint64(sess.lastAckOrder),
 		LastAckSeq:                sess.lastAckSeq,
