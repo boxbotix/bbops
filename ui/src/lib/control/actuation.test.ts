@@ -10,6 +10,7 @@ import {
 import { createDiagnosticsDraftStore } from "../bench/tuning-rack";
 import ControlPanel from "../components/ControlPanel.svelte";
 import WorkspaceShell from "../components/WorkspaceShell.svelte";
+import { buildStoreVehicleCollisionIndex } from "../hud/store-bindings";
 import {
   buildFilmstripItems,
   type FleetFreshnessContext,
@@ -13001,9 +13002,19 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         fixtureMode === "endpoint-keyed"
           ? `boxbotix.local.robotics.uxs.vehicle.${vkey}`
           : "boxbotix.local.robotics.uxs.vehicle.1";
+      const siblingEndpoint =
+        fixtureMode === "endpoint-keyed" ? "127.0.0.1:14562" : undefined;
+      const siblingVkey =
+        fixtureMode === "endpoint-keyed" ? "v4-127-0-0-1-p14562-s2" : undefined;
+      const siblingEntityId =
+        fixtureMode === "endpoint-keyed"
+          ? `boxbotix.local.robotics.uxs.vehicle.${siblingVkey}`
+          : undefined;
 
       let rev = 1;
-      const upsertVehicle = (
+      const upsertEndpointVehicle = (
+        targetEndpoint: string | undefined,
+        targetVkey: string | undefined,
         authority: ControlAuthority,
         armed: boolean,
         linkTier: LinkTier = "sitl-local",
@@ -13017,13 +13028,15 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             "uxs.mode.companion": armed ? "teleop-velocity" : "disarmed",
             "uxs.link.tier": linkTier,
             "uxs.health.armed": armed,
-            ...(endpoint !== undefined
-              ? { "uxs.link.peer_addr": endpoint }
+            ...(targetEndpoint !== undefined
+              ? { "uxs.link.peer_addr": targetEndpoint }
               : {}),
           },
           {
-            ...(endpoint !== undefined ? { endpoint } : {}),
-            ...(vkey !== undefined ? { vehicleKey: vkey } : {}),
+            ...(targetEndpoint !== undefined
+              ? { endpoint: targetEndpoint }
+              : {}),
+            ...(targetVkey !== undefined ? { vehicleKey: targetVkey } : {}),
             observedAt: new Date(baseMs + observedOffsetMs).toISOString(),
           },
         );
@@ -13038,8 +13051,32 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         );
         return veh;
       };
+      const upsertVehicle = (
+        authority: ControlAuthority,
+        armed: boolean,
+        linkTier: LinkTier = "sitl-local",
+        observedOffsetMs = 0,
+      ) =>
+        upsertEndpointVehicle(
+          endpoint,
+          vkey,
+          authority,
+          armed,
+          linkTier,
+          observedOffsetMs,
+        );
 
       upsertVehicle("companion-teleop", true, "sitl-local", -10);
+      if (siblingEndpoint !== undefined && siblingVkey !== undefined) {
+        upsertEndpointVehicle(
+          siblingEndpoint,
+          siblingVkey,
+          "companion-teleop",
+          true,
+          "sitl-local",
+          -10,
+        );
+      }
       skgStore.ingestRawFrame(
         JSON.stringify({
           type: "synced",
@@ -13047,6 +13084,12 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           revision: rev++,
         }),
       );
+      expect(
+        buildStoreVehicleCollisionIndex(
+          skgStore,
+          telemetryStore,
+        ).collidingSysIds.has(sysid),
+      ).toBe(fixtureMode === "endpoint-keyed");
 
       let timerCb: (() => void) | null = null;
       const pendingDeferreds: Array<
@@ -13176,6 +13219,53 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           action: "disarm",
         });
 
+        // In colliding endpoint-keyed mode, a sibling P1 event on 127.0.0.1:14562 (same sysid=2)
+        // must keep collision active and must NOT disengage teleop or preempt the selected peer's pending Disarm!
+        if (
+          siblingEndpoint !== undefined &&
+          siblingVkey !== undefined &&
+          siblingEntityId !== undefined
+        ) {
+          clockMs += 10;
+          telemetryStore.ingestRawFrame(
+            buildTransitionFrame(sysid, {
+              seq: 9,
+              kind: "heartbeat_edge",
+              armed: true,
+              authority: "direct-crsf-override",
+              companionMode: "hold-position",
+              linkTier: "sitl-local",
+              timestamp: clockMs,
+              endpoint: siblingEndpoint,
+              vehicleKey: siblingVkey,
+              entityId: siblingEntityId,
+            }),
+          );
+          upsertEndpointVehicle(
+            siblingEndpoint,
+            siblingVkey,
+            "direct-crsf-override",
+            true,
+            "sitl-local",
+            clockMs - baseMs,
+          );
+          flushSync();
+          expect(
+            buildStoreVehicleCollisionIndex(
+              skgStore,
+              telemetryStore,
+            ).collidingSysIds.has(sysid),
+          ).toBe(true);
+          expect(controller.preemptionLatch).toBeNull();
+          expect(controller.trackedPreemptionCount).toBe(1);
+          expect(controller.latestCommand?.phase).toBe("pending");
+          expect(readDomStatus()).toMatchObject({
+            id: disarmId1,
+            phase: "pending",
+            action: "disarm",
+          });
+        }
+
         // Deliver disarmed P4 transition event before ACK AND reconcile SKG mcu-failsafe vehicle update.
         clockMs += 20;
         telemetryStore.ingestRawFrame(
@@ -13191,8 +13281,14 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
             ...(vkey !== undefined ? { vehicleKey: vkey, entityId } : {}),
           }),
         );
-        upsertVehicle("mcu-failsafe", false, "sitl-local", 20);
+        upsertVehicle("mcu-failsafe", false, "sitl-local", clockMs - baseMs);
         flushSync();
+        expect(
+          buildStoreVehicleCollisionIndex(
+            skgStore,
+            telemetryStore,
+          ).collidingSysIds.has(sysid),
+        ).toBe(fixtureMode === "endpoint-keyed");
         expect(controller.engaged).toBe(false);
         expect(controller.preemptionLatch?.source).toBe("mcu-failsafe");
         expect(controller.latestCommand?.phase).toBe("pending");
@@ -13597,6 +13693,13 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           clockMs += 10;
           tc.trigger();
           flushSync();
+          expect(
+            buildStoreVehicleCollisionIndex(
+              skgStore,
+              telemetryStore,
+            ).collidingSysIds.has(sysid),
+            tc.label,
+          ).toBe(fixtureMode === "endpoint-keyed");
           expect(controller.latestCommand?.phase, tc.label).toBe("preempted");
           expect(readDomStatus().phase, tc.label).toBe("preempted");
           expect(readDomStatus().text, tc.label).toContain("PREEMPTED");
