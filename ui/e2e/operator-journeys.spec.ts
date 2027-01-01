@@ -2201,6 +2201,89 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("mission-tier-denial-reason")).toHaveCount(0);
     await expect(page.getByTestId("mission-draw-area-btn")).toBeEnabled();
 
+    // 3b. Reproduce #184 walkthrough on sitl-local SurfaceBoat #3: stop at [0, 0, 0], draw an Eastward convex survey,
+    //     verify Ready distance + stationary "—" ETA, apply opposing -1.8 m/s East current (vs 1.5 m/s cruise -> -0.3 m/s drift away),
+    //     start mission, observe live Distance/ETA and the 10 s non-closing warning, then zero current so SurfaceBoat #3 closes and clears the warning.
+    await page.getByTestId("cmd-hold-position").click();
+    await copStack.setLocalKinematics(3, [0, 0, 0], [0, 0, 0]);
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    const hudCanvas = page.locator(".safety-hud-canvas");
+    const canvasBox = await hudCanvas.boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const cx = canvasBox!.width * 0.5;
+    const cy = canvasBox!.height * 0.5;
+
+    await page.getByTestId("mission-draw-area-btn").click();
+    for (const [x, y] of [
+      [cx + 128, cy - 12],
+      [cx + 208, cy - 12],
+      [cx + 208, cy + 68],
+      [cx + 128, cy + 68],
+    ] as const) {
+      await hudCanvas.click({ position: { x, y } });
+    }
+    await page.getByTestId("mission-spacing-input").fill("20");
+    await page.getByTestId("mission-heading-input").fill("0");
+    await page.getByTestId("mission-generate-btn").click();
+    await page.getByTestId("mission-upload-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-distance")).toContainText(
+      "m",
+    );
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
+
+    await page.getByTestId("sitl-lab-toggle").click();
+    await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
+    await page.getByTestId("sitl-current-north").fill("0");
+    await page.getByTestId("sitl-current-east").fill("-1.8");
+    await page.getByTestId("sitl-current-apply-btn").click();
+
+    await page.getByTestId("mission-start-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-distance")).toContainText(
+      "m",
+    );
+    await expect(page.getByTestId("mission-waypoint-eta")).not.toHaveText("—", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-eta")).not.toHaveText(
+      "unknown",
+    );
+    await expect(page.getByTestId("mission-non-closing-warning")).toContainText(
+      "Not closing on WP 1",
+      {
+        timeout: 14_000,
+      },
+    );
+
+    // Zero opposing current so SurfaceBoat #3 closes at 1.5 m/s and clears the non-closing warning, then pause & clear.
+    await page.getByTestId("sitl-current-north").fill("0");
+    await page.getByTestId("sitl-current-east").fill("0");
+    await page.getByTestId("sitl-current-apply-btn").click();
+    await expect(page.getByTestId("mission-non-closing-warning")).toHaveCount(
+      0,
+      { timeout: 10_000 },
+    );
+    await page.getByTestId("sitl-lab-toggle").click();
+    await page.getByTestId("mission-pause-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
+      timeout: 10_000,
+    });
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "No Plan",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-waypoint-distance")).toHaveText("—");
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
+
     // 4. Select sitl-local Rover #2, stop near NED [0, 0, 0], draw a 24m x 24m convex area on TacticalCanvas,
     //    generate a 90-deg sweep at 8 m spacing, upload, start, observe #42/#46 SKG progress + active-clear denial,
     //    pause at 0.0 m/s, resume, pause, and clear.
@@ -2225,12 +2308,6 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       "aria-pressed",
       "true",
     );
-
-    const hudCanvas = page.locator(".safety-hud-canvas");
-    const canvasBox = await hudCanvas.boundingBox();
-    expect(canvasBox).not.toBeNull();
-    const cx = canvasBox!.width * 0.5;
-    const cy = canvasBox!.height * 0.5;
 
     // Click 4 convex corners in the open right map area (well clear of the 340px top-left mission drawer).
     for (const [x, y] of [

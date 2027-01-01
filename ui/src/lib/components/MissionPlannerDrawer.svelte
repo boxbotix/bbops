@@ -3,6 +3,7 @@
   Copyright (c) 2026 boxbotix
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import {
     type ActuationController,
@@ -18,11 +19,21 @@
   } from "$lib/control/actuation.svelte";
   import type { GeoCoord } from "$lib/director/annotations";
   import {
+    FLEET_FRESHNESS_TICK_MS,
     type FleetFreshnessContext,
+    HUD_READOUT_THROTTLE_MS,
     doesVehicleCollide,
     formatVehicleTargetTag,
+    shouldRefreshHudReadout,
   } from "$lib/hud/view-model";
-  import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
+  import {
+    buildStoreVehicleCollisionIndex,
+    resolveStoreVehiclePose,
+  } from "$lib/hud/store-bindings";
+  import {
+    type MissionClosingTrackerState,
+    evaluateMissionProgress,
+  } from "$lib/mission/progress";
   import {
     type MissionWaypoint,
     generateConvexLawnmower,
@@ -38,8 +49,10 @@
   import type { TelemetryStore } from "$lib/stores/telemetry.svelte";
   import {
     type UxsMissionState,
+    formatVehicleKey,
     isEndpointVehicleKey,
     resolveVehicleKey,
+    telemetryLookupKey,
   } from "$lib/uxs";
 
   export interface MissionCandidateMeta {
@@ -109,8 +122,11 @@
     onStageCandidate,
     onCommittedUpdate,
     onClose,
-    now = () => Date.now(),
+    now,
   }: Props = $props();
+
+  const sampleNowMs = (): number =>
+    now !== undefined ? now() : (freshnessContext?.nowMs ?? Date.now());
 
   const resolvedClient = $derived(controlClient ?? createControlClient());
 
@@ -128,6 +144,24 @@
   >();
   const errorByKey = new SvelteMap<string, string | null>();
   const transferNoticeByKey = new SvelteMap<string, string | null>();
+  // Non-reactive per-vehicle active-leg closing baselines so 20 Hz WS #1
+  // kinematics track closest approach while closed without DOM $state churn.
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const closingTrackerByKey = new Map<string, MissionClosingTrackerState>();
+
+  interface DrawerProgressView {
+    readonly distanceText: string;
+    readonly etaText: string;
+    readonly warningMessage: string | null;
+  }
+
+  let progressView = $state<DrawerProgressView>({
+    distanceText: "—",
+    etaText: "—",
+    warningMessage: null,
+  });
+  let lastProgressRefreshMs: number | null = null;
+  let lastProgressDiscreteKey = "";
 
   $effect(() => {
     const liveKeys = new SvelteSet<string>();
@@ -152,6 +186,11 @@
     for (const key of transferNoticeByKey.keys()) {
       if (!liveKeys.has(key)) {
         transferNoticeByKey.delete(key);
+      }
+    }
+    for (const key of closingTrackerByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        closingTrackerByKey.delete(key);
       }
     }
   });
@@ -190,7 +229,7 @@
           telemetryStore,
           skgStore,
           freshnessContext,
-          now(),
+          sampleNowMs(),
         )
       : null,
   );
@@ -268,6 +307,192 @@
       return "None";
     }
     return `WP ${missionProgress.reachedSeq + 1}`;
+  });
+
+  function syncMissionProgress(forceImmediate: boolean): void {
+    untrack(() => {
+      const vehicle = commandableVehicle;
+      const vkey = activeVkey;
+      const nowMs = sampleNowMs();
+      if (!vehicle || vkey === null) {
+        lastProgressRefreshMs = null;
+        lastProgressDiscreteKey = "";
+        if (
+          progressView.distanceText !== "—" ||
+          progressView.etaText !== "—" ||
+          progressView.warningMessage !== null
+        ) {
+          progressView = {
+            distanceText: "—",
+            etaText: "—",
+            warningMessage: null,
+          };
+        }
+        return;
+      }
+
+      const lookupKey = telemetryLookupKey(vehicle);
+      const fastKin = telemetryStore.getKinematics(lookupKey);
+      const safety = resolveLiveActuationSafety(
+        vehicle,
+        telemetryStore,
+        skgStore,
+        freshnessContext,
+        nowMs,
+      );
+      const pose = safety.linkLost
+        ? null
+        : resolveStoreVehiclePose(vehicle, telemetryStore, {
+            skgStatus: skgStore.status,
+            freshnessContext,
+            nowMs,
+          });
+      const rawSkgPoseIso =
+        vehicle.poseObservedAt !== undefined
+          ? vehicle.poseObservedAt
+          : vehicle.observedAt;
+      const skgPoseRefMs = rawSkgPoseIso
+        ? Date.parse(rawSkgPoseIso)
+        : Number.NaN;
+      const skgPoseReceiptMs =
+        vehicle.poseIngestedAtMs !== undefined
+          ? vehicle.poseIngestedAtMs
+          : (vehicle.ingestedAtMs ?? null);
+
+      const evalRes = evaluateMissionProgress(
+        {
+          vehicleKey: vkey,
+          mission: vehicle.mission,
+          committedWaypoints,
+          committedProgressAttributed,
+          vehicleFresh: safety.fresh && !safety.linkLost,
+          pose,
+          nowMs,
+          poseObservationRefMs:
+            pose?.source === "ws1"
+              ? (fastKin?.timestamp ?? null)
+              : Number.isFinite(skgPoseRefMs)
+                ? skgPoseRefMs
+                : null,
+          poseReceiptMs:
+            pose?.source === "ws1"
+              ? (fastKin?.receivedAtMs ?? null)
+              : (skgPoseReceiptMs ?? null),
+          localPosReceiptMs:
+            pose?.source === "ws1"
+              ? (fastKin?.local_pos_received_at_ms ?? null)
+              : (vehicle.localPosIngestedAtMs ?? null),
+          skgIngestedLive: vehicle.poseIngestedLive === true,
+        },
+        closingTrackerByKey.get(vkey) ?? null,
+      );
+
+      if (evalRes.nextTracker !== null) {
+        closingTrackerByKey.set(vkey, evalRes.nextTracker);
+      } else {
+        closingTrackerByKey.delete(vkey);
+      }
+
+      if (!open) {
+        return;
+      }
+
+      const warningMsg = evalRes.nonClosingWarning?.message ?? null;
+      const discreteKey = `${vkey}|${vehicle.mission?.hasMission ?? false}|${vehicle.mission?.state ?? ""}|${vehicle.mission?.seq ?? -1}|${vehicle.mission?.total ?? 0}|${committedProgressAttributed}|${committedWaypoints !== null}|${evalRes.distanceText === "unknown"}|${evalRes.etaText === "unknown"}|${warningMsg !== null}`;
+      const shouldForce =
+        forceImmediate || discreteKey !== lastProgressDiscreteKey;
+
+      if (
+        shouldRefreshHudReadout(
+          lastProgressRefreshMs,
+          nowMs,
+          shouldForce,
+          HUD_READOUT_THROTTLE_MS,
+        )
+      ) {
+        lastProgressDiscreteKey = discreteKey;
+        lastProgressRefreshMs = nowMs;
+        if (
+          progressView.distanceText !== evalRes.distanceText ||
+          progressView.etaText !== evalRes.etaText ||
+          progressView.warningMessage !== warningMsg
+        ) {
+          progressView = {
+            distanceText: evalRes.distanceText,
+            etaText: evalRes.etaText,
+            warningMessage: warningMsg,
+          };
+        }
+      }
+    });
+  }
+
+  $effect(() => {
+    void open;
+    void commandableVehicle;
+    void activeVkey;
+    void missionProgress;
+    void committedWaypoints;
+    void committedProgressAttributed;
+    void freshnessContext?.nowMs;
+    void telemetryStore.status;
+    void skgStore.status;
+    void skgStore.synced;
+    void liveSafety?.fresh;
+    void liveSafety?.linkLost;
+    syncMissionProgress(true);
+  });
+
+  $effect(() => {
+    const vehicle = commandableVehicle;
+    const vkey = activeVkey;
+    const shouldTrackKinematics =
+      vehicle !== null &&
+      vkey !== null &&
+      (open || missionProgress?.state === "active");
+    if (!shouldTrackKinematics || !telemetryStore.onKinematicsAccepted) {
+      return;
+    }
+    const targetSysId = vehicle.sysid;
+    const endpointQualified = isEndpointVehicleKey(vkey);
+    const unsubscribe = telemetryStore.onKinematicsAccepted((kin) => {
+      if (kin.sysid !== targetSysId) {
+        return;
+      }
+      if (endpointQualified) {
+        const kinKey =
+          (typeof kin.vehicle_key === "string" && kin.vehicle_key.length > 0
+            ? kin.vehicle_key
+            : undefined) ??
+          (typeof kin.endpoint === "string" && kin.endpoint.length > 0
+            ? (formatVehicleKey(kin.endpoint, kin.sysid) ?? undefined)
+            : undefined);
+        if (kinKey !== undefined && kinKey !== vkey) {
+          return;
+        }
+      }
+      syncMissionProgress(false);
+    });
+    return () => {
+      unsubscribe();
+    };
+  });
+
+  $effect(() => {
+    const hasExternalClockTick = freshnessContext?.nowMs !== undefined;
+    const shouldRunFallbackTick =
+      !hasExternalClockTick &&
+      commandableVehicle !== null &&
+      (open || missionProgress?.state === "active");
+    if (!shouldRunFallbackTick) {
+      return;
+    }
+    const timer = setInterval(() => {
+      syncMissionProgress(true);
+    }, FLEET_FRESHNESS_TICK_MS);
+    return () => {
+      clearInterval(timer);
+    };
   });
 
   const activeSpacingInput = $derived(
@@ -814,6 +1039,18 @@
           </strong>
         </div>
         <div class="ms-progress-row">
+          <span>Distance</span>
+          <strong class="ms-mono" data-testid="mission-waypoint-distance">
+            {progressView.distanceText}
+          </strong>
+        </div>
+        <div class="ms-progress-row">
+          <span>ETA</span>
+          <strong class="ms-mono" data-testid="mission-waypoint-eta">
+            {progressView.etaText}
+          </strong>
+        </div>
+        <div class="ms-progress-row">
           <span>Last Reached</span>
           <strong class="ms-mono" data-testid="mission-reached-progress">
             {missionReachedLabel}
@@ -823,6 +1060,16 @@
           {transferNotice}
         </div>
       </div>
+
+      {#if progressView.warningMessage !== null}
+        <p
+          class="ms-warning"
+          data-testid="mission-non-closing-warning"
+          role="status"
+        >
+          {progressView.warningMessage}
+        </p>
+      {/if}
 
       <div class="ms-section">
         <div class="ms-section-head">Convex Lawnmower Area</div>
