@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest and removes this hold in the same commit; touches zero gate files).
+- [ ] 1.1 Record proposal approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest and removes this hold in the same commit; touches zero gate files).
 
 ## 2. Unused Field Removal & Duplicated Mission/JSON Mechanism Consolidation
 
