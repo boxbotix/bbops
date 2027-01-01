@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23,61-65`, `openspec/config.yaml:4-16`; check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` matching `ateam state spec-queue` across `proposal.md`, `design.md`, and `specs/host-runtime/spec.md` and removes this hold in the same commit; planned gate file in Task 2.1: `Taskfile.yml`).
+- [x] 1.1 Proposal approved by owner (`Approved-by: cglusky (2026-12-31) sha256:5a013998fe8c`, premise: `.agents/protocol.md:23,61-65`, `openspec/config.yaml:4-16`; check: `ateam state spec-check` exits 0 with zero holds; planned gate file in Task 2.1: `Taskfile.yml`).
 
 ## 2. Regional PMTiles Fetch Script, Demo `-tiles-dir` Wiring & Gate-File `Taskfile.yml` Targets
 

@@ -10,7 +10,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (modifies gate file `Taskfile.yml` and updates `openspec/specs/host-runtime/spec.md`).
 Issue: #179
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2026-12-31) sha256:5a013998fe8c
 
 ## Why
 
