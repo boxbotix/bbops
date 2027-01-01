@@ -1556,24 +1556,42 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 
 	requiredSnippets := []string{
 		"contents: read",
+		"issues: write",
 		"fail-fast: false",
 		"target: [pinned, main]",
-		"BBSTACK_TOKEN_PRESENT: ${{ secrets.BBSTACK_READ_TOKEN != '' && '1' || '0' }}",
-		"Missing repository secret BBSTACK_READ_TOKEN",
 		"repository: boxbotix/bbstack",
-		"token: ${{ secrets.BBSTACK_READ_TOKEN }}",
 		"persist-credentials: false",
 		"UpstreamBBStackCommit",
 		"cargo build --release -p bbnav",
 		"BBOPS_REQUIRE_LIVE_SITL=1",
 		"TestLiveBBStackSITLContractQualification",
 		"if: ${{ always() }}",
+		"if: ${{ failure() }}",
 		"needs: [qualify]",
+		"<!-- bbops-sitl-drift-tracker -->",
 	}
 	for _, snippet := range requiredSnippets {
 		if !strings.Contains(text, snippet) {
 			t.Fatalf("workflow %s missing required contract snippet %q", workflowPath, snippet)
 		}
+	}
+	for _, forbiddenSnippet := range []string{"BBSTACK_READ_TOKEN", "preflight-secret", "private boxbotix/bbstack"} {
+		if strings.Contains(text, forbiddenSnippet) {
+			t.Fatalf("workflow %s still contains obsolete snippet %q", workflowPath, forbiddenSnippet)
+		}
+	}
+
+	// Verify permissions scoping: top-level and qualify job remain read-only (no issues: write);
+	// only compare declares issues: write.
+	qualifySplit := strings.SplitN(text, "\n  compare:\n", 2)
+	if len(qualifySplit) != 2 {
+		t.Fatalf("failed to split %s at compare job boundary", workflowPath)
+	}
+	if strings.Contains(qualifySplit[0], "issues: write") {
+		t.Fatalf("workflow %s granted issues: write outside compare job", workflowPath)
+	}
+	if !strings.Contains(qualifySplit[1], "issues: write") {
+		t.Fatalf("compare job in %s missing issues: write permission", workflowPath)
 	}
 
 	for _, line := range strings.Split(text, "\n") {
@@ -1596,10 +1614,11 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		t.Fatalf("UpstreamBBStackCommit extraction = %v, want %q", pinMatch, mocksitl.UpstreamBBStackCommit)
 	}
 
-	// 2. Execute extracted leg-summary and compare-drift shell scripts across all stage outcomes,
-	//    missing/cancelled/skipped outputs, one-sided setup/build/qualify failures, both-fail, and all-pass.
+	// 2. Execute extracted leg-summary, compare-drift, and report-failure shell scripts across
+	//    stage outcomes, missing/cancelled/skipped outputs, drift classifications, and REST issue upsert.
 	legSummaryScript := extractWorkflowStepScript(t, text, "leg-summary")
 	compareScript := extractWorkflowStepScript(t, text, "compare-drift")
+	reportFailureScript := extractWorkflowStepScript(t, text, "report-failure")
 
 	allSuccessLegEnv := func(target, bbstackSHA string) map[string]string {
 		return map[string]string{
@@ -1608,7 +1627,6 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 			"BBOPS_SHA_OVERRIDE":       "1111111111111111111111111111111111111111",
 			"BBSTACK_SHA_OVERRIDE":     bbstackSHA,
 			"CHECKOUT_BBOPS_OUTCOME":   "success",
-			"PREFLIGHT_OUTCOME":        "success",
 			"RESOLVE_OUTCOME":          "success",
 			"CHECKOUT_BBSTACK_OUTCOME": "success",
 			"SETUP_GO_OUTCOME":         "success",
@@ -1626,11 +1644,10 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		wantStage  string
 	}{
 		{
-			name:   "checkout-bbops failure with skipped preflight records checkout-bbops instead of preflight-secret",
+			name:   "checkout-bbops failure with skipped downstream steps records checkout-bbops",
 			target: "main",
 			overrides: map[string]string{
 				"CHECKOUT_BBOPS_OUTCOME":   "failure",
-				"PREFLIGHT_OUTCOME":        "skipped",
 				"RESOLVE_OUTCOME":          "skipped",
 				"CHECKOUT_BBSTACK_OUTCOME": "skipped",
 				"SETUP_GO_OUTCOME":         "skipped",
@@ -1642,11 +1659,10 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 			wantStage:  "checkout-bbops",
 		},
 		{
-			name:   "cancelled checkout-bbops with skipped preflight records cancelled result at checkout-bbops",
+			name:   "cancelled checkout-bbops with skipped downstream steps records cancelled result at checkout-bbops",
 			target: "pinned",
 			overrides: map[string]string{
 				"CHECKOUT_BBOPS_OUTCOME":   "cancelled",
-				"PREFLIGHT_OUTCOME":        "skipped",
 				"RESOLVE_OUTCOME":          "skipped",
 				"CHECKOUT_BBSTACK_OUTCOME": "skipped",
 				"SETUP_GO_OUTCOME":         "skipped",
@@ -1665,6 +1681,20 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 			},
 			wantResult: "missing",
 			wantStage:  "checkout-bbops",
+		},
+		{
+			name:   "resolve-ref failure with skipped downstream steps records resolve-ref",
+			target: "pinned",
+			overrides: map[string]string{
+				"RESOLVE_OUTCOME":          "failure",
+				"CHECKOUT_BBSTACK_OUTCOME": "skipped",
+				"SETUP_GO_OUTCOME":         "skipped",
+				"RUST_OUTCOME":             "skipped",
+				"BUILD_OUTCOME":            "skipped",
+				"QUALIFY_OUTCOME":          "skipped",
+			},
+			wantResult: "failure",
+			wantStage:  "resolve-ref",
 		},
 		{
 			name:   "skipped qualify-test without prior failure records skipped rather than explicit failure",
@@ -1838,11 +1868,11 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 			wantClassification: "setup-failed",
 		},
 		{
-			name:               "both legs preflight-secret failure reports neutral setup-failed",
+			name:               "both legs resolve-ref failure reports neutral setup-failed",
 			pinnedResult:       "failure",
-			pinnedStage:        "preflight-secret",
+			pinnedStage:        "resolve-ref",
 			mainResult:         "failure",
-			mainStage:          "preflight-secret",
+			mainStage:          "resolve-ref",
 			wantExitZero:       false,
 			wantClassification: "setup-failed",
 		},
@@ -1904,9 +1934,9 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 			"MAIN_STAGE":         cc.mainStage,
 			"MAIN_BBSTACK_SHA":   "2222222222222222222222222222222222222222",
 		})
-		if (code == 0) != cc.wantExitZero || out["classification"] != cc.wantClassification {
+		if (code == 0) != cc.wantExitZero || out["classification"] != cc.wantClassification || strings.TrimSpace(out["note"]) == "" {
 			t.Fatalf(
-				"%s: compare-drift = (code=%d, out=%v, sum=%s), want (exitZero=%v, classification=%s)",
+				"%s: compare-drift = (code=%d, out=%v, sum=%s), want (exitZero=%v, classification=%s, non-empty note)",
 				cc.name,
 				code,
 				out,
@@ -1918,6 +1948,397 @@ func TestBBStackSITLDriftWorkflowContract(t *testing.T) {
 		if cc.wantClassification != "upstream-main-drift" && strings.Contains(sum, "`upstream-main-drift`") {
 			t.Fatalf("%s: summary unexpectedly claimed upstream-main-drift:\n%s", cc.name, sum)
 		}
+	}
+
+	// 3. Verify report-failure single-tracking-issue REST upsert across pagination, PR filtering,
+	//    lowest-open-issue PATCH deduplication, JSON escaping, missing-token refusal, and HTTP 500 failure.
+	testReportFailureStep(t, reportFailureScript)
+}
+
+func testReportFailureStep(t *testing.T, reportFailureScript string) {
+	t.Helper()
+
+	type issueWriteCall struct {
+		method string
+		path   string
+		title  string
+		body   string
+		labels []string
+	}
+
+	var (
+		mu         sync.Mutex
+		pages      map[string][]map[string]any
+		writes     []issueWriteCall
+		getQueries []string
+		forceErr   bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-gh-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		failNow := forceErr
+		mu.Unlock()
+		if failNow {
+			http.Error(w, "upstream outage", http.StatusInternalServerError)
+			return
+		}
+
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/boxbotix/bbops/issues":
+			if r.URL.Query().Get("state") != "open" || r.URL.Query().Get("per_page") != "100" {
+				http.Error(w, "unexpected query: "+r.URL.RawQuery, http.StatusBadRequest)
+				return
+			}
+			page := r.URL.Query().Get("page")
+			mu.Lock()
+			getQueries = append(getQueries, page)
+			items := pages[page]
+			mu.Unlock()
+			if items == nil {
+				items = []map[string]any{}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(items)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/boxbotix/bbops/issues":
+			var payload struct {
+				Title  string   `json:"title"`
+				Body   string   `json:"body"`
+				Labels []string `json:"labels"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			writes = append(writes, issueWriteCall{
+				method: r.Method,
+				path:   r.URL.Path,
+				title:  payload.Title,
+				body:   payload.Body,
+				labels: payload.Labels,
+			})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   301,
+				"html_url": "https://github.com/boxbotix/bbops/issues/301",
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/repos/boxbotix/bbops/issues/"):
+			var payload struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			numStr := strings.TrimPrefix(r.URL.Path, "/repos/boxbotix/bbops/issues/")
+			mu.Lock()
+			writes = append(writes, issueWriteCall{
+				method: r.Method,
+				path:   r.URL.Path,
+				title:  payload.Title,
+				body:   payload.Body,
+			})
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   195,
+				"html_url": "https://github.com/boxbotix/bbops/issues/" + numStr,
+			})
+		default:
+			http.Error(w, "unexpected route "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	specialNote := `Drift note with "quotes", ` + "`backticks`" + `, $UNEXPANDED_VAR, and \backslash`
+	baseEnv := func() map[string]string {
+		return map[string]string{
+			"NO_PROXY":           "127.0.0.1,localhost",
+			"no_proxy":           "127.0.0.1,localhost",
+			"GH_TOKEN":           "test-gh-token",
+			"GITHUB_API_URL":     srv.URL,
+			"GITHUB_REPOSITORY":  "boxbotix/bbops",
+			"GITHUB_SERVER_URL":  "https://github.com",
+			"GITHUB_RUN_ID":      "987654321",
+			"GITHUB_REF_NAME":    "main",
+			"GITHUB_EVENT_NAME":  "schedule",
+			"CLASSIFICATION":     "upstream-main-drift",
+			"FAILURE_NOTE":       specialNote,
+			"PINNED_RESULT":      "success",
+			"PINNED_STAGE":       "none",
+			"PINNED_BBSTACK_SHA": mocksitl.UpstreamBBStackCommit,
+			"UPSTREAM_PIN_SHA":   mocksitl.UpstreamBBStackCommit,
+			"BBOPS_SHA":          "1111111111111111111111111111111111111111",
+			"MAIN_RESULT":        "failure",
+			"MAIN_STAGE":         "qualify-test",
+			"MAIN_BBSTACK_SHA":   "2222222222222222222222222222222222222222",
+		}
+	}
+
+	// Case A: 100 items on page 1 (including null-body issue and an open PR mentioning the tracker marker!)
+	// and 1 unrelated open issue on page 2 -> ignores PR, creates 1 new bug-labeled tracking issue.
+	page1Create := make([]map[string]any, 0, 100)
+	page1Create = append(page1Create,
+		map[string]any{"number": 187, "body": "PR mentioning <!-- bbops-sitl-drift-tracker -->", "pull_request": map[string]any{"url": "https://api.github.com/pulls/187"}},
+		map[string]any{"number": 100, "body": nil},
+	)
+	for i := 2; i < 100; i++ {
+		page1Create = append(page1Create, map[string]any{"number": 400 + i, "body": "unrelated open issue"})
+	}
+	mu.Lock()
+	pages = map[string][]map[string]any{
+		"1": page1Create,
+		"2": {{"number": 505, "body": "second-page unrelated open issue"}},
+	}
+	writes = nil
+	getQueries = nil
+	forceErr = false
+	mu.Unlock()
+
+	code, out, sum := runWorkflowShellStep(t, reportFailureScript, baseEnv())
+	if code != 0 || out["tracking_action"] != "created" || out["tracking_issue_number"] != "301" {
+		t.Fatalf("create case: code=%d out=%v sum=%s", code, out, sum)
+	}
+	mu.Lock()
+	gotQueries := append([]string(nil), getQueries...)
+	gotWrites := append([]issueWriteCall(nil), writes...)
+	mu.Unlock()
+	if strings.Join(gotQueries, ",") != "1,2" {
+		t.Fatalf("create case queried pages %v, want [1 2]", gotQueries)
+	}
+	if len(gotWrites) != 1 || gotWrites[0].method != http.MethodPost || len(gotWrites[0].labels) != 1 || gotWrites[0].labels[0] != "bug" {
+		t.Fatalf("create case writes = %+v, want single POST with bug label", gotWrites)
+	}
+	for _, wantSub := range []string{
+		"<!-- bbops-sitl-drift-tracker -->",
+		"https://github.com/boxbotix/bbops/actions/runs/987654321",
+		"upstream-main-drift",
+		mocksitl.UpstreamBBStackCommit,
+		specialNote,
+	} {
+		if !strings.Contains(gotWrites[0].body, wantSub) {
+			t.Fatalf("created tracking issue body missing %q:\n%s", wantSub, gotWrites[0].body)
+		}
+	}
+
+	// Case B: Open tracking issues exist on page 1 (#210) and page 2 (#195) -> updates lowest open issue #195 via PATCH with 0 POSTs.
+	page1Update := append([]map[string]any{}, page1Create[:99]...)
+	page1Update = append(page1Update, map[string]any{"number": 210, "body": "<!-- bbops-sitl-drift-tracker -->\nolder duplicate"})
+	mu.Lock()
+	pages = map[string][]map[string]any{
+		"1": page1Update,
+		"2": {{"number": 195, "body": "<!-- bbops-sitl-drift-tracker -->\ncanonical tracker"}},
+	}
+	writes = nil
+	getQueries = nil
+	mu.Unlock()
+
+	updEnv := baseEnv()
+	updEnv["CLASSIFICATION"] = "both-legs-failed"
+	code, out, sum = runWorkflowShellStep(t, reportFailureScript, updEnv)
+	if code != 0 || out["tracking_action"] != "updated" || out["tracking_issue_number"] != "195" {
+		t.Fatalf("update case: code=%d out=%v sum=%s", code, out, sum)
+	}
+	mu.Lock()
+	gotWrites = append([]issueWriteCall(nil), writes...)
+	mu.Unlock()
+	if len(gotWrites) != 1 || gotWrites[0].method != http.MethodPatch || gotWrites[0].path != "/repos/boxbotix/bbops/issues/195" {
+		t.Fatalf("update case writes = %+v, want single PATCH to issue 195", gotWrites)
+	}
+	if gotWrites[0].title != "ci(sitldrift): bbstack SITL contract-drift workflow failed (both-legs-failed)" {
+		t.Fatalf("updated title = %q, want both-legs-failed classification", gotWrites[0].title)
+	}
+
+	// Case C: Missing GH_TOKEN fails closed without issuing HTTP writes.
+	noTokenEnv := baseEnv()
+	noTokenEnv["GH_TOKEN"] = ""
+	mu.Lock()
+	writes = nil
+	mu.Unlock()
+	if badCode, _, _ := runWorkflowShellStep(t, reportFailureScript, noTokenEnv); badCode == 0 {
+		t.Fatal("missing GH_TOKEN unexpectedly succeeded")
+	}
+
+	// Case D: GitHub Issues API HTTP 500 fails closed.
+	mu.Lock()
+	forceErr = true
+	mu.Unlock()
+	if errCode, _, _ := runWorkflowShellStep(t, reportFailureScript, baseEnv()); errCode == 0 {
+		t.Fatal("HTTP 500 from Issues API unexpectedly succeeded")
+	}
+
+	// Case E: > 20 full pages (2000+ open items) fails closed rather than silently opening a duplicate issue.
+	overflowPages := make(map[string][]map[string]any, 21)
+	for p := 1; p <= 21; p++ {
+		overflowPages[fmt.Sprintf("%d", p)] = page1Create
+	}
+	mu.Lock()
+	forceErr = false
+	pages = overflowPages
+	writes = nil
+	mu.Unlock()
+	if overCode, _, _ := runWorkflowShellStep(t, reportFailureScript, baseEnv()); overCode == 0 {
+		t.Fatal(">20-page overflow unexpectedly succeeded")
+	}
+	mu.Lock()
+	overflowWrites := len(writes)
+	mu.Unlock()
+	if overflowWrites != 0 {
+		t.Fatalf(">20-page overflow issued %d writes, want 0", overflowWrites)
+	}
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func TestDemoSITLScriptPinVerification(t *testing.T) {
+	realScriptPath := filepath.Join("..", "..", "scripts", "demo-sitl.sh")
+	scriptBytes, err := os.ReadFile(realScriptPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", realScriptPath, err)
+	}
+
+	// 1. Missing BBSTACK_DIR against real repository script names current UpstreamBBStackCommit (never stale 327a2f15).
+	missingCmd := exec.Command("/bin/sh", realScriptPath) //nolint:noctx
+	missingCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+	missingOut, missingErr := missingCmd.CombinedOutput()
+	if missingErr == nil {
+		t.Fatalf("demo-sitl.sh without BBSTACK_DIR unexpectedly succeeded: %s", string(missingOut))
+	}
+	if !strings.Contains(string(missingOut), mocksitl.UpstreamBBStackCommit) {
+		t.Fatalf("missing-BBSTACK_DIR message = %q, want current pin %q", string(missingOut), mocksitl.UpstreamBBStackCommit)
+	}
+	if strings.Contains(string(missingOut), "327a2f15") {
+		t.Fatalf("missing-BBSTACK_DIR message still names stale 327a2f15 pin: %s", string(missingOut))
+	}
+
+	// Build a hermetic repo copy + fake cargo binary + real 2-commit git repository to verify exact match,
+	// mismatched HEAD warning, unresolvable HEAD warning, and malformed swarm.go fail-closed behavior.
+	tmpRoot := t.TempDir()
+	fakeBinDir := filepath.Join(tmpRoot, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(fakeBinDir): %v", err)
+	}
+	cargoMarker := filepath.Join(tmpRoot, "cargo-invoked.txt")
+	fakeCargoPath := filepath.Join(fakeBinDir, "cargo")
+	fakeCargoScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"" + cargoMarker + "\"\nexit 42\n"
+	if err := os.WriteFile(fakeCargoPath, []byte(fakeCargoScript), 0o755); err != nil {
+		t.Fatalf("WriteFile(fakeCargo): %v", err)
+	}
+
+	bbstackRepo := filepath.Join(tmpRoot, "bbstack")
+	if err := os.MkdirAll(bbstackRepo, 0o755); err != nil {
+		t.Fatalf("MkdirAll(bbstackRepo): %v", err)
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		c := exec.Command("git", args...) //nolint:noctx
+		c.Dir = dir
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, gErr := c.CombinedOutput()
+		if gErr != nil {
+			t.Fatalf("git %v: %v\n%s", args, gErr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(bbstackRepo, "init")
+	runGit(bbstackRepo, "commit", "--allow-empty", "-m", "pinned baseline")
+	pinnedCommit := runGit(bbstackRepo, "rev-parse", "--verify", "HEAD")
+	runGit(bbstackRepo, "commit", "--allow-empty", "-m", "newer commit")
+	newerCommit := runGit(bbstackRepo, "rev-parse", "--verify", "HEAD")
+
+	copyRepoRoot := filepath.Join(tmpRoot, "bbops-copy")
+	if err := os.MkdirAll(filepath.Join(copyRepoRoot, "scripts"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(scripts): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(copyRepoRoot, "internal", "mocksitl"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(internal/mocksitl): %v", err)
+	}
+	copiedScript := filepath.Join(copyRepoRoot, "scripts", "demo-sitl.sh")
+	if err := os.WriteFile(copiedScript, scriptBytes, 0o755); err != nil {
+		t.Fatalf("WriteFile(copiedScript): %v", err)
+	}
+	copiedSwarmGo := filepath.Join(copyRepoRoot, "internal", "mocksitl", "swarm.go")
+	writePinnedSwarm := func(pin string) {
+		t.Helper()
+		content := fmt.Sprintf("package mocksitl\nconst (\n\tUpstreamBBStackCommit = %q\n)\n", pin)
+		if err := os.WriteFile(copiedSwarmGo, []byte(content), 0o600); err != nil {
+			t.Fatalf("WriteFile(copiedSwarmGo): %v", err)
+		}
+	}
+	writePinnedSwarm(pinnedCommit)
+
+	invokeDemoSITL := func(bbstackDir string) (int, string, bool) {
+		t.Helper()
+		_ = os.Remove(cargoMarker)
+		c := exec.Command("/bin/sh", copiedScript) //nolint:noctx
+		c.Dir = copyRepoRoot
+		c.Env = []string{
+			"PATH=" + fakeBinDir + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"HOME=" + tmpRoot,
+			"BBSTACK_DIR=" + bbstackDir,
+		}
+		out, cErr := c.CombinedOutput()
+		code := 0
+		if cErr != nil {
+			var ee *exec.ExitError
+			if errorAsExitError(cErr, &ee) {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("exec demo-sitl.sh: %v", cErr)
+			}
+		}
+		_, statErr := os.Stat(cargoMarker)
+		return code, string(out), statErr == nil
+	}
+
+	// 2. Mismatched checkout HEAD warns naming both newerCommit and pinnedCommit and continues into cargo build.
+	code, outText, cargoRan := invokeDemoSITL(bbstackRepo)
+	if code != 42 || !cargoRan {
+		t.Fatalf("mismatch HEAD run = (code=%d, cargoRan=%v, out=%q), want (42, true)", code, cargoRan, outText)
+	}
+	if !strings.Contains(outText, "warning:") || !strings.Contains(outText, newerCommit) || !strings.Contains(outText, pinnedCommit) {
+		t.Fatalf("mismatch HEAD output missing warning with both revisions (%s vs %s): %q", newerCommit, pinnedCommit, outText)
+	}
+
+	// 3. Matching checkout HEAD emits zero warnings and continues into cargo build.
+	runGit(bbstackRepo, "checkout", "--quiet", pinnedCommit)
+	code, outText, cargoRan = invokeDemoSITL(bbstackRepo)
+	if code != 42 || !cargoRan {
+		t.Fatalf("matching HEAD run = (code=%d, cargoRan=%v, out=%q), want (42, true)", code, cargoRan, outText)
+	}
+	if strings.Contains(strings.ToLower(outText), "warning") {
+		t.Fatalf("matching HEAD unexpectedly emitted warning: %q", outText)
+	}
+
+	// 4. Non-git BBSTACK_DIR warns naming pinnedCommit and continues into cargo build.
+	nonGitDir := filepath.Join(tmpRoot, "plain-bbstack-dir")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(nonGitDir): %v", err)
+	}
+	code, outText, cargoRan = invokeDemoSITL(nonGitDir)
+	if code != 42 || !cargoRan {
+		t.Fatalf("non-git dir run = (code=%d, cargoRan=%v, out=%q), want (42, true)", code, cargoRan, outText)
+	}
+	if !strings.Contains(outText, "warning:") || !strings.Contains(outText, pinnedCommit) {
+		t.Fatalf("non-git dir output missing warning naming %s: %q", pinnedCommit, outText)
+	}
+
+	// 5. Malformed UpstreamBBStackCommit fails closed before running cargo.
+	writePinnedSwarm("not-a-40-char-sha")
+	code, outText, cargoRan = invokeDemoSITL(bbstackRepo)
+	if code == 0 || code == 42 || cargoRan {
+		t.Fatalf("malformed UpstreamBBStackCommit = (code=%d, cargoRan=%v, out=%q), want fail-closed before cargo", code, cargoRan, outText)
 	}
 }
 
@@ -1984,16 +2405,18 @@ func TestLiveBBStackSITLContractQualification(t *testing.T) {
 		t.Fatalf("live bbnav sitl closed-loop contract qualification failed (target=%q commit=%q): %v", cfg.BBStackTarget, cfg.BBStackCommit, err)
 	}
 	t.Logf(
-		"live bbnav sitl qualified (target=%q commit=%q): quad_peak_vel=%v quad_rest=%.3fm/s quad_clamp=%v rover_peak=%.3fm/s boat_drift=%v boat_failsafes=%d->%d (%s)",
+		"live bbnav sitl qualified (target=%q commit=%q): quad_peak_vel=%v quad_rest=%.3fm/s quad_clamp=%v rover_peak=%.3fm/s rover_mission=%v boat_drift=%v boat_failsafes=%d->%d (%s) boat_mission=%v",
 		cfg.BBStackTarget,
 		cfg.BBStackCommit,
 		report.QuadPeakVelNED,
 		report.QuadRestSpeedMPS,
 		report.QuadDeadmanClampObserved,
 		report.RoverPeakSpeedMPS,
+		report.RoverMissionQualified,
 		report.BoatDriftVelNED,
 		report.BoatPreBlackoutFailsafe,
 		report.BoatBlackoutFailsafe,
 		report.BoatBlackoutEvidence,
+		report.SurfaceBoatMissionQualified,
 	)
 }
