@@ -2432,7 +2432,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces plain-English pause-first guidance with raw wire code in title.
     await page.getByTestId("mission-clear-btn").click();
     await expect(page.getByTestId("mission-error-banner")).toHaveText(
-      "Cannot clear the plan while the mission is running. Click Pause first, then click Clear Plan.",
+      "Vehicle denied the plan clear. A running mission must be paused first. Once Vehicle State is no longer Active, try the clear again.",
       { timeout: 5_000 },
     );
     await expect(page.getByTestId("mission-error-banner")).toHaveAttribute(

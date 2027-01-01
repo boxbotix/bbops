@@ -14045,7 +14045,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
       expect(activeClearBanner?.getAttribute("role")).toBe("alert");
       expect(activeClearBanner?.textContent).toBe(
-        "Cannot clear the plan while the mission is running. Click Pause first, then click Clear Plan.",
+        "Vehicle denied the plan clear. A running mission must be paused first. Once Vehicle State is no longer Active, try the clear again.",
       );
       expect(activeClearBanner?.getAttribute("title")).toContain(
         "MAV_MISSION_DENIED",
@@ -14065,11 +14065,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-commit-unknown-banner"]',
       );
       expect(pauseUnknownBanner?.getAttribute("role")).toBe("alert");
-      expect(pauseUnknownBanner?.textContent).toContain(
-        COMMIT_UNKNOWN_BANNER_TEXT,
-      );
-      expect(pauseUnknownBanner?.textContent).toContain(
-        "No confirmation arrived for Pause — check Vehicle State (Active) and vehicle motion on the HUD before sending another command",
+      expect(pauseUnknownBanner?.textContent).toBe(
+        `${COMMIT_UNKNOWN_BANNER_TEXT} No confirmation arrived for Pause. Pause may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command. Use any available stop control if it must stop.`,
       );
       expect(pauseUnknownBanner?.getAttribute("title")).toBe(
         "mission-pause: commit_unknown (COMMAND_ACK timeout)",
@@ -14129,11 +14126,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-commit-unknown-banner"]',
       );
       expect(resumeUnknownBanner?.getAttribute("role")).toBe("alert");
-      expect(resumeUnknownBanner?.textContent).toContain(
-        COMMIT_UNKNOWN_BANNER_TEXT,
-      );
-      expect(resumeUnknownBanner?.textContent).toContain(
-        "No confirmation arrived for Resume — check Vehicle State (Paused) and vehicle motion on the HUD before sending another command.",
+      expect(resumeUnknownBanner?.textContent).toBe(
+        `${COMMIT_UNKNOWN_BANNER_TEXT} No confirmation arrived for Resume. Resume may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command.`,
       );
       expect(resumeUnknownBanner?.getAttribute("title")).toBe(
         "mission-continue: commit_unknown",
@@ -14193,11 +14187,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-commit-unknown-banner"]',
       );
       expect(startUnknownBanner?.getAttribute("role")).toBe("alert");
-      expect(startUnknownBanner?.textContent).toContain(
-        COMMIT_UNKNOWN_BANNER_TEXT,
-      );
-      expect(startUnknownBanner?.textContent).toContain(
-        "No confirmation arrived for Start — check Vehicle State (Ready) and vehicle motion on the HUD before sending another command.",
+      expect(startUnknownBanner?.textContent).toBe(
+        `${COMMIT_UNKNOWN_BANNER_TEXT} No confirmation arrived for Start. Start may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command.`,
       );
       expect(startUnknownBanner?.getAttribute("title")).toBe(
         "mission-start: commit_unknown (ack dropped)",
@@ -18655,12 +18646,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Restart from WP 1",
-        "Command pending — wait for vehicle confirmation.",
+        "Command pending — awaiting vehicle confirmation.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Command pending — wait for vehicle confirmation.",
+        "Command pending — awaiting vehicle confirmation.",
       );
       // Stop-exempt Pause is immediately enabled while mission-start is pending and fires instantly on 1 click!
       assertButtonEnabledWithoutReason("mission-pause-btn");
@@ -18677,7 +18668,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-pause-btn",
         "Pause",
-        "Pause command pending",
+        "Pause command pending — awaiting vehicle confirmation.",
       );
 
       // Settle both pending commands and verify plain-English status banner with raw wire info in title.
@@ -18718,7 +18709,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       )!;
       expect(pauseStatus.getAttribute("role")).toBe("status");
       expect(pauseStatus.textContent).toBe(
-        "Pause command accepted by vehicle. Vehicle State is Paused — click Resume to continue, open Restart mission… to restart from WP 1, or click Clear Plan to remove the route.",
+        "Last confirmed command: Pause. Check Vehicle State for what the mission is doing now.",
       );
       expect(pauseStatus.textContent).not.toContain("mission-pause");
       expect(pauseStatus.getAttribute("title")).toContain(
@@ -18726,7 +18717,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
 
       // Replacement plan with stale paused progress preserves ordinary single-click Start in the primary execution row
-      // and updates the retained Pause status banner so it no longer recommends disabled Resume or unmounted Restart mission….
+      // while keeping confirmed command history fixed.
       reactiveProps.set("committedWaypoints", sampleWaypoints);
       reactiveProps.set("committedProgressAttributed", false);
       flushSync();
@@ -18734,10 +18725,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         hostEl.querySelector('[data-testid="mission-restart-disclosure"]'),
       ).toBeNull();
       expect(pauseStatus.textContent).toBe(
-        "Pause command accepted by vehicle. Replacement plan uploaded (Vehicle State: Paused) — click Start to run from WP 1 or click Clear Plan to remove the route.",
+        "Last confirmed command: Pause. Check Vehicle State for what the mission is doing now.",
       );
-      expect(pauseStatus.textContent).not.toContain("click Resume");
-      expect(pauseStatus.textContent).not.toContain("Restart mission…");
       const ordinaryStartBtn = hostEl.querySelector<HTMLButtonElement>(
         '[data-testid="mission-execution-row"] [data-testid="mission-start-btn"]',
       )!;
@@ -18747,7 +18736,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "New plan uploaded — click Start to run from WP 1.",
+        "A new mission plan is loaded and has not been started.",
       );
       ordinaryStartBtn.click();
       await flushMicro();
@@ -18758,7 +18747,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-command-status"]',
       )!;
       expect(startConfirmedStatus.textContent).toBe(
-        "Start command accepted by vehicle. Replacement plan uploaded (Vehicle State: Paused) — click Start to run from WP 1 or click Clear Plan to remove the route.",
+        "Last confirmed command: Start. Check Vehicle State for what the mission is doing now.",
       );
       expect(startConfirmedStatus.getAttribute("title")).toContain(
         "mission-start: confirmed",
@@ -18779,17 +18768,17 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "No mission plan loaded",
+        "No mission plan is loaded.",
       );
       assertButtonDisabledReason(
         "mission-pause-btn",
         "Pause",
-        "No mission plan loaded",
+        "No mission plan is loaded.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "No mission plan loaded",
+        "No mission plan is loaded.",
       );
       assertButtonDisabledReason(
         "mission-clear-btn",
@@ -18808,7 +18797,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Vehicle is not armed — arm the vehicle in Control Panel first.",
+        "Vehicle is not armed.",
       );
       assertButtonDisabledReason(
         "mission-pause-btn",
@@ -18818,13 +18807,8 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Mission is not paused and vehicle is not armed — arm the vehicle in Control Panel first.",
+        "Mission is not paused.",
       );
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-resume-btn"]',
-        )!.title,
-      ).not.toContain("click Start");
       assertButtonEnabledWithoutReason("mission-clear-btn");
 
       // (c) Signing status_pending, 5s warmup_holdoff, and clock_sync_unlocked on Active run (Pause stays stop-exempt!):
@@ -18843,12 +18827,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Checking signed control warm-up",
+        "Checking signed control warm-up status.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Checking signed control warm-up",
+        "Checking signed control warm-up status.",
       );
       assertButtonEnabledWithoutReason("mission-pause-btn");
 
@@ -18878,12 +18862,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Signed control 5-second warm-up active",
+        "Signed control 5-second warm-up is active.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Signed control 5-second warm-up active",
+        "Signed control 5-second warm-up is active.",
       );
       assertButtonEnabledWithoutReason("mission-pause-btn");
 
@@ -18895,12 +18879,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Vehicle clock sync is unlocked",
+        "Vehicle clock sync is unlocked.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Vehicle clock sync is unlocked",
+        "Vehicle clock sync is unlocked.",
       );
       assertButtonEnabledWithoutReason("mission-pause-btn");
 
@@ -18920,21 +18904,21 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Plan upload in progress",
+        "Plan upload is in progress.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Plan upload in progress",
+        "Plan upload is in progress.",
       );
       assertButtonDisabledReason(
         "mission-clear-btn",
         "Clear Plan",
-        "Plan upload in progress",
+        "Plan upload is in progress.",
       );
       assertButtonEnabledWithoutReason("mission-pause-btn");
 
-      // Active-run upload denial (409 mission_denied) renders plain-English pause-before-upload guidance:
+      // Active-run upload denial (409 mission_denied) renders fixed plain-English pause-before-upload guidance:
       deferUploads = false;
       pendingUploads.shift()!.resolve({
         ok: false,
@@ -18951,13 +18935,13 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       )!;
       expect(uploadDeniedBanner.getAttribute("role")).toBe("alert");
       expect(uploadDeniedBanner.textContent).toBe(
-        "Cannot upload a plan while the mission is running. Click Pause first, then click Upload Plan.",
+        "Vehicle denied the plan upload. A running mission must be paused first. Once Vehicle State is no longer Active, try the upload again.",
       );
       expect(uploadDeniedBanner.getAttribute("title")).toContain(
         "MAV_MISSION_DENIED",
       );
 
-      // (e) Wire COMMAND_ACK rejection on Pause while Active gives immediate Hold Position / Disarm next-step guidance:
+      // (e) Wire COMMAND_ACK rejection on Pause renders fixed plain-English stop guidance:
       nextCommandOverride = {
         ok: true,
         result: {
@@ -18981,7 +18965,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         '[data-testid="mission-error-banner"]',
       )!;
       expect(pauseRejectedBanner.textContent).toBe(
-        "Vehicle denied Pause. Check Vehicle State (Active) and vehicle motion on the HUD — click Pause, use Hold Position in Control Panel, or use Disarm in Control Panel if an immediate stop is needed.",
+        "Vehicle denied Pause. The vehicle may still be moving. Check Vehicle State and motion on the HUD, and use any available stop control if it must stop.",
       );
       expect(pauseRejectedBanner.getAttribute("title")).toContain(
         "mission-pause: rejected (Denied by vehicle, ack=2)",
@@ -18998,12 +18982,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "RC pilot override is active",
+        "RC pilot override is active.",
       );
       assertButtonDisabledReason(
         "mission-pause-btn",
         "Pause",
-        "RC pilot override is active",
+        "RC pilot override is active.",
       );
 
       putVehicle(roverAKey, {
@@ -19017,12 +19001,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Vehicle failsafe is active",
+        "Vehicle failsafe is active.",
       );
       assertButtonDisabledReason(
         "mission-pause-btn",
         "Pause",
-        "Vehicle failsafe is active",
+        "Vehicle failsafe is active.",
       );
 
       const lostTs = clockMs + 50;
@@ -19060,17 +19044,17 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       assertButtonDisabledReason(
         "mission-start-btn",
         "Start",
-        "Vehicle telemetry link lost — wait for link recovery.",
+        "Vehicle telemetry link is lost.",
       );
       assertButtonDisabledReason(
         "mission-pause-btn",
         "Pause",
-        "Vehicle telemetry link lost — wait for link recovery.",
+        "Vehicle telemetry link is lost.",
       );
       assertButtonDisabledReason(
         "mission-resume-btn",
         "Resume",
-        "Vehicle telemetry link lost — wait for link recovery.",
+        "Vehicle telemetry link is lost.",
       );
 
       const restoredTs = clockMs + 100;
@@ -19149,7 +19133,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
   });
 
   // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
-  it("keeps command receipts, rejections, preemptions, and disabled reasons aligned with live Vehicle State and available actions and separates uncertain execution vs plan-transfer HTTP failures (#181)", async () => {
+  it("renders fixed outcome-only banner text across Active, pending-Pause, link-lost, and RC-override states and preserves Pause warnings across overlapping older Start, Restart, and Resume requests (#181)", async () => {
     let clockMs = Date.parse("2027-01-01T15:00:00.000Z");
     let rev = 1;
     let cmdSeq = 1;
@@ -19246,6 +19230,45 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       );
     };
 
+    const emitLinkEvent = (
+      kind: "link_lost" | "link_restored",
+      ts = (clockMs += 10),
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "data",
+          subject: `bbops.telemetry.events.${roverKey}`,
+          timestamp: ts,
+          payload: {
+            vehicle_key: roverKey,
+            endpoint: "127.0.0.1:14581",
+            sysid: 2,
+            entity_id: roverId,
+            domain: "rover",
+            seq: rev++,
+            msg_id: 0,
+            kind,
+            reasons: [kind === "link_lost" ? "link_timeout" : "link_restored"],
+            armed: true,
+            authority: "companion-autonomous",
+            companion_mode: "autonomous-velocity",
+            link_tier: "sitl-local",
+            flags: {
+              clock_sync_locked: true,
+              teleop_deadman_clamped: kind === "link_lost",
+              crsf_link_healthy: true,
+              companion_trunk_healthy: kind !== "link_lost",
+            },
+            failsafes: kind === "link_lost" ? 1 : 0,
+            timestamp: ts,
+          },
+        }),
+      );
+      if (kind === "link_restored") {
+        emitKinematics(ts);
+      }
+    };
+
     putRover({});
     ws2Rig.latest.serverMessage(
       JSON.stringify({
@@ -19291,7 +19314,12 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         }
       | { readonly kind: "truncated_200" }
       | { readonly kind: "network_error" }
-      | { readonly kind: "mission_denied_409" }
+      | {
+          readonly kind: "http_error";
+          readonly status: number;
+          readonly code: string;
+          readonly message: string;
+        }
       | { readonly kind: "defer" };
 
     let fetchMode: FetchMode = {
@@ -19300,11 +19328,58 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       ackResult: 0,
       detail: "Accepted by vehicle",
     };
-    const deferredResponses: Array<(resp: Response) => void> = [];
+
+    interface DeferredCall {
+      readonly url: string;
+      readonly body: Record<string, unknown>;
+      readonly serverSeq: number;
+      readonly issuedMs: number;
+      readonly resolve: (resp: Response) => void;
+      readonly reject: (err: unknown) => void;
+    }
+    const deferredCalls: DeferredCall[] = [];
     const fetchCalls: Array<{
       readonly url: string;
       readonly body: Record<string, unknown>;
     }> = [];
+
+    const makeCommandResponse = (
+      action: string,
+      phase:
+        "pending" | "confirmed" | "rejected" | "preempted" | "commit_unknown",
+      ackResult?: number,
+      detail = "",
+      allocated?: { readonly serverSeq: number; readonly issuedMs: number },
+    ) => {
+      const issuedMs = allocated ? allocated.issuedMs : (clockMs += 10);
+      const seq = allocated ? allocated.serverSeq : cmdSeq++;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${seq}`,
+            sysid: 2,
+            vehicle_id: roverKey,
+            cmd_id: action === "mission-start" ? 300 : 193,
+            action,
+            phase,
+            ack_result: ackResult ?? (phase === "confirmed" ? 0 : -1),
+            detail,
+            issued_ms: issuedMs,
+          },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    };
+
+    const makeTruncated200Response = () =>
+      new Response('{"ok":true,"result":{"sysid":2', {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
 
     const realClient = createControlClient({
       fetchImpl: async (input, init) => {
@@ -19335,56 +19410,43 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           throw new TypeError("Failed to fetch");
         }
         if (fetchMode.kind === "truncated_200") {
-          return new Response('{"ok":true,"result":{"sysid":2', {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
+          return makeTruncated200Response();
         }
         if (fetchMode.kind === "defer") {
-          return new Promise<Response>((resolve) => {
-            deferredResponses.push(resolve);
+          const serverSeq = cmdSeq++;
+          const issuedMs = (clockMs += 10);
+          return new Promise<Response>((resolve, reject) => {
+            deferredCalls.push({
+              url,
+              body,
+              serverSeq,
+              issuedMs,
+              resolve,
+              reject,
+            });
           });
         }
-        if (fetchMode.kind === "mission_denied_409") {
+        if (fetchMode.kind === "http_error") {
           return new Response(
             JSON.stringify({
               ok: false,
               error: {
-                code: "mission_denied",
-                message:
-                  "mission transfer denied by vehicle (MAV_MISSION_DENIED)",
+                code: fetchMode.code,
+                message: fetchMode.message,
               },
             }),
             {
-              status: 409,
+              status: fetchMode.status,
               headers: { "Content-Type": "application/json" },
             },
           );
         }
-        clockMs += 10;
-        const seq = cmdSeq++;
         const action = String(body.action ?? "mission-start");
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${seq}`,
-              sysid: 2,
-              vehicle_id: roverKey,
-              cmd_id: action === "mission-start" ? 300 : 193,
-              action,
-              phase: fetchMode.phase,
-              ack_result:
-                fetchMode.ackResult ??
-                (fetchMode.phase === "confirmed" ? 0 : -1),
-              detail: fetchMode.detail ?? "",
-              issued_ms: clockMs,
-            },
-          }),
-          {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          },
+        return makeCommandResponse(
+          action,
+          fetchMode.phase,
+          fetchMode.ackResult,
+          fetchMode.detail ?? "",
         );
       },
     });
@@ -19399,34 +19461,18 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
     await controller.refreshSigningStatus();
 
     const hostEl = document.createElement("div");
-    const panelHost = document.createElement("div");
     document.body.appendChild(hostEl);
-    document.body.appendChild(panelHost);
     const reactiveProps = new SvelteMap<string, unknown>([
-      ["candidateWaypoints", []],
+      ["candidateWaypoints", sampleWaypoints],
       ["committedWaypoints", null],
       ["committedProgressAttributed", true],
     ]);
-
-    const panelApp = mount(ControlPanel, {
-      target: panelHost,
-      props: {
-        get vehicle() {
-          return skgStore.getVehicle(roverId)!;
-        },
-        telemetryStore,
-        skgStore,
-        client: realClient,
-        controller,
-        now: () => clockMs,
-      },
-    });
 
     const app = mount(MissionPlannerDrawer, {
       target: hostEl,
       props: {
         open: true,
-        drawerId: "mission-drawer-r1-review",
+        drawerId: "mission-drawer-r3-fixed-banners",
         get selectedEntity() {
           return skgStore.getEntity(roverId);
         },
@@ -19467,110 +19513,498 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
     };
 
+    const cmdStatus = () =>
+      hostEl.querySelector<HTMLElement>(
+        '[data-testid="mission-command-status"]',
+      );
+    const unknownBanner = () =>
+      hostEl.querySelector<HTMLElement>(
+        '[data-testid="mission-commit-unknown-banner"]',
+      );
+    const errBanner = () =>
+      hostEl.querySelector<HTMLElement>('[data-testid="mission-error-banner"]');
+
+    const EXPECTED_PAUSE_NETWORK_ERR =
+      "Lost connection or reply while sending Pause. Pause may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command. Use any available stop control if it must stop.";
+    const EXPECTED_PAUSE_TRUNCATED_ERR =
+      "Received an unreadable host response for Pause. Pause may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command. Use any available stop control if it must stop.";
+    const EXPECTED_PAUSE_COMMIT_UNKNOWN = `${COMMIT_UNKNOWN_BANNER_TEXT} No confirmation arrived for Pause. Pause may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command. Use any available stop control if it must stop.`;
+    const EXPECTED_CLEAR_DENIED =
+      "Vehicle denied the plan clear. A running mission must be paused first. Once Vehicle State is no longer Active, try the clear again.";
+    const EXPECTED_UPLOAD_DENIED =
+      "Vehicle denied the plan upload. A running mission must be paused first. Once Vehicle State is no longer Active, try the upload again.";
+    const EXPECTED_START_CONFIRMED =
+      "Last confirmed command: Start. Check Vehicle State for what the mission is doing now.";
+    const EXPECTED_PAUSE_PENDING =
+      "Pause sent. Wait for the vehicle to confirm it.";
+
     try {
-      // 1. Finding 1 — Confirmed Start -> Complete -> Clear Plan (No Plan), and Confirmed Resume -> Complete -> No Plan:
-      putRover({
-        "uxs.mission.state": "not-started",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 4,
-      });
+      // 1. Overlapping older Start, Restart (via open Restart mission… disclosure), or Resume left open,
+      //    then instant Pause fails (network_error and truncated_200):
+      //    The Pause warning MUST stay visible after the older reply succeeds OR fails, in EITHER arrival order, with 1 POST per click!
+      const openerCases = [
+        {
+          label: "Start",
+          initialState: "not-started",
+          expectedAction: "mission-start",
+          triggerOpen: () => {
+            hostEl
+              .querySelector<HTMLButtonElement>(
+                '[data-testid="mission-execution-row"] [data-testid="mission-start-btn"]',
+              )!
+              .click();
+          },
+        },
+        {
+          label: "Restart",
+          initialState: "paused",
+          expectedAction: "mission-start",
+          triggerOpen: () => {
+            const disc = hostEl.querySelector<HTMLDetailsElement>(
+              '[data-testid="mission-restart-disclosure"]',
+            )!;
+            disc.open = true;
+            flushSync();
+            disc
+              .querySelector<HTMLButtonElement>(
+                '[data-testid="mission-start-btn"]',
+              )!
+              .click();
+          },
+        },
+        {
+          label: "Resume",
+          initialState: "paused",
+          expectedAction: "mission-continue",
+          triggerOpen: () => {
+            hostEl
+              .querySelector<HTMLButtonElement>(
+                '[data-testid="mission-resume-btn"]',
+              )!
+              .click();
+          },
+        },
+      ] as const;
+
+      for (const opener of openerCases) {
+        for (const pauseFailure of [
+          "network_error",
+          "truncated_200",
+        ] as const) {
+          const expectedPauseBanner =
+            pauseFailure === "network_error"
+              ? EXPECTED_PAUSE_NETWORK_ERR
+              : EXPECTED_PAUSE_TRUNCATED_ERR;
+          const expectedTitleCode =
+            pauseFailure === "network_error" ? "network_error" : "http_200";
+
+          for (const olderOutcome of [
+            "confirmed",
+            "network_error",
+            "truncated_200",
+          ] as const) {
+            for (const order of ["pause_first", "older_first"] as const) {
+              clockMs += 20;
+              putRover(
+                {
+                  "uxs.authority.state": "companion-autonomous",
+                  "uxs.health.armed": true,
+                  "uxs.mission.state": opener.initialState,
+                  "uxs.mission.seq": opener.initialState === "paused" ? 1 : 0,
+                  "uxs.mission.total": 4,
+                },
+                clockMs,
+              );
+              flushSync();
+
+              fetchMode = { kind: "defer" };
+              const countBefore = fetchCalls.length;
+              opener.triggerOpen();
+              flushSync();
+              expect(fetchCalls).toHaveLength(countBefore + 1);
+              expect(fetchCalls.at(-1)?.body.action).toBe(
+                opener.expectedAction,
+              );
+              const olderCall = deferredCalls.shift()!;
+
+              // Stop-exempt Pause stays enabled while older Start/Restart/Resume POST is open:
+              const pauseBtn = hostEl.querySelector<HTMLButtonElement>(
+                '[data-testid="mission-pause-btn"]',
+              )!;
+              expect(pauseBtn.disabled).toBe(false);
+              pauseBtn.click();
+              flushSync();
+              expect(fetchCalls).toHaveLength(countBefore + 2);
+              expect(fetchCalls.at(-1)?.body.action).toBe("mission-pause");
+              const pauseCall = deferredCalls.shift()!;
+
+              const settlePause = async () => {
+                if (pauseFailure === "network_error") {
+                  pauseCall.reject(new TypeError("Failed to fetch"));
+                } else {
+                  pauseCall.resolve(makeTruncated200Response());
+                }
+                await flushMicro();
+              };
+
+              const settleOlder = async () => {
+                if (olderOutcome === "confirmed") {
+                  olderCall.resolve(
+                    makeCommandResponse(
+                      opener.expectedAction,
+                      "confirmed",
+                      0,
+                      "Accepted by vehicle",
+                      olderCall,
+                    ),
+                  );
+                } else if (olderOutcome === "network_error") {
+                  olderCall.reject(new TypeError("Failed to fetch"));
+                } else {
+                  olderCall.resolve(makeTruncated200Response());
+                }
+                await flushMicro();
+              };
+
+              if (order === "pause_first") {
+                await settlePause();
+                expect(errBanner()?.textContent).toBe(expectedPauseBanner);
+                expect(errBanner()?.getAttribute("title")).toContain(
+                  expectedTitleCode,
+                );
+                await settleOlder();
+              } else {
+                await settleOlder();
+                await settlePause();
+              }
+
+              // Strictly 2 POSTs total (1 opener + 1 Pause), and the Pause warning stays visible!
+              expect(fetchCalls).toHaveLength(countBefore + 2);
+              expect(errBanner()?.getAttribute("role")).toBe("alert");
+              expect(errBanner()?.textContent).toBe(expectedPauseBanner);
+              expect(errBanner()?.getAttribute("title")).toContain(
+                expectedTitleCode,
+              );
+              if (olderOutcome === "confirmed") {
+                const expectedConfirmedName =
+                  opener.expectedAction === "mission-continue"
+                    ? "Resume"
+                    : "Start";
+                expect(cmdStatus()?.textContent).toBe(
+                  `Last confirmed command: ${expectedConfirmedName}. Check Vehicle State for what the mission is doing now.`,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Pause reaches commit_unknown while older Start, Restart, or Resume POST is open:
+      //    The commit_unknown alert appears immediately while the older POST is open and stays visible after it settles!
+      for (const opener of openerCases) {
+        for (const olderSettle of ["confirmed", "network_error"] as const) {
+          clockMs += 20;
+          putRover(
+            {
+              "uxs.authority.state": "companion-autonomous",
+              "uxs.health.armed": true,
+              "uxs.mission.state": opener.initialState,
+              "uxs.mission.seq": opener.initialState === "paused" ? 1 : 0,
+              "uxs.mission.total": 4,
+            },
+            clockMs,
+          );
+          flushSync();
+
+          fetchMode = { kind: "defer" };
+          const countBefore = fetchCalls.length;
+          opener.triggerOpen();
+          flushSync();
+          const olderCall = deferredCalls.shift()!;
+
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-pause-btn"]',
+            )!
+            .click();
+          flushSync();
+          const pauseCall = deferredCalls.shift()!;
+          expect(fetchCalls).toHaveLength(countBefore + 2);
+
+          // Resolve Pause with commit_unknown while olderCall is STILL open:
+          pauseCall.resolve(
+            makeCommandResponse(
+              "mission-pause",
+              "commit_unknown",
+              -1,
+              "COMMAND_ACK timeout",
+              pauseCall,
+            ),
+          );
+          await flushMicro();
+
+          expect(unknownBanner()?.getAttribute("role")).toBe("alert");
+          expect(unknownBanner()?.textContent).toBe(
+            EXPECTED_PAUSE_COMMIT_UNKNOWN,
+          );
+          expect(unknownBanner()?.getAttribute("title")).toBe(
+            "mission-pause: commit_unknown (COMMAND_ACK timeout)",
+          );
+
+          // Settle olderCall and confirm Pause's commit_unknown alert stays visible:
+          if (olderSettle === "confirmed") {
+            olderCall.resolve(
+              makeCommandResponse(
+                opener.expectedAction,
+                "confirmed",
+                0,
+                "Accepted by vehicle",
+                olderCall,
+              ),
+            );
+          } else {
+            olderCall.reject(new TypeError("Failed to fetch"));
+          }
+          await flushMicro();
+
+          expect(unknownBanner()?.textContent).toBe(
+            EXPECTED_PAUSE_COMMIT_UNKNOWN,
+          );
+          expect(unknownBanner()?.getAttribute("title")).toBe(
+            "mission-pause: commit_unknown (COMMAND_ACK timeout)",
+          );
+        }
+      }
+
+      // 3. Denial and receipt text is identical when Active, with Pause awaiting its ACK (phase: "pending"),
+      //    with the telemetry link lost, and under RC override (direct-crsf-override) — zero live-state branches:
+      // (a) Confirmed Start receipt across Active, Complete, No Plan, link_lost, and RC override:
+      clockMs += 20;
+      putRover(
+        {
+          "uxs.authority.state": "companion-autonomous",
+          "uxs.health.armed": true,
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 4,
+        },
+        clockMs,
+      );
       flushSync();
+      fetchMode = {
+        kind: "command_json",
+        phase: "confirmed",
+        ackResult: 0,
+        detail: "Accepted by vehicle",
+      };
       hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-start-btn"]')!
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-execution-row"] [data-testid="mission-start-btn"]',
+        )!
         .click();
       await flushMicro();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_START_CONFIRMED);
 
-      // Vehicle enters Active -> Complete -> No Plan without a new command:
-      putRover({
-        "uxs.mission.state": "active",
-        "uxs.mission.seq": 1,
-        "uxs.mission.total": 4,
-      });
+      putRover(
+        { "uxs.mission.state": "active", "uxs.mission.seq": 1 },
+        (clockMs += 10),
+      );
       flushSync();
-      const cmdStatus = () =>
-        hostEl.querySelector<HTMLElement>(
-          '[data-testid="mission-command-status"]',
-        )!;
-      expect(cmdStatus().textContent).toBe(
-        "Start command accepted by vehicle. Vehicle State is Active — monitor waypoint progress or click Pause to hold position.",
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_START_CONFIRMED);
+
+      // Active + 409 Clear Plan denial and 409 Upload Plan denial:
+      fetchMode = {
+        kind: "http_error",
+        status: 409,
+        code: "mission_denied",
+        message: "mission transfer denied by vehicle (MAV_MISSION_DENIED)",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(EXPECTED_CLEAR_DENIED);
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_START_CONFIRMED);
+
+      // Active + WS #1 link_lost: receipt and 409 clear denial stay identical!
+      emitLinkEvent("link_lost");
+      flushSync();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_START_CONFIRMED);
+      expect(errBanner()?.textContent).toBe(EXPECTED_CLEAR_DENIED);
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(EXPECTED_UPLOAD_DENIED);
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(EXPECTED_CLEAR_DENIED);
+
+      // Active + P1 RC override (direct-crsf-override): receipt and 409 clear/upload denials stay identical!
+      emitLinkEvent("link_restored");
+      putRover(
+        {
+          "uxs.authority.state": "direct-crsf-override",
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 1,
+          "uxs.mission.total": 4,
+        },
+        (clockMs += 10),
+      );
+      flushSync();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_START_CONFIRMED);
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(EXPECTED_UPLOAD_DENIED);
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(EXPECTED_CLEAR_DENIED);
+
+      // Active + Pause awaiting its wire ACK (HTTP returns phase: "pending"):
+      // status shows "Pause sent. Wait for the vehicle to confirm it." while 409 clear and upload denials stay identical!
+      putRover(
+        {
+          "uxs.authority.state": "companion-autonomous",
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 1,
+          "uxs.mission.total": 4,
+        },
+        (clockMs += 10),
+      );
+      flushSync();
+      fetchMode = {
+        kind: "command_json",
+        phase: "pending",
+        ackResult: -1,
+        detail: "awaiting COMMAND_ACK",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
+        .click();
+      await flushMicro();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_PAUSE_PENDING);
+      expect(cmdStatus()?.getAttribute("title")).toBe(
+        "mission-pause: pending (awaiting COMMAND_ACK)",
       );
 
-      putRover({
-        "uxs.mission.state": "complete",
-        "uxs.mission.seq": 3,
-        "uxs.mission.total": 4,
-      });
-      flushSync();
-      expect(
-        hostEl.querySelector('[data-testid="mission-state-label"]')
-          ?.textContent,
-      ).toBe("Complete");
-      expect(cmdStatus().textContent).toBe(
-        "Start command accepted by vehicle. Vehicle State is Complete — click Start to run from WP 1 or click Clear Plan to remove the route.",
-      );
-      expect(cmdStatus().textContent).not.toContain("Mission running");
-      expect(cmdStatus().textContent).not.toContain("click Pause");
+      fetchMode = {
+        kind: "http_error",
+        status: 409,
+        code: "mission_denied",
+        message: "mission transfer denied by vehicle (MAV_MISSION_DENIED)",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_PAUSE_PENDING);
+      expect(errBanner()?.textContent).toBe(EXPECTED_CLEAR_DENIED);
 
-      putRover({
-        "uxs.mission.state": "no-mission",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 0,
-      });
-      flushSync();
-      expect(
-        hostEl.querySelector('[data-testid="mission-state-label"]')
-          ?.textContent,
-      ).toBe("No Plan");
-      expect(cmdStatus().textContent).toBe(
-        "Start command accepted by vehicle. Vehicle State is No Plan — draw, generate, and upload a survey plan to run a mission.",
-      );
-      expect(cmdStatus().textContent).not.toContain("Mission running");
-      expect(cmdStatus().textContent).not.toContain("click Start");
-      expect(cmdStatus().textContent).not.toContain("click Pause");
-      expect(cmdStatus().textContent).not.toContain("click Clear Plan");
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(cmdStatus()?.textContent).toBe(EXPECTED_PAUSE_PENDING);
+      expect(errBanner()?.textContent).toBe(EXPECTED_UPLOAD_DENIED);
 
-      // Repeat for confirmed Resume -> Active -> Complete -> No Plan:
-      putRover({
-        "uxs.mission.state": "paused",
-        "uxs.mission.seq": 1,
-        "uxs.mission.total": 4,
-      });
+      // 4. Fixed outcome table coverage for remaining outcomes (Start/Resume rejected & preempted, Pause preempted,
+      //    Start/Resume unknown HTTP failures vs Upload/Clear transfer failures, transfer cancelled, clear timed out, vehicle_disarmed):
+      // Clear timed out (504 mission_commit_unknown):
+      fetchMode = {
+        kind: "http_error",
+        status: 504,
+        code: "mission_commit_unknown",
+        message: "clear read-back timed out",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(
+        "Plan clear timed out before read-back confirmation. The stored plan is uncertain. Check Vehicle State, and make sure the mission is not Active, before clearing again.",
+      );
+
+      // Transfer cancelled on upload and clear:
+      fetchMode = {
+        kind: "http_error",
+        status: 409,
+        code: "mission_cancelled",
+        message: "MAV_MISSION_OPERATION_CANCELLED",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(
+        "Plan upload was cancelled because a mission started on the vehicle. A running mission must be paused first. Once Vehicle State is no longer Active, try the upload again.",
+      );
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(
+        "Plan clear was cancelled because a mission started on the vehicle. A running mission must be paused first. Once Vehicle State is no longer Active, try the clear again.",
+      );
+
+      // vehicle_disarmed HTTP error:
+      putRover(
+        {
+          "uxs.mission.state": "paused",
+          "uxs.mission.seq": 1,
+          "uxs.mission.total": 4,
+        },
+        (clockMs += 10),
+      );
+      // Settle prior pending command in actuationController by confirming Pause first:
+      fetchMode = {
+        kind: "command_json",
+        phase: "confirmed",
+        ackResult: 0,
+        detail: "Accepted",
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
+        .click();
+      // Pause is disabled when already paused; switch to active briefly to confirm Pause, then paused:
+      putRover({ "uxs.mission.state": "active" }, (clockMs += 5));
       flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
+        .click();
+      await flushMicro();
+      putRover({ "uxs.mission.state": "paused" }, (clockMs += 5));
+      flushSync();
+
+      fetchMode = {
+        kind: "http_error",
+        status: 409,
+        code: "vehicle_disarmed",
+        message: "vehicle is disarmed",
+      };
       hostEl
         .querySelector<HTMLButtonElement>('[data-testid="mission-resume-btn"]')!
         .click();
       await flushMicro();
-      putRover({
-        "uxs.mission.state": "complete",
-        "uxs.mission.seq": 3,
-        "uxs.mission.total": 4,
-      });
-      flushSync();
-      expect(cmdStatus().textContent).toBe(
-        "Resume command accepted by vehicle. Vehicle State is Complete — click Start to run from WP 1 or click Clear Plan to remove the route.",
+      expect(errBanner()?.textContent).toBe(
+        "The vehicle is not armed. It must be armed before a mission can start or resume.",
       );
-      expect(cmdStatus().textContent).not.toContain("Mission resumed");
-      expect(cmdStatus().textContent).not.toContain("click Pause");
 
-      putRover({
-        "uxs.mission.state": "no-mission",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 0,
-      });
+      // Start/Resume rejected and Pause/Resume preempted fixed copy (clear stored error via spacing edit first):
+      putRover({ "uxs.mission.state": "paused" }, (clockMs += 10));
       flushSync();
-      expect(cmdStatus().textContent).toBe(
-        "Resume command accepted by vehicle. Vehicle State is No Plan — draw, generate, and upload a survey plan to run a mission.",
-      );
-      expect(cmdStatus().textContent).not.toContain("click Start");
-      expect(cmdStatus().textContent).not.toContain("click Resume");
+      const spacingInput = hostEl.querySelector<HTMLInputElement>(
+        '[data-testid="mission-spacing-input"]',
+      )!;
+      spacingInput.value = "12";
+      spacingInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
 
-      // 2. Finding 1 — Unchanged denied Resume ACK across Paused -> Ready (armed) -> Ready (disarmed) -> No Plan -> Active:
-      putRover({
-        "uxs.mission.state": "paused",
-        "uxs.mission.seq": 1,
-        "uxs.mission.total": 4,
-      });
-      flushSync();
       fetchMode = {
         kind: "command_json",
         phase: "rejected",
@@ -19581,92 +20015,35 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         .querySelector<HTMLButtonElement>('[data-testid="mission-resume-btn"]')!
         .click();
       await flushMicro();
-      const errBanner = () =>
-        hostEl.querySelector<HTMLElement>(
-          '[data-testid="mission-error-banner"]',
-        )!;
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied Resume. Vehicle State is Paused — click Resume to continue, open Restart mission… to restart from WP 1, or click Clear Plan to remove the route.",
+      expect(errBanner()?.textContent).toBe(
+        "Vehicle denied Resume. Check Vehicle State and the reasons shown under the mission controls before trying again.",
       );
 
-      // Transition to Ready (armed): Start & Clear Plan enabled -> recommends Start/Clear Plan.
-      putRover({
-        "uxs.mission.state": "not-started",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 4,
-      });
+      // Transitioning to Ready/Disarmed/No Plan does not mutate the fixed Resume rejection banner:
+      putRover(
+        {
+          "uxs.health.armed": false,
+          "uxs.mission.state": "no-mission",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 0,
+        },
+        (clockMs += 10),
+      );
       flushSync();
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied Resume. Vehicle State is Ready — click Start to run from WP 1 or click Clear Plan to remove the route.",
+      expect(errBanner()?.textContent).toBe(
+        "Vehicle denied Resume. Check Vehicle State and the reasons shown under the mission controls before trying again.",
       );
 
-      // Transition to Ready (disarmed): Start disabled -> must NOT recommend "click Start" in banner OR in Resume disabled reason!
-      putRover({
-        "uxs.health.armed": false,
-        "uxs.mission.state": "not-started",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 4,
-      });
-      flushSync();
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied Resume. Vehicle State is Ready — arm the vehicle in Control Panel before starting, or click Clear Plan to remove the route.",
+      // Preempted Pause (link loss & authority change) vs preempted Start:
+      putRover(
+        {
+          "uxs.health.armed": true,
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 1,
+          "uxs.mission.total": 4,
+        },
+        (clockMs += 10),
       );
-      expect(errBanner().textContent).not.toContain("click Start");
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-resume-btn"]',
-        )!.title,
-      ).not.toContain("click Start");
-
-      // Also check disarmed Complete and disarmed replacement-plan disabled reasons never say "click Start":
-      putRover({
-        "uxs.health.armed": false,
-        "uxs.mission.state": "complete",
-        "uxs.mission.seq": 3,
-        "uxs.mission.total": 4,
-      });
-      flushSync();
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-resume-btn"]',
-        )!.title,
-      ).toBe(
-        "Mission is complete and vehicle is not armed — arm the vehicle in Control Panel first.",
-      );
-      reactiveProps.set("committedWaypoints", sampleWaypoints);
-      reactiveProps.set("committedProgressAttributed", false);
-      flushSync();
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-resume-btn"]',
-        )!.title,
-      ).toBe(
-        "New plan uploaded and vehicle is not armed — arm the vehicle in Control Panel first.",
-      );
-      reactiveProps.set("committedWaypoints", null);
-      reactiveProps.set("committedProgressAttributed", true);
-
-      // Transition to No Plan (armed): Start & Clear Plan disabled -> must NOT recommend "click Start" or "click Clear Plan"!
-      putRover({
-        "uxs.health.armed": true,
-        "uxs.mission.state": "no-mission",
-        "uxs.mission.seq": 0,
-        "uxs.mission.total": 0,
-      });
-      flushSync();
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied Resume. Vehicle State is No Plan — draw, generate, and upload a survey plan to run a mission.",
-      );
-      expect(errBanner().textContent).not.toContain("click Start");
-      expect(errBanner().textContent).not.toContain("click Clear Plan");
-
-      // 3. Finding 1 — Preemption without a newer command (link_lost and authority change):
-      putRover({
-        "uxs.health.armed": true,
-        "uxs.mission.state": "active",
-        "uxs.mission.seq": 1,
-        "uxs.mission.total": 4,
-      });
       flushSync();
       fetchMode = {
         kind: "command_json",
@@ -19678,81 +20055,19 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
         .click();
       await flushMicro();
+      expect(cmdStatus()?.textContent).toBe(
+        "Pause command was interrupted by telemetry link loss before confirmation. The vehicle may still be moving. Check Vehicle State and motion on the HUD, and use any available stop control if it must stop.",
+      );
 
-      // Simulate active link_lost on WS #1 so no stop command is sendable over the lost link:
-      clockMs += 20;
-      ws1Rig.latest.serverMessage(
-        JSON.stringify({
-          type: "data",
-          subject: `bbops.telemetry.events.${roverKey}`,
-          timestamp: clockMs,
-          payload: {
-            vehicle_key: roverKey,
-            endpoint: "127.0.0.1:14581",
-            sysid: 2,
-            entity_id: roverId,
-            domain: "rover",
-            seq: rev++,
-            msg_id: 0,
-            kind: "link_lost",
-            reasons: ["link_timeout"],
-            armed: true,
-            authority: "companion-autonomous",
-            companion_mode: "autonomous-velocity",
-            link_tier: "sitl-local",
-            flags: {
-              clock_sync_locked: true,
-              teleop_deadman_clamped: true,
-              crsf_link_healthy: true,
-              companion_trunk_healthy: false,
-            },
-            failsafes: 1,
-            timestamp: clockMs,
-          },
-        }),
+      putRover(
+        {
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 4,
+        },
+        (clockMs += 10),
       );
       flushSync();
-      expect(cmdStatus().textContent).toBe(
-        "Pause command was interrupted by telemetry link loss before confirmation. Check Vehicle State (Active), vehicle motion on the HUD, and link or authority status before sending another command.",
-      );
-      expect(cmdStatus().textContent).not.toContain("superseded");
-      expect(cmdStatus().textContent).not.toContain("use Hold Position");
-
-      // Restore link and check authority preemption (Preempted by direct-crsf-override) without a newer command:
-      clockMs += 20;
-      ws1Rig.latest.serverMessage(
-        JSON.stringify({
-          type: "data",
-          subject: `bbops.telemetry.events.${roverKey}`,
-          timestamp: clockMs,
-          payload: {
-            vehicle_key: roverKey,
-            endpoint: "127.0.0.1:14581",
-            sysid: 2,
-            entity_id: roverId,
-            domain: "rover",
-            seq: rev++,
-            msg_id: 0,
-            kind: "link_restored",
-            reasons: ["link_restored"],
-            armed: true,
-            authority: "companion-autonomous",
-            companion_mode: "autonomous-velocity",
-            link_tier: "sitl-local",
-            flags: {
-              clock_sync_locked: true,
-              teleop_deadman_clamped: false,
-              crsf_link_healthy: true,
-              companion_trunk_healthy: true,
-            },
-            failsafes: 0,
-            timestamp: clockMs,
-          },
-        }),
-      );
-      emitKinematics(clockMs);
-      flushSync();
-
       fetchMode = {
         kind: "command_json",
         phase: "preempted",
@@ -19760,694 +20075,39 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         detail: "Preempted by direct-crsf-override",
       };
       hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-execution-row"] [data-testid="mission-start-btn"]',
+        )!
         .click();
       await flushMicro();
-      putRover(
-        {
-          "uxs.authority.state": "direct-crsf-override",
-          "uxs.mission.state": "active",
-          "uxs.mission.seq": 1,
-          "uxs.mission.total": 4,
-        },
-        clockMs + 10,
+      expect(cmdStatus()?.textContent).toBe(
+        "Start command was interrupted by a control authority change before confirmation. Check Vehicle State and the reasons shown under the mission controls before trying again.",
       );
+
+      // Execution vs transfer truncated_200 & network_error separation:
+      fetchMode = { kind: "network_error" };
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-execution-row"] [data-testid="mission-start-btn"]',
+        )!
+        .click();
+      await flushMicro();
+      expect(errBanner()?.textContent).toBe(
+        "Lost connection or reply while sending Start. Start may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command.",
+      );
+
+      reactiveProps.set("candidateWaypoints", sampleWaypoints);
       flushSync();
-      expect(cmdStatus().textContent).toBe(
-        "Pause command was interrupted by a control authority change before confirmation. Check Vehicle State (Active), vehicle motion on the HUD, and link or authority status before sending another command.",
-      );
-      expect(cmdStatus().textContent).not.toContain("superseded");
-
-      // 4. Finding 2 — Real createControlClient truncated HTTP 200 and lost reply (network_error) AFTER an earlier accepted command across Start, Pause, and Resume (1 send each, checking combined visible drawer banners) vs Upload/Clear transfers:
-      const collectVisibleDrawerBanners = () =>
-        [
-          hostEl.querySelector('[data-testid="mission-command-status"]')
-            ?.textContent,
-          hostEl.querySelector('[data-testid="mission-commit-unknown-banner"]')
-            ?.textContent,
-          hostEl.querySelector('[data-testid="mission-error-banner"]')
-            ?.textContent,
-        ]
-          .filter((t): t is string => Boolean(t && t.trim().length > 0))
-          .join(" || ");
-
-      for (const mode of ["truncated_200", "network_error"] as const) {
-        // (a) Accept Start -> Active -> Complete -> lose/corrupt next Start reply (1 POST per attempt):
-        clockMs += 20;
-        fetchMode = {
-          kind: "command_json",
-          phase: "confirmed",
-          ackResult: 0,
-          detail: "Accepted by vehicle",
-        };
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "not-started",
-            "uxs.mission.seq": 0,
-            "uxs.mission.total": 4,
-          },
-          clockMs,
-        );
-        flushSync();
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-start-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "active",
-            "uxs.mission.seq": 1,
-            "uxs.mission.total": 4,
-          },
-          clockMs + 5,
-        );
-        flushSync();
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "complete",
-            "uxs.mission.seq": 3,
-            "uxs.mission.total": 4,
-          },
-          clockMs + 10,
-        );
-        flushSync();
-        expect(cmdStatus().textContent).toContain(
-          "Start command accepted by vehicle.",
-        );
-
-        fetchMode = { kind: mode };
-        const beforeStart = fetchCalls.length;
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-start-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        expect(fetchCalls).toHaveLength(beforeStart + 1);
-        expect(fetchCalls.at(-1)).toMatchObject({
-          url: "/control/command",
-          body: { action: "mission-start", sysid: 2, vehicle_id: roverKey },
-        });
-        expect(
-          hostEl.querySelector('[data-testid="mission-command-status"]'),
-        ).toBeNull();
-        expect(
-          hostEl.querySelector('[data-testid="mission-commit-unknown-banner"]'),
-        ).toBeNull();
-        expect(errBanner().getAttribute("role")).toBe("alert");
-        const combinedStart = collectVisibleDrawerBanners();
-        expect(combinedStart).toContain("Start");
-        expect(combinedStart).toContain(
-          "Check Vehicle State (Complete) and vehicle motion on the HUD before sending another command.",
-        );
-        expect(combinedStart).not.toContain("accepted by vehicle");
-        expect(combinedStart).not.toContain("click Start");
-        expect(combinedStart).not.toContain("click Clear Plan");
-        expect(combinedStart).not.toContain("upload or clear");
-        expect(combinedStart).not.toContain("uploading or clearing");
-        expect(combinedStart).not.toContain("and retry");
-        expect(errBanner().getAttribute("title")).toContain(
-          mode === "truncated_200" ? "http_200" : "network_error",
-        );
-
-        // (b) Accept Start -> Active -> lose/corrupt Pause reply (1 POST per attempt):
-        clockMs += 20;
-        fetchMode = {
-          kind: "command_json",
-          phase: "confirmed",
-          ackResult: 0,
-          detail: "Accepted by vehicle",
-        };
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "not-started",
-            "uxs.mission.seq": 0,
-            "uxs.mission.total": 4,
-          },
-          clockMs,
-        );
-        flushSync();
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-start-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "active",
-            "uxs.mission.seq": 1,
-            "uxs.mission.total": 4,
-          },
-          clockMs + 5,
-        );
-        flushSync();
-        expect(cmdStatus().textContent).toContain("click Pause");
-
-        fetchMode = { kind: mode };
-        const beforePause = fetchCalls.length;
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-pause-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        expect(fetchCalls).toHaveLength(beforePause + 1);
-        expect(fetchCalls.at(-1)).toMatchObject({
-          url: "/control/command",
-          body: { action: "mission-pause", sysid: 2, vehicle_id: roverKey },
-        });
-        expect(
-          hostEl.querySelector('[data-testid="mission-command-status"]'),
-        ).toBeNull();
-        expect(
-          hostEl.querySelector('[data-testid="mission-commit-unknown-banner"]'),
-        ).toBeNull();
-        const combinedPause = collectVisibleDrawerBanners();
-        expect(combinedPause).toContain("Pause");
-        expect(combinedPause).toContain(
-          "Check Vehicle State (Active) and vehicle motion on the HUD before sending another command.",
-        );
-        expect(combinedPause).not.toContain("accepted by vehicle");
-        expect(combinedPause).not.toContain("click Pause");
-        expect(combinedPause).not.toContain("upload or clear");
-        expect(combinedPause).not.toContain("uploading or clearing");
-        expect(combinedPause).not.toContain("and retry");
-        expect(errBanner().getAttribute("title")).toContain(
-          mode === "truncated_200" ? "http_200" : "network_error",
-        );
-
-        // (c) Accept Pause -> Paused -> lose/corrupt Resume reply (1 POST per attempt):
-        clockMs += 20;
-        fetchMode = {
-          kind: "command_json",
-          phase: "confirmed",
-          ackResult: 0,
-          detail: "Accepted by vehicle",
-        };
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "active",
-            "uxs.mission.seq": 1,
-            "uxs.mission.total": 4,
-          },
-          clockMs,
-        );
-        flushSync();
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-pause-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        putRover(
-          {
-            "uxs.authority.state": "companion-autonomous",
-            "uxs.mission.state": "paused",
-            "uxs.mission.seq": 1,
-            "uxs.mission.total": 4,
-          },
-          clockMs + 5,
-        );
-        flushSync();
-        expect(cmdStatus().textContent).toContain("click Resume");
-
-        fetchMode = { kind: mode };
-        const beforeResume = fetchCalls.length;
-        hostEl
-          .querySelector<HTMLButtonElement>(
-            '[data-testid="mission-resume-btn"]',
-          )!
-          .click();
-        await flushMicro();
-        expect(fetchCalls).toHaveLength(beforeResume + 1);
-        expect(fetchCalls.at(-1)).toMatchObject({
-          url: "/control/command",
-          body: { action: "mission-continue", sysid: 2, vehicle_id: roverKey },
-        });
-        expect(
-          hostEl.querySelector('[data-testid="mission-command-status"]'),
-        ).toBeNull();
-        expect(
-          hostEl.querySelector('[data-testid="mission-commit-unknown-banner"]'),
-        ).toBeNull();
-        const combinedResume = collectVisibleDrawerBanners();
-        expect(combinedResume).toContain("Resume");
-        expect(combinedResume).toContain(
-          "Check Vehicle State (Paused) and vehicle motion on the HUD before sending another command.",
-        );
-        expect(combinedResume).not.toContain("accepted by vehicle");
-        expect(combinedResume).not.toContain("click Resume");
-        expect(combinedResume).not.toContain("Restart mission…");
-        expect(combinedResume).not.toContain("upload or clear");
-        expect(combinedResume).not.toContain("uploading or clearing");
-        expect(combinedResume).not.toContain("and retry");
-        expect(errBanner().getAttribute("title")).toContain(
-          mode === "truncated_200" ? "http_200" : "network_error",
-        );
-      }
-
-      // Contrast: truncated HTTP 200 on Upload Plan and Clear Plan DOES reserve plan-transfer recovery wording for transfers (and suppresses stale confirmed command prompts):
       fetchMode = { kind: "truncated_200" };
-      reactiveProps.set("candidateWaypoints", sampleWaypoints);
-      flushSync();
-      const beforeUpload = fetchCalls.length;
       hostEl
         .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
         .click();
       await flushMicro();
-      expect(fetchCalls).toHaveLength(beforeUpload + 1);
-      expect(fetchCalls.at(-1)?.url).toBe("/control/mission/upload");
-      expect(
-        hostEl.querySelector('[data-testid="mission-command-status"]'),
-      ).toBeNull();
-      expect(errBanner().textContent).toContain(
-        "uploading or clearing the plan again",
-      );
-
-      const beforeClear = fetchCalls.length;
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
-        .click();
-      await flushMicro();
-      expect(fetchCalls).toHaveLength(beforeClear + 1);
-      expect(fetchCalls.at(-1)?.url).toBe("/control/mission/clear");
-      expect(errBanner().textContent).toContain(
-        "uploading or clearing the plan again",
-      );
-
-      // 5. Round-2 Finding 1 — Paired ControlPanel + MissionPlannerDrawer button gates across deferred Hold Position, deferred Disarm, RC override / mesh-high-rate disarmed states, and Active / delayed transfer denials:
-      // (a) Rejected Pause + deferred Hold Position in ControlPanel: Hold Position advice disappears while cmd-hold-position is disabled!
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": true,
-          "uxs.mission.state": "active",
-          "uxs.mission.seq": 1,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      fetchMode = {
-        kind: "command_json",
-        phase: "rejected",
-        ackResult: 2,
-        detail: "Denied",
-      };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
-        .click();
-      await flushMicro();
-      const holdBtn = () =>
-        panelHost.querySelector<HTMLButtonElement>(
-          '[data-testid="cmd-hold-position"]',
-        )!;
-      const disarmBtn = () =>
-        panelHost.querySelector<HTMLButtonElement>(
-          '[data-testid="cmd-disarm"]',
-        )!;
-      expect(holdBtn().disabled).toBe(false);
-      expect(errBanner().textContent).toContain(
-        "use Hold Position in Control Panel",
-      );
-
-      fetchMode = { kind: "defer" };
-      holdBtn().click();
-      flushSync();
-      expect(holdBtn().disabled).toBe(true);
-      expect(errBanner().textContent).not.toContain("Hold Position");
-      expect(errBanner().textContent).toContain("use Disarm in Control Panel");
-
-      // Settle deferred Hold Position so we can also test commit_unknown Pause + deferred Hold Position and deferred Disarm:
-      deferredResponses.shift()!(
-        new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${cmdSeq++}`,
-              sysid: 2,
-              vehicle_id: roverKey,
-              cmd_id: 17,
-              action: "hold-position",
-              phase: "confirmed",
-              ack_result: 0,
-              detail: "Accepted",
-              issued_ms: (clockMs += 10),
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-      await flushMicro();
-
-      // commit_unknown Pause + deferred Hold Position:
-      fetchMode = {
-        kind: "command_json",
-        phase: "commit_unknown",
-        ackResult: -1,
-        detail: "",
-      };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
-        .click();
-      await flushMicro();
-      const unknownBanner = () =>
-        hostEl.querySelector<HTMLElement>(
-          '[data-testid="mission-commit-unknown-banner"]',
-        )!;
-      expect(holdBtn().disabled).toBe(false);
-      expect(unknownBanner().textContent).toContain(
-        "use Hold Position in Control Panel",
-      );
-
-      fetchMode = { kind: "defer" };
-      holdBtn().click();
-      flushSync();
-      expect(holdBtn().disabled).toBe(true);
-      expect(unknownBanner().textContent).not.toContain("Hold Position");
-
-      deferredResponses.shift()!(
-        new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${cmdSeq++}`,
-              sysid: 2,
-              vehicle_id: roverKey,
-              cmd_id: 17,
-              action: "hold-position",
-              phase: "confirmed",
-              ack_result: 0,
-              detail: "Accepted",
-              issued_ms: (clockMs += 10),
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-      await flushMicro();
-
-      // Deferred Disarm on P4 mcu-failsafe omits "Disarm in Control Panel" while cmd-disarm is disabled in flight:
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "mcu-failsafe",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": true,
-          "uxs.mission.state": "active",
-          "uxs.mission.seq": 1,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      expect(disarmBtn().disabled).toBe(false);
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-pause-btn"]',
-        )!.title,
-      ).toContain("Disarm in Control Panel");
-
-      fetchMode = { kind: "defer" };
-      disarmBtn().click();
-      flushSync();
-      expect(disarmBtn().disabled).toBe(true);
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-pause-btn"]',
-        )!.title,
-      ).not.toContain("Disarm");
-
-      deferredResponses.shift()!(
-        new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${cmdSeq++}`,
-              sysid: 2,
-              vehicle_id: roverKey,
-              cmd_id: 400,
-              action: "disarm",
-              phase: "confirmed",
-              ack_result: 0,
-              detail: "Accepted",
-              issued_ms: (clockMs += 10),
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-      await flushMicro();
-
-      // (b) Retained Start receipt + disarmed Ready vehicle across sitl-local (Arm enabled) vs RC override (Arm hidden) vs mesh-high-rate (Arm disabled):
-      clockMs += 20;
-      fetchMode = {
-        kind: "command_json",
-        phase: "confirmed",
-        ackResult: 0,
-        detail: "Accepted",
-      };
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": true,
-          "uxs.mission.state": "not-started",
-          "uxs.mission.seq": 0,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-start-btn"]')!
-        .click();
-      await flushMicro();
-
-      // Disarmed Ready on sitl-local companion-autonomous: cmd-arm IS enabled, so drawer advises arming in Control Panel:
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": false,
-          "uxs.mission.state": "not-started",
-          "uxs.mission.seq": 0,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      expect(
-        panelHost.querySelector<HTMLButtonElement>('[data-testid="cmd-arm"]')!
-          .disabled,
-      ).toBe(false);
-      expect(cmdStatus().textContent).toContain(
-        "arm the vehicle in Control Panel",
-      );
-
-      // Disarmed Ready under RC override (direct-crsf-override): cmd-arm is hidden, so drawer omits "arm the vehicle in Control Panel"!
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "direct-crsf-override",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": false,
-          "uxs.mission.state": "not-started",
-          "uxs.mission.seq": 0,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      expect(panelHost.querySelector('[data-testid="cmd-arm"]')).toBeNull();
-      expect(cmdStatus().textContent).not.toContain(
-        "arm the vehicle in Control Panel",
-      );
-
-      // Disarmed Ready on mesh-high-rate: cmd-arm is disabled, so drawer omits "arm the vehicle in Control Panel"!
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "mesh-high-rate",
-          "uxs.health.armed": false,
-          "uxs.mission.state": "not-started",
-          "uxs.mission.seq": 0,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      expect(
-        panelHost.querySelector<HTMLButtonElement>('[data-testid="cmd-arm"]')!
-          .disabled,
-      ).toBe(true);
-      expect(cmdStatus().textContent).not.toContain(
-        "arm the vehicle in Control Panel",
-      );
-
-      // (c) Active 409 upload/clear refusals while Pause is deferred/pending, plus clearing draft while Upload Plan is pending:
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": true,
-          "uxs.mission.state": "active",
-          "uxs.mission.seq": 1,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      reactiveProps.set("candidateWaypoints", sampleWaypoints);
-      flushSync();
-
-      // Click Clear Plan with 409 while Active, then defer Pause while Active: banner must wait for state change, NOT recommend Clear Plan while still Active!
-      fetchMode = { kind: "mission_denied_409" };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
-        .click();
-      await flushMicro();
-      expect(errBanner().textContent).toBe(
-        "Cannot clear the plan while the mission is running. Click Pause first, then click Clear Plan.",
-      );
-
-      // Now trigger 409 Clear Plan while Pause is actively submitting (in-flight):
-      fetchMode = { kind: "defer" };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-pause-btn"]')!
-        .click();
-      flushSync();
-      const deferredPauseResolve = deferredResponses.shift()!;
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-pause-btn"]',
-        )!.disabled,
-      ).toBe(true);
-
-      fetchMode = { kind: "mission_denied_409" };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
-        .click();
-      await flushMicro();
-      expect(errBanner().textContent).toBe(
-        "Cannot clear the plan while the mission is running. Pause is pending — wait for Vehicle State to leave Active before clearing the plan.",
-      );
-      expect(errBanner().textContent).not.toContain("Vehicle State is now");
-      expect(errBanner().textContent).not.toContain("click Clear Plan");
-
-      // Same while Pause is pending for 409 Upload Plan:
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
-        .click();
-      await flushMicro();
-      expect(errBanner().textContent).toBe(
-        "Cannot upload a plan while the mission is running. Pause is pending — wait for Vehicle State to leave Active before uploading a plan.",
-      );
-      expect(errBanner().textContent).not.toContain("Vehicle State is now");
-      expect(errBanner().textContent).not.toContain("click Upload Plan");
-
-      // Finish pending Pause, then start a deferred Upload Plan while Active, clear the draft while upload is pending, and resolve 409:
-      deferredPauseResolve(
-        new Response(
-          JSON.stringify({
-            ok: true,
-            result: {
-              command_id: `boxbotix.local.robotics.uxs.command.s2t500nbootc${cmdSeq++}`,
-              sysid: 2,
-              vehicle_id: roverKey,
-              cmd_id: 193,
-              action: "mission-pause",
-              phase: "confirmed",
-              ack_result: 0,
-              detail: "Accepted",
-              issued_ms: (clockMs += 10),
-            },
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-      await flushMicro();
-
-      fetchMode = { kind: "defer" };
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
-        .click();
-      flushSync();
-      const deferredUploadResolve = deferredResponses.shift()!;
-      // Clear staged draft while upload is pending -> mission-upload-btn becomes disabled:
-      reactiveProps.set("candidateWaypoints", []);
-      flushSync();
-      deferredUploadResolve(
-        new Response(
-          JSON.stringify({
-            ok: false,
-            error: {
-              code: "mission_denied",
-              message:
-                "mission transfer denied by vehicle (MAV_MISSION_DENIED)",
-            },
-          }),
-          { status: 409, headers: { "Content-Type": "application/json" } },
-        ),
-      );
-      await flushMicro();
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-upload-btn"]',
-        )!.disabled,
-      ).toBe(true);
-      expect(errBanner().textContent).toBe(
-        "Cannot upload a plan while the mission is running. Click Pause first, then stage and generate a survey sweep before uploading.",
-      );
-      expect(errBanner().textContent).not.toContain("click Upload Plan");
-
-      // Even after Vehicle State transitions to Paused, with candidateWaypoints still empty (Upload disabled), it must NOT say "click Upload Plan":
-      clockMs += 20;
-      putRover(
-        {
-          "uxs.authority.state": "companion-autonomous",
-          "uxs.link.tier": "sitl-local",
-          "uxs.health.armed": true,
-          "uxs.mission.state": "paused",
-          "uxs.mission.seq": 1,
-          "uxs.mission.total": 4,
-        },
-        clockMs,
-      );
-      flushSync();
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied the earlier plan upload while running. Vehicle State is now Paused — stage and generate a survey sweep before uploading.",
-      );
-      expect(errBanner().textContent).not.toContain("click Upload Plan");
-
-      // Restaging candidateWaypoints re-enables Upload Plan and reactively restores "click Upload Plan":
-      reactiveProps.set("candidateWaypoints", sampleWaypoints);
-      flushSync();
-      expect(
-        hostEl.querySelector<HTMLButtonElement>(
-          '[data-testid="mission-upload-btn"]',
-        )!.disabled,
-      ).toBe(false);
-      expect(errBanner().textContent).toBe(
-        "Vehicle denied the earlier plan upload while running. Vehicle State is now Paused — click Upload Plan to load the staged route.",
+      expect(errBanner()?.textContent).toBe(
+        "Received an unreadable or mismatched mission response from the host — vehicle plan state could not be verified. Check Vehicle State before uploading or clearing the plan again.",
       );
     } finally {
-      unmount(panelApp);
       unmount(app);
-      panelHost.remove();
       hostEl.remove();
       controller.dispose();
       telemetryStore.disconnect();

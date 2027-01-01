@@ -22,7 +22,6 @@
   import type { GeoCoord } from "$lib/director/annotations";
   import {
     type FleetFreshnessContext,
-    deriveControlButtonEnablement,
     doesVehicleCollide,
     formatVehicleTargetTag,
   } from "$lib/hud/view-model";
@@ -139,7 +138,6 @@
         readonly kind: "control";
         readonly source: MissionControlSource;
         readonly error: ControlErrorDetail;
-        readonly priorCommandId?: string | null;
       };
 
   interface DisabledReasonGroup {
@@ -386,16 +384,6 @@
           : null,
   );
 
-  const submittingMissionAction = $derived<
-    "mission-start" | "mission-pause" | "mission-continue" | null
-  >(
-    submittingActionForVehicle === "mission-start" ||
-      submittingActionForVehicle === "mission-pause" ||
-      submittingActionForVehicle === "mission-continue"
-      ? submittingActionForVehicle
-      : null,
-  );
-
   const hasInFlightCommandForVehicle = $derived(
     activeVkey === null
       ? false
@@ -432,38 +420,6 @@
         actuationController.latestCommand?.phase === "pending"),
   );
 
-  const panelButtonStates = $derived(
-    liveSafety
-      ? deriveControlButtonEnablement({
-          linkTier: liveSafety.linkTier,
-          canIssueStandardCommand: liveSafety.canIssueStandardCommand,
-          canEmergencyDisarm: liveSafety.canEmergencyDisarm,
-          authorityPreempted: liveSafety.isHardwarePreempted,
-          armed: liveSafety.armed,
-          isCommandPending: isAnyCommandPendingForVehicle,
-          submittingAction: submittingActionForVehicle,
-          signingMotionBlocked: signingGateReason !== null,
-        })
-      : null,
-  );
-
-  const effectiveLocalError = $derived.by<StoredDrawerError | null>(() => {
-    if (!localError) {
-      return null;
-    }
-    if (
-      localError.kind === "control" &&
-      localError.source !== "upload" &&
-      localError.source !== "clear" &&
-      localError.priorCommandId !== undefined &&
-      latestMissionCommand !== null &&
-      latestMissionCommand.id !== localError.priorCommandId
-    ) {
-      return null;
-    }
-    return localError;
-  });
-
   const hasStoredOrUploadedMission = $derived(
     committedWaypoints !== null ||
       (missionProgress?.hasMission === true &&
@@ -489,43 +445,43 @@
 
   function resolveSharedMotionDisabledReason(): string | null {
     if (!is2DSupportedDomain) {
-      return "2D survey missions support Rover and Surface Boat only — select a Rover or Surface Boat.";
+      return "2D survey missions support Rover and Surface Boat only.";
     }
     if (!isSitlLocal) {
       return `Mission execution requires a sitl-local link (current link: ${effectiveLinkTier ?? "unknown"}).`;
     }
     if (!liveSafety) {
-      return "Vehicle telemetry is not ready — wait for live vehicle state.";
+      return "Vehicle telemetry is not ready.";
     }
     if (liveSafety.linkLost) {
-      return "Vehicle telemetry link lost — wait for link recovery.";
+      return "Vehicle telemetry link is lost.";
     }
     if (liveSafety.authority === "direct-crsf-override") {
-      return "RC pilot override is active — return control to the ground station first.";
+      return "RC pilot override is active.";
     }
     if (liveSafety.authority === "mcu-failsafe") {
-      return "Vehicle failsafe is active — clear failsafe before running a mission.";
+      return "Vehicle failsafe is active.";
     }
     if (!liveSafety.canIssueStandardCommand || liveSafety.isHardwarePreempted) {
       return "Vehicle is unavailable for mission commands.";
     }
     if (inFlightTransfer === "upload") {
-      return "Plan upload in progress — wait for read-back confirmation.";
+      return "Plan upload is in progress.";
     }
     if (inFlightTransfer === "clear") {
-      return "Plan clear in progress — wait for confirmation.";
+      return "Plan clear is in progress.";
     }
     if (isAnyCommandPendingForVehicle) {
-      return "Command pending — wait for vehicle confirmation.";
+      return "Command pending — awaiting vehicle confirmation.";
     }
     if (signingGateReason !== null) {
       switch (signingGateReason) {
         case "status_pending":
-          return "Checking signed control warm-up — wait for status check.";
+          return "Checking signed control warm-up status.";
         case "warmup_holdoff":
-          return "Signed control 5-second warm-up active — wait for holdoff to finish.";
+          return "Signed control 5-second warm-up is active.";
         case "clock_sync_unlocked":
-          return "Vehicle clock sync is unlocked — wait for clock sync lock.";
+          return "Vehicle clock sync is unlocked.";
       }
     }
     return null;
@@ -542,30 +498,28 @@
   // !originAnchored, inFlightTransfer, or a pending mission-continue/start.
   const pauseDisabledReason = $derived.by<string | null>(() => {
     if (!is2DSupportedDomain) {
-      return "2D survey missions support Rover and Surface Boat only — select a Rover or Surface Boat.";
+      return "2D survey missions support Rover and Surface Boat only.";
     }
     if (!isSitlLocal) {
       return `Mission execution requires a sitl-local link (current link: ${effectiveLinkTier ?? "unknown"}).`;
     }
     if (!liveSafety) {
-      return "Vehicle telemetry is not ready — wait for live vehicle state.";
+      return "Vehicle telemetry is not ready.";
     }
     if (liveSafety.linkLost) {
-      return "Vehicle telemetry link lost — wait for link recovery.";
+      return "Vehicle telemetry link is lost.";
     }
     if (liveSafety.authority === "direct-crsf-override") {
-      return "RC pilot override is active — pilot holds control.";
+      return "RC pilot override is active.";
     }
     if (liveSafety.authority === "mcu-failsafe" && liveSafety.armed) {
-      return panelButtonStates?.disarm
-        ? "Vehicle failsafe is active — use emergency Disarm in Control Panel if needed."
-        : "Vehicle failsafe is active — mission commands are unavailable.";
+      return "Vehicle failsafe is active.";
     }
     if (!liveSafety.canIssueStandardCommand) {
       return "Vehicle is unavailable for mission commands.";
     }
     if (hasInFlightPauseForVehicle) {
-      return "Pause command pending — wait for vehicle confirmation.";
+      return "Pause command pending — awaiting vehicle confirmation.";
     }
     if (!(
       missionProgress?.state === "active" ||
@@ -576,9 +530,7 @@
         return "Mission is already paused.";
       }
       if (!hasStoredOrUploadedMission) {
-        return canUpload
-          ? "No mission plan loaded — click Upload Plan first."
-          : "No mission plan loaded — draw, generate, and upload a plan first.";
+        return "No mission plan is loaded.";
       }
       if (missionProgress?.state === "complete") {
         return "Mission is already complete.";
@@ -599,24 +551,13 @@
       !(committedWaypoints !== null && !committedProgressAttributed) &&
       missionProgress?.state === "active"
     ) {
-      return canPause
-        ? "Mission is already running — click Pause to hold position."
-        : "Mission is already running.";
+      return "Mission is already running.";
     }
     if (!hasStoredOrUploadedMission) {
-      if (!liveSafety?.armed) {
-        return panelButtonStates?.arm
-          ? "Vehicle is not armed and no plan is loaded — upload a survey plan and arm the vehicle in Control Panel first."
-          : "Vehicle is not armed and no plan is loaded — upload a survey plan and wait until the vehicle is armed first.";
-      }
-      return canUpload
-        ? "No mission plan loaded — click Upload Plan first."
-        : "No mission plan loaded — draw, generate, and upload a plan first.";
+      return "No mission plan is loaded.";
     }
     if (!liveSafety?.armed) {
-      return panelButtonStates?.arm
-        ? "Vehicle is not armed — arm the vehicle in Control Panel first."
-        : "Vehicle is not armed — wait until arming is available in Control Panel.";
+      return "Vehicle is not armed.";
     }
     return null;
   });
@@ -628,47 +569,23 @@
     if (sharedReason !== null) {
       return sharedReason;
     }
-    const armAdvice = panelButtonStates?.arm
-      ? "arm the vehicle in Control Panel first."
-      : "wait until arming is available in Control Panel.";
     if (!isPausedOnCurrentPlan) {
       if (missionProgress?.state === "active") {
-        return canPause
-          ? "Mission is already running — click Pause to hold position."
-          : "Mission is already running.";
+        return "Mission is already running.";
       }
       if (!hasStoredOrUploadedMission) {
-        if (!liveSafety?.armed) {
-          return panelButtonStates?.arm
-            ? "Vehicle is not armed and no plan is loaded — upload a survey plan and arm the vehicle in Control Panel first."
-            : "Vehicle is not armed and no plan is loaded — upload a survey plan and wait until the vehicle is armed first.";
-        }
-        return canUpload
-          ? "No mission plan loaded — click Upload Plan first."
-          : "No mission plan loaded — draw, generate, and upload a plan first.";
+        return "No mission plan is loaded.";
       }
-      if (!liveSafety?.armed) {
-        if (committedWaypoints !== null && !committedProgressAttributed) {
-          return `New plan uploaded and vehicle is not armed — ${armAdvice}`;
-        }
-        if (missionProgress?.state === "complete") {
-          return `Mission is complete and vehicle is not armed — ${armAdvice}`;
-        }
-        return `Mission is not paused and vehicle is not armed — ${armAdvice}`;
+      if (committedWaypoints !== null && !committedProgressAttributed) {
+        return "A new mission plan is loaded and has not been started.";
       }
-      if (canStart) {
-        if (committedWaypoints !== null && !committedProgressAttributed) {
-          return "New plan uploaded — click Start to run from WP 1.";
-        }
-        if (missionProgress?.state === "complete") {
-          return "Mission is complete — click Start to run again from WP 1.";
-        }
-        return "Mission is not paused — click Start to begin from WP 1.";
+      if (missionProgress?.state === "complete") {
+        return "Mission is already complete.";
       }
-      return "Mission is not paused — check Vehicle State before starting.";
+      return "Mission is not paused.";
     }
     if (!liveSafety?.armed) {
-      return `Vehicle is not armed — ${armAdvice}`;
+      return "Vehicle is not armed.";
     }
     return null;
   });
@@ -680,7 +597,7 @@
   // surfaces the vehicle's 409 MAV_MISSION_DENIED rejection banner.
   const clearPlanDisabledReason = $derived.by<string | null>(() => {
     if (!is2DSupportedDomain) {
-      return "2D survey missions support Rover and Surface Boat only — select a Rover or Surface Boat.";
+      return "2D survey missions support Rover and Surface Boat only.";
     }
     if (!isSitlLocal) {
       return `Mission execution requires a sitl-local link (current link: ${effectiveLinkTier ?? "unknown"}).`;
@@ -689,10 +606,10 @@
       return "Plan clear is unavailable on this control client.";
     }
     if (inFlightTransfer === "clear") {
-      return "Plan clear in progress — wait for confirmation.";
+      return "Plan clear is in progress.";
     }
     if (inFlightTransfer === "upload") {
-      return "Plan upload in progress — wait for read-back confirmation.";
+      return "Plan upload is in progress.";
     }
     if (!(
       committedWaypoints !== null ||
@@ -764,108 +681,26 @@
     }
   }
 
-  function joinNaturalOptions(options: readonly string[]): string {
-    if (options.length <= 1) {
-      return options[0] ?? "";
+  function formatExecutionRejectedOrInterruptedText(
+    action: "mission-start" | "mission-pause" | "mission-continue",
+    whatHappened: string,
+  ): string {
+    if (action === "mission-pause") {
+      return `${whatHappened}. The vehicle may still be moving. Check Vehicle State and motion on the HUD, and use any available stop control if it must stop.`;
     }
-    if (options.length === 2) {
-      return `${options[0]} or ${options[1]}`;
-    }
-    return `${options.slice(0, -1).join(", ")}, or ${options[options.length - 1]}`;
+    return `${whatHappened}. Check Vehicle State and the reasons shown under the mission controls before trying again.`;
   }
 
-  const isMissionStillRunning = $derived(
-    missionProgress?.state === "active" || hasPendingStartOrContinue,
-  );
-
-  const isPausePending = $derived(
-    hasInFlightPauseForVehicle ||
-      (latestMissionCommand?.action === "mission-pause" &&
-        latestMissionCommand.phase === "pending"),
-  );
-
-  function describeStopNextSteps(): string {
-    const stopOptions: string[] = [];
-    if (canPause) {
-      stopOptions.push("click Pause");
-    }
-    if (panelButtonStates?.holdPosition) {
-      stopOptions.push("use Hold Position in Control Panel");
-    }
-    if (panelButtonStates?.disarm) {
-      stopOptions.push("use Disarm in Control Panel");
-    }
-    if (stopOptions.length > 0) {
-      return `Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD — ${joinNaturalOptions(stopOptions)} if an immediate stop is needed.`;
-    }
-    return `Check Vehicle State (${missionStateLabel}), vehicle motion on the HUD, and link or authority status before sending another command.`;
-  }
-
-  function describeAvailableMissionNextSteps(): string {
-    if (!isMissionEligible) {
-      return `Vehicle State is ${missionStateLabel} — mission controls are unavailable on this vehicle or link tier (see reason above).`;
-    }
-    if (isPausedOnCurrentPlan) {
-      const actions: string[] = [];
-      if (canResume) {
-        actions.push("click Resume to continue");
-      }
-      if (canStart) {
-        actions.push("open Restart mission… to restart from WP 1");
-      }
-      if (canClearPlan) {
-        actions.push("click Clear Plan to remove the route");
-      }
-      if (actions.length > 0) {
-        return `Vehicle State is Paused — ${joinNaturalOptions(actions)}.`;
-      }
-      if (!liveSafety?.armed) {
-        return panelButtonStates?.arm
-          ? "Vehicle State is Paused — arm the vehicle in Control Panel before continuing."
-          : "Vehicle State is Paused — check disabled action reasons above and Control Panel readiness before continuing.";
-      }
-      return "Vehicle State is Paused — check disabled action reasons above before continuing.";
-    }
-    if (canPause && !canStart) {
-      return `Vehicle State is ${missionStateLabel} — monitor waypoint progress or click Pause to hold position.`;
-    }
-    if (canStart) {
-      const actions: string[] = ["click Start to run from WP 1"];
-      if (canPause) {
-        actions.push("click Pause to hold position");
-      }
-      if (canClearPlan) {
-        actions.push("click Clear Plan to remove the route");
-      }
-      if (committedWaypoints !== null && !committedProgressAttributed) {
-        return `Replacement plan uploaded (Vehicle State: ${missionStateLabel}) — ${joinNaturalOptions(actions)}.`;
-      }
-      return `Vehicle State is ${missionStateLabel} — ${joinNaturalOptions(actions)}.`;
-    }
-    if (!hasStoredOrUploadedMission) {
-      if (canUpload) {
-        if (!liveSafety?.armed) {
-          return panelButtonStates?.arm
-            ? `Vehicle State is ${missionStateLabel} — click Upload Plan to load the staged route, and arm the vehicle in Control Panel before starting.`
-            : `Vehicle State is ${missionStateLabel} — click Upload Plan to load the staged route, and check disabled action reasons above before starting.`;
-        }
-        return `Vehicle State is ${missionStateLabel} — click Upload Plan to load the staged route.`;
-      }
-      if (!liveSafety?.armed && panelButtonStates?.arm) {
-        return `Vehicle State is ${missionStateLabel} — draw, generate, and upload a survey plan and arm the vehicle in Control Panel before starting.`;
-      }
-      return `Vehicle State is ${missionStateLabel} — draw, generate, and upload a survey plan to run a mission.`;
-    }
-    if (!liveSafety?.armed) {
-      if (panelButtonStates?.arm) {
-        return `Vehicle State is ${missionStateLabel} — arm the vehicle in Control Panel before starting${canClearPlan ? ", or click Clear Plan to remove the route" : ""}.`;
-      }
-      return `Vehicle State is ${missionStateLabel} — check disabled action reasons above and Control Panel readiness before starting${canClearPlan ? ", or click Clear Plan to remove the route" : ""}.`;
-    }
-    if (canClearPlan) {
-      return `Vehicle State is ${missionStateLabel} — check disabled action reasons above, or click Clear Plan to remove the route.`;
-    }
-    return `Check Vehicle State (${missionStateLabel}) and disabled action reasons above before acting.`;
+  function formatExecutionUnknownOutcomeText(
+    action: "mission-start" | "mission-pause" | "mission-continue",
+    whatHappened: string,
+  ): string {
+    const actionLabel = formatMissionActionName(action);
+    const pauseTail =
+      action === "mission-pause"
+        ? " Use any available stop control if it must stop."
+        : "";
+    return `${whatHappened}. ${actionLabel} may have reached the vehicle. Check Vehicle State and motion on the HUD before sending another command.${pauseTail}`;
   }
 
   function formatMissionControlError(
@@ -873,8 +708,10 @@
     err: ControlErrorDetail,
   ): DrawerErrorBanner {
     const rawTitle = `${err.message} (${err.code})`;
-    const isTransfer = source === "upload" || source === "clear";
-    const execLabel = isTransfer ? null : formatMissionActionName(source);
+    const execAction =
+      source === "upload" || source === "clear" ? null : source;
+    const execLabel =
+      execAction !== null ? formatMissionActionName(execAction) : null;
 
     if (
       err.code === "malformed_response" ||
@@ -882,14 +719,17 @@
       err.code === "http_200" ||
       (err.status >= 200 && err.status < 300)
     ) {
-      if (execLabel !== null) {
+      if (execAction !== null && execLabel !== null) {
         return {
-          text: `Received an unreadable host response for ${execLabel} — command delivery could not be verified and the vehicle may already be acting on it. Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command.`,
+          text: formatExecutionUnknownOutcomeText(
+            execAction,
+            `Received an unreadable host response for ${execLabel}`,
+          ),
           rawTitle,
         };
       }
       return {
-        text: `Received an unreadable or mismatched mission response from the host — vehicle plan state could not be verified. Check Vehicle State (${missionStateLabel}) before uploading or clearing the plan again.`,
+        text: "Received an unreadable or mismatched mission response from the host — vehicle plan state could not be verified. Check Vehicle State before uploading or clearing the plan again.",
         rawTitle,
       };
     }
@@ -899,113 +739,55 @@
       err.code === "transport_unavailable" ||
       err.status === 0
     ) {
-      if (execLabel !== null) {
+      if (execAction !== null && execLabel !== null) {
         return {
-          text:
+          text: formatExecutionUnknownOutcomeText(
+            execAction,
             err.code === "transport_unavailable"
-              ? `Control link transport failed while sending ${execLabel} — command delivery could not be verified. Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command.`
-              : `Lost connection or reply while sending ${execLabel} — the command may already have reached the vehicle. Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command.`,
+              ? `Control link transport failed while sending ${execLabel}`
+              : `Lost connection or reply while sending ${execLabel}`,
+          ),
           rawTitle,
         };
       }
       return {
-        text: `Connection to the control service failed during plan ${source} — vehicle plan state could not be verified. Check Vehicle State (${missionStateLabel}) once connectivity recovers before uploading or clearing the plan.`,
+        text: `Connection to the control service failed during plan ${source} — vehicle plan state could not be verified. Check Vehicle State once connectivity recovers before uploading or clearing the plan.`,
         rawTitle,
       };
     }
 
     if (err.code === "mission_commit_unknown") {
-      if (execLabel !== null) {
+      if (execAction !== null && execLabel !== null) {
         return {
-          text: `${execLabel} timed out before confirmation — command outcome is uncertain. Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command.`,
+          text: formatExecutionUnknownOutcomeText(
+            execAction,
+            `${execLabel} timed out before confirmation`,
+          ),
           rawTitle,
         };
       }
       return {
         text:
           source === "clear"
-            ? `Plan clear timed out before read-back confirmation — vehicle plan state is uncertain. Check Vehicle State (${missionStateLabel})${isMissionStillRunning ? (canPause ? ", click Pause if running," : ", wait for Vehicle State to leave Active,") : ""} before clearing the plan again.`
-            : `Plan upload timed out before read-back confirmation — vehicle plan state is uncertain. Check Vehicle State (${missionStateLabel}) once the link is steady before uploading the plan again.`,
+            ? "Plan clear timed out before read-back confirmation. The stored plan is uncertain. Check Vehicle State, and make sure the mission is not Active, before clearing again."
+            : "Plan upload timed out before read-back confirmation. The stored plan is uncertain. Check Vehicle State once the link is steady before uploading the plan again.",
         rawTitle,
       };
     }
 
     switch (err.code) {
       case "mission_denied":
-        if (source === "clear") {
-          if (isMissionStillRunning) {
-            if (canPause && canClearPlan) {
-              return {
-                text: "Cannot clear the plan while the mission is running. Click Pause first, then click Clear Plan.",
-                rawTitle,
-              };
-            }
-            if (canPause) {
-              return {
-                text: "Cannot clear the plan while the mission is running. Click Pause first and wait for Vehicle State to leave Active before clearing the plan.",
-                rawTitle,
-              };
-            }
-            if (isPausePending) {
-              return {
-                text: "Cannot clear the plan while the mission is running. Pause is pending — wait for Vehicle State to leave Active before clearing the plan.",
-                rawTitle,
-              };
-            }
-            return {
-              text: "Cannot clear the plan while the mission is running, and Pause is currently unavailable. Wait for Vehicle State to leave Active before clearing the plan.",
-              rawTitle,
-            };
-          }
-          if (canClearPlan) {
-            return {
-              text: `Vehicle denied the earlier plan clear while running. Vehicle State is now ${missionStateLabel} — click Clear Plan to remove the route.`,
-              rawTitle,
-            };
-          }
+        if (source === "clear" || source === "upload") {
           return {
-            text: `Vehicle denied the earlier plan clear while running. Check Vehicle State (${missionStateLabel}) before clearing the plan.`,
-            rawTitle,
-          };
-        }
-        if (source === "upload") {
-          if (isMissionStillRunning) {
-            if (canPause && canUpload) {
-              return {
-                text: "Cannot upload a plan while the mission is running. Click Pause first, then click Upload Plan.",
-                rawTitle,
-              };
-            }
-            if (canPause) {
-              return {
-                text: "Cannot upload a plan while the mission is running. Click Pause first, then stage and generate a survey sweep before uploading.",
-                rawTitle,
-              };
-            }
-            if (isPausePending) {
-              return {
-                text: "Cannot upload a plan while the mission is running. Pause is pending — wait for Vehicle State to leave Active before uploading a plan.",
-                rawTitle,
-              };
-            }
-            return {
-              text: "Cannot upload a plan while the mission is running, and Pause is currently unavailable. Wait for Vehicle State to leave Active before uploading a plan.",
-              rawTitle,
-            };
-          }
-          if (canUpload) {
-            return {
-              text: `Vehicle denied the earlier plan upload while running. Vehicle State is now ${missionStateLabel} — click Upload Plan to load the staged route.`,
-              rawTitle,
-            };
-          }
-          return {
-            text: `Vehicle denied the earlier plan upload while running. Vehicle State is now ${missionStateLabel} — stage and generate a survey sweep before uploading.`,
+            text: `Vehicle denied the plan ${source}. A running mission must be paused first. Once Vehicle State is no longer Active, try the ${source} again.`,
             rawTitle,
           };
         }
         return {
-          text: `Vehicle denied ${execLabel ?? "the mission request"}. ${execLabel === "Pause" ? describeStopNextSteps() : describeAvailableMissionNextSteps()}`,
+          text: formatExecutionRejectedOrInterruptedText(
+            execAction ?? "mission-pause",
+            `Vehicle denied ${execLabel ?? "Pause"}`,
+          ),
           rawTitle,
         };
       case "mission_transfer_in_flight":
@@ -1013,39 +795,13 @@
           text: "Another plan transfer is already in progress on this vehicle. Wait for it to finish and check Vehicle State before acting.",
           rawTitle,
         };
-      case "mission_cancelled":
-        if (isMissionStillRunning) {
-          if (canPause) {
-            return {
-              text: "Plan transfer was cancelled because a mission started on the vehicle. Click Pause and wait for Vehicle State to leave Active before retrying the transfer.",
-              rawTitle,
-            };
-          }
-          if (isPausePending) {
-            return {
-              text: "Plan transfer was cancelled because a mission started on the vehicle. Pause is pending — wait for Vehicle State to leave Active before retrying the transfer.",
-              rawTitle,
-            };
-          }
-          return {
-            text: "Plan transfer was cancelled because a mission started on the vehicle. Wait for Vehicle State to leave Active before retrying the transfer.",
-            rawTitle,
-          };
-        }
-        if (source === "upload") {
-          return {
-            text: canUpload
-              ? `Plan upload was cancelled earlier while running. Vehicle State is now ${missionStateLabel} — click Upload Plan to load the staged route.`
-              : `Plan upload was cancelled earlier while running. Vehicle State is now ${missionStateLabel} — stage and generate a survey sweep before uploading.`,
-            rawTitle,
-          };
-        }
+      case "mission_cancelled": {
+        const transferKind = source === "upload" ? "upload" : "clear";
         return {
-          text: canClearPlan
-            ? `Plan clear was cancelled earlier while running. Vehicle State is now ${missionStateLabel} — click Clear Plan to remove the route.`
-            : `Plan clear was cancelled earlier while running. Check Vehicle State (${missionStateLabel}) before clearing the plan.`,
+          text: `Plan ${transferKind} was cancelled because a mission started on the vehicle. A running mission must be paused first. Once Vehicle State is no longer Active, try the ${transferKind} again.`,
           rawTitle,
         };
+      }
       case "mission_no_space":
       case "mission_count_exceeds_limit":
         return {
@@ -1103,9 +859,7 @@
         };
       case "vehicle_disarmed":
         return {
-          text: panelButtonStates?.arm
-            ? "Vehicle was not armed. Arm the vehicle in Control Panel and check Vehicle State before starting or resuming."
-            : "Vehicle was not armed. Check Vehicle State and Control Panel readiness until the vehicle is armed before starting or resuming.",
+          text: "The vehicle is not armed. It must be armed before a mission can start or resume.",
           rawTitle,
         };
       case "invalid_json":
@@ -1121,14 +875,17 @@
           rawTitle,
         };
       default:
-        if (execLabel !== null) {
+        if (execAction !== null && execLabel !== null) {
           return {
-            text: `Could not verify ${execLabel} outcome from the host. Check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command.`,
+            text: formatExecutionUnknownOutcomeText(
+              execAction,
+              `Could not verify ${execLabel} outcome from the host`,
+            ),
             rawTitle,
           };
         }
         return {
-          text: `Plan ${source} could not be verified. Check Vehicle State (${missionStateLabel}) before uploading or clearing the plan again.`,
+          text: `Plan ${source} could not be verified. Check Vehicle State before uploading or clearing the plan again.`,
           rawTitle,
         };
     }
@@ -1147,64 +904,44 @@
         ? rec.action
         : "mission-pause";
     const actionLabel = formatMissionActionName(action);
-    let rejectionLead: string;
+    let whatHappened: string;
     if (rec.ackResult === 1) {
-      rejectionLead = `Vehicle temporarily rejected ${actionLabel}.`;
+      whatHappened = `Vehicle temporarily rejected ${actionLabel}`;
     } else if (rec.ackResult === 3) {
-      rejectionLead = `Vehicle reported ${actionLabel} unsupported.`;
+      whatHappened = `Vehicle reported ${actionLabel} unsupported`;
     } else if (rec.ackResult === 4) {
-      rejectionLead = `Vehicle failed to execute ${actionLabel}.`;
+      whatHappened = `Vehicle failed to execute ${actionLabel}`;
     } else {
-      rejectionLead = `Vehicle denied ${actionLabel}.`;
+      whatHappened = `Vehicle denied ${actionLabel}`;
     }
-    const nextStep =
-      action === "mission-pause"
-        ? describeStopNextSteps()
-        : describeAvailableMissionNextSteps();
     return {
-      text: `${rejectionLead} ${nextStep}`,
+      text: formatExecutionRejectedOrInterruptedText(action, whatHappened),
       rawTitle,
     };
   }
 
   const activeErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
-    if (effectiveLocalError) {
-      if (effectiveLocalError.kind === "validation") {
+    if (localError) {
+      if (localError.kind === "validation") {
         return {
-          text: effectiveLocalError.text,
-          ...(effectiveLocalError.rawTitle !== undefined
-            ? { rawTitle: effectiveLocalError.rawTitle }
+          text: localError.text,
+          ...(localError.rawTitle !== undefined
+            ? { rawTitle: localError.rawTitle }
             : {}),
         };
       }
-      return formatMissionControlError(
-        effectiveLocalError.source,
-        effectiveLocalError.error,
-      );
+      return formatMissionControlError(localError.source, localError.error);
     }
-    if (
-      submittingMissionAction === null &&
-      latestMissionCommand?.phase === "rejected"
-    ) {
+    if (latestMissionCommand?.phase === "rejected") {
       return formatRejectedMissionCommand(latestMissionCommand);
     }
     return null;
   });
 
-  const hasActiveExecutionControlError = $derived(
-    effectiveLocalError !== null &&
-      effectiveLocalError.kind === "control" &&
-      effectiveLocalError.source !== "upload" &&
-      effectiveLocalError.source !== "clear",
-  );
-
   const formattedCommitUnknownBanner = $derived.by<{
     readonly text: string;
     readonly rawTitle: string;
   } | null>(() => {
-    if (submittingMissionAction !== null || hasActiveExecutionControlError) {
-      return null;
-    }
     const rec = latestMissionCommand;
     if (!rec || rec.phase !== "commit_unknown") {
       return null;
@@ -1219,12 +956,8 @@
     const rawTitle = rec.detail
       ? `${rec.action}: ${rec.phase} (${rec.detail})`
       : `${rec.action}: ${rec.phase}`;
-    const stopTail =
-      action === "mission-pause" && panelButtonStates?.holdPosition
-        ? ", or use Hold Position in Control Panel if an immediate stop is needed"
-        : "";
     return {
-      text: `${COMMIT_UNKNOWN_BANNER_TEXT} No confirmation arrived for ${actionLabel} — check Vehicle State (${missionStateLabel}) and vehicle motion on the HUD before sending another command${stopTail}.`,
+      text: `${COMMIT_UNKNOWN_BANNER_TEXT} ${formatExecutionUnknownOutcomeText(action, `No confirmation arrived for ${actionLabel}`)}`,
       rawTitle,
     };
   });
@@ -1233,27 +966,8 @@
     readonly text: string;
     readonly rawTitle: string;
   } | null>(() => {
-    if (submittingMissionAction !== null) {
-      const submittingLabel = formatMissionActionName(submittingMissionAction);
-      const rawTitle = `${submittingMissionAction}: pending`;
-      if (submittingMissionAction === "mission-pause") {
-        return {
-          text: "Pause command sent — waiting for vehicle confirmation. Check Vehicle State and vehicle motion on the HUD.",
-          rawTitle,
-        };
-      }
-      return {
-        text: canPause
-          ? `${submittingLabel} command sent — waiting for vehicle confirmation, or click Pause to stop.`
-          : `${submittingLabel} command sent — waiting for vehicle confirmation. Check Vehicle State on the drawer and HUD.`,
-        rawTitle,
-      };
-    }
     const rec = latestMissionCommand;
     if (!rec || rec.phase === "rejected" || rec.phase === "commit_unknown") {
-      return null;
-    }
-    if (effectiveLocalError !== null && rec.phase !== "pending") {
       return null;
     }
     const action =
@@ -1268,46 +982,32 @@
       : `${rec.action}: ${rec.phase}`;
 
     if (rec.phase === "pending") {
-      if (action === "mission-pause") {
-        return {
-          text: "Pause command sent — waiting for vehicle confirmation. Check Vehicle State and vehicle motion on the HUD.",
-          rawTitle,
-        };
-      }
       return {
-        text: canPause
-          ? `${actionLabel} command sent — waiting for vehicle confirmation, or click Pause to stop.`
-          : `${actionLabel} command sent — waiting for vehicle confirmation. Check Vehicle State on the drawer and HUD.`,
+        text: `${actionLabel} sent. Wait for the vehicle to confirm it.`,
         rawTitle,
       };
     }
 
     if (rec.phase === "preempted") {
       const detail = rec.detail ?? "";
-      let interruptionLead: string;
+      let whatHappened: string;
       if (/link[ _-]lost|link loss/i.test(detail)) {
-        interruptionLead = `${actionLabel} command was interrupted by telemetry link loss before confirmation.`;
+        whatHappened = `${actionLabel} command was interrupted by telemetry link loss before confirmation`;
       } else if (/superseded/i.test(detail)) {
-        interruptionLead = `${actionLabel} command was superseded before confirmation.`;
+        whatHappened = `${actionLabel} command was superseded before confirmation`;
       } else if (/preempted by/i.test(detail)) {
-        interruptionLead = `${actionLabel} command was interrupted by a control authority change before confirmation.`;
+        whatHappened = `${actionLabel} command was interrupted by a control authority change before confirmation`;
       } else {
-        interruptionLead = `${actionLabel} command was interrupted before confirmation.`;
+        whatHappened = `${actionLabel} command was interrupted before confirmation`;
       }
-      const nextStep =
-        action === "mission-pause"
-          ? describeStopNextSteps()
-          : describeAvailableMissionNextSteps();
       return {
-        text: `${interruptionLead} ${nextStep}`,
+        text: formatExecutionRejectedOrInterruptedText(action, whatHappened),
         rawTitle,
       };
     }
 
-    const receiptVerb =
-      rec.ackResult === 0 ? "accepted by vehicle" : "confirmed";
     return {
-      text: `${actionLabel} command ${receiptVerb}. ${describeAvailableMissionNextSteps()}`,
+      text: `Last confirmed command: ${actionLabel}. Check Vehicle State for what the mission is doing now.`,
       rawTitle,
     };
   });
@@ -1647,7 +1347,6 @@
       return;
     }
     const targetKey = activeVkey;
-    const priorCommandId = latestMissionCommand?.id ?? null;
     errorByKey.delete(targetKey);
     const resp = await actuationController.sendDiscreteCommand(
       commandableVehicle,
@@ -1656,9 +1355,11 @@
       freshnessContext,
     );
     if (!resp.ok) {
+      const existing = errorByKey.get(targetKey);
       if (
-        activeVkey === targetKey &&
-        (latestMissionCommand?.id ?? null) !== priorCommandId
+        action !== "mission-pause" &&
+        existing?.kind === "control" &&
+        existing.source === "mission-pause"
       ) {
         return;
       }
@@ -1666,7 +1367,6 @@
         kind: "control",
         source: action,
         error: resp.error,
-        priorCommandId,
       });
     }
   }
