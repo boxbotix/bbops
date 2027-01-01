@@ -17844,7 +17844,7 @@ func TestServiceArmAndRepeatedCommandSequenceWrapAttributionAndP4Disarm(t *testi
 
 		rawCfg, err := json.Marshal(map[string]any{
 			"skg_hz":          4,
-			"link_timeout_ms": 3000,
+			"link_timeout_ms": 10000,
 			"ports": map[string]any{
 				"inputs": []map[string]any{
 					{

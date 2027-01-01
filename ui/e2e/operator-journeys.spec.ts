@@ -1993,6 +1993,35 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("armed-badge")).toHaveText("ARMED");
 
     const priorP4DisarmId = await readCurrentCommandId(cmdStatus);
+    await page.evaluate((priorId) => {
+      const w = window as unknown as {
+        __p4DisarmPhases?: string[];
+        __p4DisarmObs?: MutationObserver;
+      };
+      w.__p4DisarmPhases = [];
+      const record = (): void => {
+        const el = document.querySelector(
+          '[data-testid="control-command-status"]',
+        );
+        if (!el) {
+          return;
+        }
+        const id = el.getAttribute("data-command-id");
+        const phase = el.getAttribute("data-phase");
+        if (id && id !== priorId && phase) {
+          w.__p4DisarmPhases!.push(phase);
+        }
+      };
+      record();
+      const obs = new MutationObserver(record);
+      obs.observe(document.body, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["data-command-id", "data-phase"],
+      });
+      w.__p4DisarmObs = obs;
+    }, priorP4DisarmId);
     await disarmBtn.hover();
     await page.mouse.down();
     await expect(disarmBtn).toHaveAttribute("data-holding", "true");
@@ -2007,6 +2036,15 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       seenCommandIds,
       "confirmed",
     );
+    const observedP4DisarmPhases = await page.evaluate(() => {
+      const w = window as unknown as {
+        __p4DisarmPhases?: string[];
+        __p4DisarmObs?: MutationObserver;
+      };
+      w.__p4DisarmObs?.disconnect();
+      return w.__p4DisarmPhases ?? [];
+    });
+    expect(observedP4DisarmPhases).not.toContain("preempted");
     expect(commandPosts).toHaveLength(3);
     expect(commandPosts[2]).toMatchObject({
       sysid: 1,
