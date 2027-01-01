@@ -199,6 +199,7 @@ type ActuationTarget struct {
 	LatestHeartbeatReceiptRev uint64
 	LinkEpoch                 uint64
 	PacketOrder               uint64
+	SeqGapCount               uint64
 	LastInboundSigTimestamp   uint64
 	LastAckOrder              uint64
 	LastAckSeq                uint64
@@ -337,6 +338,7 @@ type vehicleSession struct {
 	hasSeqStream                    bool
 	lastStreamSeq                   uint8
 	seqStreamPos                    uint64
+	seqGapCount                     uint64
 	lastInboundSigTs                uint64
 	hasPendingGap                   bool
 	pendingGapSeq                   uint8
@@ -827,12 +829,16 @@ func (s *vehicleSession) advanceTelemetrySeq(seq uint8, isHeartbeat bool) {
 		return
 	}
 	if delta <= 64 {
+		if delta > 1 {
+			s.seqGapCount++
+		}
 		s.seqStreamPos += uint64(delta)
 		s.lastStreamSeq = seq
 		s.seenSeqOrder[seq] = s.seqStreamPos
 		return
 	}
 	if s.isUnconfirmedGapDelta(seq, delta, isHeartbeat) {
+		s.seqGapCount++
 		s.hasPendingGap = true
 		s.pendingGapSeq = seq
 		s.pendingGapOrder = s.seqStreamPos + uint64(delta)
@@ -990,6 +996,7 @@ func (s *vehicleSession) recordAcceptedPacket(seq uint8, msgID uint32, peer neti
 		s.hasLifePendingGap = false
 		s.hasSeqStream = false
 		s.seqStreamPos = 0
+		s.seqGapCount = 0
 		s.clearPendingGap()
 		s.lastAckOrder = 0
 		s.lastAckSeq = 0
@@ -2446,10 +2453,14 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 	wasLost := sess.linkLost
 	var events []TransitionEvent
 	urgent := false
-	var candPos uint64
+	var candPos, prevStreamPos uint64
+	var hadSeqStream, hadPendingGap bool
 	var advanceHead, setGap, recordAckSlot, isDupAck, ackUncertain bool
 	if !wasLost {
 		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+		hadSeqStream = sess.hasSeqStream
+		hadPendingGap = sess.hasPendingGap
+		prevStreamPos = sess.seqStreamPos
 		candPos, advanceHead, setGap, recordAckSlot, isDupAck, ackUncertain = sess.evaluateCommandAckSeq(seq, msg)
 	}
 	expireStaleMissionLocked(sess, wallUTC, monoSample)
@@ -2483,6 +2494,9 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 			Events:        events,
 			UrgentSKGSync: urgent,
 		}
+	}
+	if !wasLost && hadSeqStream && ((setGap && !hadPendingGap) || (advanceHead && candPos > prevStreamPos+1)) {
+		sess.seqGapCount++
 	}
 	if setGap {
 		if !sess.hasPendingGap {
@@ -3299,6 +3313,7 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 	sess.hasLifePendingGap = false
 	sess.hasSeqStream = false
 	sess.seqStreamPos = 0
+	sess.seqGapCount = 0
 	sess.clearPendingGap()
 	sess.lastAckOrder = 0
 	sess.lastAckSeq = 0
@@ -3474,6 +3489,7 @@ func (t *Tracker) buildActuationTargetLocked(sysid uint8, sess *vehicleSession) 
 		LatestHeartbeatReceiptRev: sess.hbReceiptSeq,
 		LinkEpoch:                 sess.linkEpoch,
 		PacketOrder:               sess.seqStreamPos,
+		SeqGapCount:               sess.seqGapCount,
 		LastInboundSigTimestamp:   sess.lastInboundSigTs,
 		LastAckOrder:              uint64(sess.lastAckOrder),
 		LastAckSeq:                sess.lastAckSeq,
