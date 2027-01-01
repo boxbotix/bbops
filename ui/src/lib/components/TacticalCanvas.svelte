@@ -3919,7 +3919,7 @@
       if (
         target instanceof HTMLElement &&
         target.closest(
-          ".layers-view-drawer, .optics-drawer, .whiteboard-drawer, .copilot-drawer, .mission-drawer",
+          ".layers-view-drawer, .optics-drawer, .whiteboard-drawer, .copilot-drawer",
         )
       ) {
         target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -3927,6 +3927,36 @@
     }}
   >
     <div class="viewport-toolbar-row" onfocusin={handleToolbarRowFocusIn}>
+      {#if !videoPrimary && actuationController}
+        <div class="chip-group">
+          <button
+            bind:this={missionToggleEl}
+            type="button"
+            class="chip"
+            data-testid="mission-drawer-toggle"
+            aria-expanded={missionDrawerOpen}
+            aria-controls="{instanceId}-mission-drawer"
+            aria-pressed={missionDrawerOpen || missionDrawActive}
+            title="Open 2D SITL mission planning, convex lawnmower survey generator, and live mission controls"
+            onclick={() => {
+              const next = !missionDrawerOpen;
+              missionDrawerOpen = next;
+              if (next) {
+                layersDrawerOpen = false;
+                opticsDrawerOpen = false;
+                whiteboardDrawerOpen = false;
+                copilotDrawerOpen = false;
+              } else {
+                missionDrawActive = false;
+              }
+            }}
+            onkeydown={handleMissionEscapeKeydown}
+          >
+            Mission
+          </button>
+        </div>
+      {/if}
+
       {#if !videoPrimary}
         <div class="chip-group" role="group" aria-label="Camera tracking">
           <button
@@ -4289,33 +4319,6 @@
           >
             Copilot
           </button>
-          {#if actuationController}
-            <button
-              bind:this={missionToggleEl}
-              type="button"
-              class="chip"
-              data-testid="mission-drawer-toggle"
-              aria-expanded={missionDrawerOpen}
-              aria-controls="{instanceId}-mission-drawer"
-              aria-pressed={missionDrawerOpen || missionDrawActive}
-              title="Open 2D SITL mission planning, convex lawnmower survey generator, and live mission controls"
-              onclick={() => {
-                const next = !missionDrawerOpen;
-                missionDrawerOpen = next;
-                if (next) {
-                  layersDrawerOpen = false;
-                  opticsDrawerOpen = false;
-                  whiteboardDrawerOpen = false;
-                  copilotDrawerOpen = false;
-                } else {
-                  missionDrawActive = false;
-                }
-              }}
-              onkeydown={handleMissionEscapeKeydown}
-            >
-              Mission
-            </button>
-          {/if}
         {/if}
       </div>
     </div>
@@ -4588,6 +4591,7 @@
 <style>
   .tactical-viewport {
     position: relative;
+    flex: 1 1 auto;
     width: 100%;
     height: 100%;
     min-height: 240px;
@@ -4908,6 +4912,49 @@
         )
       );
       overflow-y: auto;
+    }
+  }
+
+  @media (max-width: 480px), (max-height: 540px) {
+    .tactical-viewport .viewport-toolbar :global(.mission-drawer.draw-active),
+    .tactical-viewport.has-floating-corridor
+      .viewport-toolbar
+      :global(.mission-drawer.draw-active) {
+      padding-block: 6px;
+      max-height: min(
+        88px,
+        max(
+          56px,
+          calc(
+            (
+                var(--tactical-canvas-h, 240px) -
+                  var(--tactical-toolbar-bottom, 58px) - 12px
+              ) *
+              0.48
+          )
+        )
+      );
+    }
+
+    .tactical-viewport
+      .viewport-toolbar
+      :global(.mission-drawer.draw-active.pause-pinned),
+    .tactical-viewport.has-floating-corridor
+      .viewport-toolbar
+      :global(.mission-drawer.draw-active.pause-pinned) {
+      max-height: min(
+        134px,
+        max(
+          116px,
+          calc(
+            (
+                var(--tactical-canvas-h, 240px) -
+                  var(--tactical-toolbar-bottom, 58px) - 12px
+              ) *
+              0.56
+          )
+        )
+      );
     }
   }
 

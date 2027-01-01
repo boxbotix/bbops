@@ -3163,6 +3163,104 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       await expect(page.getByTestId("vehicle-authority-banner")).toContainText(
         "UXS #1",
       );
+
+      // Vehicle split layout (#180): Mission toggle is visible at initial horizontal scroll position (scrollLeft === 0) without scrolling, native single-row focus scrolls Draw and Copilot into view, and open mission-drawer controls meet >= 24px target & >= 12px font baselines.
+      await page.evaluate((qid) => {
+        window.location.hash = `#mode=pilot&pilot=split&sel=${encodeURIComponent(qid)}`;
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      }, info.vehicles.quadcopter);
+      await expect(page.getByTestId("pilot-split-view")).toBeVisible();
+      const splitMissionCheck = await page.evaluate(() => {
+        const row = document.querySelector<HTMLElement>(
+          ".viewport-toolbar-row",
+        )!;
+        const missionBtn = document.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!;
+        const initialScrollLeft = row.scrollLeft;
+        const rowRect = row.getBoundingClientRect();
+        const mRect = missionBtn.getBoundingClientRect();
+        const missionVisibleAtInitialScroll =
+          initialScrollLeft === 0 &&
+          mRect.left >= rowRect.left - 0.5 &&
+          mRect.right <= rowRect.right + 0.5 &&
+          mRect.height >= 24 &&
+          mRect.width >= 24;
+
+        const drawBtn = document.querySelector<HTMLButtonElement>(
+          '[data-testid="whiteboard-drawer-toggle"]',
+        )!;
+        const copilotBtn = document.querySelector<HTMLButtonElement>(
+          '[data-testid="copilot-drawer-toggle"]',
+        )!;
+        drawBtn.focus();
+        const dRect = drawBtn.getBoundingClientRect();
+        const drawReachableOnFocus =
+          dRect.left >= rowRect.left - 1 && dRect.right <= rowRect.right + 1;
+        copilotBtn.focus();
+        const cRect = copilotBtn.getBoundingClientRect();
+        const copilotReachableOnFocus =
+          cRect.left >= rowRect.left - 1 && cRect.right <= rowRect.right + 1;
+        row.scrollLeft = 0;
+        missionBtn.focus();
+        return {
+          missionVisibleAtInitialScroll,
+          drawReachableOnFocus,
+          copilotReachableOnFocus,
+        };
+      });
+      expect(splitMissionCheck).toEqual({
+        missionVisibleAtInitialScroll: true,
+        drawReachableOnFocus: true,
+        copilotReachableOnFocus: true,
+      });
+
+      await page.getByTestId("mission-drawer-toggle").click();
+      await expect(page.getByTestId("mission-drawer")).toBeVisible();
+      const missionDrawerDesktopAudit = await page
+        .getByTestId("mission-drawer")
+        .evaluate((drawerEl) => {
+          const ctrls = Array.from(
+            drawerEl.querySelectorAll<HTMLElement>(
+              "button:not([hidden]), select:not([hidden]), input:not([type='hidden']):not([hidden])",
+            ),
+          ).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              window.getComputedStyle(el).visibility !== "hidden"
+            );
+          });
+          const undersized = ctrls
+            .map((el) => ({
+              tag:
+                el.getAttribute("data-testid") ??
+                el.textContent?.trim() ??
+                el.tagName,
+              h: Math.round(el.getBoundingClientRect().height),
+              w: Math.round(el.getBoundingClientRect().width),
+            }))
+            .filter((m) => m.h < 24 || m.w < 24);
+          const sub12 = Array.from(
+            drawerEl.querySelectorAll<HTMLElement>(
+              "p, span, strong, button, label, input",
+            ),
+          )
+            .filter((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            })
+            .map((el) => ({
+              tag: el.getAttribute("data-testid") ?? el.tagName,
+              px: Number.parseFloat(window.getComputedStyle(el).fontSize),
+            }))
+            .filter((e) => e.px < 12);
+          return { undersized, sub12 };
+        });
+      expect(missionDrawerDesktopAudit.undersized).toEqual([]);
+      expect(missionDrawerDesktopAudit.sub12).toEqual([]);
+      await page.getByTestId("mission-drawer-toggle").click();
     }
 
     // Verify 1024x768 topbar stays strictly unclipped even under wider Linux sans-serif glyph metrics (+0.03em tracking).
@@ -3478,12 +3576,79 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
       }
     });
 
-    const verifyMobileDrawersContainedAndScrollable = async () => {
+    let injectMobileOriginDisagreement = false;
+    await mobilePage.routeWebSocket(/\/ws\/telemetry$/, (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((msg) => {
+        const raw = typeof msg === "string" ? msg : msg.toString("utf8");
+        if (
+          injectMobileOriginDisagreement &&
+          raw.includes('"has_global_pos":true')
+        ) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (
+              parsed?.type === "data" &&
+              parsed?.payload?.sysid === 1 &&
+              Array.isArray(parsed.payload.lat_lon_alt)
+            ) {
+              parsed.payload.lat_lon_alt = [
+                parsed.payload.lat_lon_alt[0] + 0.05,
+                parsed.payload.lat_lon_alt[1],
+                parsed.payload.lat_lon_alt[2],
+              ];
+              ws.send(JSON.stringify(parsed));
+              return;
+            }
+          } catch {
+            // pass through unmodified
+          }
+        }
+        ws.send(msg);
+      });
+    });
+
+    const verifyMobileDrawersContainedAndScrollable = async (
+      includeMission = false,
+    ) => {
       const vpBox = await mobilePage
         .getByTestId("tactical-viewport")
         .boundingBox();
       expect(vpBox).not.toBeNull();
-      for (const [toggleId, drawerId, expectedHeading] of [
+      if (includeMission) {
+        const missionInitialCheck = await mobilePage.evaluate(() => {
+          const row = document.querySelector<HTMLElement>(
+            ".viewport-toolbar-row",
+          )!;
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-drawer-toggle"]',
+          )!;
+          const rr = row.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          return {
+            scrollLeft: row.scrollLeft,
+            visibleAtInitialScroll:
+              row.scrollLeft === 0 &&
+              br.left >= rr.left - 0.5 &&
+              br.right <= rr.right + 0.5,
+            h: Math.round(br.height),
+            w: Math.round(br.width),
+          };
+        });
+        expect(missionInitialCheck.visibleAtInitialScroll).toBe(true);
+        expect(missionInitialCheck.h).toBeGreaterThanOrEqual(44);
+        expect(missionInitialCheck.w).toBeGreaterThanOrEqual(44);
+      }
+      const drawersToCheck: ReadonlyArray<readonly [string, string, string]> = [
+        ...(includeMission
+          ? ([
+              [
+                "mission-drawer-toggle",
+                "mission-drawer",
+                "Mission & 2D Survey",
+              ],
+            ] as const)
+          : []),
         ["layers-view-toggle", "layers-view-drawer", "Layers & View"],
         ["optics-drawer-toggle", "optics-drawer", "Camera & Map Optics"],
         [
@@ -3496,7 +3661,8 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
           "copilot-drawer",
           "Map Assistant (Read-Only)",
         ],
-      ] as const) {
+      ];
+      for (const [toggleId, drawerId, expectedHeading] of drawersToCheck) {
         const toggle = mobilePage.getByTestId(toggleId);
         await toggle.scrollIntoViewIfNeeded();
         await toggle.click();
@@ -3511,21 +3677,46 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         expect(box!.y + box!.height).toBeLessThanOrEqual(
           vpBox!.y + vpBox!.height + 0.5,
         );
-        const lastCtrlReachable = await drawer.evaluate((el) => {
+        const drawerCtrlAudit = await drawer.evaluate((el) => {
           const ctrls = Array.from(
             el.querySelectorAll<HTMLElement>("button, input, select, textarea"),
           ).filter((c) => {
             const r = c.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
+            return (
+              r.width > 0 &&
+              r.height > 0 &&
+              window.getComputedStyle(c).visibility !== "hidden"
+            );
           });
+          const undersizedTouch = ctrls
+            .map((c) => {
+              const r = c.getBoundingClientRect();
+              return {
+                tag:
+                  c.getAttribute("data-testid") ??
+                  c.textContent?.trim() ??
+                  c.tagName,
+                tagName: c.tagName,
+                h: Math.round(r.height),
+                w: Math.round(r.width),
+              };
+            })
+            .filter((m) => m.h < 44 || (m.tagName === "BUTTON" && m.w < 44));
           const last = ctrls.at(-1);
-          if (!last) return true;
+          if (!last) {
+            return { lastCtrlReachable: true, undersizedTouch };
+          }
           last.scrollIntoView({ block: "nearest" });
           const dr = el.getBoundingClientRect();
           const lr = last.getBoundingClientRect();
-          return lr.top >= dr.top - 1 && lr.bottom <= dr.bottom + 1;
+          return {
+            lastCtrlReachable:
+              lr.top >= dr.top - 1 && lr.bottom <= dr.bottom + 1,
+            undersizedTouch,
+          };
         });
-        expect(lastCtrlReachable).toBe(true);
+        expect(drawerCtrlAudit.undersizedTouch).toEqual([]);
+        expect(drawerCtrlAudit.lastCtrlReachable).toBe(true);
         await toggle.click();
       }
     };
@@ -3560,7 +3751,7 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         "Vehicle · Map",
       );
       await expect(mobilePage.getByTestId("vehicle-hud")).toHaveCount(0);
-      await verifyMobileDrawersContainedAndScrollable();
+      await verifyMobileDrawersContainedAndScrollable(true);
 
       const mobileSafetyMetrics = await mobilePage.evaluate(() => {
         const holdBtn = document.querySelector<HTMLElement>(
@@ -3609,6 +3800,383 @@ test.describe("Full-stack Chromium 4-workspace COP/GCS end-to-end verification",
         () => document.documentElement.scrollWidth - window.innerWidth,
       );
       expect(mobileNonSitlOverflow).toBeLessThanOrEqual(0);
+
+      // 390x844 touch survey mission reachability (#180): switch Rover #2 to sitl-local, place 4 real convex survey corners on uncovered .safety-hud-canvas while Mission drawer stays open with Draw Area in view and page stationary, upload and Start, verify Pause is immediately in view without scroll reset or automation scroll (both anchored and with origin lost) and after entering Draw Area while Active, while Hold Position and Disarm stay visible!
+      await copStack.setLinkTier(2, "sitl-local");
+      try {
+        await mobilePage.goto(
+          `${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0&sel=${encodeURIComponent(info.vehicles.rover)}`,
+        );
+        await mobilePage.getByTestId("pilot-narrow-tab-surface").click();
+        await expect(mobilePage.getByTestId("control-panel")).toHaveAttribute(
+          "data-link-tier",
+          "sitl-local",
+          { timeout: 5_000 },
+        );
+        await expect(
+          mobilePage.getByTestId("tactical-viewport"),
+        ).toHaveAttribute("data-origin-anchored", "true", { timeout: 10_000 });
+        await mobilePage.getByTestId("cmd-hold-position").click();
+        await copStack.setLocalKinematics(2, [0, 35, 0], [0, 0, 0]);
+
+        await mobilePage.getByTestId("mission-drawer-toggle").click();
+        const mDrawer = mobilePage.getByTestId("mission-drawer");
+        await expect(mDrawer).toBeVisible();
+
+        const scrollYBeforeDraw = await mobilePage.evaluate(
+          () => window.scrollY,
+        );
+        // Scroll only inside mission-drawer to reach Draw Area without moving page scroll, then tap Draw Area.
+        await mDrawer.evaluate((el) => {
+          const btn = el.querySelector<HTMLElement>(
+            '[data-testid="mission-draw-area-btn"]',
+          )!;
+          el.scrollTop = Math.max(0, btn.offsetTop - 8);
+        });
+        await mobilePage.getByTestId("mission-draw-area-btn").click();
+        await expect(mDrawer).toHaveAttribute("data-draw-active", "true");
+
+        const drawEntryGeo = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const btnR = document
+            .querySelector<HTMLElement>(
+              '[data-testid="mission-draw-area-btn"]',
+            )!
+            .getBoundingClientRect();
+          const canvas =
+            document.querySelector<HTMLElement>(".safety-hud-canvas")!;
+          const cr = canvas.getBoundingClientRect();
+          const padX = 48;
+          const topY = Math.ceil(dr.bottom + 14);
+          const botY = Math.floor(cr.bottom - 14);
+          const leftX = Math.ceil(cr.left + padX);
+          const rightX = Math.floor(cr.right - padX);
+          const corners = [
+            { x: leftX, y: topY },
+            { x: rightX, y: topY },
+            { x: rightX, y: botY },
+            { x: leftX, y: botY },
+          ];
+          const allHitCanvas = corners.every(
+            (pt) => document.elementFromPoint(pt.x, pt.y) === canvas,
+          );
+          const drawerEl = document.querySelector<HTMLElement>(
+            '[data-testid="mission-drawer"]',
+          )!;
+          const savedScrollTop = drawerEl.scrollTop;
+          const genBtn = drawerEl.querySelector<HTMLElement>(
+            '[data-testid="mission-generate-btn"]',
+          )!;
+          drawerEl.scrollTop = drawerEl.scrollHeight;
+          const genR = genBtn.getBoundingClientRect();
+          const otherControlsReachable =
+            genR.top >= dr.top - 1 && genR.bottom <= dr.bottom + 1;
+          drawerEl.scrollTop = savedScrollTop;
+          return {
+            scrollY: window.scrollY,
+            drawBtnInView:
+              btnR.top >= dr.top - 1 && btnR.bottom <= dr.bottom + 1,
+            uncoveredHeightPx: Math.round(cr.bottom - dr.bottom),
+            allHitCanvas,
+            otherControlsReachable,
+            canvasLeft: cr.left,
+            canvasTop: cr.top,
+            corners,
+          };
+        });
+        expect(drawEntryGeo.scrollY).toBe(scrollYBeforeDraw);
+        expect(drawEntryGeo.drawBtnInView).toBe(true);
+        expect(drawEntryGeo.uncoveredHeightPx).toBeGreaterThanOrEqual(48);
+        expect(drawEntryGeo.allHitCanvas).toBe(true);
+        expect(drawEntryGeo.otherControlsReachable).toBe(true);
+
+        const mobileCanvas = mobilePage.locator(".safety-hud-canvas");
+        for (const pt of drawEntryGeo.corners) {
+          await mobileCanvas.tap({
+            position: {
+              x: pt.x - drawEntryGeo.canvasLeft,
+              y: pt.y - drawEntryGeo.canvasTop,
+            },
+          });
+        }
+        await expect(
+          mobilePage.getByTestId("mission-draft-summary"),
+        ).toContainText("4 corners placed (ready to generate)");
+
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        await mobilePage.getByTestId("mission-generate-btn").click();
+        await expect(mDrawer).toHaveAttribute("data-draw-active", "false");
+        await expect(
+          mobilePage.getByTestId("mission-upload-btn"),
+        ).toBeEnabled();
+        await mobilePage.getByTestId("mission-upload-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Ready",
+          { timeout: 10_000 },
+        );
+
+        // Scroll internally to Start (top execution section), tap Start, and wait for Active via text check (zero scroll side effects!).
+        await mDrawer.evaluate((el) => {
+          const startBtn = el.querySelector<HTMLElement>(
+            '[data-testid="mission-start-btn"]',
+          )!;
+          if (
+            startBtn.getBoundingClientRect().top <
+            el.getBoundingClientRect().top
+          ) {
+            el.scrollTop = 0;
+          }
+        });
+        await mobilePage.getByTestId("mission-start-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Active",
+          { timeout: 10_000 },
+        );
+
+        const readActivePauseAndSafetyVisibility = () =>
+          mobilePage.evaluate(() => {
+            const dr = document
+              .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+              .getBoundingClientRect();
+            const pauseBtn = document.querySelector<HTMLButtonElement>(
+              '[data-testid="mission-pause-btn"]',
+            )!;
+            const pr = pauseBtn.getBoundingClientRect();
+            const hr = document
+              .querySelector<HTMLElement>('[data-testid="cmd-hold-position"]')!
+              .getBoundingClientRect();
+            const disR = document
+              .querySelector<HTMLElement>('[data-testid="cmd-disarm"]')!
+              .getBoundingClientRect();
+            const pauseHit = document.elementFromPoint(
+              pr.left + pr.width * 0.5,
+              pr.top + pr.height * 0.5,
+            );
+            return {
+              pauseEnabled: !pauseBtn.disabled,
+              pauseInDrawerView:
+                pr.top >= dr.top - 1 &&
+                pr.bottom <= dr.bottom + 1 &&
+                pr.top >= 0 &&
+                pr.bottom <= window.innerHeight,
+              pauseHitUnobstructed:
+                pauseHit === pauseBtn || Boolean(pauseBtn.contains(pauseHit)),
+              holdInViewport: hr.top >= 0 && hr.bottom <= window.innerHeight,
+              disarmInViewport:
+                disR.top >= 0 && disR.bottom <= window.innerHeight,
+            };
+          });
+
+        // 1. Immediately when Active follows Start (zero scroll reset, zero automation scroll):
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+
+        // 2. Lose map origin while Active: origin notice renders in survey section without pushing Pause out of view or disabling Pause!
+        injectMobileOriginDisagreement = true;
+        await expect(
+          mobilePage.getByTestId("tactical-viewport"),
+        ).toHaveAttribute("data-origin-anchored", "false", { timeout: 5_000 });
+        await expect(
+          mobilePage.getByTestId("mission-draw-area-btn"),
+        ).toBeDisabled();
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        injectMobileOriginDisagreement = false;
+        await expect(
+          mobilePage.getByTestId("tactical-viewport"),
+        ).toHaveAttribute("data-origin-anchored", "true", { timeout: 5_000 });
+
+        // 3. Scroll down to survey section and enter Draw Area while Active: sticky Pause AND Draw Area are BOTH in view simultaneously without scrolling,
+        //    and Pause remains in view and hit-testable across top (scrollTop = 0), middle, and bottom drawer scroll positions while Close, progress, and survey controls remain reachable!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        await mobilePage.getByTestId("mission-draw-area-btn").click();
+        await expect(mDrawer).toHaveAttribute("data-draw-active", "true");
+        const activeDrawAndPauseCheck = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const drawR = document
+            .querySelector<HTMLElement>(
+              '[data-testid="mission-draw-area-btn"]',
+            )!
+            .getBoundingClientRect();
+          return {
+            drawBtnInDrawerView:
+              drawR.top >= dr.top - 1 && drawR.bottom <= dr.bottom + 1,
+          };
+        });
+        expect(activeDrawAndPauseCheck.drawBtnInDrawerView).toBe(true);
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+
+        // Top scroll (scrollTop = 0) in compact draw-active: Close AND bottom-pinned Pause are both visible and unobstructed!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const topScrollCheck = await mobilePage.evaluate(() => {
+          const drawer = document.querySelector<HTMLElement>(
+            '[data-testid="mission-drawer"]',
+          )!;
+          const closeBtn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-drawer-close"]',
+          )!;
+          const pauseBtn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-pause-btn"]',
+          )!;
+          const dr = drawer.getBoundingClientRect();
+          const cr = closeBtn.getBoundingClientRect();
+          const pr = pauseBtn.getBoundingClientRect();
+          const closeHit = document.elementFromPoint(
+            cr.left + cr.width / 2,
+            cr.top + cr.height / 2,
+          );
+          return {
+            scrollTop: drawer.scrollTop,
+            closeInView: cr.top >= dr.top - 1 && cr.bottom <= dr.bottom + 1,
+            closeHitUnobstructed:
+              closeHit === closeBtn || Boolean(closeBtn.contains(closeHit)),
+            closeAbovePause: cr.bottom <= pr.top + 1,
+          };
+        });
+        expect(topScrollCheck).toEqual({
+          scrollTop: 0,
+          closeInView: true,
+          closeHitUnobstructed: true,
+          closeAbovePause: true,
+        });
+
+        // Middle scroll in compact draw-active: progress card AND Pause are both visible!
+        await mDrawer.evaluate((el) => {
+          const progress = el.querySelector<HTMLElement>(
+            '[data-testid="mission-progress-card"]',
+          )!;
+          el.scrollTop = Math.max(1, progress.offsetTop - 6);
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const midScrollCheck = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const stateR = document
+            .querySelector<HTMLElement>('[data-testid="mission-state-label"]')!
+            .getBoundingClientRect();
+          const pr = document
+            .querySelector<HTMLElement>('[data-testid="mission-pause-btn"]')!
+            .getBoundingClientRect();
+          return {
+            stateInView:
+              stateR.top >= dr.top - 1 && stateR.bottom <= pr.top + 1,
+          };
+        });
+        expect(midScrollCheck.stateInView).toBe(true);
+
+        // Bottom scroll (scrollTop = scrollHeight) in compact draw-active: top-pinned Pause AND bottom survey buttons are both visible!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = el.scrollHeight;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        const bottomScrollCheck = await mobilePage.evaluate(() => {
+          const dr = document
+            .querySelector<HTMLElement>('[data-testid="mission-drawer"]')!
+            .getBoundingClientRect();
+          const genR = document
+            .querySelector<HTMLElement>('[data-testid="mission-generate-btn"]')!
+            .getBoundingClientRect();
+          const pr = document
+            .querySelector<HTMLElement>('[data-testid="mission-pause-btn"]')!
+            .getBoundingClientRect();
+          return {
+            generateInViewBelowPause:
+              genR.top >= pr.bottom - 1 && genR.bottom <= dr.bottom + 1,
+          };
+        });
+        expect(bottomScrollCheck.generateInViewBelowPause).toBe(true);
+
+        // Return to scrollTop = 0 in compact draw-active and tap Pause directly without any scroll -> mission pauses cleanly,
+        // verify Resume -> Active also pins Pause immediately, then Pause -> Clear Plan!
+        await mDrawer.evaluate((el) => {
+          el.scrollTop = 0;
+        });
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        await mobilePage.getByTestId("mission-pause-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Paused",
+          { timeout: 10_000 },
+        );
+        await mobilePage.getByTestId("mission-resume-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Active",
+          { timeout: 10_000 },
+        );
+        expect(await readActivePauseAndSafetyVisibility()).toEqual({
+          pauseEnabled: true,
+          pauseInDrawerView: true,
+          pauseHitUnobstructed: true,
+          holdInViewport: true,
+          disarmInViewport: true,
+        });
+        await mobilePage.getByTestId("mission-pause-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "Paused",
+          { timeout: 10_000 },
+        );
+        await mobilePage.getByTestId("mission-clear-btn").click();
+        await expect(mobilePage.getByTestId("mission-state-label")).toHaveText(
+          "No Plan",
+          { timeout: 10_000 },
+        );
+        await mobilePage.getByTestId("mission-drawer-toggle").click();
+      } finally {
+        injectMobileOriginDisagreement = false;
+        await copStack.setLinkTier(2, "mesh-high-rate");
+      }
+
       await mobilePage.goto(
         `${info.baseURL}/#mode=pilot&pilot=split&sel=${encodeURIComponent(info.vehicles.quadcopter)}`,
       );
