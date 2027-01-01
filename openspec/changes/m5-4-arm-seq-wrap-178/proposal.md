@@ -12,6 +12,7 @@ Track: design (touches two OpenSpec capabilities — `openspec/specs/uxs-control
 Issue: #178
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:656e9fe47321
 
 ## Why
 
