@@ -68,8 +68,9 @@ npm install --global @fission-ai/openspec@1.7.0
 | `task lint` | Run `go vet`, `golangci-lint`, `svelte-check`, and `eslint --max-warnings 0`. |
 | `task fmt:check` | Check `gofmt`, `go mod tidy -diff`, and Prettier formatting. |
 | `task verify` | Run every Definition of Done gate (`fmt:check`, `lint`, `test`, `test:e2e`, `spec:check`, `test:spec`, `doctor`) on a clean tree. |
-| `task demo:mock-sitl` | Launch pure-Go synthetic `0xB1` MAVLink v2 swarm (`VEHICLES=3 HZ=20 TARGET=127.0.0.1:14550`). |
-| `task demo:sitl` | Launch unmodified `bbops`, discovery bridge, and live `boxbotix/bbstack` `bbnav sitl` (`BBSTACK_DIR=/path/to/bbstack`). |
+| `task tiles:fetch` | Fetch regional street-level vector basemap and `terrarium` DEM `.pmtiles` extracts into `.bbops/tiles` via external `pmtiles` CLI ([docs/TILES.md](docs/TILES.md)). |
+| `task demo:mock-sitl` | Launch unmodified `bbops` (passing `-tiles-dir .bbops/tiles` when present) and pure-Go synthetic `0xB1` MAVLink v2 swarm (`VEHICLES=3 HZ=20`). |
+| `task demo:sitl` | Launch unmodified `bbops` (passing `-tiles-dir .bbops/tiles` when present), discovery bridge, and live `boxbotix/bbstack` `bbnav sitl` (`BBSTACK_DIR=/path/to/bbstack`). |
 | `task soak` | Run 65-second 20-vehicle × 20 Hz SKG/WebSocket soak qualification (`1 Hz -> 5 Hz` live SKG dial). |
 
 ---
@@ -105,7 +106,7 @@ Validate any combination of flags and config files offline (without opening NATS
 | `-video-config <path>` | *(empty — `{"streams":[]}`)* | Optional JSON config (`<= 1 MiB`) mapping unique canonical `<vkey>` (`vehicle_id` from `GET /control/status`) or unambiguous bare `<sysid>` vehicle targets to credential/query/fragment-free `http(s)://` `whep_url` endpoints (`allowed_origins` required for non-loopback origins; do not use 6-part entity IDs in `-video-config`, because startup compares declared and `ConfigManager`-suffixed `platform.id` authorities; `#123`). |
 | `-cop-feeds <path>` | *(disabled)* | Optional JSON config for external OGC CS API, ADS-B (`dump1090`/OpenSky), AIS, weather, and static GeoJSON feeds ([docs/COP_FEEDS.md](docs/COP_FEEDS.md)). |
 | `-tak-config <path>` | *(disabled)* | Optional JSON config for outbound `:8089` mTLS CoT v2.0 XML TAK receive and opt-in vehicle position sharing ([docs/TAK_LAB_QUALIFICATION.md](docs/TAK_LAB_QUALIFICATION.md)). |
-| `-tiles-dir <dir>` | *(bundled coastline `.pmtiles`)* | Optional directory of regular local `.pmtiles` basemap/DEM archives and `EPSG:3857` OGC `sources.json` served via HTTP `206` byte ranges at `/tiles/*`. |
+| `-tiles-dir <dir>` | *(bundled coastline `.pmtiles`)* | Optional directory of regular local `.pmtiles` basemap/DEM archives and `EPSG:3857` OGC `sources.json` served via HTTP `206` byte ranges at `/tiles/*` ([docs/TILES.md](docs/TILES.md)). |
 | `-copilot-config <path>` | *(disabled)* | Optional JSON config for the loopback-brokered COP Director Copilot adapter (`/cop/copilot/*`, `/cop/mcp`, `/cop/annotations`). |
 | `-shutdown-timeout <dur>` | `10s` | Graceful host shutdown timeout on `SIGINT`/`SIGTERM`. |
 
@@ -147,25 +148,34 @@ Validate offline before starting:
 ./bin/bbops -validate -video-config /tmp/bbops-video.json
 ```
 
-### Step 3 — Start `bbops` and Connect Live `bbstack` SITL (or Pure-Go Mock-SITL)
+### Step 3 — (Optional) Fetch Regional Map & Terrain Tiles, Then Start `bbops` + SITL
+
+If the external `pmtiles` CLI is installed (`brew install pmtiles` or `go install github.com/protomaps/go-pmtiles@latest`), optionally fetch street-level OpenStreetMap vector tiles and Mapterhorn `terrarium` DEM elevation around the default San Francisco Bay SITL origin into gitignored `.bbops/tiles/` (see [docs/TILES.md](docs/TILES.md) for custom `BBOX`, licenses, and attribution; omit to run 100% offline on the bundled coastline fallback):
+
+```sh
+task tiles:fetch
+```
 
 **Option A — Pure-Go `bbops-mock-sitl` (zero Rust toolchain required):**
 
 ```sh
+# Single-command launch (without -video-config; auto-passes -tiles-dir .bbops/tiles when present):
+task demo:mock-sitl
+
+# Or 2-terminal launch with -video-config (add -tiles-dir .bbops/tiles if fetched):
 # Terminal 1: start bbops host with WHEP config
 ./bin/bbops -ui-dir ui/build -data-dir .bbops/quickstart-data -video-config /tmp/bbops-video.json
-
 # Terminal 2: stream Quadcopter (#1), Rover (#2), and crabbing SurfaceBoat (#3) at 20 Hz
-task demo:mock-sitl
+GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 3 -hz 20 -target 127.0.0.1:14550
 ```
 
 **Option B — Live `boxbotix/bbstack` `bbnav sitl` (embeds `bbsim` physics):**
 
 ```sh
-# Single-command launch (without -video-config):
+# Single-command launch (without -video-config; auto-passes -tiles-dir .bbops/tiles when present):
 BBSTACK_DIR=/path/to/bbstack task demo:sitl
 
-# Or 3-terminal launch with -video-config:
+# Or 3-terminal launch with -video-config (add -tiles-dir .bbops/tiles if fetched):
 # Terminal 1 (bbstack checkout):
 cd /path/to/bbstack && cargo run --release -p bbnav -- sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551
 # Terminal 2 (discovery & UDP bridge :14551 <-> :14550):
@@ -179,7 +189,7 @@ Open `http://127.0.0.1:8080` once `bbops host ready` logs. Confirm `Telemetry: L
 ### Step 4 — WHEP Live Video, Bandwidth Shedding & Multi-Endpoint Duplicate-`sysid` Tour
 
 1. **Inspect WHEP Live Video, WebGL2 Optics & Radio Bandwidth Shedding (while `sysid = 1` is unambiguous):**
-   With a single simulator (`task demo:mock-sitl` or bridged `bbnav sitl`) and a WHEP publisher serving `http://127.0.0.1:8889/quad1/whep`, select `UXS #1` (bare `"vehicle_id": "1"` resolves because only one endpoint claims `sysid = 1`). Switch between **Fleet** (`G`, inset video PiP + `Summary` controls) and **Vehicle** (`D`, aspect-preserved stage video + `.pilot-toolbar` controls), cycle WebGL2 sensor optics (`O` or `Shift+1..4` across `Normal`, `NVG`, `FLIR`, `Noir`), and click **Pause Video** to immediately tear down the browser `RTCPeerConnection` and `DELETE` the WHEP session—shedding radio/link video bandwidth while `0xB1` telemetry and `/control/*` C2 continue uninterrupted (**Resume Video** renegotiates live playback).
+   With a single `-video-config` simulator launch (the 2-terminal `bbops-mock-sitl` or 3-terminal bridged `bbnav sitl` setup from Step 3) and a WHEP publisher serving `http://127.0.0.1:8889/quad1/whep`, select `UXS #1` (bare `"vehicle_id": "1"` resolves because only one endpoint claims `sysid = 1`). Switch between **Fleet** (`G`, inset video PiP + `Summary` controls) and **Vehicle** (`D`, aspect-preserved stage video + `.pilot-toolbar` controls), cycle WebGL2 sensor optics (`O` or `Shift+1..4` across `Normal`, `NVG`, `FLIR`, `Noir`), and click **Pause Video** to immediately tear down the browser `RTCPeerConnection` and `DELETE` the WHEP session—shedding radio/link video bandwidth while `0xB1` telemetry and `/control/*` C2 continue uninterrupted (**Resume Video** renegotiates live playback).
 2. **Spawn an overlapping `sysid = 1` vehicle on a second UDP endpoint:**
    With `task demo:mock-sitl` (or bridged `bbnav sitl`) still running, open another terminal and start a second `sysid = 1` peer from its own ephemeral loopback port:
    ```sh
@@ -206,6 +216,7 @@ Across every workspace, the sticky **Invariant Safety Topbar** displays `Telemet
 - [docs/BBSTACK_SITL.md](docs/BBSTACK_SITL.md) — Live `boxbotix/bbstack` `bbnav sitl` and pure-Go `bbops-mock-sitl` runbook, `#114` multi-endpoint `<vkey>` & signing `link_id` rules, bare-`sysid` `409` reconnect notes, and `#123` `-video-config` WHEP setup.
 - [docs/BENCH_GATE4_RUNBOOK.md](docs/BENCH_GATE4_RUNBOOK.md) — Physical CM5 `bbnav` ↔ workstation `bbops` Bench Gate 4 runbook (pinned LAN UDP bind, pre-EKF health, RC/trunk transition bursts, and local safety gate vs wire `MAV_RESULT_DENIED` matrix).
 - [docs/COP_FEEDS.md](docs/COP_FEEDS.md) — External situational-awareness feeds (`-cop-feeds`: ADS-B `dump1090`/OpenSky, AIS, weather GeoJSON, static geofence/viewshed packs, OGC CS API Parts 1 & 2, SSRF/secret scrubbing, and UI dead-reckoning horizons).
+- [docs/TILES.md](docs/TILES.md) — Regional street-level Protomaps OpenStreetMap vector basemap and Mapterhorn `terrarium` DEM `.pmtiles` recipe (`task tiles:fetch`), data licenses/attribution, and `-tiles-dir` / `sources.json` usage.
 - [docs/TAK_LAB_QUALIFICATION.md](docs/TAK_LAB_QUALIFICATION.md) — Clean-room offline `.p12` → `0600` PEM provisioning, `-tak-config` outbound `:8089` mTLS CoT v2.0 receive & opt-in vehicle sharing, and OTS qualification matrix (`#98`).
 - [docs/perf/m3-2-swarm-soak-2026-12-05.md](docs/perf/m3-2-swarm-soak-2026-12-05.md) — 65-second 20-vehicle × 20 Hz throughput, `ENTITY_STATES` single-revision compaction, zero `PREDICATE_INDEX` rewrite, and CPU-profile qualification report.
 - [PROVENANCE.md](PROVENANCE.md) & [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) — Authoritative clean-room MIT / zero-GPLv3 reference repository policy and upstream notices.

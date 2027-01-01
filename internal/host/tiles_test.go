@@ -17,7 +17,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1379,4 +1381,445 @@ func FuzzTilesHandlerPathsAndOGCValidation(f *testing.F) {
 			t.Fatalf("request %q leaked SPA index.html on /tiles/* route", reqPath)
 		}
 	})
+}
+
+func repoScriptPath(t *testing.T, rel string) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	p := filepath.Join(repoRoot, rel)
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("locate %s: %v", p, err)
+	}
+	return p
+}
+
+// spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
+func TestFetchTilesScriptStagesVerifiedPMTilesAndFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh script test requires Unix shell")
+	}
+	scriptPath := repoScriptPath(t, filepath.Join("scripts", "fetch-tiles.sh"))
+
+	// Build genuine independent PMTiles v3 vector and Terrarium DEM fixtures.
+	basemapFixture, err := BuildSingleLayerVectorPMTiles("roads", 0, 2, [][][2]float64{
+		{{-122.43, 37.76}, {-122.41, 37.78}},
+	})
+	if err != nil {
+		t.Fatalf("BuildSingleLayerVectorPMTiles: %v", err)
+	}
+	demFixture, err := BuildTerrariumDEMPMTiles(0, 2, 142.5)
+	if err != nil {
+		t.Fatalf("BuildTerrariumDEMPMTiles: %v", err)
+	}
+
+	fixtureDir := t.TempDir()
+	basemapFixturePath := filepath.Join(fixtureDir, "src-basemap.pmtiles")
+	demFixturePath := filepath.Join(fixtureDir, "src-dem.pmtiles")
+	if err := os.WriteFile(basemapFixturePath, basemapFixture, 0o600); err != nil {
+		t.Fatalf("write basemap fixture: %v", err)
+	}
+	if err := os.WriteFile(demFixturePath, demFixture, 0o600); err != nil {
+		t.Fatalf("write dem fixture: %v", err)
+	}
+
+	// Fake pmtiles CLI records invocations and writes valid (or intentionally corrupt) PMTiles payloads.
+	binDir := t.TempDir()
+	argsLog := filepath.Join(fixtureDir, "pmtiles-args.log")
+	fakePMTiles := filepath.Join(binDir, "pmtiles")
+	fakeScript := `#!/bin/sh
+set -eu
+cmd="$1"
+src="$2"
+dst="$3"
+shift 3
+printf '%s|%s|%s|%s\n' "$cmd" "$src" "$dst" "$*" >> "$FAKE_ARGS_LOG"
+case "$dst" in
+  *basemap.pmtiles)
+    cp "$FAKE_BASEMAP_SRC" "$dst"
+    ;;
+  *terrarium-dem.pmtiles)
+    if [ "${FAKE_CORRUPT_DEM:-0}" = "1" ]; then
+      # >= 127-byte non-PMTiles HTML payload exercises the 8-byte PMTiles v3 magic/version guard independently of size >= 127.
+      awk 'BEGIN { for (i = 0; i < 16; i++) printf "<html>502 bad gateway upstream proxy body</html>" }' > "$dst"
+    elif [ "${FAKE_TRUNCATED_DEM:-0}" = "1" ]; then
+      # < 127-byte payload carrying valid 8-byte PMTiles v3 magic exercises the 127-byte header minimum length guard.
+      printf 'PMTiles\003truncated-short-header' > "$dst"
+    else
+      cp "$FAKE_DEM_SRC" "$dst"
+    fi
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(fakePMTiles, []byte(fakeScript), 0o700); err != nil {
+		t.Fatalf("write fake pmtiles: %v", err)
+	}
+
+	// Unsorted builds.json plus a decoy "monkey" property with a higher date to prove exact "key" matching and date-max selection.
+	// Served via file:// through a curl wrapper that invokes the real curl binary so the test runs 100% offline in zero-network sandboxes and CI.
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatalf("locate curl: %v", err)
+	}
+	buildsJSONPath := filepath.Join(fixtureDir, "builds.json")
+	if err := os.WriteFile(buildsJSONPath, []byte(`[
+		{"key":"20261228.pmtiles","size":100},
+		{"monkey":"20991231.pmtiles","key": "20261231.pmtiles","version":"4.4.0"},
+		{"key":"20261230.pmtiles","size":120},
+		{"key":"../traversal.pmtiles"}
+	]`), 0o600); err != nil {
+		t.Fatalf("write builds.json: %v", err)
+	}
+	emptyBuildsJSONPath := filepath.Join(fixtureDir, "empty-builds.json")
+	if err := os.WriteFile(emptyBuildsJSONPath, []byte(`[{"key":"not-a-date.pmtiles"}]`), 0o600); err != nil {
+		t.Fatalf("write empty-builds.json: %v", err)
+	}
+	curlLog := filepath.Join(fixtureDir, "curl-calls.log")
+	curlWrapper := filepath.Join(binDir, "curl-wrap")
+	curlWrapScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CURL_LOG\"\nexec \"" + realCurl + "\" \"$@\"\n"
+	if err := os.WriteFile(curlWrapper, []byte(curlWrapScript), 0o700); err != nil {
+		t.Fatalf("write curl wrapper: %v", err)
+	}
+	countCurlCalls := func() int {
+		b, readErr := os.ReadFile(curlLog)
+		if readErr != nil || len(bytes.TrimSpace(b)) == 0 {
+			return 0
+		}
+		return len(strings.Split(strings.TrimSpace(string(b)), "\n"))
+	}
+
+	runScript := func(workDir string, extraEnv ...string) (string, error) {
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Dir = workDir
+		baseEnv := []string{
+			"PATH=" + os.Getenv("PATH"),
+			"TMPDIR=" + os.TempDir(),
+			"CURL_BIN=" + curlWrapper,
+			"FAKE_CURL_LOG=" + curlLog,
+			"FAKE_ARGS_LOG=" + argsLog,
+			"FAKE_BASEMAP_SRC=" + basemapFixturePath,
+			"FAKE_DEM_SRC=" + demFixturePath,
+		}
+		cmd.Env = append(baseEnv, extraEnv...)
+		out, runErr := cmd.CombinedOutput()
+		return string(out), runErr
+	}
+
+	// 1. Happy path: resolves newest 20261231.pmtiles from builds.json, stages & verifies headers, and populates .bbops/tiles.
+	workDir := t.TempDir()
+	out, err := runScript(workDir,
+		"PMTILES_BIN="+fakePMTiles,
+		"PROTOMAPS_BUILDS_URL=file://"+buildsJSONPath,
+		"PROTOMAPS_BUILD_BASE=https://builds.example.org/daily/",
+		"TERRAIN_URL=https://download.mapterhorn.com/planet.pmtiles",
+	)
+	if err != nil {
+		t.Fatalf("fetch-tiles happy path failed: %v\noutput:\n%s", err, out)
+	}
+	if gotCalls := countCurlCalls(); gotCalls != 1 {
+		t.Fatalf("builds.json curl calls = %d, want 1", gotCalls)
+	}
+
+	tilesDir := filepath.Join(workDir, ".bbops", "tiles")
+	gotBasemap, err := os.ReadFile(filepath.Join(tilesDir, "basemap.pmtiles"))
+	if err != nil || !bytes.Equal(gotBasemap, basemapFixture) {
+		t.Fatalf("staged basemap mismatch (err=%v, len=%d vs %d)", err, len(gotBasemap), len(basemapFixture))
+	}
+	gotDEM, err := os.ReadFile(filepath.Join(tilesDir, "terrarium-dem.pmtiles"))
+	if err != nil || !bytes.Equal(gotDEM, demFixture) {
+		t.Fatalf("staged terrarium-dem mismatch (err=%v, len=%d vs %d)", err, len(gotDEM), len(demFixture))
+	}
+
+	loggedArgsBytes, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	loggedLines := strings.Split(strings.TrimSpace(string(loggedArgsBytes)), "\n")
+	if len(loggedLines) != 2 {
+		t.Fatalf("pmtiles invocation count = %d (%q), want 2", len(loggedLines), string(loggedArgsBytes))
+	}
+	if !strings.HasPrefix(loggedLines[0], "extract|https://builds.example.org/daily/20261231.pmtiles|") ||
+		!strings.HasSuffix(loggedLines[0], "|--bbox=-122.55,37.70,-122.35,37.85 --maxzoom=15") {
+		t.Fatalf("unexpected basemap extract invocation: %q", loggedLines[0])
+	}
+	if !strings.HasPrefix(loggedLines[1], "extract|https://download.mapterhorn.com/planet.pmtiles|") ||
+		!strings.HasSuffix(loggedLines[1], "|--bbox=-122.55,37.70,-122.35,37.85 --maxzoom=12") {
+		t.Fatalf("unexpected terrain extract invocation: %q", loggedLines[1])
+	}
+
+	// Verify /tiles/manifest.json discovers coastline (bundled), basemap (vector), and terrarium-dem (raster-dem),
+	// while default cold-boot NewTilesHandler(TilesOptions{}) remains unchanged.
+	withTilesHandler, err := NewTilesHandler(TilesOptions{TilesDir: tilesDir})
+	if err != nil {
+		t.Fatalf("NewTilesHandler(tilesDir): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	withTilesHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /tiles/manifest.json status = %d, want 200", rec.Code)
+	}
+	var manifest TilesManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if len(manifest.PMTiles) != 3 {
+		t.Fatalf("manifest PMTiles len = %d (%+v), want 3", len(manifest.PMTiles), manifest.PMTiles)
+	}
+	if manifest.PMTiles[0].ID != "coastline" || !manifest.PMTiles[0].Bundled ||
+		manifest.PMTiles[1].ID != "basemap" || manifest.PMTiles[1].Kind != "vector" ||
+		manifest.PMTiles[2].ID != "terrarium-dem" || manifest.PMTiles[2].Kind != "raster-dem" {
+		t.Fatalf("unexpected manifest entries: %+v", manifest.PMTiles)
+	}
+
+	coldHandler, err := NewTilesHandler(TilesOptions{})
+	if err != nil {
+		t.Fatalf("NewTilesHandler(cold): %v", err)
+	}
+	coldRec := httptest.NewRecorder()
+	coldHandler.ServeHTTP(coldRec, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+	var coldManifest TilesManifest
+	if err := json.Unmarshal(coldRec.Body.Bytes(), &coldManifest); err != nil {
+		t.Fatalf("decode cold manifest: %v", err)
+	}
+	if len(coldManifest.PMTiles) != 1 || coldManifest.PMTiles[0].ID != "coastline" || !coldManifest.PMTiles[0].Bundled {
+		t.Fatalf("cold boot manifest altered: %+v", coldManifest.PMTiles)
+	}
+
+	// 2. go-pmtiles PATH fallback + BASEMAP_URL override (skips builds.json completely).
+	goPMTilesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(goPMTilesDir, "go-pmtiles"), []byte(fakeScript), 0o700); err != nil {
+		t.Fatalf("write fake go-pmtiles: %v", err)
+	}
+	customOutDir := filepath.Join(t.TempDir(), "custom-tiles")
+	out, err = runScript(workDir,
+		"PATH="+goPMTilesDir+":"+os.Getenv("PATH"),
+		"TILES_DIR="+customOutDir,
+		"BBOX=-105.35,39.95,-105.15,40.10",
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"TERRAIN_URL=https://mirror.example.org/custom-dem.pmtiles",
+		"BASEMAP_MAXZOOM=14",
+		"TERRAIN_MAXZOOM=11",
+		"PROTOMAPS_BUILDS_URL=file:///nonexistent/builds.json",
+	)
+	if err != nil {
+		t.Fatalf("go-pmtiles + BASEMAP_URL override failed: %v\noutput:\n%s", err, out)
+	}
+	if gotCalls := countCurlCalls(); gotCalls != 1 {
+		t.Fatalf("BASEMAP_URL override queried builds.json (%d total curl calls)", gotCalls)
+	}
+
+	// 3. Corrupt second archive fails closed without overwriting pre-existing valid archives or leaving .stage.* dirs.
+	sentinelBase := []byte("existing-basemap-sentinel")
+	sentinelDEM := []byte("existing-dem-sentinel")
+	if err := os.WriteFile(filepath.Join(customOutDir, "basemap.pmtiles"), sentinelBase, 0o600); err != nil {
+		t.Fatalf("write sentinel basemap: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(customOutDir, "terrarium-dem.pmtiles"), sentinelDEM, 0o600); err != nil {
+		t.Fatalf("write sentinel dem: %v", err)
+	}
+	if _, err := runScript(workDir,
+		"PMTILES_BIN="+fakePMTiles,
+		"TILES_DIR="+customOutDir,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_CORRUPT_DEM=1",
+	); err == nil {
+		t.Fatal("corrupt DEM output unexpectedly succeeded")
+	}
+	if _, err := runScript(workDir,
+		"PMTILES_BIN="+fakePMTiles,
+		"TILES_DIR="+customOutDir,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_TRUNCATED_DEM=1",
+	); err == nil {
+		t.Fatal("truncated <127-byte DEM output unexpectedly succeeded")
+	}
+	afterBase, _ := os.ReadFile(filepath.Join(customOutDir, "basemap.pmtiles"))
+	afterDEM, _ := os.ReadFile(filepath.Join(customOutDir, "terrarium-dem.pmtiles"))
+	if !bytes.Equal(afterBase, sentinelBase) || !bytes.Equal(afterDEM, sentinelDEM) {
+		t.Fatal("failed fetch overwrote pre-existing archives in TILES_DIR")
+	}
+	entries, err := os.ReadDir(customOutDir)
+	if err != nil {
+		t.Fatalf("ReadDir(customOutDir): %v", err)
+	}
+	for _, de := range entries {
+		if strings.HasPrefix(de.Name(), ".stage.") {
+			t.Fatalf("leaked staging directory %q after failure", de.Name())
+		}
+	}
+
+	// 4. Invalid BBOX, zoom, builds.json, and missing CLI fail closed without creating .bbops/tiles.
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"missing-cli", []string{"PATH=/usr/bin:/bin"}},
+		{"explicit-bad-cli", []string{"PMTILES_BIN=/nonexistent/pmtiles"}},
+		{"inverted-lon-bbox", []string{"PMTILES_BIN=" + fakePMTiles, "BBOX=-122.35,37.70,-122.55,37.85"}},
+		{"out-of-range-lat-bbox", []string{"PMTILES_BIN=" + fakePMTiles, "BBOX=-122.55,37.70,-122.35,89.0"}},
+		{"three-part-bbox", []string{"PMTILES_BIN=" + fakePMTiles, "BBOX=-122.55,37.70,-122.35"}},
+		{"bad-zoom", []string{"PMTILES_BIN=" + fakePMTiles, "TERRAIN_MAXZOOM=27"}},
+		{"empty-tiles-dir", []string{"PMTILES_BIN=" + fakePMTiles, "TILES_DIR=   "}},
+		{"bad-builds-json", []string{"PMTILES_BIN=" + fakePMTiles, "PROTOMAPS_BUILDS_URL=file://" + emptyBuildsJSONPath}},
+	} {
+		freshWork := t.TempDir()
+		if tc.name == "missing-cli" {
+			// Skip only if /usr/bin or /bin itself happens to install pmtiles on this host.
+			if _, lookErr := exec.LookPath("pmtiles"); lookErr == nil {
+				if p, _ := exec.LookPath("pmtiles"); strings.HasPrefix(p, "/usr/bin/") || strings.HasPrefix(p, "/bin/") {
+					continue
+				}
+			}
+		}
+		if out, runErr := runScript(freshWork, tc.env...); runErr == nil {
+			t.Fatalf("case %s unexpectedly succeeded:\n%s", tc.name, out)
+		}
+		if _, statErr := os.Stat(filepath.Join(freshWork, ".bbops", "tiles")); !os.IsNotExist(statErr) {
+			t.Fatalf("case %s left .bbops/tiles behind (err=%v)", tc.name, statErr)
+		}
+	}
+}
+
+// spec: host-runtime / Offline PMTiles HTTP Range serving, bundled coastline fallback, and host-allowlisted OGC edge routes
+func TestDemoSITLScriptModesAndConditionalTilesDirForwarding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh script test requires Unix shell")
+	}
+	scriptPath := repoScriptPath(t, filepath.Join("scripts", "demo-sitl.sh"))
+
+	stubDir := t.TempDir()
+	writeStub := func(name, body string) string {
+		p := filepath.Join(stubDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+		return p
+	}
+
+	// BBOPS_BIN records its exact CLI args and exits 0 cleanly (stopping the supervised demo).
+	bbopsStub := writeStub("fake-bbops", `#!/bin/sh
+printf '%s\n' "$*" > "$FAKE_BBOPS_LOG"
+sleep 0.1
+exit 0
+`)
+	// Long-lived peer stubs stay alive until demo-sitl.sh cleanup terminates them on bbops exit.
+	bridgeStub := writeStub("fake-bridge", `#!/bin/sh
+printf '%s\n' "$*" > "$FAKE_BRIDGE_LOG"
+if [ "${FAKE_BRIDGE_FAIL:-0}" = "1" ]; then
+  exit 0
+fi
+trap 'exit 0' INT TERM
+while :; do sleep 0.05; done
+`)
+	sitlStub := writeStub("fake-bbnav", `#!/bin/sh
+printf '%s\n' "$*" > "$FAKE_SITL_LOG"
+trap 'exit 0' INT TERM
+while :; do sleep 0.05; done
+`)
+
+	runDemo := func(workDir string, extraEnv ...string) (string, string, string, error) {
+		uiDir := filepath.Join(workDir, "ui", "build")
+		if err := os.MkdirAll(uiDir, 0o755); err != nil {
+			t.Fatalf("mkdir ui/build: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<!doctype html>"), 0o600); err != nil {
+			t.Fatalf("write index.html: %v", err)
+		}
+		logDir := t.TempDir()
+		bbopsLog := filepath.Join(logDir, "bbops.args")
+		bridgeLog := filepath.Join(logDir, "bridge.args")
+		sitlLog := filepath.Join(logDir, "sitl.args")
+
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Dir = workDir
+		cmd.Env = append([]string{
+			"PATH=" + os.Getenv("PATH"),
+			"TMPDIR=" + os.TempDir(),
+			"BBOPS_BIN=" + bbopsStub,
+			"BRIDGE_BIN=" + bridgeStub,
+			"BBOPS_UDP_PORT=15550",
+			"FAKE_BBOPS_LOG=" + bbopsLog,
+			"FAKE_BRIDGE_LOG=" + bridgeLog,
+			"FAKE_SITL_LOG=" + sitlLog,
+		}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		readOpt := func(p string) string {
+			b, _ := os.ReadFile(p)
+			return strings.TrimSpace(string(b))
+		}
+		return string(out), readOpt(bbopsLog), readOpt(bridgeLog), err
+	}
+
+	// 1. DEMO_MODE=mock-sitl without .bbops/tiles omits -tiles-dir and needs no BBSTACK_DIR/BBNAV_BIN.
+	w1 := t.TempDir()
+	out, bbopsArgs, bridgeArgs, err := runDemo(w1, "DEMO_MODE=mock-sitl", "VEHICLES=4", "HZ=15")
+	if err != nil {
+		t.Fatalf("mock-sitl without tiles failed: %v\nout:\n%s", err, out)
+	}
+	if strings.Contains(bbopsArgs, "-tiles-dir") {
+		t.Fatalf("mock-sitl without .bbops/tiles unexpectedly passed -tiles-dir: %q", bbopsArgs)
+	}
+	if bridgeArgs != "-vehicles 4 -start-sysid 1 -hz 15 -target 127.0.0.1:15550" {
+		t.Fatalf("unexpected mock-sitl swarm args: %q", bridgeArgs)
+	}
+
+	// 2. DEMO_MODE=mock-sitl with .bbops/tiles automatically passes -tiles-dir .bbops/tiles.
+	w2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(w2, ".bbops", "tiles"), 0o755); err != nil {
+		t.Fatalf("mkdir .bbops/tiles: %v", err)
+	}
+	out, bbopsArgs, _, err = runDemo(w2, "DEMO_MODE=mock-sitl")
+	if err != nil {
+		t.Fatalf("mock-sitl with tiles failed: %v\nout:\n%s", err, out)
+	}
+	if !strings.HasSuffix(bbopsArgs, "-tiles-dir .bbops/tiles") {
+		t.Fatalf("mock-sitl with .bbops/tiles did not pass -tiles-dir .bbops/tiles: %q", bbopsArgs)
+	}
+
+	// 3. Explicit TILES_DIR="" suppresses -tiles-dir even when .bbops/tiles exists; symlink .bbops/tiles is not auto-mounted.
+	_, bbopsArgsEmpty, _, err := runDemo(w2, "DEMO_MODE=mock-sitl", "TILES_DIR=")
+	if err != nil || strings.Contains(bbopsArgsEmpty, "-tiles-dir") {
+		t.Fatalf("TILES_DIR='' should omit -tiles-dir (err=%v, args=%q)", err, bbopsArgsEmpty)
+	}
+	wSymlink := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wSymlink, ".bbops"), 0o755); err != nil {
+		t.Fatalf("mkdir .bbops: %v", err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(wSymlink, ".bbops", "tiles")); err != nil {
+		t.Fatalf("symlink .bbops/tiles: %v", err)
+	}
+	_, bbopsArgsSym, _, err := runDemo(wSymlink, "DEMO_MODE=mock-sitl")
+	if err != nil || strings.Contains(bbopsArgsSym, "-tiles-dir") {
+		t.Fatalf("symlink .bbops/tiles should not be auto-mounted (err=%v, args=%q)", err, bbopsArgsSym)
+	}
+
+	// 4. DEMO_MODE=sitl passes -tiles-dir .bbops/tiles when present and forwards explicit TILES_DIR verbatim.
+	out, bbopsArgsSitl, bridgeArgsSitl, err := runDemo(w2, "BBNAV_BIN="+sitlStub)
+	if err != nil {
+		t.Fatalf("sitl with .bbops/tiles failed: %v\nout:\n%s", err, out)
+	}
+	if !strings.HasSuffix(bbopsArgsSitl, "-tiles-dir .bbops/tiles") {
+		t.Fatalf("sitl with .bbops/tiles did not pass -tiles-dir .bbops/tiles: %q", bbopsArgsSitl)
+	}
+	if bridgeArgsSitl != "-bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:15550" {
+		t.Fatalf("unexpected sitl bridge args: %q", bridgeArgsSitl)
+	}
+	_, bbopsArgsExplicit, _, err := runDemo(w1, "BBNAV_BIN="+sitlStub, "TILES_DIR=/custom/explicit-tiles")
+	if err != nil || !strings.HasSuffix(bbopsArgsExplicit, "-tiles-dir /custom/explicit-tiles") {
+		t.Fatalf("explicit TILES_DIR not forwarded (err=%v, args=%q)", err, bbopsArgsExplicit)
+	}
+
+	// 5. Unexpected mock-sitl worker exit and invalid DEMO_MODE fail closed with non-zero exit code.
+	if _, _, _, err := runDemo(w1, "DEMO_MODE=mock-sitl", "FAKE_BRIDGE_FAIL=1"); err == nil {
+		t.Fatal("unexpected mock-sitl exit should propagate non-zero failure")
+	}
+	if _, _, _, err := runDemo(w1, "DEMO_MODE=bogus"); err == nil {
+		t.Fatal("unsupported DEMO_MODE should fail closed")
+	}
 }
