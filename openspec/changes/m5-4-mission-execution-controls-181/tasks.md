@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [x] 1.1 Proposal approved by judge (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest across `proposal.md` and `specs/cop-ui/spec.md` and removes this hold in the same commit; touches zero gate files).
+- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:4-16`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest across `proposal.md` and `specs/cop-ui/spec.md` and removes this hold in the same commit; touches zero gate files).
 
 ## 2. Mission Execution Controls, Native Paused-Restart Disclosure, Disabled Reasons & Plain-English Status/Denial Wording
 
@@ -11,6 +11,7 @@
 ## 3. Component Tests, Non-Destructive UI Mutation Gate & Browser E2E Verification
 
 - [x] 3.1 Add spec-attributed Vitest tests in `ui/src/lib/components/workspaces.test.ts` covering paused-state primary `Resume` and the separated `Restart mission…` disclosure (opening sends nothing, closing cancels, eligibility loss removes the disclosure and shows the disabled action with its reason, vehicle switch and drawer close/reopen reset to closed, ordinary `Start` preserved on a replacement plan with stale paused progress, and explicit `Restart from WP 1` dispatches `mission-start` once), distinct instant stop-exempt `Pause` styling/grouping vs `Clear Plan`, every disabled execution reason (`not armed`, `signing warm-up` / clock sync, `no plan`, `command pending` / transfer in flight, and `link state` across `linkLost`, non-`sitl-local` tier, and `P1`/`P4` preemption), and plain-English `role="status"` / `role="alert"` next-step copy with raw codes in `title`; update raw-token denial assertions in `ui/src/lib/components/workspaces.test.ts` and `ui/e2e/operator-journeys.spec.ts`; prove `verdict: detection` on `MissionPlannerDrawer.svelte` via the `.agents/protocol.md` § 3.2 `mktemp` UI mutation gate; and pass full repository verification (premise: `ui/src/lib/components/workspaces.test.ts:14038-14065,14705-14725,16078-16145`, `ui/e2e/operator-journeys.spec.ts:2264-2306`, `.agents/protocol.md:36-38`; check: `task verify`, `ateam doctor --check`, `ateam state spec-check --base origin/main`, and `ateam state queue-check` exit 0 on a clean tree; touches zero gate files).
+- [ ] 3.2 Replace the flaky unfaked `< 2 ms` wall-clock CI assertion in `ui/src/lib/control/actuation.test.ts:1084-1100` with a warmed synchronous preemption-release and finite unfaked `performance.now()` latency check paired with deterministic under-budget (`< 2 ms`) and over-budget (`>= 2 ms`) `perfNow` assertions (premise: `ui/src/lib/control/actuation.test.ts:1004-1135`, `#63` / `de212fc29b45595d963dd59061eb1230adc41965`, CI run `53168951255`; check: `npm --prefix ui run check` and `npm --prefix ui run test -- src/lib/control/actuation.test.ts` exit 0, and `task verify` exits 0; touches zero gate files).
 
 ## 4. Post-Approval OpenSpec Archive
 
