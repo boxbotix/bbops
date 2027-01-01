@@ -11,6 +11,7 @@ Track: quick (adds pure mission waypoint distance, ground-speed ETA, and non-clo
 Issue: #184
 Author: gemini (gemini-4-carbon, medium)
 Approved-by:
+Judged-by: codex (gpt-6.3-astra, medium) sha256:a9eb753e3955
 
 ## Why
 

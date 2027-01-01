@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval Gate
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23`, `openspec/config.yaml:6-9`; check: `Approved-by:` or `Judged-by:` records the `ateam state spec-queue` digest across `proposal.md` and `specs/cop-ui/spec.md` and removes this hold in the same commit; touches zero gate files).
+- [x] 1.1 Proposal approved by judge at sha256:a9eb753e3955.
 
 ## 2. Pure Mission Progress Evaluator & Throttled Mission Drawer Readouts
 
