@@ -17,4 +17,4 @@
 
 ## 4. Archive & Close
 
-- [ ] 4.1 Archive `openspec/changes/m5-4-arm-seq-wrap-178/` to `openspec/changes/archive/<YYYY-MM-DD>-m5-4-arm-seq-wrap-178/` (promoting `specs/uxs-control/spec.md` and `specs/cop-ui/spec.md` to `openspec/specs/`) in one document-only commit once an independent cross-provider `Verdict: APPROVE` review record is posted (premise: `.agents/protocol.md:29`, `.agents/contracts/developer.md:19`; check: `ateam state spec-check` and `ateam review gate --required-checks 'Required,Merge check'` exit 0; touches zero gate files).
+- [x] 4.1 Archive `openspec/changes/m5-4-arm-seq-wrap-178/` to `openspec/changes/archive/<YYYY-MM-DD>-m5-4-arm-seq-wrap-178/` (promoting `specs/uxs-control/spec.md` and `specs/cop-ui/spec.md` to `openspec/specs/`) in one document-only commit once an independent cross-provider `Verdict: APPROVE` review record is posted (premise: `.agents/protocol.md:29`, `.agents/contracts/developer.md:19`; check: `ateam state spec-check` and `ateam review gate --required-checks 'Required,Merge check'` exit 0; touches zero gate files).
