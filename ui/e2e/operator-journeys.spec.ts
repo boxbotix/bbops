@@ -2526,4 +2526,128 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       copStack.consoleErrors,
     );
   });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  test("surfaces live mission waypoint distance, ground-speed ETA, and 10-second non-closing Active warning on drifting SurfaceBoat before clearing on recovery", async ({
+    copStack,
+  }) => {
+    const { page, info } = copStack;
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0`);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("tactical-viewport")).toHaveAttribute(
+      "data-origin-anchored",
+      "true",
+      { timeout: 10_000 },
+    );
+
+    const panel = page.getByTestId("control-panel");
+    await copStack.setLinkTier(3, "sitl-local");
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.surfaceBoat}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("cmd-hold-position").click();
+    await copStack.setLocalKinematics(3, [0, 0, 0], [0, 0, 0]);
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("mission-drawer-toggle").click();
+    await expect(page.getByTestId("mission-drawer")).toBeVisible();
+    await expect(page.getByTestId("mission-waypoint-distance")).toHaveText("—");
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
+
+    const hudCanvas = page.locator(".safety-hud-canvas");
+    const canvasBox = await hudCanvas.boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const cx = canvasBox!.width * 0.5;
+    const cy = canvasBox!.height * 0.5;
+
+    await page.getByTestId("mission-draw-area-btn").click();
+    for (const [x, y] of [
+      [cx + 128, cy - 12],
+      [cx + 208, cy - 12],
+      [cx + 208, cy + 68],
+      [cx + 128, cy + 68],
+    ] as const) {
+      await hudCanvas.click({ position: { x, y } });
+    }
+    await page.getByTestId("mission-spacing-input").fill("20");
+    await page.getByTestId("mission-heading-input").fill("0");
+    await page.getByTestId("mission-generate-btn").click();
+    await page.getByTestId("mission-upload-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-distance")).toContainText(
+      "m",
+    );
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
+
+    // Apply opposing -1.8 m/s East current against SurfaceBoat 1.5 m/s cruise -> -0.3 m/s drift away from WP 1.
+    await page.getByTestId("sitl-lab-toggle").click();
+    await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
+    await page.getByTestId("sitl-current-north").fill("0");
+    await page.getByTestId("sitl-current-east").fill("-1.8");
+    await page.getByTestId("sitl-current-apply-btn").click();
+
+    await page.getByTestId("mission-start-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-distance")).toContainText(
+      "m",
+    );
+    await expect(page.getByTestId("mission-waypoint-eta")).not.toHaveText("—", {
+      timeout: 5_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-eta")).not.toHaveText(
+      "unknown",
+    );
+    await expect(page.getByTestId("mission-non-closing-warning")).toContainText(
+      "Not closing on WP 1",
+      {
+        timeout: 14_000,
+      },
+    );
+
+    // Zero opposing current so SurfaceBoat #3 closes at 1.5 m/s and clears the non-closing warning, then pause & clear.
+    await page.getByTestId("sitl-current-north").fill("0");
+    await page.getByTestId("sitl-current-east").fill("0");
+    await page.getByTestId("sitl-current-apply-btn").click();
+    await expect(page.getByTestId("mission-non-closing-warning")).toHaveCount(
+      0,
+      { timeout: 10_000 },
+    );
+    await page.getByTestId("mission-pause-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—", {
+      timeout: 5_000,
+    });
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "No Plan",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-waypoint-distance")).toHaveText("—");
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
+
+    assertZeroUnexpectedBrowserErrors(
+      copStack.pageErrors,
+      copStack.consoleErrors,
+    );
+  });
 });

@@ -13,6 +13,7 @@ import {
   selectCopSoloSection,
   summarizeFleetFaults,
 } from "../hud/view-model";
+import type { MissionWaypoint } from "../mission/survey";
 import { createSkgStore } from "../stores/skg.svelte";
 import { createTelemetryStore } from "../stores/telemetry.svelte";
 import {
@@ -17242,6 +17243,581 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       controller.dispose();
       telemetryStore.disconnect();
       skgStore.disconnect();
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("renders 4 Hz-throttled MissionPlannerDrawer distance and ETA, ages to unknown in silence via freshnessContext.nowMs or standalone fallback tick, tracks closed-drawer active drift, and resets on replaced plans", async () => {
+    vi.useFakeTimers();
+    let clockMs = Date.parse("2026-12-31T15:00:00.000Z");
+    vi.setSystemTime(clockMs);
+
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const boatKey = "v4-127-0-0-1-p14563-s3";
+    const boatEndpoint = "127.0.0.1:14563";
+    let rev = 1;
+    let pktSeq = 1;
+    const degPerMeter = 180 / (Math.PI * 6_371_008.8);
+    const baseLat = 37.7749;
+    const baseLon = -122.4194;
+    const wp1LatE7 = Math.round((baseLat + 30 * degPerMeter) * 1e7);
+    const wp1LonE7 = Math.round(baseLon * 1e7);
+
+    const putBoatSkg = (
+      missionFields: Record<string, unknown>,
+      northM: number,
+    ): void => {
+      const iso = new Date(clockMs).toISOString();
+      const payload = buildVehicleStoredPayload(
+        3,
+        {
+          "uxs.domain.kind": "surface-boat",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.authority.state": "companion-autonomous",
+          "uxs.mode.companion": "autonomous-velocity",
+          "uxs.kinematics.ned": [northM, 0, 0],
+          "geo.location.latitude": baseLat + northM * degPerMeter,
+          "geo.location.longitude": baseLon,
+          "geo.location.altitude": 15,
+          ...missionFields,
+        },
+        { vehicleKey: boatKey, observedAt: iso },
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: payload.id,
+          revision: rev++,
+          payload,
+        }),
+      );
+    };
+
+    const emitBoatWs1 = (northM: number, velNorthMps: number): void => {
+      for (const msgId of [32, 33] as const) {
+        const seq = pktSeq;
+        pktSeq = (pktSeq % 255) + 1;
+        ws1Rig.latest.serverMessage(
+          JSON.stringify({
+            subject: `bbops.telemetry.${boatKey}`,
+            type: "data",
+            payload: {
+              vehicle_key: boatKey,
+              endpoint: boatEndpoint,
+              sysid: 3,
+              domain: "surface-boat",
+              seq,
+              msg_id: msgId,
+              quat_wxyz: [1, 0, 0, 0],
+              has_attitude: true,
+              body_rates: [0, 0, 0],
+              ned_xyz: [northM, 0, 0],
+              has_local_pos: true,
+              ned_vel: [velNorthMps, 0, 0],
+              lat_lon_alt: [baseLat + northM * degPerMeter, baseLon, 15],
+              has_global_pos: true,
+              hdg_deg: 0,
+              has_heading: true,
+              timestamp: clockMs,
+            },
+          }),
+        );
+      }
+    };
+
+    putBoatSkg(
+      {
+        "uxs.mission.state": "active",
+        "uxs.mission.seq": 0,
+        "uxs.mission.total": 2,
+      },
+      0,
+    );
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+    emitBoatWs1(0, 2.0);
+
+    const controller = createActuationController({
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+    });
+
+    const planA: readonly MissionWaypoint[] = [
+      {
+        seq: 0,
+        frame: "global-relative-alt-int",
+        lat_e7: wp1LatE7,
+        lon_e7: wp1LonE7,
+        alt_m: 0,
+        accept_radius_m: 0,
+        yaw_deg: null,
+      },
+      {
+        seq: 1,
+        frame: "global-relative-alt-int",
+        lat_e7: wp1LatE7 + 3_000,
+        lon_e7: wp1LonE7 + 1_000,
+        alt_m: 0,
+        accept_radius_m: 0,
+        yaw_deg: null,
+      },
+    ];
+
+    const hostEl = document.createElement("div");
+    document.body.appendChild(hostEl);
+
+    // Part A: Standalone MissionPlannerDrawer mount (no freshnessContext) exercises 4 Hz WS #1 throttling and standalone fallback 1 s silent aging.
+    let standaloneMounted = true;
+    const standaloneApp = mount(MissionPlannerDrawer, {
+      target: hostEl,
+      props: {
+        open: true,
+        drawerId: "progress-standalone-drawer",
+        selectedEntity: skgStore.vehicles[0] ?? null,
+        telemetryStore,
+        skgStore,
+        actuationController: controller,
+        originAnchored: true,
+        drawActive: false,
+        draftVertices: [],
+        candidateWaypoints: [],
+        candidateMeta: null,
+        committedWaypoints: planA,
+        committedProgressAttributed: true,
+        onToggleDraw: () => {},
+        onClearDraft: () => {},
+        onStageCandidate: () => {},
+        onCommittedUpdate: () => {},
+        onClose: () => {},
+        now: () => clockMs,
+      },
+    });
+
+    const shellHost = document.createElement("div");
+    document.body.appendChild(shellHost);
+    let shellApp: ReturnType<typeof mount> | null = null;
+    const viewportStore = createViewportStore({ skgStore });
+    const rafHooks: { current: FrameRequestCallback | null } = {
+      current: null,
+    };
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafHooks.current = cb;
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    try {
+      flushSync();
+      const standaloneDist = () =>
+        hostEl
+          .querySelector('[data-testid="mission-waypoint-distance"]')
+          ?.textContent?.trim();
+      const standaloneEta = () =>
+        hostEl
+          .querySelector('[data-testid="mission-waypoint-eta"]')
+          ?.textContent?.trim();
+
+      // 1. Initial mount at 30.0 m and 2.0 m/s -> "30.0 m" and "15s", with 4 Hz (250 ms) WS #1 throttling.
+      expect(standaloneDist()).toBe("30.0 m");
+      expect(standaloneEta()).toBe("15s");
+      expect(
+        hostEl.querySelector('[data-testid="mission-non-closing-warning"]'),
+      ).toBeNull();
+
+      // 50 ms WS #1 update (moved to 25.0 m): throttled (< 250 ms), so DOM stays "30.0 m" until >= 250 ms!
+      clockMs += 50;
+      vi.setSystemTime(clockMs);
+      emitBoatWs1(5, 2.0);
+      flushSync();
+      expect(standaloneDist()).toBe("30.0 m");
+
+      // At +250 ms total (moved to 24.0 m at 2.0 m/s): 4 Hz gate opens -> "24.0 m" and "12s"!
+      clockMs += 200;
+      vi.setSystemTime(clockMs);
+      emitBoatWs1(6, 2.0);
+      flushSync();
+      expect(standaloneDist()).toBe("24.0 m");
+      expect(standaloneEta()).toBe("12s");
+
+      // 2. Standalone fallback 1 s tick ages silent telemetry to "unknown" without any incoming frames!
+      clockMs += 5_000;
+      vi.setSystemTime(clockMs);
+      await vi.advanceTimersByTimeAsync(1_000);
+      flushSync();
+      expect(standaloneDist()).toBe("unknown");
+      expect(standaloneEta()).toBe("unknown");
+
+      unmount(standaloneApp);
+      standaloneMounted = false;
+
+      // Part B: Full WorkspaceShell -> PilotWorkspace -> TacticalCanvas -> MissionPlannerDrawer mount
+      //         verifies freshnessContext.nowMs silent aging, closed-drawer active drift tracking,
+      //         replacement-plan baseline reset, and Pause clearing.
+      putBoatSkg(
+        {
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 4,
+        },
+        0,
+      );
+      emitBoatWs1(0, 0);
+      viewportStore.setWorkspace("pilot");
+      viewportStore.selectEntity(skgStore.vehicles[0]!.id);
+
+      const controlClient: ControlClient = {
+        async uploadMission(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid ?? 3,
+              vehicle_id: req.vehicle_id,
+              count: req.items.length,
+              commit_after: new Date(clockMs).toISOString(),
+            },
+          };
+        },
+        async clearMission(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid ?? 3,
+              vehicle_id: req.vehicle_id,
+            },
+          };
+        },
+        async submitTeleop(req) {
+          return {
+            ok: true,
+            result: {
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              lease_active: !req.stop,
+              expires_ms: clockMs + 240,
+            },
+          };
+        },
+        async submitCommand(req) {
+          return {
+            ok: true,
+            result: {
+              command_id: `boxbotix.local.robotics.uxs.command.n1c${clockMs}`,
+              sysid: req.sysid,
+              vehicle_id: req.vehicle_id,
+              cmd_id: req.action === "mission-start" ? 300 : 193,
+              action: req.action,
+              phase: "confirmed",
+              ack_result: 0,
+              detail: "accepted",
+              issued_ms: clockMs,
+            },
+          };
+        },
+      };
+      const graphqlClient: GraphQLClient = {
+        endpoint: "/graph-gateway/graphql",
+        entity: vi.fn(),
+        entitiesByPrefix: vi.fn(),
+        entitiesByPredicate: vi.fn(),
+        pathSearch: vi.fn(),
+      };
+
+      shellApp = mount(WorkspaceShell, {
+        target: shellHost,
+        props: {
+          telemetryStore,
+          skgStore,
+          viewportStore,
+          graphqlClient,
+          controlClient,
+          now: () => clockMs,
+        },
+      });
+      flushSync();
+
+      const overlay =
+        shellHost.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      Object.defineProperty(overlay, "clientWidth", {
+        value: 640,
+        configurable: true,
+      });
+      Object.defineProperty(overlay, "clientHeight", {
+        value: 480,
+        configurable: true,
+      });
+      overlay.getBoundingClientRect = () => ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 480,
+        width: 640,
+        height: 480,
+        toJSON: () => ({}),
+      });
+      rafHooks.current?.(clockMs + 16);
+      flushSync();
+
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      const clickCanvasAt = (x: number, y: number): void => {
+        overlay.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+        overlay.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+      };
+
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!
+        .click();
+      flushSync();
+      clickCanvasAt(400, 160);
+      clickCanvasAt(480, 160);
+      clickCanvasAt(480, 220);
+      clickCanvasAt(400, 220);
+      flushSync();
+
+      const spacingInput = shellHost.querySelector<HTMLInputElement>(
+        '[data-testid="mission-spacing-input"]',
+      )!;
+      spacingInput.value = "12";
+      spacingInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      shellHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+
+      // Determine uploaded waypoint count from staged summary and attribute fresh Active SKG snapshot.
+      const transferText =
+        shellHost.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent ?? "";
+      const uploadedCount = Number(
+        /Uploaded (\d+) waypoints/.exec(transferText)?.[1] ?? "4",
+      );
+      clockMs += 100;
+      vi.setSystemTime(clockMs);
+      putBoatSkg(
+        {
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": uploadedCount,
+        },
+        0,
+      );
+      emitBoatWs1(0, 1.5);
+      await vi.advanceTimersByTimeAsync(1_000);
+      flushSync();
+
+      const shellDist = () =>
+        shellHost
+          .querySelector('[data-testid="mission-waypoint-distance"]')
+          ?.textContent?.trim();
+      const shellEta = () =>
+        shellHost
+          .querySelector('[data-testid="mission-waypoint-eta"]')
+          ?.textContent?.trim();
+      const shellWarn = () =>
+        shellHost.querySelector('[data-testid="mission-non-closing-warning"]');
+
+      expect(shellDist()).toContain("m");
+      expect(shellEta()).not.toBe("unknown");
+      expect(shellEta()).not.toBe("—");
+
+      // 3. WorkspaceShell freshnessContext.nowMs ages silent pose to "unknown" at 3.5 s since SKG put
+      //    (1.5 s after last WS #1 frame), BEFORE 4.0 s vehicle-level liveSafety.fresh flips!
+      clockMs += 2_000;
+      vi.setSystemTime(clockMs);
+      emitBoatWs1(0, 1.5);
+      await vi.advanceTimersByTimeAsync(2_000);
+      flushSync();
+      expect(shellDist()).toContain("m");
+
+      clockMs += 1_400;
+      vi.setSystemTime(clockMs);
+      await vi.advanceTimersByTimeAsync(1_000);
+      flushSync();
+      expect(shellDist()).toBe("unknown");
+      expect(shellEta()).toBe("unknown");
+
+      // 4. Close drawer, stream 0.3 m/s drift away for 10 s while closed, then re-open drawer -> warning is immediately present!
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        shellHost.querySelector('[data-testid="mission-drawer"]'),
+      ).toBeNull();
+
+      for (let sec = 0; sec <= 10; sec += 1) {
+        clockMs += 1_000;
+        vi.setSystemTime(clockMs);
+        putBoatSkg(
+          {
+            "uxs.mission.state": "active",
+            "uxs.mission.seq": 0,
+            "uxs.mission.total": uploadedCount,
+          },
+          -0.3 * sec,
+        );
+        emitBoatWs1(-0.3 * sec, -0.3);
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+      // 3.4 s retained across transient silent gap + 11 s (sec = 0..10) closed-drawer drift = 14 s total elapsed!
+      expect(shellWarn()?.textContent).toContain("Not closing on WP 1 for 14s");
+
+      // 5. Replacing the plan with a distinct second survey sharing the exact same first corner
+      //    starts a fresh baseline (clears warning immediately), and Pause sets stationary ETA = "—" with no warning.
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-clear-area-btn"]',
+        )!
+        .click();
+      flushSync();
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!
+        .click();
+      flushSync();
+      clickCanvasAt(400, 160);
+      clickCanvasAt(500, 160);
+      clickCanvasAt(500, 220);
+      clickCanvasAt(400, 220);
+      flushSync();
+      shellHost
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      clockMs += 10;
+      vi.setSystemTime(clockMs);
+      shellHost
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+      const replacedText =
+        shellHost.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent ?? "";
+      expect(replacedText).toContain("read-back confirmed");
+      const replacedCount = Number(
+        /Uploaded (\d+) waypoints/.exec(replacedText)?.[1] ??
+          String(uploadedCount),
+      );
+      clockMs += 100;
+      vi.setSystemTime(clockMs);
+      putBoatSkg(
+        {
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": replacedCount,
+        },
+        -3.0,
+      );
+      emitBoatWs1(-3.0, -0.3);
+      flushSync();
+      expect(shellDist()).toContain("m");
+      expect(shellWarn()).toBeNull();
+
+      putBoatSkg(
+        {
+          "uxs.mission.state": "paused",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": replacedCount,
+        },
+        -3.0,
+      );
+      emitBoatWs1(-3.0, 0);
+      flushSync();
+      expect(shellWarn()).toBeNull();
+      expect(shellDist()).toContain("m");
+      expect(shellEta()).toBe("—");
+    } finally {
+      if (shellApp !== null) {
+        unmount(shellApp);
+      }
+      if (standaloneMounted) {
+        unmount(standaloneApp);
+      }
+      shellHost.remove();
+      hostEl.remove();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+      vi.useRealTimers();
     }
   });
 });
