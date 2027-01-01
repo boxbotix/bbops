@@ -54,15 +54,15 @@ Defines the `bbops` non-retrying operator actuation and velocity teleop capabili
 - **AND** `mission-pause` transmits immediately when `mission-continue` is `pending` on shared `cmdID = 193`, moving the unacknowledged `mission-continue` to `commit_unknown` with pool ambiguity accounting so neither command falsely confirms from an ambiguous `#77 (193)` while stopping the vehicle
 
 #### Scenario: Hardware CRSF override or MCU failsafe edge immediately preempts active teleop and pending commands
-- **WHEN** a vehicle has an active `#84` teleop lease and an in-flight `pending` operator `#76` command when `internal/mavlink` ingests a `#0 HEARTBEAT` edge transitioning `ControlAuthority` to `direct-crsf-override` or `mcu-failsafe`
-- **THEN** `internal/control` synchronously revokes the `#84` teleop lease on the edge callback, transitions the in-flight operator command entity in `ENTITY_STATES` to `preempted` via revision-fenced CAS, and blocks new teleop nudges until authority returns to `companion-teleop` and the operator explicitly re-engages
+- **WHEN** a vehicle has an active `#84` teleop lease and a reserved or in-flight `pending` operator `#76` command (including eligible emergency `disarm` versus non-`disarm` commands) when `internal/mavlink` ingests a `#0 HEARTBEAT` edge for `direct-crsf-override`, `mcu-failsafe`, or `link_lost`
+- **THEN** `internal/control` synchronously revokes the `#84` teleop lease, preserves existing early-ACK processing and `direct-crsf-override`/`link_lost` preemption, transitions operator commands to `preempted` via CAS except eligible `disarm` on non-`link_lost` `mcu-failsafe` edges, and blocks new teleop nudges until explicit `companion-teleop` re-engagement
 
 #### Scenario: Matching disarmed telemetry or wrapped prior ACK does not establish acceptance of Disarm
-- **WHEN** `Disarm` times out or encounters a duplicate/wrap-ambiguous prior `Arm` `#77 COMMAND_ACK` and a fresh `#0 HEARTBEAT` reports the vehicle disarmed
-- **THEN** live vehicle telemetry updates to disarmed, the `Disarm` command remains `commit_unknown`, and zero `#76` retransmissions occur
+- **WHEN** `Disarm` times out, or encounters a wrapped `#77 COMMAND_ACK` on an unsigned non-loopback peer, after a sequence gap or unconfirmed pending gap since dispatch, or with unresolved prior-command/credit debt (including after preemption plus an unmatched wrapped receipt), and a fresh `#0 HEARTBEAT` reports disarmed
+- **THEN** live vehicle telemetry updates to disarmed, duplicate/wrap-credit accounting stays intact, the `Disarm` command remains `commit_unknown`, and zero `#76` retransmissions occur
 
 #### Scenario: Unambiguous on-time or late COMMAND_ACK resolves command acceptance without claiming physical completion
-- **WHEN** an in-flight `pending` or timed-out `commit_unknown` command receives an accepted or negative `#77 COMMAND_ACK` that remains unambiguously attributable under recorded target/peer continuity, sequence/order, and pool uncertainty fences
+- **WHEN** a sole eligible `pending` or timed-out `commit_unknown` command with intact continuity, reset, and prior-command fences receives `#77 COMMAND_ACK` (including `>= 256`-frame wraps on the same continuous link excluded from replay by verified signed ingress or by forward, confirmed-head, zero-gap direct-loopback `SeqGapCount` continuity)
 - **THEN** `internal/control` transitions the command to `confirmed` or `rejected` respectively with the concrete `MAV_RESULT`, without claiming physical motion or disarm completion
 
 #### Scenario: Restart and peer return preserve open command uncertainty without mutating terminal rows
@@ -110,7 +110,7 @@ When `target.SigningActive` is true, `internal/control` SHALL reject `arm`, `mod
 - **AND** `arm`, `mode-{teleop,autonomous}`, `mission-{start,continue,set-current}`, `/control/mission/*`, and non-zero `#84` fail closed with `409` and zero UDP packets until `>= 5 s` and `clock_sync_locked`, `GET /control/status` reports remaining per-vehicle holdoff, and afterward eligible calls succeed
 
 ### Requirement: Guarded same-origin HTTP 0xB1 mission upload, download, and clear transfer service
-`internal/control` and `internal/host` SHALL serve readiness-gated (`503`), Host/Origin-guarded (`403`), `POST`-only (`405`) `/control/mission/{upload,download,clear}` (`64`/`16`/`16 KiB`) under `<vkey>`, non-supervisory, `P1`/`P4`, signing (`403` off loopback), and `1`-per-`<vkey>` gates, bounding JSON int tokens before `math/big` and `128` items before decode, retrying `#44`/final `#73`, confirming via same-slot download (`504` if prior reply possible), and mapping `MAV_MISSION_RESULT`.
+`internal/control` and `internal/host` SHALL serve readiness-gated (`503`), Host/Origin (`403`), `POST`-only (`405`) `/control/mission/{upload,download,clear}` (`64`/`16`/`16 KiB`) under `<vkey>`, non-supervisory, `P1`/`P4`, signing (`403` off loopback), and `1`-per-`<vkey>` gates, bounding JSON ints/`128` items pre-decode, retrying `#44`/final `#73`, confirming via read-back (`504` with wait pre-send on latched signed `#43`/`#51` or prior reply), and mapping `MAV_MISSION_RESULT`.
 
 #### Scenario: Candidate mission upload and clear pre-validate 0xB1 bounds, treat acceptance ACKs as ambiguous, and enforce signed or loopback-bounded read-back attribution
 - **WHEN** `POST /control/mission/{upload,clear,download}` evaluate disallowed, unsigned non-loopback, or invalid-§2 calls, valid `1..=128` plans across dropped frames and `256`-packet wraps, zero-retry duplicated `#47(ACCEPTED)` ACKs, network-duplicated `#43/#51` requests with `256`-wrapped second `#44(0)` or equal-length `#73` replies, unanswered prior retries, active `Running`, and `mission-start` cancellation
@@ -121,6 +121,11 @@ When `target.SigningActive` is true, `internal/control` SHALL reject `arm`, `mod
 - **WHEN** `POST /control/mission/upload` (up to the `64 KiB` cap across `> 128` and `<= 128` items, including repeated `items` fields) and `POST /control/command` exact-integer actions evaluate numeric tokens whose byte length or signed decimal exponent exceeds `int64` (`32` bytes, `±19`) or `uint32` (`24` bytes, `±10`) bounds alongside `> 128`-item upload arrays
 - **THEN** both exact JSON integer helpers reject out-of-bounds token lengths and signed decimal exponents before `math/big` parsing while preserving exact integer and caller range checks within bounds
 - **AND** `POST /control/mission/upload` checks each supplied `items` array against `128` (`400 mission_no_space`, `MAV_MISSION_NO_SPACE`) before decoding its waypoints, preserves strict waypoint errors when a later `items` field follows, and returns `400` in `< 50 ms` on `64 KiB`-cap oversized-exponent bodies with zero outbound UDP datagrams
+
+#### Scenario: Latched unanswered signed count and item requests fail before sending without extending the 5-second lockout
+- **WHEN** a signed `#43` or `#51(seq)` step latches an unanswered outbound timestamp within the `5 s` (`500,000`-tick) peer clock bound and standalone `POST /control/mission/download` (including cold/overdue heartbeat with active lease loop), verification `requestAttributableCount`, or `requestAttributableItem` runs before `LastInboundSigTimestamp > outTs + 500,000`
+- **THEN** standalone `DownloadMission` refused at entry on a latched `#43` returns `504 mission_commit_unknown` naming remaining wait in ms before `activeMissions` registration or heartbeat work with zero UDP datagrams
+- **AND** `requestAttributableCount` and `requestAttributableItem` return `504 mission_commit_unknown` naming remaining wait with zero UDP datagrams from the refused step, preserving `UploadMission`/`ClearMission` pre-verification sends, standalone `DownloadMission` `#43 -> #44` `#51`-latch fencing, and the original latch timestamp until `LastInboundSigTimestamp > outTs + 500,000`
 
 #### Scenario: Read-only mission download and clear round-trip integer coordinates and NaN yaw losslessly and enforce 128-item peer bounds
 - **WHEN** `POST /control/mission/download` and `POST /control/mission/clear` run against `internal/mocksitl` peers with empty stores (`count = 0`), `1..=128` waypoints carrying `nil` (`NaN`) and finite `yaw_deg` across dropped `#43/#51/#45` packets, active `Running` (`MAV_MISSION_DENIED`), and a rogue `#44.Count > 128` peer

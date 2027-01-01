@@ -71,9 +71,9 @@ func TestResolveConfigValidationAndBounds(t *testing.T) {
 }
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
-func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
-	// Independent literal wire/ACK fixtures pinned to boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b
-	// (crates/bbnav/src/mavlink.rs:2725-2863, crates/bbnav/src/sitl.rs:149-181).
+func TestUpstreamBBStackLiteralContractFixtures(t *testing.T) {
+	// Independent literal wire/ACK fixtures introduced at boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b
+	// and preserved under UpstreamBBStackCommit (crates/bbnav/src/mavlink.rs:2725-2863, crates/bbnav/src/sitl.rs:149-181).
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
 	t.Run("targetsThisNode enforces both target_system and target_component", func(t *testing.T) {
@@ -3840,11 +3840,7 @@ func makeWaypointItem(seq uint16, northM, eastM float64, originLLA [3]float64) m
 }
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
-func TestUpstreamBBStackPinAndPeerIngressConfigValidation(t *testing.T) {
-	if UpstreamBBStackCommit != "c3227154686a562c3871e92086ff9cd938d947a9" {
-		t.Fatalf("UpstreamBBStackCommit = %q, want M2.5 c3227154686a562c3871e92086ff9cd938d947a9", UpstreamBBStackCommit)
-	}
-
+func TestPeerIngressConfigValidation(t *testing.T) {
 	rawKey := make([]byte, mavcodec.SigningKeySize)
 	for i := range rawKey {
 		rawKey[i] = byte(0x31 + i)
@@ -6310,30 +6306,43 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 			t.Fatalf("after #84 deadman release: got %+v, want P3 ModeHoldPosition unclamped vel=0", st)
 		}
 
+		requireRoverResumedActive := func(seq uint8, step string) {
+			t.Helper()
+			sendUDP(t, sink, udpRover, seq, mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1,
+			}, mavcodec.SigningKey{}, 0)
+			if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+				curr, isCurr := m.(mavcodec.MissionCurrent)
+				return isCurr && curr.MissionState == mavcodec.MissionStateActive
+			}); !ok {
+				t.Fatalf("%s: 193(1) resume MISSION_STATE_ACTIVE missing", step)
+			}
+			if st, ok := sw.VehicleState(2); !ok ||
+				st.Mode != mavcodec.ModeAutonomousVelocity ||
+				st.Authority != mavcodec.AuthorityCompanionAutonomous ||
+				st.Vel == ([3]float64{}) {
+				t.Fatalf("%s: after 193(1) resume got %+v (ok=%v), want moving P3 ModeAutonomousVelocity", step, st, ok)
+			}
+		}
+
 		// (b) Resume (193(1)) -> explicit DO_SET_MODE(Auto) pauses with zeroed propulsion velocity (no demo orbit jump).
-		sendUDP(t, sink, udpRover, 42, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(42, "step (b) DO_SET_MODE(Auto)")
 		sendUDP(t, sink, udpRover, 43, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
 			Param1: 1, Param2: float32(uint32(0xB1001200)),
 		}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+		if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
 			curr, isCurr := m.(mavcodec.MissionCurrent)
 			return isCurr && curr.MissionState == mavcodec.MissionStatePaused
-		})
+		}); !ok {
+			t.Fatal("step (b): explicit DO_SET_MODE(Auto) MISSION_STATE_PAUSED missing")
+		}
 		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeAutonomousVelocity || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after explicit DO_SET_MODE(Auto): got %+v, want zeroed P3 ModeAutonomousVelocity", st)
 		}
 
 		// (c) Resume -> PulseCRSFOverride / RestoreCompanionTeleop & TriggerTrunkPull / RestoreTrunkHealth hold P3 HoldPosition without auto-resume.
-		sendUDP(t, sink, udpRover, 44, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(44, "step (c) PulseCRSFOverride")
 		if err := sw.PulseCRSFOverride(2); err != nil {
 			t.Fatalf("PulseCRSFOverride: %v", err)
 		}
@@ -6344,11 +6353,7 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 			t.Fatalf("after RestoreCompanionTeleop: got %+v, want P3 HoldPosition", st)
 		}
 
-		sendUDP(t, sink, udpRover, 45, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(45, "step (c) TriggerTrunkPull")
 		if err := sw.TriggerTrunkPull(2); err != nil {
 			t.Fatalf("TriggerTrunkPull: %v", err)
 		}
@@ -6360,27 +6365,21 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 		}
 
 		// (d) SetVehicleLinkTier(DirectBench -> SitlLocal) and SetVehicleLocalKinematics pause a Running mission cleanly.
-		sendUDP(t, sink, udpRover, 46, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(46, "step (d) SetVehicleLinkTier(DirectBench)")
 		if err := sw.SetVehicleLinkTier(2, mavcodec.LinkTierDirectBench); err != nil {
 			t.Fatalf("SetVehicleLinkTier(DirectBench): %v", err)
 		}
-		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Vel != ([3]float64{}) {
+		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after SetVehicleLinkTier(DirectBench): %+v", st)
 		}
-		_ = sw.SetVehicleLinkTier(2, mavcodec.LinkTierSITLLocal)
-		sendUDP(t, sink, udpRover, 47, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		if err := sw.SetVehicleLinkTier(2, mavcodec.LinkTierSITLLocal); err != nil {
+			t.Fatalf("SetVehicleLinkTier(SITLLocal): %v", err)
+		}
+		requireRoverResumedActive(47, "step (d) SetVehicleLocalKinematics")
 		if err := sw.SetVehicleLocalKinematics(2, [3]float64{1, 1, 0}, [3]float64{}); err != nil {
 			t.Fatalf("SetVehicleLocalKinematics: %v", err)
 		}
-		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous {
+		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after SetVehicleLocalKinematics: %+v", st)
 		}
 
@@ -6397,10 +6396,12 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 		sendUDP(t, sink, udpRover, 49, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 1,
 		}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+		if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
 			ack, isAck := m.(mavcodec.CommandAck)
 			return isAck && ack.Command == mavcodec.MAVCmdUser1 && ack.Result == mavcodec.MAVResultAccepted
-		})
+		}); !ok {
+			t.Fatal("re-arm MAV_CMD_USER_1 ACCEPTED missing")
+		}
 		sendUDP(t, sink, udpRover, 50, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1,
 		}, mavcodec.SigningKey{}, 0)
