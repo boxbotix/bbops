@@ -58,6 +58,10 @@ const (
 	DefaultLinkTimeout = DefaultLinkTimeoutMs * time.Millisecond
 	// DefaultSupervisoryTimeout is the default silence threshold for mesh-supervisory links (`10s`).
 	DefaultSupervisoryTimeout = DefaultSupervisoryTimeoutMs * time.Millisecond
+
+	// missionCurrentTimeout is the fixed 3-second (3x 1 Hz #42) monotonic liveness window
+	// after which live sessions clear HasMission back to unmeasured.
+	missionCurrentTimeout = 3 * time.Second
 )
 
 // TelemetryFrame is the compact Lane 1 kinematic JSON payload published uncoalesced
@@ -359,6 +363,10 @@ type vehicleSession struct {
 	seenLinkHbHistory               [256][]linkHbHistoryEntry
 	seenSeqOrder                    [256]uint64
 	lastPacketAt                    time.Time
+	lastMissionCurrentAt            time.Time
+	lastMissionState                string
+	lastMissionSeq                  int
+	lastMissionTotal                int
 	linkConnectedAt                 time.Time
 	lastSeq                         uint8
 	lastMsgID                       uint32
@@ -1820,6 +1828,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			}
 		}
 		gapEvents, gapUrgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
+		expireStaleMissionLocked(sess, wallUTC, monoSample)
 		var confirmedOrder, staleOrDup bool
 		hbOrder, confirmedOrder, staleOrDup = sess.evaluateHeartbeatSeq(seq)
 		if staleOrDup {
@@ -1878,6 +1887,7 @@ func (t *Tracker) applyHeartbeat(sysid, seq uint8, vh mavcodec.VehicleHeartbeat,
 			}
 		}
 	} else {
+		expireStaleMissionLocked(sess, wallUTC, monoSample)
 		sess.hbReceiptSeq++
 		receiptSeq = sess.hbReceiptSeq
 	}
@@ -2092,6 +2102,10 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	hadSysStatus := sess.hasSysStatus
 	prevFailsafes := sess.snap.Failsafes
 	next := sess.snap
+	expiredMission := isMissionCurrentExpired(next, sess.lastMissionCurrentAt, monoSample)
+	if expiredMission {
+		clearExpiredMissionFields(&next, wallUTC)
+	}
 	next.LoopDtUs = int(msg.Load)
 	next.CRCErrors = int(msg.ErrorsComm)
 	next.Failsafes = int(msg.ErrorsCount1)
@@ -2106,6 +2120,9 @@ func (t *Tracker) applySysStatus(sysid, seq uint8, msg mavcodec.SysStatus, peer 
 	}
 
 	sess.snap = next
+	if expiredMission {
+		sess.lastMissionCurrentAt = time.Time{}
+	}
 	sess.hasSysStatus = true
 	sess.rev++
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDSysStatus, normPeer, wallUTC, monoSample)
@@ -2204,6 +2221,10 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 	}
 	obsNs := unixNanoOrZero(wallUTC)
 	next := sess.snap
+	expiredMission := isMissionCurrentExpired(next, sess.lastMissionCurrentAt, monoSample)
+	if expiredMission {
+		clearExpiredMissionFields(&next, wallUTC)
+	}
 	next.Quaternion = unitQ
 	next.BodyRates = rates
 	next.HeadingDeg = hdgDeg
@@ -2218,6 +2239,9 @@ func (t *Tracker) applyAttitudeQuaternion(sysid, seq uint8, msg mavcodec.Attitud
 	}
 
 	sess.snap = next
+	if expiredMission {
+		sess.lastMissionCurrentAt = time.Time{}
+	}
 	sess.hasAttitude = true
 	sess.hasHeading = true
 	sess.rev++
@@ -2273,6 +2297,10 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 	}
 	obsNs := unixNanoOrZero(wallUTC)
 	next := sess.snap
+	expiredMission := isMissionCurrentExpired(next, sess.lastMissionCurrentAt, monoSample)
+	if expiredMission {
+		clearExpiredMissionFields(&next, wallUTC)
+	}
 	next.NED = ned
 	next.Vx = vx
 	next.Vy = vy
@@ -2286,6 +2314,9 @@ func (t *Tracker) applyLocalPositionNED(sysid, seq uint8, msg mavcodec.LocalPosi
 	}
 
 	sess.snap = next
+	if expiredMission {
+		sess.lastMissionCurrentAt = time.Time{}
+	}
 	sess.hasLocalPos = true
 	sess.rev++
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDLocalPositionNED, normPeer, wallUTC, monoSample)
@@ -2346,6 +2377,10 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 	}
 	obsNs := unixNanoOrZero(wallUTC)
 	next := sess.snap
+	expiredMission := isMissionCurrentExpired(next, sess.lastMissionCurrentAt, monoSample)
+	if expiredMission {
+		clearExpiredMissionFields(&next, wallUTC)
+	}
 	next.Latitude = lat
 	next.Longitude = lon
 	next.Altitude = alt
@@ -2370,6 +2405,9 @@ func (t *Tracker) applyGlobalPositionInt(sysid, seq uint8, msg mavcodec.GlobalPo
 	}
 
 	sess.snap = next
+	if expiredMission {
+		sess.lastMissionCurrentAt = time.Time{}
+	}
 	sess.hasGlobalPos = true
 	if !sess.hasAttitude {
 		sess.hasHeading = hasFallbackHdg
@@ -2428,6 +2466,7 @@ func (t *Tracker) applyCommandAck(sysid, seq uint8, msg mavcodec.CommandAck, pee
 		prevStreamPos = sess.seqStreamPos
 		candPos, advanceHead, setGap, recordAckSlot, isDupAck, ackUncertain = sess.evaluateCommandAckSeq(seq, msg)
 	}
+	expireStaleMissionLocked(sess, wallUTC, monoSample)
 
 	next := sess.snap
 	if wasLost {
@@ -2533,6 +2572,7 @@ func (t *Tracker) applyStatusText(sysid, seq uint8, msg mavcodec.StatusText, pee
 	if !wasLost {
 		events, urgent = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
 	}
+	expireStaleMissionLocked(sess, wallUTC, monoSample)
 	snap := sess.snap
 
 	if wasLost {
@@ -2631,6 +2671,42 @@ func monotonicDomainObsNs(prev int64, wallUTC time.Time) int64 {
 	return obsNs
 }
 
+func isActiveOrPausedMissionState(state string) bool {
+	return state == uxsvocab.MissionStateActive || state == uxsvocab.MissionStatePaused
+}
+
+func isMissionCurrentExpired(snap uxsvocab.VehicleSnapshot, lastMissionCurrentAt, monoSample time.Time) bool {
+	return snap.HasMission && monoSample.Sub(lastMissionCurrentAt) >= missionCurrentTimeout
+}
+
+func clearExpiredMissionFields(snap *uxsvocab.VehicleSnapshot, wallUTC time.Time) {
+	snap.HasMission = false
+	snap.MissionState = uxsvocab.MissionStateUnknown
+	snap.MissionSeq = 0
+	snap.MissionTotal = 0
+	snap.MissionObservedUnixNs = monotonicDomainObsNs(snap.MissionObservedUnixNs, wallUTC)
+}
+
+func expireStaleMissionLocked(sess *vehicleSession, wallUTC, monoSample time.Time) {
+	if !isMissionCurrentExpired(sess.snap, sess.lastMissionCurrentAt, monoSample) {
+		return
+	}
+	clearExpiredMissionFields(&sess.snap, wallUTC)
+	sess.lastMissionCurrentAt = time.Time{}
+	sess.rev++
+}
+
+func isMissionItemReachedInBounds(snap uxsvocab.VehicleSnapshot, seq uint16) bool {
+	if !snap.HasMission {
+		return true
+	}
+	if snap.MissionState == uxsvocab.MissionStateNoMission ||
+		snap.MissionTotal == uxsvocab.MissionEmptyTotal {
+		return false
+	}
+	return int(seq) < snap.MissionTotal
+}
+
 func buildMissionTransitionEvent(
 	sess *vehicleSession,
 	snap uxsvocab.VehicleSnapshot,
@@ -2707,9 +2783,14 @@ func (t *Tracker) applyMissionCurrent(sysid, seq uint8, msg mavcodec.MissionCurr
 	}
 
 	prev := sess.snap
+	changedMissionTuple := sess.lastMissionState != stateStr ||
+		sess.lastMissionSeq != int(msg.Seq) ||
+		sess.lastMissionTotal != int(msg.Total)
 	resetReached := stateStr == uxsvocab.MissionStateNoMission ||
 		stateStr == uxsvocab.MissionStateNotStarted ||
-		(prev.HasMission && prev.MissionState == uxsvocab.MissionStateComplete && stateStr == uxsvocab.MissionStateActive)
+		(sess.lastMissionState == uxsvocab.MissionStateComplete && isActiveOrPausedMissionState(stateStr)) ||
+		(prev.HasMissionReached && (int(msg.Seq) < prev.MissionReachedSeq ||
+			(int(msg.Seq) == prev.MissionReachedSeq && changedMissionTuple && isActiveOrPausedMissionState(stateStr))))
 
 	nextHasReached := prev.HasMissionReached
 	nextReachedSeq := prev.MissionReachedSeq
@@ -2755,6 +2836,12 @@ func (t *Tracker) applyMissionCurrent(sysid, seq uint8, msg mavcodec.MissionCurr
 		urgent = true
 	}
 
+	sess.lastMissionState = stateStr
+	sess.lastMissionSeq = int(msg.Seq)
+	sess.lastMissionTotal = int(msg.Total)
+	if !monoSample.Before(sess.lastMissionCurrentAt) {
+		sess.lastMissionCurrentAt = monoSample
+	}
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDMissionCurrent, normPeer, wallUTC, monoSample)
 	sessInc := t.sessionIncarnation(sess)
 	if wasLost {
@@ -2793,12 +2880,24 @@ func (t *Tracker) applyMissionItemReached(sysid, seq uint8, msg mavcodec.Mission
 	}
 
 	wasLost := sess.linkLost
+	expiredOnLiveLink := !wasLost && isMissionCurrentExpired(sess.snap, sess.lastMissionCurrentAt, monoSample)
+	checkSnap := sess.snap
+	if expiredOnLiveLink {
+		checkSnap.HasMission = false
+	}
+	if !isMissionItemReachedInBounds(checkSnap, msg.Seq) {
+		return IngestOutcome{}
+	}
 	var events []TransitionEvent
 	if !wasLost {
 		events, _ = t.resolvePendingGapBeforePacketLocked(sess, sysid, seq)
 	}
 
 	next := sess.snap
+	expiredMission := isMissionCurrentExpired(next, sess.lastMissionCurrentAt, monoSample)
+	if expiredMission {
+		clearExpiredMissionFields(&next, wallUTC)
+	}
 	next.HasMissionReached = true
 	next.MissionReachedSeq = int(msg.Seq)
 	next.MissionReachedObservedUnixNs = monotonicDomainObsNs(sess.snap.MissionReachedObservedUnixNs, wallUTC)
@@ -2808,6 +2907,9 @@ func (t *Tracker) applyMissionItemReached(sysid, seq uint8, msg mavcodec.Mission
 	}
 
 	sess.snap = next
+	if expiredMission {
+		sess.lastMissionCurrentAt = time.Time{}
+	}
 	sess.rev++
 	sess.recordAcceptedPacket(seq, mavcodec.MsgIDMissionItemReached, normPeer, wallUTC, monoSample)
 	sessInc := t.sessionIncarnation(sess)
@@ -2876,6 +2978,7 @@ func (t *Tracker) applyMissionReply(
 			skipStreamAdvance = true
 		}
 	}
+	expireStaleMissionLocked(sess, wallUTC, monoSample)
 
 	next := sess.snap
 	if wasLost {
@@ -3199,6 +3302,7 @@ func (t *Tracker) evaluateSessionSilence(sess *vehicleSession, wallUTC, monoSamp
 		threshold = t.supervisoryTimeout
 	}
 	if monoSample.Sub(sess.lastPacketAt) < threshold {
+		expireStaleMissionLocked(sess, wallUTC, monoSample)
 		return TransitionEvent{}, false
 	}
 	sess.linkLost = true
