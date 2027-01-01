@@ -96,9 +96,9 @@ If you prefer running `pmtiles` directly without `task tiles:fetch`:
 ```sh
 mkdir -p .bbops/tiles
 
-# 1. Resolve the newest YYYYMMDD.pmtiles key from https://build-metadata.protomaps.dev/builds.json
+# 1. Resolve the newest direct YYYYMMDD.pmtiles entry key from https://build-metadata.protomaps.dev/builds.json
 LATEST_KEY=$(curl -fsSL https://build-metadata.protomaps.dev/builds.json \
-  | tr ',' '\n' | sed -n 's/.*"key"[[:space:]]*:[[:space:]]*"\([0-9]\{8\}\.pmtiles\)".*/\1/p' | sort | tail -n 1)
+  | node -e 'const d=JSON.parse(require("node:fs").readFileSync(0,"utf8"));if(!Array.isArray(d))process.exit(1);let b="";for(const e of d){if(!e||typeof e!=="object"||Array.isArray(e))process.exit(1);if(Object.prototype.hasOwnProperty.call(e,"key")&&typeof e.key==="string"&&/^[0-9]{8}\.pmtiles$/.test(e.key)&&(b===""||e.key>b))b=e.key;}if(!b)process.exit(1);process.stdout.write(b);')
 
 # 2. Extract street-level vector basemap (z0..15)
 pmtiles extract "https://build.protomaps.com/${LATEST_KEY}" .bbops/tiles/basemap.pmtiles \
@@ -130,14 +130,18 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
 
 # Temporarily test cold-boot bundled coastline fallback without deleting .bbops/tiles:
 TILES_DIR="" task demo:mock-sitl
+
+# Optional custom HTTP and MAVLink UDP ports (forwarded across host and peer):
+HTTP_PORT=18080 BBOPS_UDP_PORT=15550 task demo:mock-sitl
 ```
 
 Once `http://127.0.0.1:8080` is open, `/tiles/manifest.json` lists `coastline` (bundled `z0..z2` global fallback), `basemap` (`vector`), and `terrarium-dem` (`raster-dem`), controllable in the **Fleet (`G`) → Layers & View** drawer.
 
 ### Standalone `bbops` Validation, Air-Gapped Copy & `sources.json` Imagery Boundary
 
-1. **Validate and boot standalone `bbops`:**
+1. **Validate directory/config and boot standalone `bbops`:**
    ```sh
+   # Validates -tiles-dir readability and any sources.json offline (archive headers/bounds/kinds are verified by task tiles:fetch and GET /tiles/manifest.json):
    ./bin/bbops -validate -tiles-dir .bbops/tiles
    ./bin/bbops -ui-dir ui/build -data-dir .bbops/data -tiles-dir .bbops/tiles
    ```

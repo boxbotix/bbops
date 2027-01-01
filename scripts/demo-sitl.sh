@@ -39,6 +39,7 @@ fi
 
 SITL_UDP="${SITL_UDP:-127.0.0.1:14551}"
 BBOPS_UDP_PORT="${BBOPS_UDP_PORT:-14550}"
+HTTP_PORT="${HTTP_PORT:-}"
 SYSID_BASE="${SYSID_BASE:-1}"
 if [ "$DEMO_MODE" = "mock-sitl" ]; then
   VEHICLES="${VEHICLES:-3}"
@@ -141,11 +142,14 @@ else
 fi
 
 set -- "$BBOPS_BIN" -ui-dir "$UI_DIR" -data-dir "$DATA_DIR" -mavlink-udp-port "$BBOPS_UDP_PORT"
+if [ -n "$HTTP_PORT" ]; then
+  set -- "$@" -http-port "$HTTP_PORT"
+fi
 if [ -n "$RESOLVED_TILES_DIR" ]; then
-  echo "Starting bbops host (UI=$UI_DIR, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT, tiles-dir=$RESOLVED_TILES_DIR) ..."
+  echo "Starting bbops host (UI=$UI_DIR, HTTP=${HTTP_PORT:-8080}, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT, tiles-dir=$RESOLVED_TILES_DIR) ..."
   set -- "$@" -tiles-dir "$RESOLVED_TILES_DIR"
 else
-  echo "Starting bbops host (UI=$UI_DIR, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT) ..."
+  echo "Starting bbops host (UI=$UI_DIR, HTTP=${HTTP_PORT:-8080}, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT) ..."
 fi
 launch_worker bbops "$@"
 BBOPS_WATCH_PID="$LAUNCHED_WATCH_PID"
