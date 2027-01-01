@@ -7,12 +7,14 @@ import {
   CLOSE_RANGE_LOD_THRESHOLD_M,
   COMPACT_ZOOM_THRESHOLD_PX_PER_M,
   type OverlayCandidate,
+  type ScreenRect,
   clampDeclutterDensity,
   computeRangeAndBearing,
   declutterDensityFromPreset,
   declutterPresetFromDensity,
   formatRangeBearingCallout,
   nextDeclutterDensity,
+  placeMissionRouteLabel,
   planScreenSpaceOverlays,
   rectsOverlap,
   resolveEntityLod,
@@ -694,5 +696,152 @@ describe("viewport/reticle-lod — frustum culling, < 3 km / zoom LOD, and prior
         "boxbotix.local.situational.cop.contact.unanchored",
       )?.showCallout,
     ).toBe(false);
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("places mission route labels clear of vehicle/contact callouts, symbol reticles, canvas bounds, and earlier route badges across named collisions and seeded multi-label scenes", () => {
+    // Independent axis-aligned interval overlap oracle (derived directly from half-open intervals, not rectsOverlap).
+    const oracleBoxesIntersect = (
+      a: ScreenRect,
+      b: ScreenRect,
+      pad = 0,
+    ): boolean => {
+      const aLeft = a.x - pad;
+      const aRight = a.x + a.width + pad;
+      const aTop = a.y - pad;
+      const aBottom = a.y + a.height + pad;
+      return (
+        Math.max(aLeft, b.x) < Math.min(aRight, b.x + b.width) &&
+        Math.max(aTop, b.y) < Math.min(aBottom, b.y + b.height)
+      );
+    };
+
+    // 1. Unobstructed waypoint keeps compact right-above placement and drawHudTextBacking coordinates.
+    const unobstructed = placeMissionRouteLabel({
+      anchorX: 200,
+      anchorY: 220,
+      boxWidthPx: 52,
+      calloutObstacles: [],
+      symbolObstacles: [],
+      viewportWidthPx: 640,
+      viewportHeightPx: 480,
+      minTopPx: 48,
+    });
+    expect(unobstructed.x).toBe(unobstructed.rect.x + 3);
+    expect(unobstructed.baselineY).toBe(unobstructed.rect.y + 11);
+    expect(unobstructed.rect).toEqual({
+      x: 208,
+      y: 203,
+      width: 52,
+      height: 14,
+    });
+
+    // 2. Coincident vehicle + active waypoint (300, 200) with 3-line colliding-<host:port> callout and 40x40 reticle:
+    //    default right-above (308, 183, 52, 14) collides with both reticle and vehicle callout; placement shifts clear of both!
+    const vehicleReticle: ScreenRect = {
+      x: 280,
+      y: 180,
+      width: 40,
+      height: 40,
+    };
+    const vehicleCallouts: ScreenRect[] = [
+      { x: 322, y: 185, width: 96, height: 14 },
+      { x: 322, y: 199, width: 92, height: 14 },
+      { x: 322, y: 213, width: 196, height: 14 },
+    ];
+    const onVehicle = placeMissionRouteLabel({
+      anchorX: 300,
+      anchorY: 200,
+      boxWidthPx: 92,
+      calloutObstacles: vehicleCallouts,
+      symbolObstacles: [vehicleReticle],
+      viewportWidthPx: 640,
+      viewportHeightPx: 480,
+      minTopPx: 48,
+    });
+    for (const obs of vehicleCallouts) {
+      expect(oracleBoxesIntersect(onVehicle.rect, obs, 2)).toBe(false);
+    }
+    expect(oracleBoxesIntersect(onVehicle.rect, vehicleReticle, 2)).toBe(false);
+
+    // 3. Top-toolbar & right-edge clamped waypoint near vehicle still stays inside [4..636, 48..476] and clear of callouts.
+    const topRightCallout: ScreenRect = {
+      x: 520,
+      y: 50,
+      width: 110,
+      height: 28,
+    };
+    const edgePlaced = placeMissionRouteLabel({
+      anchorX: 626,
+      anchorY: 54,
+      boxWidthPx: 64,
+      calloutObstacles: [topRightCallout],
+      symbolObstacles: [{ x: 495, y: 48, width: 32, height: 32 }],
+      viewportWidthPx: 640,
+      viewportHeightPx: 480,
+      minTopPx: 48,
+    });
+    expect(edgePlaced.rect.x).toBeGreaterThanOrEqual(4);
+    expect(edgePlaced.rect.y).toBeGreaterThanOrEqual(48);
+    expect(edgePlaced.rect.x + edgePlaced.rect.width).toBeLessThanOrEqual(636);
+    expect(edgePlaced.rect.y + edgePlaced.rect.height).toBeLessThanOrEqual(476);
+    expect(oracleBoxesIntersect(edgePlaced.rect, topRightCallout, 2)).toBe(
+      false,
+    );
+
+    // 4. Generated seeded multi-vehicle + multi-badge property check (64 scenes x 3 route badges = 192 placements):
+    const rng = createSeededRng(0x185_c0de);
+    for (let scene = 0; scene < 64; scene += 1) {
+      const calloutObstacles: ScreenRect[] = [];
+      const symbolObstacles: ScreenRect[] = [];
+      for (let v = 0; v < 4; v += 1) {
+        const vx = 40 + Math.floor(rng() * 540);
+        const vy = 64 + Math.floor(rng() * 380);
+        const lines = 1 + Math.floor(rng() * 3);
+        const cw = 72 + Math.floor(rng() * 120);
+        symbolObstacles.push({ x: vx - 20, y: vy - 20, width: 40, height: 40 });
+        for (let ln = 0; ln < lines; ln += 1) {
+          calloutObstacles.push({
+            x: vx + 22,
+            y: vy - 15 + ln * 14,
+            width: cw,
+            height: 14,
+          });
+        }
+      }
+      // Place 3 mission badges (active WP, START, END), including deliberate vehicle-coincident anchors.
+      const baseAnchor = symbolObstacles[0]!;
+      const anchors = [
+        { x: baseAnchor.x + 20, y: baseAnchor.y + 20, w: 94 },
+        {
+          x: baseAnchor.x + 20 + Math.floor((rng() - 0.5) * 30),
+          y: baseAnchor.y + 20 + Math.floor((rng() - 0.5) * 30),
+          w: 52,
+        },
+        {
+          x: 24 + Math.floor(rng() * 600),
+          y: 52 + Math.floor(rng() * 412),
+          w: 44,
+        },
+      ];
+      for (const a of anchors) {
+        const placed = placeMissionRouteLabel({
+          anchorX: a.x,
+          anchorY: a.y,
+          boxWidthPx: a.w,
+          calloutObstacles,
+          symbolObstacles,
+          viewportWidthPx: 640,
+          viewportHeightPx: 480,
+          minTopPx: 48,
+        });
+        expect(placed.x).toBe(placed.rect.x + 3);
+        expect(placed.baselineY).toBe(placed.rect.y + 11);
+        for (const prior of calloutObstacles) {
+          expect(oracleBoxesIntersect(placed.rect, prior, 2)).toBe(false);
+        }
+        calloutObstacles.push(placed.rect);
+      }
+    }
   });
 });

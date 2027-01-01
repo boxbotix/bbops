@@ -54,6 +54,7 @@
     readonly kind: "upload" | "clear" | "indeterminate";
     readonly count: number;
     readonly commitAfter?: string;
+    readonly submittedWaypoints?: readonly MissionWaypoint[];
   }
 
   interface Props {
@@ -74,6 +75,7 @@
     committedProgressAttributed?: boolean;
     committedReachedAttributed?: boolean;
     onToggleDraw: (next: boolean) => void;
+    onUndoDraftCorner: () => void;
     onClearDraft: () => void;
     onStageCandidate: (
       waypoints: readonly MissionWaypoint[],
@@ -106,6 +108,7 @@
     committedProgressAttributed = true,
     committedReachedAttributed = committedProgressAttributed,
     onToggleDraw,
+    onUndoDraftCorner,
     onClearDraft,
     onStageCandidate,
     onCommittedUpdate,
@@ -656,6 +659,7 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const submittedWaypoints = candidateWaypoints;
     const itemsSnapshot = [...candidateWaypoints];
     const req = {
       sysid: targetSysId,
@@ -696,6 +700,7 @@
           kind: "upload",
           count: resp.result.count,
           commitAfter: resp.result.commit_after,
+          submittedWaypoints,
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
@@ -1013,6 +1018,20 @@
             }}
           >
             {drawActive ? "Drawing Area" : "Draw Area"}
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-undo-corner-btn"
+            disabled={!isMissionEligible || draftVertices.length === 0}
+            onclick={() => {
+              if (activeVkey !== null) {
+                errorByKey.delete(activeVkey);
+              }
+              onUndoDraftCorner();
+            }}
+          >
+            Undo Corner
           </button>
           <button
             type="button"

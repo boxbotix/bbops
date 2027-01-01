@@ -1269,6 +1269,35 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
         ["scopeSeriesBlue", p.scopeSeries.blue, p.scopeBandBg],
         ["scopeSeriesPurple", p.scopeSeries.purple, p.scopeBandBg],
         ["scopeSeriesIndigo", p.scopeSeries.indigo, p.scopeBandBg],
+        ["missionDraftOnGrid", p.missionDraftStroke, p.gridSurfaceFill],
+        ["missionDraftOnPill", p.missionDraftStroke, p.hudCalloutBg],
+        ["missionCandidateOnGrid", p.missionCandidateStroke, p.gridSurfaceFill],
+        ["missionCandidateOnPill", p.missionCandidateStroke, p.hudCalloutBg],
+        [
+          "missionRemainingOnGrid",
+          p.missionCommittedRemainingStroke,
+          p.gridSurfaceFill,
+        ],
+        [
+          "missionRemainingOnPill",
+          p.missionCommittedRemainingStroke,
+          p.hudCalloutBg,
+        ],
+        [
+          "missionReachedOnGrid",
+          p.missionCommittedReachedStroke,
+          p.gridSurfaceFill,
+        ],
+        [
+          "missionReachedOnPill",
+          p.missionCommittedReachedStroke,
+          p.hudCalloutBg,
+        ],
+        [
+          "missionActiveRingOnGrid",
+          p.missionCommittedActiveRingStroke,
+          p.gridSurfaceFill,
+        ],
         ["sigmaLabel", p.sigmaLabelText, p.sigmaStageBg],
         ["sigmaHover", p.sigmaHoverText, p.sigmaHoverPillFill],
       ];
@@ -1279,6 +1308,66 @@ describe("viewport.svelte.ts — deterministic COP controller verbs & URL hash c
           `${theme} canvas ${name} (${fg} on ${bg}) = ${ratio.toFixed(2)}:1`,
         ).toBeGreaterThanOrEqual(4.5);
       }
+
+      // Independent RGB->HSL hue-band oracle: mission route tokens must never use reserved safety red/amber/green hues.
+      const hueDegFromRgb = (
+        r8: number,
+        g8: number,
+        b8: number,
+      ): number | null => {
+        const r = r8 / 255;
+        const g = g8 / 255;
+        const b = b8 / 255;
+        const max = Math.max(r, g, b);
+        const min = Math.min(r, g, b);
+        const d = max - min;
+        if (d < 1e-6) {
+          return null;
+        }
+        let h: number;
+        if (max === r) {
+          h = ((g - b) / d) % 6;
+        } else if (max === g) {
+          h = (b - r) / d + 2;
+        } else {
+          h = (r - g) / d + 4;
+        }
+        return (((h * 60) % 360) + 360) % 360;
+      };
+      const isForbiddenSafetyHue = (hue: number | null): boolean =>
+        hue !== null && (hue >= 340 || hue <= 175);
+
+      for (const hex of [
+        p.missionDraftStroke,
+        p.missionCandidateStroke,
+        p.missionCommittedRemainingStroke,
+        p.missionCommittedReachedStroke,
+        p.missionCommittedActiveRingStroke,
+      ]) {
+        const lower = hex.toLowerCase();
+        expect(["#ef4444", "#f59e0b", "#22c55e"]).not.toContain(lower);
+        const raw = lower.replace(/^#/, "");
+        const hue = hueDegFromRgb(
+          Number.parseInt(raw.slice(0, 2), 16),
+          Number.parseInt(raw.slice(2, 4), 16),
+          Number.parseInt(raw.slice(4, 6), 16),
+        );
+        expect(
+          isForbiddenSafetyHue(hue),
+          `${theme} mission token ${hex} hue=${hue}`,
+        ).toBe(false);
+      }
+      const rgbaMatch =
+        /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/.exec(
+          p.missionDraftFill,
+        );
+      expect(rgbaMatch).not.toBeNull();
+      const fillHue = hueDegFromRgb(
+        Number(rgbaMatch![1]),
+        Number(rgbaMatch![2]),
+        Number(rgbaMatch![3]),
+      );
+      expect(isForbiddenSafetyHue(fillHue)).toBe(false);
     }
   });
 });
