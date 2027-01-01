@@ -51,6 +51,7 @@ type passiveSITLOptions struct {
 	corruptRoverStandaloneDownloadAlt bool
 	allowClearWhileMissionRunning     bool
 	autoResumeAfterMissionTakeover    bool
+	forceRepeatAckSeqCollision        bool
 }
 
 type liveVehicleContractOverlay struct {
@@ -276,6 +277,9 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 		learnedPeer    *net.UDPAddr
 		ackSeq         uint8
 		roverListCount int
+		outFrameOrder  = make(map[uint8]uint64, vehicles)
+		firstAckSeq    = make(map[[2]uint16]uint8)
+		firstAckOrder  = make(map[[2]uint16]uint64)
 		stopCh         = make(chan struct{})
 		wg             sync.WaitGroup
 		closeOnce      sync.Once
@@ -476,6 +480,8 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 			dst := learnedPeer
 			if dst != nil {
 				if frame, decErr := mavcodec.DecodeFrame(outBytes); decErr == nil {
+					outFrameOrder[frame.SystemID]++
+					curOrder := outFrameOrder[frame.SystemID]
 					ov := overlays[frame.SystemID]
 					switch msg := frame.Message.(type) {
 					case mavcodec.Heartbeat:
@@ -568,6 +574,23 @@ func startPassiveMockSITL(ctx context.Context, listenAddr string, vehicles int, 
 								Message:     msg,
 							}); encErr == nil {
 								outBytes = raw
+							}
+						}
+					case mavcodec.CommandAck:
+						if opts.forceRepeatAckSeqCollision {
+							ackKey := [2]uint16{uint16(frame.SystemID), msg.Command}
+							if origSeq, seen := firstAckSeq[ackKey]; !seen {
+								firstAckSeq[ackKey] = frame.Sequence
+								firstAckOrder[ackKey] = curOrder
+							} else if curOrder-firstAckOrder[ackKey] >= 256 {
+								if raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+									Sequence:    origSeq,
+									SystemID:    frame.SystemID,
+									ComponentID: frame.ComponentID,
+									Message:     msg,
+								}); encErr == nil {
+									outBytes = raw
+								}
 							}
 						}
 					}
@@ -2192,6 +2215,27 @@ func testReportFailureStep(t *testing.T, reportFailureScript string) {
 	mu.Unlock()
 	if overflowWrites != 0 {
 		t.Fatalf(">20-page overflow issued %d writes, want 0", overflowWrites)
+	}
+}
+
+// spec: host-runtime / Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+func TestQualifyToleratesUnsignedRepeatCommandAckSeqWrapCollision(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	baseURL := startInProcessBridgedStack(t, ctx, 3, passiveSITLOptions{
+		forceRepeatAckSeqCollision: true,
+	})
+	report, err := sitldrift.QualifyHTTPStack(ctx, baseURL, sitldrift.QualifyOptions{
+		StageTimeout:   10 * time.Second,
+		PhysicsTimeout: 6 * time.Second,
+		PollInterval:   25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("QualifyHTTPStack failed under >=256-packet unsigned #77 seq wrap collision: %v", err)
+	}
+	if !report.RoverMissionQualified || !report.SurfaceBoatMissionQualified {
+		t.Fatalf("mission qualification flags = (rover=%v, boat=%v), want both true", report.RoverMissionQualified, report.SurfaceBoatMissionQualified)
 	}
 }
 
