@@ -3,6 +3,7 @@
   Copyright (c) 2026 boxbotix
 -->
 <script lang="ts">
+  import { tick } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import {
     type ActuationController,
@@ -511,6 +512,85 @@
     }
   }
 
+  let drawerEl: HTMLDivElement | undefined = $state();
+  let executionSectionEl: HTMLDivElement | undefined = $state();
+  let drawAreaBtnEl: HTMLButtonElement | undefined = $state();
+  let wasDrawActive = false;
+
+  function ensureControlVisibleInDrawer(target: HTMLElement): void {
+    if (!drawerEl || !drawerEl.contains(target)) {
+      return;
+    }
+    if (canPause && executionSectionEl && executionSectionEl.contains(target)) {
+      return;
+    }
+    const stickyH =
+      canPause && executionSectionEl ? executionSectionEl.offsetHeight : 0;
+    const isBeforeSticky = Boolean(
+      stickyH > 0 &&
+      executionSectionEl &&
+      target.compareDocumentPosition(executionSectionEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    const topInset = isBeforeSticky ? 0 : stickyH;
+    const bottomInset = isBeforeSticky ? stickyH : 0;
+    const clientH = drawerEl.clientHeight;
+    const drawerRect = drawerEl.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (clientH > 0 && drawerRect.height > 0 && targetRect.height > 0) {
+      const visibleTop = drawerRect.top + topInset + 2;
+      const visibleBottom = drawerRect.bottom - bottomInset - 2;
+      if (targetRect.top < visibleTop) {
+        drawerEl.scrollTop = Math.max(
+          0,
+          drawerEl.scrollTop - (visibleTop - targetRect.top) - 4,
+        );
+      } else if (targetRect.bottom > visibleBottom) {
+        drawerEl.scrollTop += targetRect.bottom - visibleBottom + 4;
+      }
+      return;
+    }
+    let offsetTop = 0;
+    let cur: HTMLElement | null = target;
+    while (cur && cur !== drawerEl) {
+      offsetTop += cur.offsetTop;
+      cur = cur.offsetParent as HTMLElement | null;
+    }
+    const targetH = target.offsetHeight;
+    if (clientH > 0) {
+      if (offsetTop < drawerEl.scrollTop + topInset) {
+        drawerEl.scrollTop = Math.max(0, offsetTop - topInset - 4);
+      } else if (
+        offsetTop + targetH >
+        drawerEl.scrollTop + clientH - bottomInset
+      ) {
+        drawerEl.scrollTop = offsetTop + targetH - clientH + bottomInset + 4;
+      }
+    } else if (offsetTop > 0) {
+      drawerEl.scrollTop = Math.max(0, offsetTop - topInset - 4);
+    }
+  }
+
+  function handleDrawerFocusIn(ev: FocusEvent): void {
+    if (ev.target instanceof HTMLElement) {
+      ensureControlVisibleInDrawer(ev.target);
+    }
+  }
+
+  $effect(() => {
+    const active = open && drawActive;
+    if (active && !wasDrawActive) {
+      wasDrawActive = true;
+      void tick().then(() => {
+        if (open && drawActive && drawAreaBtnEl) {
+          ensureControlVisibleInDrawer(drawAreaBtnEl);
+        }
+      });
+    } else if (!active && wasDrawActive) {
+      wasDrawActive = false;
+    }
+  });
+
   function handleKeydown(ev: KeyboardEvent): void {
     if (
       ev.key === "Escape" &&
@@ -733,12 +813,17 @@
 {#if open}
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={drawerEl}
     id={drawerId}
     class="mission-drawer"
+    class:draw-active={drawActive}
+    class:pause-pinned={canPause}
     data-testid="mission-drawer"
     data-target-key={activeVkey ?? undefined}
+    data-draw-active={drawActive ? "true" : "false"}
     role="region"
     aria-label="Mission planning and survey controls"
+    onfocusin={handleDrawerFocusIn}
     onkeydown={handleKeydown}
   >
     <div class="drawer-head">
@@ -795,39 +880,126 @@
           Mission planning and execution require a sitl-local link (current
           link: {effectiveLinkTier}).
         </p>
-      {:else if !originAnchored}
-        <p class="ms-note" data-testid="mission-origin-reason" role="status">
-          Map geo-origin unanchored — awaiting vehicle position fix before
-          placing survey vertices.
-        </p>
       {/if}
 
       <div class="ms-progress-card" data-testid="mission-progress-card">
-        <div class="ms-progress-row">
-          <span>Vehicle State</span>
-          <strong data-testid="mission-state-label">{missionStateLabel}</strong>
-        </div>
-        <div class="ms-progress-row">
-          <span>Active Waypoint</span>
-          <strong class="ms-mono" data-testid="mission-waypoint-progress">
-            {missionWaypointLabel}
-          </strong>
-        </div>
-        <div class="ms-progress-row">
-          <span>Last Reached</span>
-          <strong class="ms-mono" data-testid="mission-reached-progress">
-            {missionReachedLabel}
-          </strong>
+        <div class="ms-progress-grid">
+          <div class="ms-progress-row">
+            <span>Vehicle State</span>
+            <strong data-testid="mission-state-label"
+              >{missionStateLabel}</strong
+            >
+          </div>
+          <div class="ms-progress-row">
+            <span>Active Waypoint</span>
+            <strong class="ms-mono" data-testid="mission-waypoint-progress">
+              {missionWaypointLabel}
+            </strong>
+          </div>
+          <div class="ms-progress-row">
+            <span>Last Reached</span>
+            <strong class="ms-mono" data-testid="mission-reached-progress">
+              {missionReachedLabel}
+            </strong>
+          </div>
         </div>
         <div class="ms-transfer-line" data-testid="mission-transfer-status">
           {transferNotice}
         </div>
       </div>
 
-      <div class="ms-section">
+      <div
+        bind:this={executionSectionEl}
+        class="ms-section ms-execution-section"
+        class:sticky-active={canPause}
+      >
+        <div class="ms-section-head">Mission Execution</div>
+        <div
+          class="ms-btn-row"
+          role="group"
+          aria-label="Mission execution actions"
+        >
+          <button
+            type="button"
+            class="ms-chip ms-primary"
+            data-testid="mission-start-btn"
+            disabled={!canStart}
+            onclick={() => handleDiscreteMissionAction("mission-start")}
+          >
+            Start
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-pause-btn"
+            disabled={!canPause}
+            onclick={() => handleDiscreteMissionAction("mission-pause")}
+          >
+            Pause
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-resume-btn"
+            disabled={!canResume}
+            onclick={() => handleDiscreteMissionAction("mission-continue")}
+          >
+            Resume
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-clear-btn"
+            disabled={!canClearPlan}
+            onclick={handleClearPlan}
+          >
+            {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
+          </button>
+        </div>
+      </div>
+
+      {#if latestMissionCommand && latestMissionCommand.phase !== "rejected" && latestMissionCommand.phase !== "commit_unknown"}
+        <p
+          class="ms-cmd-status"
+          data-testid="mission-command-status"
+          role="status"
+        >
+          {#if latestMissionCommand.phase === "preempted"}
+            Superseded: {latestMissionCommand.detail ||
+              latestMissionCommand.action}
+          {:else}
+            {latestMissionCommand.action}: {latestMissionCommand.phase}
+          {/if}
+        </p>
+      {/if}
+
+      {#if commitUnknownActive}
+        <p
+          class="ms-warning"
+          data-testid="mission-commit-unknown-banner"
+          role="alert"
+        >
+          {COMMIT_UNKNOWN_BANNER_TEXT}
+        </p>
+      {/if}
+
+      {#if activeErrorText}
+        <p class="ms-error" data-testid="mission-error-banner" role="alert">
+          {activeErrorText}
+        </p>
+      {/if}
+
+      <div class="ms-section ms-survey-section">
         <div class="ms-section-head">Convex Lawnmower Area</div>
+        {#if isMissionEligible && !originAnchored}
+          <p class="ms-note" data-testid="mission-origin-reason" role="status">
+            Map geo-origin unanchored — awaiting vehicle position fix before
+            placing survey vertices.
+          </p>
+        {/if}
         <div class="ms-btn-row" role="group" aria-label="Survey polygon tools">
           <button
+            bind:this={drawAreaBtnEl}
             type="button"
             class="ms-chip"
             data-testid="mission-draw-area-btn"
@@ -928,83 +1100,6 @@
           </button>
         </div>
       </div>
-
-      <div class="ms-section">
-        <div class="ms-section-head">Mission Execution</div>
-        <div
-          class="ms-btn-row"
-          role="group"
-          aria-label="Mission execution actions"
-        >
-          <button
-            type="button"
-            class="ms-chip ms-primary"
-            data-testid="mission-start-btn"
-            disabled={!canStart}
-            onclick={() => handleDiscreteMissionAction("mission-start")}
-          >
-            Start
-          </button>
-          <button
-            type="button"
-            class="ms-chip"
-            data-testid="mission-pause-btn"
-            disabled={!canPause}
-            onclick={() => handleDiscreteMissionAction("mission-pause")}
-          >
-            Pause
-          </button>
-          <button
-            type="button"
-            class="ms-chip"
-            data-testid="mission-resume-btn"
-            disabled={!canResume}
-            onclick={() => handleDiscreteMissionAction("mission-continue")}
-          >
-            Resume
-          </button>
-          <button
-            type="button"
-            class="ms-chip"
-            data-testid="mission-clear-btn"
-            disabled={!canClearPlan}
-            onclick={handleClearPlan}
-          >
-            {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
-          </button>
-        </div>
-
-        {#if latestMissionCommand && latestMissionCommand.phase !== "rejected" && latestMissionCommand.phase !== "commit_unknown"}
-          <p
-            class="ms-cmd-status"
-            data-testid="mission-command-status"
-            role="status"
-          >
-            {#if latestMissionCommand.phase === "preempted"}
-              Superseded: {latestMissionCommand.detail ||
-                latestMissionCommand.action}
-            {:else}
-              {latestMissionCommand.action}: {latestMissionCommand.phase}
-            {/if}
-          </p>
-        {/if}
-      </div>
-
-      {#if commitUnknownActive}
-        <p
-          class="ms-warning"
-          data-testid="mission-commit-unknown-banner"
-          role="alert"
-        >
-          {COMMIT_UNKNOWN_BANNER_TEXT}
-        </p>
-      {/if}
-
-      {#if activeErrorText}
-        <p class="ms-error" data-testid="mission-error-banner" role="alert">
-          {activeErrorText}
-        </p>
-      {/if}
     {/if}
   </div>
 {/if}
@@ -1030,6 +1125,10 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .mission-drawer > * {
+    flex-shrink: 0;
   }
 
   .drawer-head {
@@ -1067,19 +1166,25 @@
   .ms-progress-card {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 7px 8px;
+    gap: 3px;
+    padding: 5px 8px;
     border-radius: 5px;
     background: var(--ui-surface-inset, #0b111e);
     border: 1px solid var(--ui-border-subtle, #243248);
     font-size: var(--ui-type-meta, 12px);
   }
 
-  .ms-progress-row {
+  .ms-progress-grid {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    gap: 3px 10px;
+  }
+
+  .ms-progress-row {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
     color: var(--ui-text-secondary, #cbd5e1);
   }
 
@@ -1094,8 +1199,8 @@
   }
 
   .ms-transfer-line {
-    margin-top: 2px;
-    padding-top: 4px;
+    margin-top: 1px;
+    padding-top: 3px;
     border-top: 1px solid var(--ui-border-subtle, #243248);
     color: var(--ui-text-secondary, #cbd5e1);
     font-size: var(--ui-type-meta, 12px);
@@ -1107,6 +1212,28 @@
     gap: 6px;
     padding-top: 6px;
     border-top: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .mission-drawer.pause-pinned {
+    scroll-padding-top: 56px;
+    scroll-padding-bottom: 56px;
+  }
+
+  .ms-execution-section.sticky-active {
+    position: sticky;
+    top: 0;
+    bottom: 0;
+    z-index: 2;
+    padding-block: 4px;
+    background: var(--ui-surface-secondary, #101726);
+    border-top: 1px solid var(--ui-border-subtle, #243248);
+    border-bottom: 1px solid var(--ui-border-subtle, #243248);
+  }
+
+  .mission-drawer.draw-active
+    .ms-execution-section.sticky-active
+    .ms-section-head {
+    display: none;
   }
 
   .ms-section-head {
