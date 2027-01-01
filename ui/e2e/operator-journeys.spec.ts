@@ -2137,10 +2137,117 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
   // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
   // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
-  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, active-clear denial, pause, resume, and clear", async ({
+  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, active-clear denial, pause, resume, completion, and clear", async ({
     copStack,
   }) => {
+    test.setTimeout(120_000);
     const { page, info } = copStack;
+
+    // Independent WGS-84 + half-plane convex-polygon containment oracle (zero survey.ts / ned-grid.ts imports).
+    const HARNESS_ORIGIN_LAT_DEG = 37.7749;
+    const HARNESS_ORIGIN_LON_DEG = -122.4194;
+    const HARNESS_ORIGIN_ALT_M = 10.0;
+    const CAMERA_PX_PER_M = 4.0;
+    const DEG_TO_RAD = Math.PI / 180;
+    const WGS84_A_M = 6_378_137.0;
+    const WGS84_F = 1.0 / 298.257223563;
+    const WGS84_E2 = WGS84_F * (2.0 - WGS84_F);
+    // Allows sub-pixel/Web-Mercator click projection (~0.08 m) and degE7 rounding (~0.015 m).
+    const ROUNDING_ALLOWANCE_M = 0.25;
+
+    interface PlanarPoint {
+      readonly northM: number;
+      readonly eastM: number;
+    }
+
+    interface CapturedUploadItem {
+      readonly seq: number;
+      readonly frame: string;
+      readonly lat_e7: number;
+      readonly lon_e7: number;
+      readonly alt_m: number;
+      readonly accept_radius_m: number;
+      readonly yaw_deg: number | null;
+    }
+
+    interface CapturedUploadPayload {
+      readonly sysid: number;
+      readonly vehicle_id?: string;
+      readonly items: readonly CapturedUploadItem[];
+    }
+
+    function degE7ToPlanarMeters(latE7: number, lonE7: number): PlanarPoint {
+      const lat0Rad = HARNESS_ORIGIN_LAT_DEG * DEG_TO_RAD;
+      const sinLat = Math.sin(lat0Rad);
+      const denom = Math.sqrt(1.0 - WGS84_E2 * sinLat * sinLat);
+      const primeVerticalM = WGS84_A_M / denom;
+      const meridionalM =
+        (WGS84_A_M * (1.0 - WGS84_E2)) / (denom * denom * denom);
+      const dLatRad = (latE7 * 1e-7 - HARNESS_ORIGIN_LAT_DEG) * DEG_TO_RAD;
+      const dLonRad = (lonE7 * 1e-7 - HARNESS_ORIGIN_LON_DEG) * DEG_TO_RAD;
+      return {
+        northM: dLatRad * (meridionalM + HARNESS_ORIGIN_ALT_M),
+        eastM:
+          dLonRad * (primeVerticalM + HARNESS_ORIGIN_ALT_M) * Math.cos(lat0Rad),
+      };
+    }
+
+    function orientPolygonCCW(
+      corners: readonly PlanarPoint[],
+    ): readonly PlanarPoint[] {
+      let twiceSignedArea = 0;
+      for (let i = 0; i < corners.length; i += 1) {
+        const a = corners[i]!;
+        const b = corners[(i + 1) % corners.length]!;
+        twiceSignedArea += a.eastM * b.northM - b.eastM * a.northM;
+      }
+      expect(Math.abs(twiceSignedArea)).toBeGreaterThan(1.0);
+      return twiceSignedArea > 0 ? corners : [...corners].reverse();
+    }
+
+    function assertSubmittedWaypointsInsideClickedPolygon(
+      payload: CapturedUploadPayload,
+      expectedSysid: number,
+      expectedCount: number,
+      clickOffsetsPx: readonly (readonly [number, number])[],
+    ): void {
+      expect(payload.sysid).toBe(expectedSysid);
+      expect(payload.items).toHaveLength(expectedCount);
+
+      // Derive polygon corners directly from #ned=0,0,4,0 screen offsets (dx right => +East, dy down => -North).
+      const polyCCW = orientPolygonCCW(
+        clickOffsetsPx.map(([dxPx, dyPx]) => ({
+          northM: -dyPx / CAMERA_PX_PER_M,
+          eastM: dxPx / CAMERA_PX_PER_M,
+        })),
+      );
+
+      payload.items.forEach((item, idx) => {
+        expect(item.seq).toBe(idx);
+        expect(item.frame).toBe("global-relative-alt-int");
+        expect(Number.isInteger(item.lat_e7)).toBe(true);
+        expect(Number.isInteger(item.lon_e7)).toBe(true);
+
+        const pt = degE7ToPlanarMeters(item.lat_e7, item.lon_e7);
+        for (let e = 0; e < polyCCW.length; e += 1) {
+          const vA = polyCCW[e]!;
+          const vB = polyCCW[(e + 1) % polyCCW.length]!;
+          const edgeEast = vB.eastM - vA.eastM;
+          const edgeNorth = vB.northM - vA.northM;
+          const edgeLen = Math.hypot(edgeEast, edgeNorth);
+          expect(edgeLen).toBeGreaterThan(0);
+          // Right-handed (x = east, y = north) signed distance inside CCW half-plane.
+          const signedInwardM =
+            (edgeEast * (pt.northM - vA.northM) -
+              edgeNorth * (pt.eastM - vA.eastM)) /
+            edgeLen;
+          expect(
+            signedInwardM,
+            `sysid=${expectedSysid} wp[${idx}]=(${pt.northM.toFixed(2)}N, ${pt.eastM.toFixed(2)}E) outside edge ${e} (${vA.northM.toFixed(1)}N,${vA.eastM.toFixed(1)}E)->(${vB.northM.toFixed(1)}N,${vB.eastM.toFixed(1)}E)`,
+          ).toBeGreaterThanOrEqual(-ROUNDING_ALLOWANCE_M);
+        }
+      });
+    }
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0`);
@@ -2201,14 +2308,265 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("mission-tier-denial-reason")).toHaveCount(0);
     await expect(page.getByTestId("mission-draw-area-btn")).toBeEnabled();
 
-    // 3b. Reproduce #184 walkthrough on sitl-local SurfaceBoat #3: stop at [0, 0, 0], draw an Eastward convex survey,
-    //     verify Ready distance + stationary "—" ETA, apply opposing -1.8 m/s East current (vs 1.5 m/s cruise -> -0.3 m/s drift away),
-    //     start mission, observe live Distance/ETA and the 10 s non-closing warning, then zero current so SurfaceBoat #3 closes and clears the warning.
+    // 4. Select sitl-local Rover #2, place near [2, 31, 0] NED, draw a 10m x 10m convex square on TacticalCanvas,
+    //    generate a 90-deg sweep at 7 m spacing (exact 4 waypoints across 2 tracks), capture POST /control/mission/upload
+    //    and verify polygon containment, start, observe #42/#46 SKG progress + active-clear denial, pause, resume,
+    //    run to Complete (WP 4 at 0.0 m/s), and clear.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("cmd-hold-position").click();
+    await copStack.setLocalKinematics(2, [2, 31, 0], [0, 0, 0]);
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("mission-draw-area-btn").click();
+    await expect(page.getByTestId("mission-draw-area-btn")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const hudCanvas = page.locator(".safety-hud-canvas");
+    const canvasBox = await hudCanvas.boundingBox();
+    expect(canvasBox).not.toBeNull();
+    const cx = canvasBox!.width * 0.5;
+    const cy = canvasBox!.height * 0.5;
+
+    // 10 m x 10 m square in right map area (East in [32, 42] m, North in [-7, +3] m; well clear of 340px drawer).
+    const roverOffsetsPx = [
+      [128, -12],
+      [168, -12],
+      [168, 28],
+      [128, 28],
+    ] as const;
+    for (const [dx, dy] of roverOffsetsPx) {
+      await hudCanvas.click({ position: { x: cx + dx, y: cy + dy } });
+    }
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "4 corners placed",
+    );
+
+    await page.getByTestId("mission-spacing-input").fill("7");
+    await page.getByTestId("mission-heading-input").fill("90");
+    await page.getByTestId("mission-generate-btn").click();
+    await expect(page.getByTestId("mission-draft-summary")).toHaveText(
+      "4 waypoints staged (2 tracks · 7m @ 90°)",
+    );
+
+    const roverUploadReqPromise = page.waitForRequest(
+      (req) =>
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/control/mission/upload",
+    );
+    await page.getByTestId("mission-upload-btn").click();
+    const roverUploadReq = await roverUploadReqPromise;
+    const roverUploadPayload =
+      roverUploadReq.postDataJSON() as CapturedUploadPayload;
+    assertSubmittedWaypointsInsideClickedPolygon(
+      roverUploadPayload,
+      2,
+      4,
+      roverOffsetsPx,
+    );
+    await expect(page.getByTestId("mission-transfer-status")).toHaveText(
+      "Uploaded 4 waypoints (read-back confirmed)",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
+      timeout: 10_000,
+    });
+
+    await page.getByTestId("mission-start-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-reached-progress")).not.toHaveText(
+      "None",
+      { timeout: 12_000 },
+    );
+
+    // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces the denial banner.
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-error-banner")).toContainText(
+      "MAV_MISSION_DENIED",
+      { timeout: 5_000 },
+    );
+
+    // Pause stops Rover #2 at 0.0 m/s and transitions SKG state to Paused.
+    await page.getByTestId("mission-pause-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    // Resume returns Rover #2 to Active motion and runs all 4 waypoints to Complete (0.0 m/s Hold).
+    await page.getByTestId("mission-resume-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "Complete",
+      { timeout: 25_000 },
+    );
+    await expect(page.getByTestId("mission-reached-progress")).toHaveText(
+      "WP 4",
+    );
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    // Clear Plan after completion resets Rover #2 mission store to No Plan.
+    await page.getByTestId("mission-clear-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "No Plan",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-reached-progress")).toHaveText(
+      "None",
+    );
+
+    // 5. Select default-current sitl-local SurfaceBoat #3 ([0.5, 0.0] m/s northward current, zero override),
+    //    place near [-1, 29, 0] NED, draw an oblique 10m x 10m rotated convex quadrilateral (all 4 edges non-axis-aligned),
+    //    generate a 53-deg sweep at 7 m spacing (exact 4 waypoints across 2 tracks), verify submitted waypoints against
+    //    the oblique polygon via half-plane containment, and fly all 4 waypoints to Complete.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.surfaceBoat}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("cmd-hold-position").click();
+    await copStack.setLocalKinematics(3, [-1, 29, 0], [0, 0, 0]);
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    await page.getByTestId("mission-draw-area-btn").click();
+    await expect(page.getByTestId("mission-draw-area-btn")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Oblique 3-4-5 rotated 10 m x 10 m convex quadrilateral:
+    // V0=(-1.0N, 30.0E), V1=(+5.0N, 38.0E), V2=(-3.0N, 44.0E), V3=(-9.0N, 36.0E).
+    const boatOffsetsPx = [
+      [120, 4],
+      [152, -20],
+      [176, 12],
+      [144, 36],
+    ] as const;
+    for (const [dx, dy] of boatOffsetsPx) {
+      await hudCanvas.click({ position: { x: cx + dx, y: cy + dy } });
+    }
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "4 corners placed",
+    );
+
+    await page.getByTestId("mission-spacing-input").fill("7");
+    await page.getByTestId("mission-heading-input").fill("53");
+    await page.getByTestId("mission-generate-btn").click();
+    await expect(page.getByTestId("mission-draft-summary")).toHaveText(
+      "4 waypoints staged (2 tracks · 7m @ 53°)",
+    );
+
+    const boatUploadReqPromise = page.waitForRequest(
+      (req) =>
+        req.method() === "POST" &&
+        new URL(req.url()).pathname === "/control/mission/upload",
+    );
+    await page.getByTestId("mission-upload-btn").click();
+    const boatUploadReq = await boatUploadReqPromise;
+    const boatUploadPayload =
+      boatUploadReq.postDataJSON() as CapturedUploadPayload;
+    assertSubmittedWaypointsInsideClickedPolygon(
+      boatUploadPayload,
+      3,
+      4,
+      boatOffsetsPx,
+    );
+    await expect(page.getByTestId("mission-transfer-status")).toHaveText(
+      "Uploaded 4 waypoints (read-back confirmed)",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
+      timeout: 10_000,
+    });
+
+    await page.getByTestId("mission-start-btn").click();
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-state-label")).toHaveText(
+      "Complete",
+      { timeout: 35_000 },
+    );
+    await expect(page.getByTestId("mission-reached-progress")).toHaveText(
+      "WP 4",
+    );
+    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
+      timeout: 5_000,
+    });
+
+    assertZeroUnexpectedBrowserErrors(
+      copStack.pageErrors,
+      copStack.consoleErrors,
+    );
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  test("surfaces live mission waypoint distance, ground-speed ETA, and 10-second non-closing Active warning on drifting SurfaceBoat before clearing on recovery", async ({
+    copStack,
+  }) => {
+    const { page, info } = copStack;
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${info.baseURL}/#mode=pilot&pilot=split&ned=0,0,4,0`);
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("tactical-viewport")).toHaveAttribute(
+      "data-origin-anchored",
+      "true",
+      { timeout: 10_000 },
+    );
+
+    const panel = page.getByTestId("control-panel");
+    await copStack.setLinkTier(3, "sitl-local");
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.surfaceBoat}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "3");
+    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
+      timeout: 5_000,
+    });
+
     await page.getByTestId("cmd-hold-position").click();
     await copStack.setLocalKinematics(3, [0, 0, 0], [0, 0, 0]);
     await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
       timeout: 5_000,
     });
+
+    await page.getByTestId("mission-drawer-toggle").click();
+    await expect(page.getByTestId("mission-drawer")).toBeVisible();
+    await expect(page.getByTestId("mission-waypoint-distance")).toHaveText("—");
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
 
     const hudCanvas = page.locator(".safety-hud-canvas");
     const canvasBox = await hudCanvas.boundingBox();
@@ -2237,6 +2595,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     );
     await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
 
+    // Apply opposing -1.8 m/s East current against SurfaceBoat 1.5 m/s cruise -> -0.3 m/s drift away from WP 1.
     await page.getByTestId("sitl-lab-toggle").click();
     await expect(page.getByTestId("sitl-lab-drawer")).toBeVisible();
     await page.getByTestId("sitl-current-north").fill("0");
@@ -2271,10 +2630,12 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       0,
       { timeout: 10_000 },
     );
-    await page.getByTestId("sitl-lab-toggle").click();
     await page.getByTestId("mission-pause-btn").click();
     await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
       timeout: 10_000,
+    });
+    await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—", {
+      timeout: 5_000,
     });
     await page.getByTestId("mission-clear-btn").click();
     await expect(page.getByTestId("mission-state-label")).toHaveText(
@@ -2283,106 +2644,6 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     );
     await expect(page.getByTestId("mission-waypoint-distance")).toHaveText("—");
     await expect(page.getByTestId("mission-waypoint-eta")).toHaveText("—");
-
-    // 4. Select sitl-local Rover #2, stop near NED [0, 0, 0], draw a 24m x 24m convex area on TacticalCanvas,
-    //    generate a 90-deg sweep at 8 m spacing, upload, start, observe #42/#46 SKG progress + active-clear denial,
-    //    pause at 0.0 m/s, resume, pause, and clear.
-    await page
-      .locator(
-        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
-      )
-      .click();
-    await expect(panel).toHaveAttribute("data-sysid", "2");
-    await expect(panel).toHaveAttribute("data-link-tier", "sitl-local", {
-      timeout: 5_000,
-    });
-
-    await page.getByTestId("cmd-hold-position").click();
-    await copStack.setLocalKinematics(2, [0, 35, 0], [0, 0, 0]);
-    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
-      timeout: 5_000,
-    });
-
-    await page.getByTestId("mission-draw-area-btn").click();
-    await expect(page.getByTestId("mission-draw-area-btn")).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-
-    // Click 4 convex corners in the open right map area (well clear of the 340px top-left mission drawer).
-    for (const [x, y] of [
-      [cx + 128, cy - 12],
-      [cx + 224, cy - 12],
-      [cx + 224, cy + 84],
-      [cx + 128, cy + 84],
-    ] as const) {
-      await hudCanvas.click({ position: { x, y } });
-    }
-    await expect(page.getByTestId("mission-draft-summary")).toContainText(
-      "4 corners placed",
-    );
-
-    await page.getByTestId("mission-spacing-input").fill("8");
-    await page.getByTestId("mission-heading-input").fill("90");
-    await page.getByTestId("mission-generate-btn").click();
-    await expect(page.getByTestId("mission-draft-summary")).toContainText(
-      "waypoints staged",
-    );
-
-    await page.getByTestId("mission-upload-btn").click();
-    await expect(page.getByTestId("mission-transfer-status")).toContainText(
-      "read-back confirmed",
-      { timeout: 10_000 },
-    );
-    await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
-      timeout: 10_000,
-    });
-
-    await page.getByTestId("mission-start-btn").click();
-    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
-      timeout: 10_000,
-    });
-    await expect(page.getByTestId("mission-reached-progress")).not.toHaveText(
-      "None",
-      { timeout: 12_000 },
-    );
-
-    // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces the denial banner.
-    await page.getByTestId("mission-clear-btn").click();
-    await expect(page.getByTestId("mission-error-banner")).toContainText(
-      "MAV_MISSION_DENIED",
-      { timeout: 5_000 },
-    );
-
-    // Pause stops Rover #2 at 0.0 m/s and transitions SKG state to Paused.
-    await page.getByTestId("mission-pause-btn").click();
-    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
-      timeout: 10_000,
-    });
-    await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
-      timeout: 5_000,
-    });
-
-    // Resume returns Rover #2 to Active motion.
-    await page.getByTestId("mission-resume-btn").click();
-    await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {
-      timeout: 10_000,
-    });
-
-    // Pause again, then Clear Plan resets vehicle mission store to No Plan.
-    await page.getByTestId("mission-pause-btn").click();
-    await expect(page.getByTestId("mission-state-label")).toHaveText("Paused", {
-      timeout: 10_000,
-    });
-
-    await page.getByTestId("mission-clear-btn").click();
-    await expect(page.getByTestId("mission-state-label")).toHaveText(
-      "No Plan",
-      { timeout: 10_000 },
-    );
-    await expect(page.getByTestId("mission-reached-progress")).toHaveText(
-      "None",
-    );
 
     assertZeroUnexpectedBrowserErrors(
       copStack.pageErrors,
