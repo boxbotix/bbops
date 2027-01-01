@@ -10,7 +10,7 @@ Approving accepts the recommended option of each decision unless you name anothe
 Track: design (modifies gate file `.github/workflows/bbstack-sitl-drift.yml` under `.github/workflows/` and updates `openspec/specs/host-runtime/spec.md`).
 Issue: #172
 Author: gemini (gemini-4-carbon, medium)
-Approved-by:
+Approved-by: cglusky (2027-01-01) sha256:e46c8556575f
 
 ## Why
 

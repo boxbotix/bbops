@@ -2,7 +2,7 @@
 
 ## 1. Proposal Approval
 
-- [ ] 1.1 Hold: OPEN-Q proposal awaits owner approval (premise: `.agents/protocol.md:23,61-65`, `openspec/config.yaml:4-16`; check: owner fills `Approved-by: <name> (<YYYY-MM-DD>) sha256:<12 hex>` matching `ateam state spec-queue` and removes this hold in the same commit; planned gate file in Task 3.1: `.github/workflows/bbstack-sitl-drift.yml`).
+- [x] 1.1 Owner approval recorded (`Approved-by: cglusky (2027-01-01) sha256:e46c8556575f`) on `proposal.md`, `design.md`, and `specs/host-runtime/spec.md` (premise: `.agents/protocol.md:23,61-65`, `openspec/config.yaml:4-16`; check: `ateam state spec-check` exits 0 with zero holds remaining; planned gate file in Task 3.1: `.github/workflows/bbstack-sitl-drift.yml`).
 
 ## 2. Dynamic `scripts/demo-sitl.sh` Pin Verification & Live Qualification Log Alignment
 
