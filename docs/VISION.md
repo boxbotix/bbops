@@ -52,5 +52,5 @@ Likely shape, to be confirmed (#59): the station records what it saw as MCAP, a 
 
 ## Open items
 
-1. **`bbstack` services.** File the setup, calibration, firmware, and parameter needs as issues on `boxbotix/bbstack`, linking this page so the intent travels with the ask.
+1. **`bbstack` services.** The setup, calibration, firmware, and parameter needs are filed as boxbotix/bbstack#227, which links this page so the intent travels with the ask. Sequencing waits on their answer.
 2. **Time slider spike (#59).** Confirm that a recording still being written can be scrubbed mid-mission, and whether the entity stream the host already keeps can cover the most recent stretch.
