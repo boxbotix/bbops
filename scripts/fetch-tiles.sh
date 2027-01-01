@@ -115,39 +115,88 @@ HAD_OLD_DEM=0
 PUBLISH_STARTED=0
 PUBLISHED=0
 CLEANED=0
+ROLLBACK_FAILED=0
+RETAIN_BACKUP_DIR=0
+FAILED_RESTORES=""
+FAILED_REMOVALS=""
+
+rollback_slot() {
+  slot_name="$1"
+  had_old="$2"
+  target_path="$TILES_DIR/$slot_name"
+  backup_path="$BACKUP_DIR/$slot_name"
+
+  if [ "$had_old" -eq 1 ]; then
+    if [ -f "$backup_path" ] && [ -f "$target_path" ] && [ "$backup_path" -ef "$target_path" ]; then
+      rm -f "$backup_path" 2>/dev/null || true
+      return
+    fi
+    if [ -f "$backup_path" ] && {
+      mv -f "$backup_path" "$target_path" 2>/dev/null ||
+      cp -f "$backup_path" "$target_path" 2>/dev/null
+    }; then
+      rm -f "$backup_path" 2>/dev/null || true
+      return
+    fi
+    ROLLBACK_FAILED=1
+    if [ -f "$backup_path" ]; then
+      RETAIN_BACKUP_DIR=1
+    fi
+    FAILED_RESTORES="${FAILED_RESTORES:+$FAILED_RESTORES, }$slot_name"
+  else
+    if [ -e "$target_path" ] || [ -L "$target_path" ]; then
+      rm -f "$target_path" 2>/dev/null || true
+      if [ -e "$target_path" ] || [ -L "$target_path" ]; then
+        ROLLBACK_FAILED=1
+        FAILED_REMOVALS="${FAILED_REMOVALS:+$FAILED_REMOVALS, }$slot_name"
+      fi
+    fi
+  fi
+}
 
 rollback_publish() {
   if [ "$PUBLISH_STARTED" -ne 1 ] || [ "$PUBLISHED" -eq 1 ]; then
     return
   fi
-  if [ "$HAD_OLD_BASE" -eq 1 ] && [ -f "$BACKUP_DIR/basemap.pmtiles" ]; then
-    mv -f "$BACKUP_DIR/basemap.pmtiles" "$TILES_DIR/basemap.pmtiles" 2>/dev/null || \
-      cp -f "$BACKUP_DIR/basemap.pmtiles" "$TILES_DIR/basemap.pmtiles" 2>/dev/null || true
-  elif [ "$HAD_OLD_BASE" -eq 0 ]; then
-    rm -f "$TILES_DIR/basemap.pmtiles" 2>/dev/null || true
-  fi
-  if [ "$HAD_OLD_DEM" -eq 1 ] && [ -f "$BACKUP_DIR/terrarium-dem.pmtiles" ]; then
-    mv -f "$BACKUP_DIR/terrarium-dem.pmtiles" "$TILES_DIR/terrarium-dem.pmtiles" 2>/dev/null || \
-      cp -f "$BACKUP_DIR/terrarium-dem.pmtiles" "$TILES_DIR/terrarium-dem.pmtiles" 2>/dev/null || true
-  elif [ "$HAD_OLD_DEM" -eq 0 ]; then
-    rm -f "$TILES_DIR/terrarium-dem.pmtiles" 2>/dev/null || true
-  fi
+  rollback_slot "basemap.pmtiles" "$HAD_OLD_BASE"
+  rollback_slot "terrarium-dem.pmtiles" "$HAD_OLD_DEM"
 }
 
 cleanup() {
+  exit_rc=$?
+  from_signal="${1:-0}"
   if [ "$CLEANED" -eq 1 ]; then
     return
   fi
   CLEANED=1
   rollback_publish
-  rm -rf "$STAGE_DIR"
-  if [ "$CREATED_TILES_DIR" -eq 1 ] && [ "$PUBLISHED" -eq 0 ]; then
-    rmdir "$TILES_DIR" 2>/dev/null || true
+  if [ "$ROLLBACK_FAILED" -eq 0 ]; then
+    rm -rf "$STAGE_DIR" || true
+    if [ "$CREATED_TILES_DIR" -eq 1 ] && [ "$PUBLISHED" -eq 0 ]; then
+      rmdir "$TILES_DIR" 2>/dev/null || true
+    fi
+  else
+    rm -f \
+      "$STAGE_DIR/basemap.pmtiles" \
+      "$STAGE_DIR/terrarium-dem.pmtiles" \
+      "$STAGE_DIR/builds.json" \
+      "$STAGE_DIR/verify.err" 2>/dev/null || true
+    if [ "$RETAIN_BACKUP_DIR" -eq 1 ]; then
+      echo "fetch-tiles: failed to restore $FAILED_RESTORES in '$TILES_DIR'; recoverable backup(s) preserved in '$BACKUP_DIR'." >&2
+    else
+      rm -rf "$STAGE_DIR" 2>/dev/null || true
+    fi
+    if [ -n "$FAILED_REMOVALS" ]; then
+      echo "fetch-tiles: failed to remove incomplete first-install file(s) in '$TILES_DIR': $FAILED_REMOVALS." >&2
+    fi
+  fi
+  if [ "$ROLLBACK_FAILED" -ne 0 ] && [ "$from_signal" -eq 0 ] && [ "$exit_rc" -eq 0 ]; then
+    exit 1
   fi
 }
-trap cleanup EXIT
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
+trap 'cleanup 0' EXIT
+trap 'cleanup 1; exit 130' INT
+trap 'cleanup 1; exit 143' TERM
 
 if [ "${BASEMAP_URL+x}" != "x" ]; then
   CURL_BIN="${CURL_BIN:-curl}"
@@ -226,7 +275,7 @@ try {
   if (fs.readSync(fd, hdr, 0, 127, 0) !== 127) {
     throw new Error("short header read");
   }
-  if (hdr.subarray(0, 7).toString("ascii") !== "PMTiles") {
+  if (!hdr.subarray(0, 7).equals(Buffer.from("PMTiles", "utf8"))) {
     throw new Error("invalid magic bytes");
   }
   if (hdr[7] !== 3) {

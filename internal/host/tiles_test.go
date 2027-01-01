@@ -1500,6 +1500,21 @@ func TestFetchTilesScriptStagesVerifiedPMTilesAndFailsClosed(t *testing.T) {
 	shortMagicPath := writeFixture("short-magic.pmtiles", []byte("PMTiles\x03truncated-short-header"))
 	html256Path := writeFixture("html-256.pmtiles", bytes.Repeat([]byte("<html>502 bad gateway</html>"), 10))
 
+	mutateFixtureByte := func(name string, src []byte, idx int, val byte) string {
+		cp := slices.Clone(src)
+		cp[idx] = val
+		if _, inspectErr := InspectPMTilesHeader(bytes.NewReader(cp), int64(len(cp)), name); inspectErr == nil {
+			t.Fatalf("InspectPMTilesHeader unexpectedly accepted corrupt fixture %s (byte[%d]=0x%02x)", name, idx, val)
+		}
+		return writeFixture(name, cp)
+	}
+	highBitMagic0BasemapPath := mutateFixtureByte("highbit0-basemap.pmtiles", basemapFixture, 0, 'P'|0x80)
+	highBitMagic0DEMPath := mutateFixtureByte("highbit0-dem.pmtiles", demFixture, 0, 'P'|0x80)
+	highBitMagic6BasemapPath := mutateFixtureByte("highbit6-basemap.pmtiles", basemapFixture, 6, 's'|0x80)
+	highBitMagic6DEMPath := mutateFixtureByte("highbit6-dem.pmtiles", demFixture, 6, 's'|0x80)
+	badVerBasemapPath := mutateFixtureByte("badver-basemap.pmtiles", basemapFixture, 7, 2)
+	badVerDEMPath := mutateFixtureByte("badver-dem.pmtiles", demFixture, 7, 4)
+
 	// Fake pmtiles CLI copies FAKE_BASEMAP_OUT and FAKE_DEM_OUT into the staged target slots.
 	binDir := t.TempDir()
 	argsLog := filepath.Join(fixtureDir, "pmtiles-args.log")
@@ -1772,6 +1787,12 @@ esac
 		{"trunc-tile-dem", basemapFixturePath, truncMidTileDEMPath},
 		{"short-magic-basemap", shortMagicPath, demFixturePath},
 		{"short-magic-dem", basemapFixturePath, shortMagicPath},
+		{"highbit-magic0-basemap", highBitMagic0BasemapPath, demFixturePath},
+		{"highbit-magic0-dem", basemapFixturePath, highBitMagic0DEMPath},
+		{"highbit-magic6-basemap", highBitMagic6BasemapPath, demFixturePath},
+		{"highbit-magic6-dem", basemapFixturePath, highBitMagic6DEMPath},
+		{"bad-version-basemap", badVerBasemapPath, demFixturePath},
+		{"bad-version-dem", basemapFixturePath, badVerDEMPath},
 		{"html256-basemap", html256Path, demFixturePath},
 		{"html256-dem", basemapFixturePath, html256Path},
 		{"swapped-dem-in-basemap-slot", demFixturePath, demFixturePath},
@@ -1861,6 +1882,289 @@ esac
 	}
 	if gotSrc, readErr := os.ReadFile(filepath.Join(preExistingWithSources, "sources.json")); readErr != nil || !bytes.Equal(gotSrc, sourcesSentinel) {
 		t.Fatalf("pre-existing dir second-mv failure altered sources.json (err=%v)", readErr)
+	}
+
+	// 4d-4h. Incomplete rollback / failed removal safety (Round-2 Finding 2):
+	//        Locate real cp, ln, and rm from base PATH so controlled shims can inject backup/restore/removal faults.
+	locateBaseTool := func(tool string) string {
+		t.Helper()
+		for _, dir := range filepath.SplitList(origPath) {
+			cand := filepath.Join(dir, tool)
+			if st, statErr := os.Stat(cand); statErr == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+				return cand
+			}
+		}
+		t.Fatalf("locate %s in base PATH failed", tool)
+		return ""
+	}
+	realCP := locateBaseTool("cp")
+	realRM := locateBaseTool("rm")
+
+	writeExecutable := func(name, body string) string {
+		t.Helper()
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	// Configurable mv/cp/ln/rm shims controlled by FAKE_* env vars per test run:
+	// - FAKE_MV_MODE=fail2: mv #2 exits 1; subsequent mv calls fail if destination matches FAKE_FAIL_RESTORE_GLOB.
+	// - FAKE_MV_MODE=term2: mv #2 performs real mv then sends SIGTERM to parent shell before PUBLISHED=1;
+	//                       subsequent mv calls fail if destination matches FAKE_FAIL_RESTORE_GLOB.
+	// - FAKE_MV_MODE=fail2_and_all_restores: mv #2 and all mv calls >= 2 exit 1 (forcing cp -f fallback).
+	mvFaultShim := writeExecutable("mv-fault-shim", "#!/bin/sh\n"+
+		"count_file=\"$FAKE_MV_COUNT_FILE\"\n"+
+		"n=0\n"+
+		"if [ -f \"$count_file\" ]; then n=$(cat \"$count_file\"); fi\n"+
+		"n=$((n + 1))\n"+
+		"printf '%s' \"$n\" > \"$count_file\"\n"+
+		"last_arg=\"\"\n"+
+		"for a in \"$@\"; do last_arg=\"$a\"; done\n"+
+		"mode=\"${FAKE_MV_MODE:-}\"\n"+
+		"if [ \"$mode\" = \"fail2\" ] && [ \"$n\" -eq 2 ]; then\n"+
+		"  echo 'simulated second mv failure' >&2\n"+
+		"  exit 1\n"+
+		"fi\n"+
+		"if [ \"$mode\" = \"fail2_and_all_restores\" ] && [ \"$n\" -ge 2 ]; then\n"+
+		"  exit 1\n"+
+		"fi\n"+
+		"if [ \"$n\" -gt 2 ] && [ -n \"${FAKE_FAIL_RESTORE_SUFFIX:-}\" ]; then\n"+
+		"  case \"$last_arg\" in\n"+
+		"    *\"$FAKE_FAIL_RESTORE_SUFFIX\") exit 1 ;;\n"+
+		"  esac\n"+
+		"fi\n"+
+		"if [ \"$mode\" = \"term2\" ] && [ \"$n\" -eq 2 ]; then\n"+
+		"  \""+realMV+"\" \"$@\"\n"+
+		"  kill -TERM \"$PPID\"\n"+
+		"  exit 0\n"+
+		"fi\n"+
+		"exec \""+realMV+"\" \"$@\"\n")
+
+	cpFaultShim := writeExecutable("cp-fault-shim", "#!/bin/sh\n"+
+		"if [ \"$1\" = \"-f\" ] && [ -n \"${FAKE_FAIL_RESTORE_SUFFIX:-}\" ]; then\n"+
+		"  last_arg=\"\"\n"+
+		"  for a in \"$@\"; do last_arg=\"$a\"; done\n"+
+		"  case \"$last_arg\" in\n"+
+		"    *\"$FAKE_FAIL_RESTORE_SUFFIX\") exit 1 ;;\n"+
+		"  esac\n"+
+		"fi\n"+
+		"exec \""+realCP+"\" \"$@\"\n")
+
+	lnAlwaysFailShim := writeExecutable("ln-fail-shim", "#!/bin/sh\nexit 1\n")
+
+	rmFaultShim := writeExecutable("rm-fault-shim", "#!/bin/sh\n"+
+		"if [ -n \"${FAKE_FAIL_RM_EXACT:-}\" ]; then\n"+
+		"  for a in \"$@\"; do\n"+
+		"    if [ \"$a\" = \"$FAKE_FAIL_RM_EXACT\" ]; then exit 1; fi\n"+
+		"  done\n"+
+		"fi\n"+
+		"exec \""+realRM+"\" \"$@\"\n")
+
+	pathFaultRestore := makeControlledToolPath(t, origPath, map[string]string{
+		"pmtiles": fakePMTiles,
+		"mv":      mvFaultShim,
+		"cp":      cpFaultShim,
+	})
+	pathCopyFallback := makeControlledToolPath(t, origPath, map[string]string{
+		"pmtiles": fakePMTiles,
+		"mv":      mvFaultShim,
+		"ln":      lnAlwaysFailShim,
+	})
+	pathFaultRemove := makeControlledToolPath(t, origPath, map[string]string{
+		"pmtiles": fakePMTiles,
+		"mv":      mvFaultShim,
+		"rm":      rmFaultShim,
+	})
+
+	seedPairDir := func() string {
+		t.Helper()
+		d := t.TempDir()
+		if err := os.WriteFile(filepath.Join(d, "basemap.pmtiles"), sentinelBase, 0o600); err != nil {
+			t.Fatalf("seed basemap: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "terrarium-dem.pmtiles"), sentinelDEM, 0o600); err != nil {
+			t.Fatalf("seed dem: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "sources.json"), sourcesSentinel, 0o600); err != nil {
+			t.Fatalf("seed sources.json: %v", err)
+		}
+		return d
+	}
+
+	findRetainedBackupDir := func(caseLabel, dir string) string {
+		t.Helper()
+		entries, rdErr := os.ReadDir(dir)
+		if rdErr != nil {
+			t.Fatalf("%s ReadDir(%s): %v", caseLabel, dir, rdErr)
+		}
+		var stageDirs []string
+		for _, de := range entries {
+			if strings.HasPrefix(de.Name(), ".stage.") && de.IsDir() {
+				stageDirs = append(stageDirs, filepath.Join(dir, de.Name()))
+			}
+		}
+		if len(stageDirs) != 1 {
+			t.Fatalf("%s found %d .stage.* dirs (%v), want 1 retained backup stage", caseLabel, len(stageDirs), stageDirs)
+		}
+		// Non-backup staged files must have been removed so only backup/ remains.
+		stageEntries, stErr := os.ReadDir(stageDirs[0])
+		if stErr != nil {
+			t.Fatalf("%s ReadDir(stage): %v", caseLabel, stErr)
+		}
+		if len(stageEntries) != 1 || stageEntries[0].Name() != "backup" {
+			var names []string
+			for _, e := range stageEntries {
+				names = append(names, e.Name())
+			}
+			t.Fatalf("%s retained unexpected non-backup stage files: %v", caseLabel, names)
+		}
+		return filepath.Join(stageDirs[0], "backup")
+	}
+
+	// 4d. Second-mv failure + failed basemap restore (both mv and cp fail): preserves backup/basemap.pmtiles and reports path + filename.
+	dir4d := seedPairDir()
+	out4d, err4d := runScript(workDir, pathFaultRestore,
+		"TILES_DIR="+dir4d,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_MV_COUNT_FILE="+filepath.Join(t.TempDir(), "mv4d.count"),
+		"FAKE_MV_MODE=fail2",
+		"FAKE_FAIL_RESTORE_SUFFIX=/basemap.pmtiles",
+	)
+	if err4d == nil {
+		t.Fatalf("case 4d unexpectedly succeeded:\n%s", out4d)
+	}
+	backupDir4d := findRetainedBackupDir("4d", dir4d)
+	if !strings.Contains(out4d, "failed to restore basemap.pmtiles") ||
+		strings.Contains(out4d, "terrarium-dem.pmtiles") ||
+		!strings.Contains(out4d, backupDir4d) {
+		t.Fatalf("case 4d missing expected diagnostic naming basemap.pmtiles and %s:\n%s", backupDir4d, out4d)
+	}
+	if gotBackupBase, rErr := os.ReadFile(filepath.Join(backupDir4d, "basemap.pmtiles")); rErr != nil || !bytes.Equal(gotBackupBase, sentinelBase) {
+		t.Fatalf("case 4d retained basemap backup mismatch (err=%v)", rErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(backupDir4d, "terrarium-dem.pmtiles")); !os.IsNotExist(statErr) {
+		t.Fatalf("case 4d unnecessarily retained untouched terrarium-dem backup (err=%v)", statErr)
+	}
+	if gotDEM4d, rErr := os.ReadFile(filepath.Join(dir4d, "terrarium-dem.pmtiles")); rErr != nil || !bytes.Equal(gotDEM4d, sentinelDEM) {
+		t.Fatalf("case 4d altered untouched terrarium-dem.pmtiles (err=%v)", rErr)
+	}
+
+	// 4e. SIGTERM immediately after second mv + failed basemap restore ONLY:
+	//     exits non-zero (143), restores sibling terrarium-dem.pmtiles, retains backup/basemap.pmtiles, and reports error on stderr.
+	dir4e := seedPairDir()
+	out4e, err4e := runScript(workDir, pathFaultRestore,
+		"TILES_DIR="+dir4e,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_MV_COUNT_FILE="+filepath.Join(t.TempDir(), "mv4e.count"),
+		"FAKE_MV_MODE=term2",
+		"FAKE_FAIL_RESTORE_SUFFIX=/basemap.pmtiles",
+	)
+	if err4e == nil {
+		t.Fatalf("case 4e unexpectedly succeeded:\n%s", out4e)
+	}
+	backupDir4e := findRetainedBackupDir("4e", dir4e)
+	if !strings.Contains(out4e, "failed to restore basemap.pmtiles") ||
+		strings.Contains(out4e, "terrarium-dem.pmtiles") ||
+		!strings.Contains(out4e, backupDir4e) {
+		t.Fatalf("case 4e missing expected diagnostic naming basemap.pmtiles and %s:\n%s", backupDir4e, out4e)
+	}
+	if gotRestoredDEM, rErr := os.ReadFile(filepath.Join(dir4e, "terrarium-dem.pmtiles")); rErr != nil || !bytes.Equal(gotRestoredDEM, sentinelDEM) {
+		t.Fatalf("case 4e failed to restore sibling terrarium-dem.pmtiles after basemap restore failed (err=%v)", rErr)
+	}
+	if gotBackupBase, rErr := os.ReadFile(filepath.Join(backupDir4e, "basemap.pmtiles")); rErr != nil || !bytes.Equal(gotBackupBase, sentinelBase) {
+		t.Fatalf("case 4e retained basemap backup mismatch (err=%v)", rErr)
+	}
+
+	// 4f. SIGTERM immediately after second mv + failed terrarium-dem restore ONLY:
+	//     exits non-zero (143), restores sibling basemap.pmtiles, retains backup/terrarium-dem.pmtiles, reports error,
+	//     and hidden .stage.* directory is ignored by NewTilesHandler(/tiles/manifest.json).
+	dir4f := seedPairDir()
+	out4f, err4f := runScript(workDir, pathFaultRestore,
+		"TILES_DIR="+dir4f,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_MV_COUNT_FILE="+filepath.Join(t.TempDir(), "mv4f.count"),
+		"FAKE_MV_MODE=term2",
+		"FAKE_FAIL_RESTORE_SUFFIX=/terrarium-dem.pmtiles",
+	)
+	if err4f == nil {
+		t.Fatalf("case 4f unexpectedly succeeded:\n%s", out4f)
+	}
+	backupDir4f := findRetainedBackupDir("4f", dir4f)
+	if !strings.Contains(out4f, "failed to restore terrarium-dem.pmtiles") ||
+		strings.Contains(out4f, "basemap.pmtiles") ||
+		!strings.Contains(out4f, backupDir4f) {
+		t.Fatalf("case 4f missing expected diagnostic naming terrarium-dem.pmtiles and %s:\n%s", backupDir4f, out4f)
+	}
+	if gotRestoredBase, rErr := os.ReadFile(filepath.Join(dir4f, "basemap.pmtiles")); rErr != nil || !bytes.Equal(gotRestoredBase, sentinelBase) {
+		t.Fatalf("case 4f failed to restore sibling basemap.pmtiles (err=%v)", rErr)
+	}
+	if gotBackupDEM, rErr := os.ReadFile(filepath.Join(backupDir4f, "terrarium-dem.pmtiles")); rErr != nil || !bytes.Equal(gotBackupDEM, sentinelDEM) {
+		t.Fatalf("case 4f retained terrarium-dem backup mismatch (err=%v)", rErr)
+	}
+	handler4f, hErr := NewTilesHandler(TilesOptions{TilesDir: dir4f})
+	if hErr != nil {
+		t.Fatalf("NewTilesHandler(dir4f): %v", hErr)
+	}
+	rec4f := httptest.NewRecorder()
+	handler4f.ServeHTTP(rec4f, httptest.NewRequest(http.MethodGet, "/tiles/manifest.json", nil))
+	if rec4f.Code != http.StatusOK || strings.Contains(rec4f.Body.String(), ".stage.") {
+		t.Fatalf("manifest with retained .stage.* backup = %d %s", rec4f.Code, rec4f.Body.String())
+	}
+
+	// 4g. Hard-link backup fallback (cp -p) + restore copy fallback (cp -f when backup mv fails): restores cleanly and removes .stage.*.
+	dir4g := seedPairDir()
+	out4g, err4g := runScript(workDir, pathCopyFallback,
+		"TILES_DIR="+dir4g,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_MV_COUNT_FILE="+filepath.Join(t.TempDir(), "mv4g.count"),
+		"FAKE_MV_MODE=fail2_and_all_restores",
+	)
+	if err4g == nil {
+		t.Fatalf("case 4g unexpectedly succeeded:\n%s", out4g)
+	}
+	if strings.Contains(out4g, "failed to restore") {
+		t.Fatalf("case 4g reported restore failure despite cp -f fallback succeeding:\n%s", out4g)
+	}
+	if gotBase4g, rErr := os.ReadFile(filepath.Join(dir4g, "basemap.pmtiles")); rErr != nil || !bytes.Equal(gotBase4g, sentinelBase) {
+		t.Fatalf("case 4g failed cp -f fallback restore of basemap.pmtiles (err=%v)", rErr)
+	}
+	if gotDEM4g, rErr := os.ReadFile(filepath.Join(dir4g, "terrarium-dem.pmtiles")); rErr != nil || !bytes.Equal(gotDEM4g, sentinelDEM) {
+		t.Fatalf("case 4g failed cp -f fallback restore of terrarium-dem.pmtiles (err=%v)", rErr)
+	}
+	entries4g, _ := os.ReadDir(dir4g)
+	for _, de := range entries4g {
+		if strings.HasPrefix(de.Name(), ".stage.") {
+			t.Fatalf("case 4g leaked .stage.* after successful cp -f recovery: %s", de.Name())
+		}
+	}
+
+	// 4h. First-install second-mv failure + failed removal of lone basemap.pmtiles: reports removal failure and cleans .stage.*.
+	dir4h := filepath.Join(t.TempDir(), "first-install-rm-fail")
+	out4h, err4h := runScript(workDir, pathFaultRemove,
+		"TILES_DIR="+dir4h,
+		"BASEMAP_URL=https://mirror.example.org/custom-base.pmtiles",
+		"FAKE_MV_COUNT_FILE="+filepath.Join(t.TempDir(), "mv4h.count"),
+		"FAKE_MV_MODE=fail2",
+		"FAKE_FAIL_RM_EXACT="+filepath.Join(dir4h, "basemap.pmtiles"),
+	)
+	if err4h == nil {
+		t.Fatalf("case 4h unexpectedly succeeded:\n%s", out4h)
+	}
+	if !strings.Contains(out4h, "failed to remove incomplete first-install file(s)") ||
+		!strings.Contains(out4h, "basemap.pmtiles") ||
+		!strings.Contains(out4h, dir4h) {
+		t.Fatalf("case 4h missing failed first-install removal diagnostic:\n%s", out4h)
+	}
+	entries4h, rdErr := os.ReadDir(dir4h)
+	if rdErr != nil {
+		t.Fatalf("case 4h ReadDir: %v", rdErr)
+	}
+	for _, de := range entries4h {
+		if strings.HasPrefix(de.Name(), ".stage.") {
+			t.Fatalf("case 4h leaked .stage.* dir %s when no backup existed", de.Name())
+		}
 	}
 
 	// 5. Invalid BBOX, zoom (including 64-bit shell-overflow digit strings on both zoom vars), malformed JSON catalogs,

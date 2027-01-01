@@ -6,9 +6,13 @@ For street-level mission planning (`z14+` roads, buildings, waterbodies, survey 
 
 ---
 
-## 1. Prerequisites (`pmtiles` External CLI)
+## 1. Prerequisites (Preparation Machine)
 
-Install the Protomaps `pmtiles` CLI (`go-pmtiles`, `BSD-3-Clause`) and ensure `curl` is available in `PATH`:
+On the internet-connected preparation machine running `task tiles:fetch`, ensure:
+
+- **Node.js `22.13+` LTS (or `24+`)** (`node` in `PATH` or `NODE_BIN=/path/to/node`; see [README.md § 2 Build & Test Prerequisites](../README.md#2-build--test-prerequisites)) — required before download for JSON catalog parsing and PMTiles v3 archive verification even when both `BASEMAP_URL` and `TERRAIN_URL` are pinned.
+- **`curl`** (`curl` in `PATH` or `CURL_BIN=/path/to/curl`) — required when `BASEMAP_URL` is unset to resolve Protomaps `builds.json`.
+- **Protomaps `pmtiles` external CLI** (`go-pmtiles`, `BSD-3-Clause`; air-gapped target workstations serving pre-fetched archives via `bbops -tiles-dir` need only `./bin/bbops`):
 
 - **Homebrew (macOS / Linux):**
   ```sh
@@ -56,6 +60,8 @@ task tiles:fetch BBOX=-105.35,39.95,-105.15,40.10
 | `BBOX` | `-122.55,37.70,-122.35,37.85` | WGS-84 bounding box `min_lon,min_lat,max_lon,max_lat`. |
 | `TILES_DIR` | `.bbops/tiles` | Output directory (gitignored under `.bbops/`; must be a regular directory, never a symlink). |
 | `PMTILES_BIN` | `pmtiles` *(or `go-pmtiles`)* | Path or binary name of the external `pmtiles` CLI. |
+| `NODE_BIN` | `node` | Path or binary name of Node.js used for `builds.json` parsing and PMTiles v3 header/kind verification. |
+| `CURL_BIN` | `curl` | Path or binary name of `curl` used when `BASEMAP_URL` is unset. |
 | `BASEMAP_URL` | *(resolved from `builds.json`)* | Optional pinned `.pmtiles` URL or local file path for the vector basemap extract. |
 | `BASEMAP_MAXZOOM` | `15` | Maximum zoom (`0..26`) extracted into `basemap.pmtiles` (MapLibre overzooms vector geometry cleanly to `z22`). |
 | `TERRAIN_URL` | `https://download.mapterhorn.com/planet.pmtiles` | Source `.pmtiles` URL or local file path for `terrarium`-encoded DEM tiles (for higher-zoom regional LiDAR `z13..17`, point `TERRAIN_URL` at a regional Mapterhorn archive and raise `TERRAIN_MAXZOOM`). |
