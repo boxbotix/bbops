@@ -110,8 +110,10 @@
   } from "$lib/viewport/optics/shaders";
   import {
     type OverlayCandidate,
+    type ScreenRect,
     computeRangeAndBearing,
     formatRangeBearingCallout,
+    placeMissionRouteLabel,
     planScreenSpaceOverlays,
   } from "$lib/viewport/reticle-lod";
   import { resolveCanvasThemePalette } from "$lib/viewport/theme-palette";
@@ -481,8 +483,17 @@
   let hitTargets: RenderedHitTarget[] = [];
   let isDragging = false;
   let dragMoved = false;
+  let isCanvasPanning = $state(false);
   let lastPointerX = 0;
   let lastPointerY = 0;
+
+  const missionDrawCursorActive = $derived(
+    missionDrawerOpen &&
+      !videoPrimary &&
+      missionDrawActive &&
+      originAnchored &&
+      activeMissionVkey !== null,
+  );
 
   function resolveVehiclePose(
     v: VehicleEntityState,
@@ -1274,6 +1285,7 @@
       wasVideoPrimary = true;
       isDragging = false;
       dragMoved = false;
+      isCanvasPanning = false;
       hitTargets = [];
       wakeTrails.clear();
       layersDrawerOpen = false;
@@ -1794,6 +1806,14 @@
     }
 
     const themePalette = resolveCanvasThemePalette(viewportStore.uiTheme);
+    function measureHudBackingWidth(
+      ctx2d: CanvasRenderingContext2D,
+      text: string,
+      hasAccent: boolean,
+    ): number {
+      const measuredW = ctx2d.measureText?.(text)?.width ?? text.length * 7.2;
+      return Math.max(text.length * 7.0, measuredW) + (hasAccent ? 8 : 6);
+    }
     function drawHudTextBacking(
       ctx2d: CanvasRenderingContext2D,
       text: string,
@@ -1801,8 +1821,7 @@
       baselineY: number,
       accentHex?: string,
     ): void {
-      const measuredW = ctx2d.measureText?.(text)?.width ?? text.length * 7.2;
-      const boxW = Math.max(text.length * 7.0, measuredW) + (accentHex ? 8 : 6);
+      const boxW = measureHudBackingWidth(ctx2d, text, Boolean(accentHex));
       ctx2d.fillStyle = themePalette.hudCalloutBg;
       ctx2d.fillRect(x - 3, baselineY - 11, boxW, 14);
       if (accentHex) {
@@ -2173,22 +2192,267 @@
 
     drawAnnotationsOverlay(ctx);
 
+    const overlayPlan = planScreenSpaceOverlays(overlayCandidates, {
+      declutterDensity,
+      zoomPxPerM: cam.zoomPxPerM,
+    });
+
     function drawMissionOverlay(ctx2d: CanvasRenderingContext2D): void {
       if (actuationController === undefined || activeMissionVkey === null) {
         return;
       }
-      // Strictly non-safety cyan/indigo/violet hues (#ef4444/#f59e0b/#22c55e banned).
-      const DRAFT_STROKE_HEX = "#818cf8";
-      const DRAFT_FILL_RGBA = "rgba(129, 140, 248, 0.14)";
-      const CANDIDATE_STROKE_HEX = "#a78bfa";
-      const COMMITTED_REMAINING_HEX = "#38bdf8";
-      const COMMITTED_REACHED_HEX = "#818cf8";
-      const COMMITTED_ACTIVE_RING_HEX = "#a78bfa";
+      // Strictly non-safety sky/indigo/violet tokens from Dark/Daylight CanvasThemePalette (#ef4444/#f59e0b/#22c55e banned).
+      const DRAFT_STROKE_HEX = themePalette.missionDraftStroke;
+      const DRAFT_FILL_RGBA = themePalette.missionDraftFill;
+      const CANDIDATE_STROKE_HEX = themePalette.missionCandidateStroke;
+      const COMMITTED_REMAINING_HEX =
+        themePalette.missionCommittedRemainingStroke;
+      const COMMITTED_REACHED_HEX = themePalette.missionCommittedReachedStroke;
+      const COMMITTED_ACTIVE_RING_HEX =
+        themePalette.missionCommittedActiveRingStroke;
 
       const isFiniteProj = (
         p: { x: number; y: number; visible: boolean } | null,
       ): p is { x: number; y: number; visible: boolean } =>
         p !== null && Number.isFinite(p.x) && Number.isFinite(p.y);
+
+      const calloutObstacles: ScreenRect[] = [];
+      const symbolObstacles: ScreenRect[] = [];
+      ctx2d.save();
+      ctx2d.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace";
+      for (const rec of contactRecords) {
+        const plan = overlayPlan.byEntityId.get(rec.contact.id);
+        if (!plan || !plan.showCallout) {
+          continue;
+        }
+        const labelX = rec.proj.x + plan.boxHalfPx + 5;
+        calloutObstacles.push({
+          x: labelX - 3,
+          y: rec.proj.y - 13,
+          width: measureHudBackingWidth(ctx2d, rec.label, false),
+          height: 14,
+        });
+        const isSelected = viewportStore.selectedEntityId === rec.contact.id;
+        if (
+          (plan.showSecondaryLine || isSelected) &&
+          plan.rangeBearingLabel !== ""
+        ) {
+          calloutObstacles.push({
+            x: labelX - 3,
+            y: rec.proj.y + 1,
+            width: measureHudBackingWidth(ctx2d, plan.rangeBearingLabel, false),
+            height: 14,
+          });
+        }
+      }
+      for (const rec of vehicleRecords) {
+        const plan = overlayPlan.byEntityId.get(rec.vehicle.id);
+        if (!plan) {
+          continue;
+        }
+        const isSelected = viewportStore.selectedEntityId === rec.vehicle.id;
+        const r = isSelected ? Math.max(20, plan.boxHalfPx) : plan.boxHalfPx;
+        symbolObstacles.push({
+          x: rec.proj.x - r,
+          y: rec.proj.y - r,
+          width: r * 2,
+          height: r * 2,
+        });
+        if (!plan.showCallout) {
+          continue;
+        }
+        const labelX = rec.proj.x + plan.boxHalfPx + 5;
+        calloutObstacles.push({
+          x: labelX - 3,
+          y: rec.proj.y - 15,
+          width: measureHudBackingWidth(ctx2d, rec.callsign, false),
+          height: 14,
+        });
+        if (plan.showSecondaryLine) {
+          calloutObstacles.push({
+            x: labelX - 3,
+            y: rec.proj.y - 1,
+            width: measureHudBackingWidth(ctx2d, rec.telemetryLine, false),
+            height: 14,
+          });
+          if (plan.rangeBearingLabel !== "") {
+            calloutObstacles.push({
+              x: labelX - 3,
+              y: rec.proj.y + 13,
+              width: measureHudBackingWidth(
+                ctx2d,
+                plan.rangeBearingLabel,
+                false,
+              ),
+              height: 14,
+            });
+          }
+        } else if (plan.rangeBearingLabel !== "") {
+          calloutObstacles.push({
+            x: labelX - 3,
+            y: rec.proj.y - 1,
+            width: measureHudBackingWidth(ctx2d, plan.rangeBearingLabel, false),
+            height: 14,
+          });
+        }
+      }
+      ctx2d.restore();
+
+      let selectedVehicleProj: {
+        x: number;
+        y: number;
+        visible: boolean;
+      } | null = null;
+      if (selectedCommandableMissionVehicle !== null) {
+        const snap =
+          poses.get(selectedCommandableMissionVehicle.id) ??
+          resolveVehiclePose(selectedCommandableMissionVehicle, nowMs);
+        if (snap.hasLocalPos) {
+          const vp = adapter.project({
+            ned: snap.ned,
+            clampToGround: shouldClampDomainToGround(
+              selectedCommandableMissionVehicle.domain,
+            ),
+          });
+          if (isFiniteProj(vp)) {
+            selectedVehicleProj = vp;
+          }
+        }
+      }
+
+      const toolbarBottomPx =
+        toolbarEl && toolbarEl.offsetHeight > 0
+          ? toolbarEl.offsetTop + toolbarEl.offsetHeight
+          : measuredToolbarBottomPx;
+
+      function drawSegmentDirectionChevron(
+        a: { x: number; y: number },
+        b: { x: number; y: number },
+        strokeHex: string,
+        lineWidth = 2,
+      ): void {
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        if (Math.hypot(dx, dy) < 18) {
+          return;
+        }
+        const mx = (a.x + b.x) * 0.5;
+        const my = (a.y + b.y) * 0.5;
+        const angle = Math.atan2(dy, dx);
+        const tipX = mx + Math.cos(angle) * 3.5;
+        const tipY = my + Math.sin(angle) * 3.5;
+        const wingLen = 6.5;
+        const spread = 0.5;
+        ctx2d.save();
+        ctx2d.setLineDash([]);
+        ctx2d.strokeStyle = strokeHex;
+        ctx2d.lineWidth = lineWidth;
+        ctx2d.beginPath();
+        ctx2d.moveTo(
+          tipX - wingLen * Math.cos(angle - spread),
+          tipY - wingLen * Math.sin(angle - spread),
+        );
+        ctx2d.lineTo(tipX, tipY);
+        ctx2d.lineTo(
+          tipX - wingLen * Math.cos(angle + spread),
+          tipY - wingLen * Math.sin(angle + spread),
+        );
+        ctx2d.stroke();
+        ctx2d.restore();
+      }
+
+      function drawVehicleLeadInLine(
+        firstWp: { x: number; y: number; visible: boolean } | null,
+        strokeHex: string,
+      ): void {
+        if (selectedVehicleProj === null || !isFiniteProj(firstWp)) {
+          return;
+        }
+        if (
+          Math.hypot(
+            firstWp.x - selectedVehicleProj.x,
+            firstWp.y - selectedVehicleProj.y,
+          ) <= 4
+        ) {
+          return;
+        }
+        ctx2d.save();
+        ctx2d.strokeStyle = strokeHex;
+        ctx2d.lineWidth = 1.75;
+        ctx2d.setLineDash([4, 4]);
+        ctx2d.beginPath();
+        ctx2d.moveTo(selectedVehicleProj.x, selectedVehicleProj.y);
+        ctx2d.lineTo(firstWp.x, firstWp.y);
+        ctx2d.stroke();
+        ctx2d.restore();
+        drawSegmentDirectionChevron(
+          selectedVehicleProj,
+          firstWp,
+          strokeHex,
+          1.75,
+        );
+      }
+
+      function drawTerminalWaypointSymbol(
+        p: { x: number; y: number },
+        kind: "start" | "end" | "both",
+        strokeHex: string,
+      ): void {
+        ctx2d.save();
+        ctx2d.setLineDash([]);
+        ctx2d.fillStyle = themePalette.hudCalloutBg;
+        ctx2d.strokeStyle = strokeHex;
+        ctx2d.lineWidth = 2;
+        if (kind === "end" || kind === "both") {
+          const half = kind === "both" ? 5.2 : 4.5;
+          ctx2d.beginPath();
+          ctx2d.moveTo(p.x - half, p.y - half);
+          ctx2d.lineTo(p.x + half, p.y - half);
+          ctx2d.lineTo(p.x + half, p.y + half);
+          ctx2d.lineTo(p.x - half, p.y + half);
+          ctx2d.closePath();
+          ctx2d.fill();
+          ctx2d.stroke();
+        }
+        if (kind === "start" || kind === "both") {
+          const rad = kind === "both" ? 3.8 : 5.5;
+          ctx2d.beginPath();
+          ctx2d.moveTo(p.x, p.y - rad);
+          ctx2d.lineTo(p.x + rad, p.y);
+          ctx2d.lineTo(p.x, p.y + rad);
+          ctx2d.lineTo(p.x - rad, p.y);
+          ctx2d.closePath();
+          ctx2d.fill();
+          ctx2d.stroke();
+        }
+        ctx2d.restore();
+      }
+
+      function drawPlacedMissionBadge(
+        anchor: { x: number; y: number },
+        text: string,
+        accentHex: string,
+      ): void {
+        ctx2d.save();
+        ctx2d.font = "600 12px ui-monospace, SFMono-Regular, monospace";
+        const boxW = measureHudBackingWidth(ctx2d, text, true);
+        const placed = placeMissionRouteLabel({
+          anchorX: anchor.x,
+          anchorY: anchor.y,
+          boxWidthPx: boxW,
+          boxHeightPx: 14,
+          calloutObstacles,
+          symbolObstacles,
+          viewportWidthPx: widthPx,
+          viewportHeightPx: heightPx,
+          minTopPx: toolbarBottomPx + 4,
+        });
+        calloutObstacles.push(placed.rect);
+        drawHudTextBacking(ctx2d, text, placed.x, placed.baselineY, accentHex);
+        ctx2d.fillStyle = themePalette.hudCalloutPrimaryText;
+        ctx2d.fillText(text, placed.x + 2, placed.baselineY);
+        ctx2d.restore();
+      }
 
       if (missionDrawerOpen && activeMissionDraftVertices.length > 0) {
         const draftPts = activeMissionDraftVertices.map((pt) =>
@@ -2237,6 +2501,7 @@
           projectGeoLonLat(wp.lon_e7 / 1e7, wp.lat_e7 / 1e7),
         );
         if (candPts.some(isFiniteProj)) {
+          drawVehicleLeadInLine(candPts[0] ?? null, CANDIDATE_STROKE_HEX);
           ctx2d.save();
           ctx2d.strokeStyle = CANDIDATE_STROKE_HEX;
           ctx2d.lineWidth = 2;
@@ -2259,12 +2524,52 @@
             ctx2d.stroke();
           }
           ctx2d.setLineDash([]);
-          for (const p of candPts) {
+          for (let i = 0; i + 1 < candPts.length; i += 1) {
+            const a = candPts[i] ?? null;
+            const b = candPts[i + 1] ?? null;
+            if (isFiniteProj(a) && isFiniteProj(b)) {
+              drawSegmentDirectionChevron(a, b, CANDIDATE_STROKE_HEX, 1.8);
+            }
+          }
+          const candLastIdx = candPts.length - 1;
+          for (let idx = 0; idx < candPts.length; idx += 1) {
+            const p = candPts[idx] ?? null;
             if (!isFiniteProj(p) || !p.visible) continue;
+            if (idx === 0 && candLastIdx === 0) {
+              drawTerminalWaypointSymbol(p, "both", CANDIDATE_STROKE_HEX);
+            } else if (idx === 0) {
+              drawTerminalWaypointSymbol(p, "start", CANDIDATE_STROKE_HEX);
+            } else if (idx === candLastIdx) {
+              drawTerminalWaypointSymbol(p, "end", CANDIDATE_STROKE_HEX);
+            }
             ctx2d.beginPath();
-            ctx2d.arc(p.x, p.y, 3, 0, Math.PI * 2);
+            ctx2d.arc(
+              p.x,
+              p.y,
+              idx === 0 || idx === candLastIdx ? 2.5 : 3,
+              0,
+              Math.PI * 2,
+            );
             ctx2d.fillStyle = CANDIDATE_STROKE_HEX;
             ctx2d.fill();
+          }
+          const candFirst = candPts[0] ?? null;
+          const candLast = candPts[candLastIdx] ?? null;
+          if (candPts.length === 1) {
+            if (isFiniteProj(candFirst) && candFirst.visible) {
+              drawPlacedMissionBadge(
+                candFirst,
+                "START/END",
+                CANDIDATE_STROKE_HEX,
+              );
+            }
+          } else {
+            if (isFiniteProj(candFirst) && candFirst.visible) {
+              drawPlacedMissionBadge(candFirst, "START", CANDIDATE_STROKE_HEX);
+            }
+            if (isFiniteProj(candLast) && candLast.visible) {
+              drawPlacedMissionBadge(candLast, "END", CANDIDATE_STROKE_HEX);
+            }
           }
           ctx2d.restore();
         }
@@ -2307,6 +2612,10 @@
             ? m.reachedSeq
             : -1;
 
+        if (highestReached < 0 && !isComplete) {
+          drawVehicleLeadInLine(projected[0] ?? null, COMMITTED_REMAINING_HEX);
+        }
+
         ctx2d.save();
         for (let i = 0; i + 1 < projected.length; i += 1) {
           const a = projected[i] ?? null;
@@ -2315,17 +2624,25 @@
             continue;
           }
           const segReached = i + 1 <= highestReached;
+          const segStroke = segReached
+            ? COMMITTED_REACHED_HEX
+            : COMMITTED_REMAINING_HEX;
           ctx2d.beginPath();
           ctx2d.moveTo(a.x, a.y);
           ctx2d.lineTo(b.x, b.y);
-          ctx2d.strokeStyle = segReached
-            ? COMMITTED_REACHED_HEX
-            : COMMITTED_REMAINING_HEX;
+          ctx2d.strokeStyle = segStroke;
           ctx2d.lineWidth = segReached ? 2 : 2.5;
-          ctx2d.globalAlpha = segReached ? 0.72 : 0.95;
           ctx2d.stroke();
+          drawSegmentDirectionChevron(a, b, segStroke, segReached ? 1.8 : 2);
         }
-        ctx2d.globalAlpha = 1;
+
+        const lastIdx = projected.length - 1;
+        const badgesToPlace: Array<{
+          readonly anchor: { x: number; y: number };
+          readonly text: string;
+          readonly accentHex: string;
+          readonly priority: number;
+        }> = [];
 
         for (let idx = 0; idx < projected.length; idx += 1) {
           const p = projected[idx] ?? null;
@@ -2334,6 +2651,11 @@
           }
           const isTarget = !isComplete && idx === activeSeq;
           const isReached = idx <= highestReached;
+          const wpStroke = isReached
+            ? COMMITTED_REACHED_HEX
+            : COMMITTED_REMAINING_HEX;
+          const isStart = idx === 0;
+          const isEnd = idx === lastIdx;
           if (isTarget) {
             ctx2d.beginPath();
             ctx2d.arc(p.x, p.y, 8, 0, Math.PI * 2);
@@ -2341,37 +2663,64 @@
             ctx2d.lineWidth = 2;
             ctx2d.stroke();
           }
+          if (isStart && isEnd) {
+            drawTerminalWaypointSymbol(p, "both", wpStroke);
+          } else if (isStart) {
+            drawTerminalWaypointSymbol(p, "start", wpStroke);
+          } else if (isEnd) {
+            drawTerminalWaypointSymbol(p, "end", wpStroke);
+          }
           ctx2d.beginPath();
-          ctx2d.arc(p.x, p.y, isTarget ? 4.5 : 3.8, 0, Math.PI * 2);
-          ctx2d.fillStyle = isReached
-            ? COMMITTED_REACHED_HEX
-            : COMMITTED_REMAINING_HEX;
+          ctx2d.arc(
+            p.x,
+            p.y,
+            isStart || isEnd ? 2.6 : isTarget ? 4.5 : 3.8,
+            0,
+            Math.PI * 2,
+          );
+          ctx2d.fillStyle = wpStroke;
           ctx2d.fill();
 
-          if (isTarget) {
-            const wpLabel = `WP ${idx + 1}`;
-            ctx2d.font = "600 12px ui-monospace, SFMono-Regular, monospace";
-            drawHudTextBacking(
-              ctx2d,
-              wpLabel,
-              p.x + 11,
-              p.y - 6,
-              COMMITTED_REMAINING_HEX,
-            );
-            ctx2d.fillStyle = themePalette.hudCalloutPrimaryText;
-            ctx2d.fillText(wpLabel, p.x + 13, p.y - 6);
+          if (isStart && isEnd) {
+            badgesToPlace.push({
+              anchor: p,
+              text: isTarget ? "WP 1 · START/END" : "START/END",
+              accentHex: wpStroke,
+              priority: 0,
+            });
+          } else if (isStart) {
+            badgesToPlace.push({
+              anchor: p,
+              text: isTarget ? "WP 1 · START" : "START",
+              accentHex: wpStroke,
+              priority: isTarget ? 0 : 1,
+            });
+          } else if (isEnd) {
+            badgesToPlace.push({
+              anchor: p,
+              text: isTarget ? `WP ${idx + 1} · END` : "END",
+              accentHex: wpStroke,
+              priority: isTarget ? 0 : 2,
+            });
+          } else if (isTarget) {
+            badgesToPlace.push({
+              anchor: p,
+              text: `WP ${idx + 1}`,
+              accentHex: wpStroke,
+              priority: 0,
+            });
           }
+        }
+
+        badgesToPlace.sort((a, b) => a.priority - b.priority);
+        for (const badge of badgesToPlace) {
+          drawPlacedMissionBadge(badge.anchor, badge.text, badge.accentHex);
         }
         ctx2d.restore();
       }
     }
 
     drawMissionOverlay(ctx);
-
-    const overlayPlan = planScreenSpaceOverlays(overlayCandidates, {
-      declutterDensity,
-      zoomPxPerM: cam.zoomPxPerM,
-    });
 
     // 1. Render external COP contacts (non-safety palette, scale-aware LOD, reticles & range/bearing callouts).
     for (const rec of contactRecords) {
@@ -3159,6 +3508,7 @@
         return;
       }
       dragMoved = true;
+      isCanvasPanning = true;
       autoFitConsumed = true;
       pendingFitVerification = null;
       pendingGeoCenter = null;
@@ -3178,14 +3528,25 @@
     adapter.setCamera({ centerNed: [nextCenter.ned[0], nextCenter.ned[1]] });
   }
 
+  function handlePointerCancel(): void {
+    isDragging = false;
+    dragMoved = false;
+    isCanvasPanning = false;
+  }
+
   function handlePointerUp(ev: PointerEvent): void {
     if (videoPrimary || !isDragging || !overlayCanvasEl) {
       isDragging = false;
+      dragMoved = false;
+      isCanvasPanning = false;
       return;
     }
+    const wasDragMoved = dragMoved;
     isDragging = false;
+    dragMoved = false;
+    isCanvasPanning = false;
     overlayCanvasEl.releasePointerCapture?.(ev.pointerId);
-    if (dragMoved) {
+    if (wasDragMoved) {
       syncSettledCameraPose();
       return;
     }
@@ -3497,6 +3858,8 @@
     bind:this={overlayCanvasEl}
     class="safety-hud-canvas"
     class:video-primary={videoPrimary}
+    class:draw-cursor={missionDrawCursorActive}
+    class:is-panning={isCanvasPanning}
     data-layer="safety-hud-overlay"
     data-hud-empty={!viewportStore.isLayerVisible("contacts") &&
     !viewportStore.isLayerVisible("vehicles") &&
@@ -3519,6 +3882,7 @@
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
+    onpointercancel={handlePointerCancel}
     ondblclick={handleDoubleClick}
     onwheel={handleWheel}
   ></canvas>
@@ -4143,6 +4507,18 @@
         onToggleDraw={(next) => {
           missionDrawActive = next;
         }}
+        onUndoDraftCorner={() => {
+          if (activeMissionVkey === null) {
+            return;
+          }
+          const prev = missionDraftByKey.get(activeMissionVkey) ?? [];
+          if (prev.length <= 1) {
+            missionDraftByKey.delete(activeMissionVkey);
+          } else {
+            missionDraftByKey.set(activeMissionVkey, prev.slice(0, -1));
+          }
+          missionCandidateByKey.delete(activeMissionVkey);
+        }}
         onClearDraft={() => {
           if (activeMissionVkey !== null) {
             missionDraftByKey.delete(activeMissionVkey);
@@ -4188,6 +4564,18 @@
             }
           } else {
             missionCommittedByKey.delete(vkey);
+          }
+          if (
+            meta.kind === "upload" &&
+            meta.submittedWaypoints !== undefined &&
+            missionCandidateByKey.get(vkey)?.waypoints ===
+              meta.submittedWaypoints
+          ) {
+            missionDraftByKey.delete(vkey);
+            missionCandidateByKey.delete(vkey);
+            if (activeMissionVkey === vkey && missionDrawActive) {
+              missionDrawActive = false;
+            }
           }
         }}
         onClose={closeMissionDrawer}
@@ -4259,6 +4647,10 @@
     touch-action: none;
   }
 
+  .safety-hud-canvas.draw-cursor {
+    cursor: crosshair;
+  }
+
   .safety-hud-canvas.video-primary {
     cursor: default;
     pointer-events: none;
@@ -4272,8 +4664,13 @@
     outline-offset: -2px;
   }
 
-  .safety-hud-canvas:active {
+  .safety-hud-canvas:active,
+  .safety-hud-canvas.is-panning {
     cursor: grabbing;
+  }
+
+  .safety-hud-canvas.draw-cursor:active:not(.is-panning) {
+    cursor: crosshair;
   }
 
   .mixed-frame-notice,

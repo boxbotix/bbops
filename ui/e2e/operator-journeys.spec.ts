@@ -2227,23 +2227,44 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     );
 
     const hudCanvas = page.locator(".safety-hud-canvas");
+    await expect
+      .poll(() =>
+        hudCanvas.evaluate((el) => window.getComputedStyle(el).cursor),
+      )
+      .toBe("crosshair");
+    await expect(page.getByTestId("mission-undo-corner-btn")).toBeDisabled();
     const canvasBox = await hudCanvas.boundingBox();
     expect(canvasBox).not.toBeNull();
     const cx = canvasBox!.width * 0.5;
     const cy = canvasBox!.height * 0.5;
 
-    // Click 4 convex corners in the open right map area (well clear of the 340px top-left mission drawer).
+    // Click 4 convex corners + 1 extra 5th corner, then exercise Undo Corner to pop the 5th corner while staying in crosshair Draw Area.
     for (const [x, y] of [
       [cx + 128, cy - 12],
       [cx + 224, cy - 12],
       [cx + 224, cy + 84],
       [cx + 128, cy + 84],
+      [cx + 176, cy + 16],
     ] as const) {
       await hudCanvas.click({ position: { x, y } });
     }
     await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "5 corners placed",
+    );
+    await expect(page.getByTestId("mission-undo-corner-btn")).toBeEnabled();
+    await page.getByTestId("mission-undo-corner-btn").click();
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
       "4 corners placed",
     );
+    await expect(page.getByTestId("mission-draw-area-btn")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect
+      .poll(() =>
+        hudCanvas.evaluate((el) => window.getComputedStyle(el).cursor),
+      )
+      .toBe("crosshair");
 
     await page.getByTestId("mission-spacing-input").fill("8");
     await page.getByTestId("mission-heading-input").fill("90");
@@ -2257,9 +2278,29 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       "read-back confirmed",
       { timeout: 10_000 },
     );
+    // Confirmed upload clears the staged polygon/sweep summary and disables Undo/Upload.
+    await expect(page.getByTestId("mission-draft-summary")).toContainText(
+      "Click Draw Area",
+    );
+    await expect(page.getByTestId("mission-undo-corner-btn")).toBeDisabled();
+    await expect(page.getByTestId("mission-upload-btn")).toBeDisabled();
+    await expect
+      .poll(() =>
+        hudCanvas.evaluate((el) => window.getComputedStyle(el).cursor),
+      )
+      .toBe("grab");
     await expect(page.getByTestId("mission-state-label")).toHaveText("Ready", {
       timeout: 10_000,
     });
+
+    // Exercise Daylight and Dark canvas route palettes on the live uploaded plan.
+    await page.getByTestId("theme-toggle").click();
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-theme",
+      "daylight",
+    );
+    await page.getByTestId("theme-toggle").click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
 
     await page.getByTestId("mission-start-btn").click();
     await expect(page.getByTestId("mission-state-label")).toHaveText("Active", {

@@ -14086,6 +14086,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         candidateMeta: null,
         committedWaypoints: null,
         onToggleDraw: () => {},
+        onUndoDraftCorner: () => {},
         onClearDraft: () => {},
         onStageCandidate: () => {},
         onCommittedUpdate: () => {},
@@ -14815,49 +14816,41 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(countCommittedRemainingLegs()).toBe(uploadedEastboundCount - 2);
 
       // --- Finding 6A: Offscreen draft/candidate corners & viewport-crossing committed legs preserve exact geometry ---
+      const drawWideSquare = () => {
+        if (
+          hostEl
+            .querySelector('[data-testid="mission-draw-area-btn"]')
+            ?.getAttribute("aria-pressed") !== "true"
+        ) {
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-draw-area-btn"]',
+            )!
+            .click();
+          flushSync();
+        }
+        clickCanvasAt(40, 140);
+        clickCanvasAt(600, 140);
+        clickCanvasAt(600, 340);
+        clickCanvasAt(40, 340);
+        flushSync();
+      };
       hostEl
         .querySelector<HTMLButtonElement>(
           '[data-testid="mission-clear-area-btn"]',
-        )!
-        .click();
+        )
+        ?.click();
       flushSync();
-      hostEl
-        .querySelector<HTMLButtonElement>(
-          '[data-testid="mission-draw-area-btn"]',
-        )!
-        .click();
-      flushSync();
-      // Place 4 square corners spanning wide enough that panning shifts corners outside [-64, 704] and committed legs cross the viewport.
-      clickCanvasAt(40, 140);
-      clickCanvasAt(600, 140);
-      clickCanvasAt(600, 340);
-      clickCanvasAt(40, 340);
-      flushSync();
+      // Place 4 square corners spanning wide enough that panning/zooming shifts corners outside [-64, 704] and committed legs cross the viewport.
+      drawWideSquare();
       hostEl
         .querySelector<HTMLButtonElement>(
           '[data-testid="mission-generate-btn"]',
         )!
         .click();
       flushSync();
-      const wideCandidateCount = recordedUploads.length;
-      hostEl
-        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
-        .click();
-      await flushMicro();
-      expect(recordedUploads.length).toBe(wideCandidateCount + 1);
-      const widePlanWps = recordedUploads.at(-1)!.items;
-      putRover(
-        roverBKey,
-        {
-          "uxs.mission.state": "not-started",
-          "uxs.mission.seq": 0,
-          "uxs.mission.total": widePlanWps.length,
-        },
-        new Date(clockMs + 300).toISOString(),
-      );
 
-      // Zoom in 4x so corners & sweep endpoints project to x = -800 and x = +1440 (far outside [-64, 640+64])
-      // while horizontal sweep legs cross the entire viewport!
+      // Before upload: zoom in 4x so corners & sweep endpoints project to x = -800 and x = +1440 (far outside [-64, 640+64])!
       adapter.setCamera({ zoomPxPerM: 16 });
       paintFrame();
 
@@ -14882,11 +14875,47 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       expect(candStrokes).toHaveLength(1);
       expect(candStrokes[0]!.points.length).toBeGreaterThanOrEqual(4);
 
-      // Committed legs crossing the zoomed viewport (both endpoints outside [-64, 704]) MUST still paint!
+      const wideCandidateCount = recordedUploads.length;
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(recordedUploads.length).toBe(wideCandidateCount + 1);
+      const widePlanWps = recordedUploads.at(-1)!.items;
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "not-started",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": widePlanWps.length,
+        },
+        new Date(clockMs + 300).toISOString(),
+      );
+      paintFrame();
+
+      // After confirmed upload: staged draft polygon and staged candidate strokes clear while viewport-crossing committed legs still paint!
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#818cf8" &&
+            s.closed &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 5,
+        ),
+      ).toHaveLength(0);
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#a78bfa" &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 6,
+        ),
+      ).toHaveLength(0);
       expect(countCommittedRemainingLegs()).toBe(widePlanWps.length - 1);
       adapter.setCamera({ zoomPxPerM: 4 });
 
       // --- Finding 2B: 504 indeterminate rotated replacement, 504 clear, and incompatible SKG total all purge obsolete route legs ---
+      drawWideSquare();
       const rotatedInput = hostEl.querySelector<HTMLInputElement>(
         '[data-testid="mission-heading-input"]',
       )!;
@@ -14919,7 +14948,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           ?.textContent,
       ).toContain("indeterminate");
 
-      // Re-confirm upload, then fail Clear Plan with 504 mission_commit_unknown -> purges committed route legs!
+      // Re-confirm upload (preserved across 504 failure!), then fail Clear Plan with 504 mission_commit_unknown -> purges committed route legs!
       hostEl
         .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
         .click();
@@ -14942,7 +14971,14 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       paintFrame();
       expect(countCommittedRemainingLegs()).toBe(0);
 
-      // Re-confirm upload, then emit SKG #42 with incompatible total = 2 (!== uploaded length) -> suppresses mismatched local geometry!
+      // Re-stage & confirm upload, then emit SKG #42 with incompatible total = 2 (!== uploaded length) -> suppresses mismatched local geometry!
+      drawWideSquare();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
       hostEl
         .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
         .click();
@@ -14968,6 +15004,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
       // --- Finding 3A: Delayed Upload & Clear completions/failures across vehicle delete + re-add in BOTH orders ---
       // Order 1: Delayed Upload #1 -> delete roverB -> re-add roverB -> start delayed Clear #2 -> resolve Upload #1
+      drawWideSquare();
       hostEl
         .querySelector<HTMLButtonElement>(
           '[data-testid="mission-generate-btn"]',
@@ -15729,17 +15766,33 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
 
       // Draw a 58m x 58m square (232px x 232px at 4 px/m: 204..436, 124..356 -> 6 tracks = 12 waypoints at 10m spacing, 20 tracks = 40 waypoints at 3m spacing).
-      hostEl
-        .querySelector<HTMLButtonElement>(
-          '[data-testid="mission-draw-area-btn"]',
-        )!
-        .click();
-      flushSync();
-      clickCanvasAt(204, 124);
-      clickCanvasAt(436, 124);
-      clickCanvasAt(436, 356);
-      clickCanvasAt(204, 356);
-      flushSync();
+      const ensure58mSquare = () => {
+        if (
+          !hostEl.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-generate-btn"]',
+          )?.disabled
+        ) {
+          return;
+        }
+        if (
+          hostEl
+            .querySelector('[data-testid="mission-draw-area-btn"]')
+            ?.getAttribute("aria-pressed") !== "true"
+        ) {
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-draw-area-btn"]',
+            )!
+            .click();
+          flushSync();
+        }
+        clickCanvasAt(204, 124);
+        clickCanvasAt(436, 124);
+        clickCanvasAt(436, 356);
+        clickCanvasAt(204, 356);
+        flushSync();
+      };
+      ensure58mSquare();
 
       // --- Non-blocking cleanup check: clearing Heading or Spacing rejects generation instead of silently coercing "" -> 0 ---
       setField("mission-spacing-input", "10");
@@ -15798,6 +15851,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
       // --- Finding 1A: Post-mutation 4xx/2xx/5xx errors on equal-count replacement Upload AND Clear retire old legs & confirmation ---
       const stageAndConfirm90Deg12Wps = async () => {
+        ensure58mSquare();
         setField("mission-spacing-input", "10");
         setField("mission-heading-input", "90");
         hostEl
@@ -15877,6 +15931,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       for (const errCase of postMutationErrors) {
         // (i) Replacement upload 90 deg -> 270 deg (same 12 waypoints) failing with errCase MUST purge all 11 old legs!
         await stageAndConfirm90Deg12Wps();
+        ensure58mSquare();
         setField("mission-heading-input", "270");
         hostEl
           .querySelector<HTMLButtonElement>(
@@ -15917,6 +15972,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
       // Deterministic non-mutating active-run denial (409 mission_denied) on both replacement Upload and Clear MUST preserve the 11 old legs!
       await stageAndConfirm90Deg12Wps();
+      ensure58mSquare();
       setField("mission-heading-input", "270");
       hostEl
         .querySelector<HTMLButtonElement>(
@@ -16067,6 +16123,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
           flushSync();
 
           // Timing A: Confirm replacement route BEFORE next #42 arrives on WS #2.
+          ensure58mSquare();
           setField("mission-spacing-input", nextSpacing);
           setField("mission-heading-input", "0");
           hostEl
@@ -16157,6 +16214,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
 
           setField("mission-spacing-input", nextSpacing);
           setField("mission-heading-input", "180");
+          ensure58mSquare();
           hostEl
             .querySelector<HTMLButtonElement>(
               '[data-testid="mission-generate-btn"]',
@@ -16604,17 +16662,33 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       };
 
       // Place a 58m x 58m square (204..436 at 4 px/m => 12 waypoints at 10m spacing, 40 waypoints at 3m spacing).
-      hostEl
-        .querySelector<HTMLButtonElement>(
-          '[data-testid="mission-draw-area-btn"]',
-        )!
-        .click();
-      flushSync();
-      clickCanvasAt(204, 124);
-      clickCanvasAt(436, 124);
-      clickCanvasAt(436, 356);
-      clickCanvasAt(204, 356);
-      flushSync();
+      const ensureSquare58m = () => {
+        if (
+          !hostEl.querySelector<HTMLButtonElement>(
+            '[data-testid="mission-generate-btn"]',
+          )?.disabled
+        ) {
+          return;
+        }
+        if (
+          hostEl
+            .querySelector('[data-testid="mission-draw-area-btn"]')
+            ?.getAttribute("aria-pressed") !== "true"
+        ) {
+          hostEl
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="mission-draw-area-btn"]',
+            )!
+            .click();
+          flushSync();
+        }
+        clickCanvasAt(204, 124);
+        clickCanvasAt(436, 124);
+        clickCanvasAt(436, 356);
+        clickCanvasAt(204, 356);
+        flushSync();
+      };
+      ensureSquare58m();
 
       const setField = (testId: string, val: string) => {
         const el = hostEl.querySelector<HTMLInputElement>(
@@ -16731,6 +16805,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
             };
 
             headingToggle = headingToggle === 0 ? 90 : 0;
+            ensureSquare58m();
             setField("mission-spacing-input", spacing);
             setField("mission-heading-input", String(headingToggle));
             hostEl
@@ -16844,6 +16919,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       stepEpochMs += 10_000;
       clockMs = stepEpochMs;
       nextCommitAfterIso = new Date(stepEpochMs).toISOString();
+      ensureSquare58m();
       setField("mission-spacing-input", "10");
       setField("mission-heading-input", "45");
       hostEl
@@ -16905,6 +16981,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       flushSync();
 
       nextCommitAfterIso = new Date(stepEpochMs).toISOString();
+      ensureSquare58m();
       setField("mission-spacing-input", "10");
       setField("mission-heading-input", "90");
       hostEl
@@ -16954,6 +17031,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       stepEpochMs += 10_000;
       clockMs = stepEpochMs;
       nextCommitAfterIso = new Date(stepEpochMs).toISOString();
+      ensureSquare58m();
       setField("mission-spacing-input", "10");
       setField("mission-heading-input", "0");
       hostEl
@@ -17006,6 +17084,13 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       stepEpochMs += 10_000;
       clockMs = stepEpochMs;
       nextCommitAfterIso = new Date(stepEpochMs).toISOString();
+      ensureSquare58m();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
       hostEl
         .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
         .click();
@@ -17032,6 +17117,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
       //    (a) Exact captured 4-item Complete (.516645Z) -> replacement (.516909Z) -> Ready (.516957Z) inside .516 ms
       //        plus 12-item Clear (.679178Z) -> replacement (.679697Z) -> Ready (.679736Z) inside .679 ms:
       for (const delivery of ["during-readback", "after-http"] as const) {
+        ensureSquare58m();
         setField("mission-spacing-input", "10");
         setField("mission-heading-input", "0");
         hostEl
@@ -17141,6 +17227,7 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
         );
         flushSync();
 
+        ensureSquare58m();
         setField("mission-spacing-input", "10");
         setField("mission-heading-input", "90");
         hostEl
@@ -17233,6 +17320,997 @@ describe("WorkspaceShell, CopWorkspace, PilotWorkspace & FleetFilmstrip (M2.4)",
             ?.textContent,
         ).toBe("WP 2");
       }
+    } finally {
+      unmount(canvasApp);
+      hostEl.remove();
+      getContextSpy.mockRestore();
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      controller.dispose();
+      telemetryStore.disconnect();
+      skgStore.disconnect();
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("renders readable staged and uploaded routes (start/end symbols and badges, direction chevrons, vehicle-to-WP1 lead-in lifecycle, non-overlapping labels, Dark/Daylight non-safety palette), crosshair/panning draw cursor, Undo Corner, and submitted-candidate-scoped upload draft cleanup", async () => {
+    let clockMs = Date.parse("2026-12-31T14:00:00.000Z");
+    const ws1Rig = new MockWebSocketRig();
+    const ws2Rig = new MockWebSocketRig();
+    const telemetryStore = createTelemetryStore({
+      url: "ws://127.0.0.1:8081/ws",
+      createSocket: ws1Rig.createSocket,
+      now: () => clockMs,
+    });
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:8082/ws",
+      createSocket: ws2Rig.createSocket,
+      now: () => clockMs,
+    });
+    const viewportStore = createViewportStore({ skgStore });
+    telemetryStore.connect();
+    skgStore.connect();
+    ws1Rig.latest.serverOpen();
+    ws2Rig.latest.serverOpen();
+
+    const roverAKey = "v4-127-0-0-1-p14561-s2";
+    const roverBKey = "v4-127-0-0-1-p14562-s2";
+    const roverAId = `boxbotix.local.robotics.uxs.vehicle.${roverAKey}`;
+    const roverBId = `boxbotix.local.robotics.uxs.vehicle.${roverBKey}`;
+    const baseMissionObsIso = new Date(clockMs - 500).toISOString();
+    let rev = 1;
+
+    const putRover = (
+      vehicleKey: string,
+      predicates: Record<string, unknown>,
+      missionObsIso = baseMissionObsIso,
+    ) => {
+      const obsIso = new Date(clockMs - 15).toISOString();
+      const base = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.health.armed": true,
+          "uxs.authority.state": "companion-teleop",
+          "uxs.mode.companion": "teleop-velocity",
+          "geo.location.latitude": 37.7749,
+          "geo.location.longitude": -122.4194,
+          "geo.location.altitude": 0,
+          ...predicates,
+        },
+        { vehicleKey, observedAt: obsIso },
+      );
+      const patchedTriples = base.triples.map((t) =>
+        t.predicate.startsWith("uxs.mission.")
+          ? { ...t, timestamp: missionObsIso }
+          : t,
+      );
+      ws2Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: base.id,
+          revision: rev++,
+          payload: { ...base, triples: patchedTriples },
+        }),
+      );
+    };
+
+    putRover(roverAKey, {
+      "uxs.mission.state": "no-mission",
+      "uxs.mission.seq": 0,
+      "uxs.mission.total": 0,
+    });
+    putRover(roverBKey, {
+      "uxs.mission.state": "no-mission",
+      "uxs.mission.seq": 0,
+      "uxs.mission.total": 0,
+    });
+    ws2Rig.latest.serverMessage(
+      JSON.stringify({
+        type: "synced",
+        bucket: "ENTITY_STATES",
+        revision: rev,
+      }),
+    );
+
+    const pushKinematics = (
+      vehicleKey: string,
+      endpoint: string,
+      ned: readonly [number, number, number],
+      seqNo: number,
+    ) => {
+      ws1Rig.latest.serverMessage(
+        JSON.stringify({
+          type: "kinematics",
+          sysid: 2,
+          vehicle_key: vehicleKey,
+          endpoint,
+          seq: seqNo,
+          timestamp_ms: clockMs - 5,
+          ned,
+          vel: [0, 0, 0],
+          att: [0, 0, 0],
+        }),
+      );
+    };
+    pushKinematics(roverAKey, "127.0.0.1:14561", [0, 0, 0], 1);
+    pushKinematics(roverBKey, "127.0.0.1:14562", [-30, -30, 0], 1);
+
+    let deferUploads = false;
+    let nextUploadOverride: Awaited<
+      ReturnType<NonNullable<ControlClient["uploadMission"]>>
+    > | null = null;
+    const pendingUploads: Array<{
+      readonly req: ControlMissionUploadRequest;
+      resolve: (
+        resp: Awaited<ReturnType<NonNullable<ControlClient["uploadMission"]>>>,
+      ) => void;
+    }> = [];
+    const uploadedPlans: ControlMissionUploadRequest[] = [];
+    let commitSeq = 0;
+    const nextCommitIso = () => {
+      commitSeq += 25;
+      return new Date(clockMs + commitSeq).toISOString();
+    };
+
+    const controlClient: ControlClient = {
+      async submitTeleop(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            lease_active: !req.stop,
+            expires_ms: clockMs + 240,
+          },
+        };
+      },
+      async submitCommand(req) {
+        return {
+          ok: true,
+          result: {
+            command_id: `boxbotix.local.robotics.uxs.command.r185_${rev++}`,
+            sysid: req.sysid,
+            vehicle_id: req.vehicle_id,
+            cmd_id: req.action === "mission-start" ? 300 : 193,
+            action: req.action,
+            phase: "confirmed",
+            ack_result: 0,
+            detail: "accepted",
+            issued_ms: clockMs,
+          },
+        };
+      },
+      uploadMission(req) {
+        uploadedPlans.push(req);
+        if (deferUploads) {
+          return new Promise((resolve) => {
+            pendingUploads.push({ req, resolve });
+          });
+        }
+        if (nextUploadOverride !== null) {
+          const out = nextUploadOverride;
+          nextUploadOverride = null;
+          return Promise.resolve(out);
+        }
+        return Promise.resolve({
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+            count: req.items.length,
+            commit_after: nextCommitIso(),
+          },
+        });
+      },
+      async clearMission(req) {
+        return {
+          ok: true,
+          result: {
+            sysid: req.sysid ?? 2,
+            vehicle_id: req.vehicle_id,
+          },
+        };
+      },
+    };
+
+    interface RecordedStroke {
+      readonly points: ReadonlyArray<readonly [number, number]>;
+      readonly closed: boolean;
+      readonly strokeStyle: string;
+      readonly lineDash: readonly number[];
+      readonly arcs: ReadonlyArray<{
+        readonly x: number;
+        readonly y: number;
+        readonly r: number;
+      }>;
+    }
+    interface RecordedRect {
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly fillStyle: string;
+    }
+    interface RecordedText {
+      readonly text: string;
+      readonly x: number;
+      readonly y: number;
+      readonly fillStyle: string;
+    }
+    const paintedStrokes: RecordedStroke[] = [];
+    const paintedRects: RecordedRect[] = [];
+    const paintedTexts: RecordedText[] = [];
+
+    const createHudRecording2dCtx = (
+      recordToHud: boolean,
+    ): CanvasRenderingContext2D => {
+      let curPts: Array<readonly [number, number]> = [];
+      let curArcs: Array<{ x: number; y: number; r: number }> = [];
+      let curClosed = false;
+      let curDash: number[] = [];
+      const stack: Array<{
+        strokeStyle: string;
+        fillStyle: string;
+        lineDash: number[];
+      }> = [];
+      const state: Record<string, unknown> = {
+        strokeStyle: "#000000",
+        fillStyle: "#000000",
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: "12px monospace",
+        textAlign: "left",
+        textBaseline: "alphabetic",
+        save() {
+          stack.push({
+            strokeStyle: String(state.strokeStyle),
+            fillStyle: String(state.fillStyle),
+            lineDash: [...curDash],
+          });
+        },
+        restore() {
+          const top = stack.pop();
+          if (top) {
+            state.strokeStyle = top.strokeStyle;
+            state.fillStyle = top.fillStyle;
+            curDash = top.lineDash;
+          }
+        },
+        clearRect() {
+          if (recordToHud) {
+            paintedStrokes.length = 0;
+            paintedRects.length = 0;
+            paintedTexts.length = 0;
+          }
+        },
+        setLineDash(d: readonly number[]) {
+          curDash = [...d];
+        },
+        getLineDash() {
+          return [...curDash];
+        },
+        beginPath() {
+          curPts = [];
+          curArcs = [];
+          curClosed = false;
+        },
+        moveTo(x: number, y: number) {
+          curPts.push([x, y]);
+        },
+        lineTo(x: number, y: number) {
+          curPts.push([x, y]);
+        },
+        closePath() {
+          curClosed = true;
+        },
+        arc(x: number, y: number, r: number) {
+          curArcs.push({ x, y, r });
+        },
+        rect(x: number, y: number, w: number, h: number) {
+          curPts.push([x, y], [x + w, y], [x + w, y + h], [x, y + h]);
+          curClosed = true;
+        },
+        stroke() {
+          if (recordToHud) {
+            paintedStrokes.push({
+              points: [...curPts],
+              closed: curClosed,
+              strokeStyle: String(state.strokeStyle).toLowerCase(),
+              lineDash: [...curDash],
+              arcs: [...curArcs],
+            });
+          }
+        },
+        fill() {},
+        fillRect(x: number, y: number, w: number, h: number) {
+          if (recordToHud) {
+            paintedRects.push({
+              x,
+              y,
+              w,
+              h,
+              fillStyle: String(state.fillStyle).toLowerCase(),
+            });
+          }
+        },
+        strokeRect() {},
+        fillText(text: string, x: number, y: number) {
+          if (recordToHud) {
+            paintedTexts.push({
+              text,
+              x,
+              y,
+              fillStyle: String(state.fillStyle).toLowerCase(),
+            });
+          }
+        },
+        measureText(t: string) {
+          return { width: t.length * 7.2 } as TextMetrics;
+        },
+        setTransform() {},
+        translate() {},
+        rotate() {},
+        scale() {},
+      };
+      return state as unknown as CanvasRenderingContext2D;
+    };
+
+    const hudCtx = createHudRecording2dCtx(true);
+    const surfaceCtx = createHudRecording2dCtx(false);
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(function (this: HTMLCanvasElement, kind: string) {
+        if (kind !== "2d") return null;
+        return this.classList.contains("safety-hud-canvas")
+          ? hudCtx
+          : surfaceCtx;
+      } as unknown as typeof HTMLCanvasElement.prototype.getContext);
+
+    const rafHooks: { current: FrameRequestCallback | null } = {
+      current: null,
+    };
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafHooks.current = cb;
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+
+    const controller = createActuationController({
+      client: controlClient,
+      telemetryStore,
+      skgStore,
+      now: () => clockMs,
+    });
+    const adapter = new NedGridAdapter({
+      widthPx: 640,
+      heightPx: 480,
+      zoomPxPerM: 4,
+    });
+
+    viewportStore.selectEntity(roverBId);
+    const hostEl = document.createElement("div");
+    Object.defineProperty(hostEl, "clientWidth", { value: 640 });
+    Object.defineProperty(hostEl, "clientHeight", { value: 480 });
+    document.body.appendChild(hostEl);
+
+    const canvasApp = mount(TacticalCanvas, {
+      target: hostEl,
+      props: {
+        telemetryStore,
+        skgStore,
+        viewportStore,
+        adapter,
+        actuationController: controller,
+        controlClient,
+        now: () => clockMs,
+      },
+    });
+    flushSync();
+
+    const paintFrame = () => {
+      flushSync();
+      rafHooks.current?.(clockMs + 16);
+      flushSync();
+    };
+    const flushMicro = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    };
+
+    try {
+      const overlay =
+        hostEl.querySelector<HTMLCanvasElement>(".safety-hud-canvas")!;
+      vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 480,
+        width: 640,
+        height: 480,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      paintFrame();
+
+      const clickCanvasAt = (x: number, y: number) => {
+        overlay.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+        overlay.dispatchEvent(
+          new PointerEvent("pointerup", {
+            button: 0,
+            clientX: x,
+            clientY: y,
+            pointerId: 1,
+            bubbles: true,
+          }),
+        );
+      };
+      const setField = (testId: string, val: string) => {
+        const el = hostEl.querySelector<HTMLInputElement>(
+          `[data-testid="${testId}"]`,
+        )!;
+        el.value = val;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        flushSync();
+      };
+
+      // 1. Crosshair cursor & panning state + Undo Corner behavior:
+      expect(overlay.classList.contains("draw-cursor")).toBe(false);
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-drawer-toggle"]',
+        )!
+        .click();
+      flushSync();
+
+      const undoBtn = () =>
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-undo-corner-btn"]',
+        )!;
+      const drawBtn = () =>
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-draw-area-btn"]',
+        )!;
+      expect(undoBtn().disabled).toBe(true);
+
+      drawBtn().click();
+      flushSync();
+      expect(overlay.classList.contains("draw-cursor")).toBe(true);
+      expect(overlay.classList.contains("is-panning")).toBe(false);
+
+      // Drag > 3 px switches is-panning on during pan and resets on pointerup without placing a corner.
+      overlay.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          button: 0,
+          clientX: 300,
+          clientY: 220,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      overlay.dispatchEvent(
+        new PointerEvent("pointermove", {
+          button: 0,
+          clientX: 312,
+          clientY: 220,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(overlay.classList.contains("is-panning")).toBe(true);
+      overlay.dispatchEvent(
+        new PointerEvent("pointerup", {
+          button: 0,
+          clientX: 312,
+          clientY: 220,
+          pointerId: 1,
+          bubbles: true,
+        }),
+      );
+      flushSync();
+      expect(overlay.classList.contains("is-panning")).toBe(false);
+      adapter.setCamera({ centerNed: [0, 0] });
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("Click Draw Area");
+
+      // Place 3 convex corners + 1 concave 4th spike -> Generate Sweep fails -> Undo Corner drops spike, clears error, keeps draw-cursor active!
+      clickCanvasAt(240, 140);
+      clickCanvasAt(400, 140);
+      clickCanvasAt(400, 300);
+      clickCanvasAt(360, 180); // concave spike inside triangle!
+      flushSync();
+      expect(undoBtn().disabled).toBe(false);
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("4 corners placed");
+
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-error-banner"]'),
+      ).not.toBeNull();
+
+      undoBtn().click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-error-banner"]'),
+      ).toBeNull();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("3 corners placed (ready to generate)");
+      expect(drawBtn().getAttribute("aria-pressed")).toBe("true");
+      expect(overlay.classList.contains("draw-cursor")).toBe(true);
+
+      // Place valid 4th corner (240, 300), stage sweep, then verify Undo Corner after Generate Sweep also clears the stale candidate!
+      clickCanvasAt(240, 300);
+      flushSync();
+      setField("mission-spacing-input", "15");
+      setField("mission-heading-input", "0");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("waypoints staged");
+
+      // 2. Staged route renders START & END 4-point symbols + badges, 3-point direction chevrons, and [4,4] vehicle-to-WP1 lead-in:
+      paintFrame();
+      expect(paintedTexts.some((t) => t.text === "START")).toBe(true);
+      expect(paintedTexts.some((t) => t.text === "END")).toBe(true);
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#a78bfa" &&
+            s.closed &&
+            s.points.length === 4 &&
+            s.lineDash.length === 0,
+        ).length,
+      ).toBe(2);
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#a78bfa" &&
+            !s.closed &&
+            s.points.length === 3 &&
+            s.lineDash.length === 0,
+        ).length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#a78bfa" &&
+            s.points.length === 2 &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 4 &&
+            s.lineDash[1] === 4,
+        ),
+      ).toHaveLength(1);
+
+      // Undo Corner after Generate Sweep pops corner 4 and invalidates candidate sweep!
+      undoBtn().click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("3 corners placed");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      // Restore 4th corner and regenerate candidate A.
+      drawBtn().click();
+      flushSync();
+      clickCanvasAt(240, 300);
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+
+      // 3. Submitted-candidate-scoped cleanup cases:
+      // (a) Denied upload (409 mission_denied) preserves draft & candidate:
+      nextUploadOverride = {
+        ok: false,
+        error: {
+          code: "mission_denied",
+          status: 409,
+          message: "MAV_MISSION_DENIED",
+        },
+      };
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      await flushMicro();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("waypoints staged");
+
+      // (b) Delayed upload A on roverB while operator edits polygon (adds corner -> no candidate) on roverB:
+      //     upload A records committed route on roverB WITHOUT deleting roverB's newer polygon or exiting Draw Area!
+      deferUploads = true;
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      flushSync();
+      expect(pendingUploads).toHaveLength(1);
+      drawBtn().click();
+      flushSync();
+      clickCanvasAt(320, 315); // 5th convex corner invalidates candidate while upload A is in read-back!
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("5 corners placed");
+      expect(overlay.classList.contains("draw-cursor")).toBe(true);
+
+      const uploadACount = pendingUploads[0]!.req.items.length;
+      pendingUploads.shift()!.resolve({
+        ok: true,
+        result: {
+          sysid: 2,
+          vehicle_id: roverBKey,
+          count: uploadACount,
+          commit_after: nextCommitIso(),
+        },
+      });
+      await flushMicro();
+      expect(
+        hostEl.querySelector('[data-testid="mission-transfer-status"]')
+          ?.textContent,
+      ).toContain(`Uploaded ${uploadACount} waypoints (read-back confirmed)`);
+      // Newer 5-corner polygon & active drawing mode MUST remain intact!
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("5 corners placed");
+      expect(drawBtn().getAttribute("aria-pressed")).toBe("true");
+      expect(overlay.classList.contains("draw-cursor")).toBe(true);
+
+      // (c) Delayed upload B on roverB while operator regenerates candidate C (heading 90) on roverB:
+      //     upload B records committed route B while preserving candidate C!
+      undoBtn().click(); // back to 4 corners
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      flushSync();
+      expect(pendingUploads).toHaveLength(1);
+
+      setField("mission-heading-input", "90");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("15m @ 90°");
+
+      const uploadBCount = pendingUploads[0]!.req.items.length;
+      pendingUploads.shift()!.resolve({
+        ok: true,
+        result: {
+          sysid: 2,
+          vehicle_id: roverBKey,
+          count: uploadBCount,
+          commit_after: nextCommitIso(),
+        },
+      });
+      await flushMicro();
+      // Candidate C (15m @ 90°) was NOT the submitted candidate -> MUST stay staged & uploadable!
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("15m @ 90°");
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(false);
+
+      // (d) Delayed upload C on roverB while operator switches to roverA and draws corners on roverA:
+      //     upload C clears roverB's unchanged draft/candidate while keeping roverA's draft and Draw Area untouched!
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-upload-btn"]')!
+        .click();
+      flushSync();
+      expect(pendingUploads).toHaveLength(1);
+
+      viewportStore.selectEntity(roverAId);
+      flushSync();
+      drawBtn().click();
+      flushSync();
+      clickCanvasAt(260, 180);
+      clickCanvasAt(380, 180);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("2 corners placed");
+
+      const uploadCCount = pendingUploads[0]!.req.items.length;
+      const uploadCCommitIso = nextCommitIso();
+      pendingUploads.shift()!.resolve({
+        ok: true,
+        result: {
+          sysid: 2,
+          vehicle_id: roverBKey,
+          count: uploadCCount,
+          commit_after: uploadCCommitIso,
+        },
+      });
+      await flushMicro();
+      deferUploads = false;
+
+      // roverA's 2-corner draft and active drawing cursor remain untouched:
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("2 corners placed");
+      expect(overlay.classList.contains("draw-cursor")).toBe(true);
+
+      // Switching back to roverB shows roverB's staged summary & candidate cleared!
+      viewportStore.selectEntity(roverBId);
+      flushSync();
+      expect(
+        hostEl.querySelector('[data-testid="mission-draft-summary"]')
+          ?.textContent,
+      ).toContain("Click Draw Area");
+      expect(undoBtn().disabled).toBe(true);
+      expect(
+        hostEl.querySelector<HTMLButtonElement>(
+          '[data-testid="mission-upload-btn"]',
+        )?.disabled,
+      ).toBe(true);
+
+      // 4. Uploaded route markers, lead-in lifecycle, non-overlapping waypoint vs vehicle labels, and Daylight theme:
+      const uploadedItems = uploadedPlans.at(-1)!.items;
+      // Place roverB directly at WP 2's NED coordinates so default WP 2 callout would collide with roverB's callout!
+      const wp2 = uploadedItems[1]!;
+      const dNorthWp2 =
+        ((wp2.lat_e7 / 1e7 - 37.7749) * Math.PI * 6378137) / 180;
+      const dEastWp2 =
+        ((wp2.lon_e7 / 1e7 - -122.4194) *
+          Math.PI *
+          6378137 *
+          Math.cos((37.7749 * Math.PI) / 180)) /
+        180;
+      pushKinematics(roverBKey, "127.0.0.1:14562", [dNorthWp2, dEastWp2, 0], 2);
+
+      // (a) Active at seq=0 (before WP 1 is reached): draws [4,4] lead-in line, "WP 1 · START", and "END".
+      const activeSeq0Iso = new Date(
+        Date.parse(uploadCCommitIso) + 20,
+      ).toISOString();
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": uploadedItems.length,
+        },
+        activeSeq0Iso,
+      );
+      paintFrame();
+      expect(paintedTexts.some((t) => t.text === "WP 1 · START")).toBe(true);
+      expect(paintedTexts.some((t) => t.text === "END")).toBe(true);
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#38bdf8" &&
+            s.points.length === 2 &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 4 &&
+            s.lineDash[1] === 4,
+        ),
+      ).toHaveLength(1);
+
+      // (b) Active at seq=1 with reachedseq=0 (WP 1 reached, roverB sitting right on WP 2):
+      //     lead-in line omits (0 [4,4] strokes), and "WP 2" backing rect NEVER overlaps roverB's callout backing rects!
+      const activeSeq1Iso = new Date(
+        Date.parse(uploadCCommitIso) + 50,
+      ).toISOString();
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 1,
+          "uxs.mission.total": uploadedItems.length,
+          "uxs.mission.reachedseq": 0,
+        },
+        activeSeq1Iso,
+      );
+      paintFrame();
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.strokeStyle === "#38bdf8" &&
+            s.points.length === 2 &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 4 &&
+            s.lineDash[1] === 4,
+        ),
+      ).toHaveLength(0);
+
+      const findBackingForText = (labelMatch: (s: string) => boolean) => {
+        const txt = paintedTexts.find((t) => labelMatch(t.text));
+        expect(txt).toBeDefined();
+        // drawHudTextBacking draws fillRect(x - 3, baselineY - 11, boxW, 14), and mission badges draw fillText at x + 2, vehicle callouts at x.
+        const rect = paintedRects.find(
+          (r) =>
+            r.h === 14 &&
+            Math.abs(r.y - (txt!.y - 11)) <= 1 &&
+            (Math.abs(r.x - (txt!.x - 3)) <= 1 ||
+              Math.abs(r.x - (txt!.x - 5)) <= 1),
+        );
+        expect(rect).toBeDefined();
+        return rect!;
+      };
+      const roverCalloutRect1 = findBackingForText((s) =>
+        s.startsWith("#2 rover"),
+      );
+      const roverCalloutRect2 = findBackingForText((s) => s.includes("m/s"));
+      const wp2Rect = findBackingForText((s) => s === "WP 2");
+      const startRect = findBackingForText((s) => s === "START");
+      const endRect = findBackingForText((s) => s === "END");
+
+      const boxesOverlap = (a: RecordedRect, b: RecordedRect) =>
+        a.x < b.x + b.w &&
+        a.x + a.w > b.x &&
+        a.y < b.y + b.h &&
+        a.y + a.h > b.y;
+      expect(boxesOverlap(wp2Rect, roverCalloutRect1)).toBe(false);
+      expect(boxesOverlap(wp2Rect, roverCalloutRect2)).toBe(false);
+      expect(boxesOverlap(startRect, roverCalloutRect1)).toBe(false);
+      expect(boxesOverlap(endRect, roverCalloutRect1)).toBe(false);
+      expect(boxesOverlap(wp2Rect, startRect)).toBe(false);
+      expect(boxesOverlap(wp2Rect, endRect)).toBe(false);
+
+      // (c) Daylight theme switches mission route strokes to high-contrast Daylight tokens (#0369a1/#4338ca/#6d28d9 on #ffffff)
+      //     with zero safety hues (#ef4444/#f59e0b/#22c55e) used by drawMissionOverlay!
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "active",
+          "uxs.mission.seq": 2,
+          "uxs.mission.total": uploadedItems.length,
+          "uxs.mission.reachedseq": 1,
+        },
+        new Date(Date.parse(uploadCCommitIso) + 70).toISOString(),
+      );
+      viewportStore.setUiTheme("daylight");
+      paintFrame();
+      expect(
+        paintedStrokes.some(
+          (s) =>
+            s.strokeStyle === "#0369a1" &&
+            s.lineDash.length === 0 &&
+            s.points.length === 2,
+        ),
+      ).toBe(true);
+      expect(
+        paintedStrokes.some(
+          (s) =>
+            s.strokeStyle === "#4338ca" &&
+            s.lineDash.length === 0 &&
+            s.points.length === 2,
+        ),
+      ).toBe(true);
+      expect(
+        paintedStrokes.some(
+          (s) => s.strokeStyle === "#6d28d9" && s.arcs.some((a) => a.r === 8),
+        ),
+      ).toBe(true);
+      const daylightWp3Text = paintedTexts.find((t) => t.text === "WP 3")!;
+      expect(daylightWp3Text.fillStyle).toBe("#0f172a");
+
+      // (d) Complete state also keeps lead-in omitted while retaining START and END terminal markers.
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "complete",
+          "uxs.mission.seq": uploadedItems.length - 1,
+          "uxs.mission.total": uploadedItems.length,
+          "uxs.mission.reachedseq": uploadedItems.length - 1,
+        },
+        new Date(Date.parse(uploadCCommitIso) + 90).toISOString(),
+      );
+      paintFrame();
+      expect(
+        paintedStrokes.filter(
+          (s) =>
+            s.points.length === 2 &&
+            s.lineDash.length === 2 &&
+            s.lineDash[0] === 4 &&
+            s.lineDash[1] === 4,
+        ),
+      ).toHaveLength(0);
+      expect(paintedTexts.some((t) => t.text === "START")).toBe(true);
+      expect(paintedTexts.some((t) => t.text === "END")).toBe(true);
+
+      // (e) Simultaneous completed route + new compact single-track staged preview keep all 4 START/END badges non-overlapping,
+      //     and clearing the completed plan leaves 1 START and 1 END on the compact staged preview!
+      viewportStore.setUiTheme("dark");
+      if (drawBtn().getAttribute("aria-pressed") !== "true") {
+        drawBtn().click();
+        flushSync();
+      }
+      clickCanvasAt(300, 220);
+      clickCanvasAt(324, 220);
+      clickCanvasAt(312, 240);
+      flushSync();
+      setField("mission-spacing-input", "15");
+      setField("mission-heading-input", "0");
+      hostEl
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="mission-generate-btn"]',
+        )!
+        .click();
+      flushSync();
+      paintFrame();
+      expect(paintedTexts.filter((t) => t.text === "START")).toHaveLength(2);
+      expect(paintedTexts.filter((t) => t.text === "END")).toHaveLength(2);
+
+      hostEl
+        .querySelector<HTMLButtonElement>('[data-testid="mission-clear-btn"]')!
+        .click();
+      await flushMicro();
+      putRover(
+        roverBKey,
+        {
+          "uxs.mission.state": "no-mission",
+          "uxs.mission.seq": 0,
+          "uxs.mission.total": 65535,
+        },
+        new Date(Date.parse(uploadCCommitIso) + 120).toISOString(),
+      );
+      paintFrame();
+      expect(paintedTexts.filter((t) => t.text === "START")).toHaveLength(1);
+      expect(paintedTexts.filter((t) => t.text === "END")).toHaveLength(1);
+      const compactStartRect = findBackingForText((s) => s === "START");
+      const compactEndRect = findBackingForText((s) => s === "END");
+      expect(boxesOverlap(compactStartRect, compactEndRect)).toBe(false);
     } finally {
       unmount(canvasApp);
       hostEl.remove();

@@ -41,6 +41,12 @@ export interface CanvasThemePalette {
   readonly hudReticleSelectedStroke: string;
   readonly hudTetherStroke: string;
   readonly hudStaleRingStroke: string;
+  readonly missionDraftStroke: string;
+  readonly missionDraftFill: string;
+  readonly missionCandidateStroke: string;
+  readonly missionCommittedRemainingStroke: string;
+  readonly missionCommittedReachedStroke: string;
+  readonly missionCommittedActiveRingStroke: string;
   readonly pfdUnavailableBg: string;
   readonly pfdUnavailableText: string;
   readonly pfdTapeBg: string;
@@ -103,6 +109,12 @@ const DARK_CANVAS_PALETTE: CanvasThemePalette = {
   hudReticleSelectedStroke: "#f8fafc",
   hudTetherStroke: "#38bdf8",
   hudStaleRingStroke: "#94a3b8",
+  missionDraftStroke: "#818cf8",
+  missionDraftFill: "rgba(129, 140, 248, 0.14)",
+  missionCandidateStroke: "#a78bfa",
+  missionCommittedRemainingStroke: "#38bdf8",
+  missionCommittedReachedStroke: "#818cf8",
+  missionCommittedActiveRingStroke: "#a78bfa",
   pfdUnavailableBg: "#131c2e",
   pfdUnavailableText: "#cbd5e1",
   pfdTapeBg: "#101726",
@@ -165,6 +177,12 @@ const DAYLIGHT_CANVAS_PALETTE: CanvasThemePalette = {
   hudReticleSelectedStroke: "#0f172a",
   hudTetherStroke: "#1d4ed8",
   hudStaleRingStroke: "#475569",
+  missionDraftStroke: "#4338ca",
+  missionDraftFill: "rgba(67, 56, 202, 0.12)",
+  missionCandidateStroke: "#6d28d9",
+  missionCommittedRemainingStroke: "#0369a1",
+  missionCommittedReachedStroke: "#4338ca",
+  missionCommittedActiveRingStroke: "#6d28d9",
   pfdUnavailableBg: "#e8eef5",
   pfdUnavailableText: "#1e293b",
   pfdTapeBg: "#ffffff",

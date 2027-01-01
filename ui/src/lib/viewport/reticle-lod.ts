@@ -176,6 +176,120 @@ export function rectsOverlap(a: ScreenRect, b: ScreenRect, padPx = 0): boolean {
   );
 }
 
+export interface PlaceMissionRouteLabelInput {
+  readonly anchorX: number;
+  readonly anchorY: number;
+  readonly boxWidthPx: number;
+  readonly boxHeightPx?: number;
+  readonly calloutObstacles: readonly ScreenRect[];
+  readonly symbolObstacles?: readonly ScreenRect[];
+  readonly viewportWidthPx?: number;
+  readonly viewportHeightPx?: number;
+  readonly minTopPx?: number;
+  readonly padPx?: number;
+}
+
+export interface PlacedMissionRouteLabel {
+  readonly x: number;
+  readonly baselineY: number;
+  readonly rect: ScreenRect;
+}
+
+const MISSION_LABEL_RADIAL_STEPS_PX = [
+  8, 22, 36, 52, 68, 86, 108, 132, 164, 204,
+] as const;
+
+/**
+ * Places a backed mission route pill (`START`, `END`, `WP <k>`) around
+ * `(anchorX, anchorY)` so its `drawHudTextBacking` rectangle never overlaps
+ * visible vehicle/contact callout rectangles or previously placed route pills,
+ * preferring in-bounds positions that also clear vehicle reticle boxes.
+ */
+export function placeMissionRouteLabel(
+  input: PlaceMissionRouteLabelInput,
+): PlacedMissionRouteLabel {
+  const w = Math.max(
+    16,
+    isFiniteNumber(input.boxWidthPx) ? Math.ceil(input.boxWidthPx) : 48,
+  );
+  const h = Math.max(
+    12,
+    isFiniteNumber(input.boxHeightPx) ? Math.ceil(input.boxHeightPx) : 14,
+  );
+  const pad = isFiniteNumber(input.padPx) && input.padPx >= 0 ? input.padPx : 2;
+  const ax = isFiniteNumber(input.anchorX) ? input.anchorX : 0;
+  const ay = isFiniteNumber(input.anchorY) ? input.anchorY : 0;
+  const symbolObstacles = input.symbolObstacles ?? [];
+
+  const minTop =
+    isFiniteNumber(input.minTopPx) && input.minTopPx >= 0 ? input.minTopPx : 4;
+  const hasViewport =
+    isFiniteNumber(input.viewportWidthPx) &&
+    isFiniteNumber(input.viewportHeightPx) &&
+    input.viewportWidthPx >= w + 8 &&
+    input.viewportHeightPx >= minTop + h + 4;
+  const maxLeft = hasViewport ? input.viewportWidthPx! - 4 - w : 0;
+  const maxTop = hasViewport ? input.viewportHeightPx! - 4 - h : 0;
+
+  const isInBounds = (rect: ScreenRect): boolean =>
+    !hasViewport ||
+    (rect.x >= 4 && rect.y >= minTop && rect.x <= maxLeft && rect.y <= maxTop);
+
+  const candidates: ScreenRect[] = [];
+  const pushCandidate = (rawX: number, rawY: number): void => {
+    const rx = Math.round(rawX);
+    const ry = Math.round(rawY);
+    candidates.push({ x: rx, y: ry, width: w, height: h });
+    if (hasViewport) {
+      const cx = Math.max(4, Math.min(maxLeft, rx));
+      const cy = Math.max(minTop, Math.min(maxTop, ry));
+      if (cx !== rx || cy !== ry) {
+        candidates.push({ x: cx, y: cy, width: w, height: h });
+      }
+    }
+  };
+
+  for (const d of MISSION_LABEL_RADIAL_STEPS_PX) {
+    pushCandidate(ax + d, ay - h - 3);
+    pushCandidate(ax + d, ay - h * 0.5);
+    pushCandidate(ax - w * 0.5, ay - d - h);
+    pushCandidate(ax - d - w, ay - h * 0.5);
+    pushCandidate(ax - w * 0.5, ay + d);
+    pushCandidate(ax - d - w, ay - d - h);
+    pushCandidate(ax - d - w, ay + d);
+    pushCandidate(ax + d, ay - d - h);
+    pushCandidate(ax + d, ay + d);
+  }
+
+  const clearsCallouts = (rect: ScreenRect): boolean =>
+    !input.calloutObstacles.some((obs) => rectsOverlap(rect, obs, pad));
+  const clearsSymbols = (rect: ScreenRect): boolean =>
+    !symbolObstacles.some((sym) => rectsOverlap(rect, sym, pad));
+
+  const toPlaced = (rect: ScreenRect): PlacedMissionRouteLabel => ({
+    x: rect.x + 3,
+    baselineY: rect.y + 11,
+    rect,
+  });
+
+  for (const rect of candidates) {
+    if (isInBounds(rect) && clearsCallouts(rect) && clearsSymbols(rect)) {
+      return toPlaced(rect);
+    }
+  }
+  for (const rect of candidates) {
+    if (isInBounds(rect) && clearsCallouts(rect)) {
+      return toPlaced(rect);
+    }
+  }
+  for (const rect of candidates) {
+    if (clearsCallouts(rect)) {
+      return toPlaced(rect);
+    }
+  }
+  return toPlaced(candidates[0]!);
+}
+
 export interface OverlayCandidate {
   readonly entityId: string;
   readonly isOwnship: boolean;
