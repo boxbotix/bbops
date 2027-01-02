@@ -17972,6 +17972,8 @@ func TestServiceArmAndRepeatedCommandSequenceWrapAttributionAndP4Disarm(t *testi
 		waitAccepted(3)
 
 		// 3) Advance signed stream around wrap to seq=35, then submit Arm (31010).
+		// Pace loopback UDP writes in 32-frame batches so unread kernel sk_buff
+		// datagrams stay well below Linux net.core.rmem_default (212992 B) under -race.
 		curSeq := uint8(43)
 		acceptedGoal := uint64(3)
 		for i := 0; i < 248; i++ {
@@ -17982,6 +17984,9 @@ func TestServiceArmAndRepeatedCommandSequenceWrapAttributionAndP4Disarm(t *testi
 				Message: mavcodec.AttitudeQuaternion{Q1: 1},
 			})
 			acceptedGoal++
+			if (i+1)%32 == 0 {
+				waitAccepted(acceptedGoal)
+			}
 		}
 		waitAccepted(acceptedGoal)
 		if curSeq != 35 {

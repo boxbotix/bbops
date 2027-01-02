@@ -110,18 +110,15 @@ type MissionReplyFrame struct {
 	SessionGen         uint64
 	PeerAddr           netip.AddrPort
 	SysID              uint8
-	Seq                uint8
 	LinkEpoch          uint64
 	StreamHeadBefore   uint64
 	PacketOrder        uint64
-	SeqGapCount        uint64
 	OrderUncertain     bool
 	HasUnseenPriorWrap bool
 	PriorWrapOrder     uint64
 	Signed             bool
 	SigTimestamp       uint64
 	Message            mavcodec.Message
-	ObservedAt         time.Time
 }
 
 // TransitionEvent is the Lane 3 edge payload published immediately onto
@@ -3018,18 +3015,15 @@ func (t *Tracker) applyMissionReply(
 		SessionGen:         sess.sessionGen,
 		PeerAddr:           normPeer,
 		SysID:              sysid,
-		Seq:                seq,
 		LinkEpoch:          sess.linkEpoch,
 		StreamHeadBefore:   streamHeadBefore,
 		PacketOrder:        candPos,
-		SeqGapCount:        sess.seqGapCount,
 		OrderUncertain:     orderUncertain,
 		HasUnseenPriorWrap: hasUnseenPriorWrap,
 		PriorWrapOrder:     priorWrapOrder,
 		Signed:             signed,
 		SigTimestamp:       sigTimestamp,
 		Message:            msg,
-		ObservedAt:         wallUTC,
 	}
 	return IngestOutcome{
 		Accepted:      true,
