@@ -132,6 +132,10 @@
     () => videoStore ?? getShellVideoStore(),
   );
 
+  $effect(() => {
+    missionPlanStore.reconcileVehicles(skgStore.vehicles);
+  });
+
   let freshnessTick = $state(0);
   const clockNowMs = $derived.by(() => {
     void freshnessTick;

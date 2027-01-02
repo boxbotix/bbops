@@ -18,6 +18,7 @@
     type VehicleCommandRecord,
     createControlClient,
     createMissionPlanStore,
+    evaluateCommittedMissionEntry,
     isDefinitelyNonMutatingMissionRefusal,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
@@ -153,9 +154,7 @@
 
   $effect(() => {
     const vehicles = skgStore.vehicles;
-    if (!missionPlanStore) {
-      localMissionPlanStore.reconcileVehicles(vehicles);
-    }
+    resolvedMissionPlanStore.reconcileVehicles(vehicles);
     const liveKeys = new SvelteSet<string>();
     for (const v of vehicles) {
       liveKeys.add(resolveVehicleKey(v));
@@ -310,6 +309,11 @@
   const transferError = $derived(
     activeVkey !== null
       ? resolvedMissionPlanStore.getTransferError(activeVkey)
+      : null,
+  );
+  const pauseError = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.getPauseError(activeVkey)
       : null,
   );
   const effectiveCommittedSource = $derived<MissionRouteSource>(
@@ -869,6 +873,12 @@
       }
       case "mission_no_space":
       case "mission_count_exceeds_limit":
+        if (source === "download") {
+          return {
+            text: "Host rejected the vehicle's reported plan count as exceeding the 128-waypoint limit — vehicle plan state could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         return {
           text: "This plan has too many waypoints for the vehicle. Increase track spacing or draw a smaller area, regenerate the sweep, and upload again.",
           rawTitle,
@@ -885,6 +895,12 @@
       case "mission_invalid_param6_y":
       case "mission_invalid_param7":
       case "mission_error":
+        if (source === "download") {
+          return {
+            text: "Host rejected one or more downloaded waypoints from the vehicle as invalid or unsupported — vehicle plan state could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         return {
           text: "Vehicle rejected one or more mission waypoints as invalid or unsupported. Regenerate the sweep and upload the rebuilt plan.",
           rawTitle,
@@ -991,21 +1007,39 @@
     };
   }
 
-  const activeErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
-    if (localEditError !== null) {
-      return localEditError;
+  const activePauseErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
+    if (pauseError !== null) {
+      return formatMissionControlError("mission-pause", pauseError);
     }
-    if (transferError !== null) {
-      return formatMissionControlError(
-        transferError.source,
-        transferError.error,
-      );
-    }
-    if (latestMissionCommand?.phase === "rejected") {
+    if (
+      latestMissionCommand?.action === "mission-pause" &&
+      latestMissionCommand.phase === "rejected"
+    ) {
       return formatRejectedMissionCommand(latestMissionCommand);
     }
     return null;
   });
+
+  const activeSecondaryErrorBanner = $derived.by<DrawerErrorBanner | null>(
+    () => {
+      if (localEditError !== null) {
+        return localEditError;
+      }
+      if (transferError !== null) {
+        return formatMissionControlError(
+          transferError.source,
+          transferError.error,
+        );
+      }
+      if (
+        latestMissionCommand?.phase === "rejected" &&
+        latestMissionCommand.action !== "mission-pause"
+      ) {
+        return formatRejectedMissionCommand(latestMissionCommand);
+      }
+      return null;
+    },
+  );
 
   const formattedCommitUnknownBanner = $derived.by<{
     readonly text: string;
@@ -1258,35 +1292,43 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const hasSharedStore = Boolean(missionPlanStore);
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
     const itemsSnapshot = [...candidateWaypoints];
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
       items: itemsSnapshot,
     };
-    const token = resolvedMissionPlanStore.beginTransfer(targetKey, "upload");
+    const token = store.beginTransfer(targetKey, "upload");
     clearActiveErrors(targetKey);
     try {
-      const rawResp = await resolvedClient.uploadMission(req);
+      const rawResp = await client.uploadMission!(req);
       const resp = validateMissionUploadResponse(rawResp, req);
-      if (!resolvedMissionPlanStore.isCurrentTransfer(targetKey, token)) {
+      if (!store.isCurrentTransfer(targetKey, token)) {
         return;
       }
-      const liveVehicle = skgStore.getCommandableVehicle(targetId);
+      const liveVehicle = skg.getCommandableVehicle(targetId);
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
-        resolvedMissionPlanStore.setAutoReadLatched(targetKey, true);
-        resolvedMissionPlanStore.setTransferNotice(
+        store.setAutoReadLatched(targetKey, true);
+        if (!hasSharedStore) {
+          localMissionPlanStore.setCommitted(targetKey, null);
+        }
+        store.setTransferNotice(
           targetKey,
           "Vehicle plan state indeterminate after transfer — re-upload or clear plan to resync",
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "indeterminate",
           count: 0,
         });
         if (!resp.ok) {
-          resolvedMissionPlanStore.setTransferError(targetKey, {
+          store.setTransferError(targetKey, {
             source: "upload",
             error: resp.error,
           });
@@ -1294,31 +1336,49 @@
         return;
       }
       if (resp.ok) {
-        resolvedMissionPlanStore.setTransferNotice(targetKey, null);
-        onCommittedUpdate(targetKey, itemsSnapshot, {
+        store.recordUploadCommitAfter(targetKey, resp.result.commit_after);
+        if (!hasSharedStore) {
+          const nextEntry = {
+            waypoints: itemsSnapshot,
+            commitAfter: resp.result.commit_after,
+            reachedCommitAfter: resp.result.commit_after,
+            source: "upload" as const,
+          };
+          localMissionPlanStore.setCommitted(
+            targetKey,
+            evaluateCommittedMissionEntry(nextEntry, liveVehicle).keepRoute
+              ? nextEntry
+              : null,
+          );
+        }
+        store.setTransferNotice(targetKey, null);
+        onCommitted(targetKey, itemsSnapshot, {
           kind: "upload",
           count: resp.result.count,
           commitAfter: resp.result.commit_after,
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
-          resolvedMissionPlanStore.setAutoReadLatched(targetKey, true);
-          resolvedMissionPlanStore.setTransferNotice(
+          store.setAutoReadLatched(targetKey, true);
+          if (!hasSharedStore) {
+            localMissionPlanStore.setCommitted(targetKey, null);
+          }
+          store.setTransferNotice(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure — re-upload or clear plan to resync",
           );
-          onCommittedUpdate(targetKey, null, {
+          onCommitted(targetKey, null, {
             kind: "indeterminate",
             count: 0,
           });
         }
-        resolvedMissionPlanStore.setTransferError(targetKey, {
+        store.setTransferError(targetKey, {
           source: "upload",
           error: resp.error,
         });
       }
     } finally {
-      resolvedMissionPlanStore.endTransfer(targetKey, token);
+      store.endTransfer(targetKey, token);
     }
   }
 
@@ -1327,24 +1387,29 @@
       return;
     }
     const targetKey = activeVkey;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const hasSharedStore = Boolean(missionPlanStore);
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
     editErrorByKey.delete(targetKey);
-    await resolvedMissionPlanStore.downloadPlan({
+    await store.downloadPlan({
       vehicle: commandableVehicle,
-      skgStore,
-      client: resolvedClient,
+      skgStore: skg,
+      client,
       manual: true,
     });
-    if (!missionPlanStore) {
-      const entry = resolvedMissionPlanStore.getCommitted(targetKey);
+    if (!hasSharedStore) {
+      const entry = store.getCommitted(targetKey);
       if (entry !== null) {
-        onCommittedUpdate(targetKey, entry.waypoints, {
+        onCommitted(targetKey, entry.waypoints, {
           kind: "download",
           count: entry.waypoints.length,
           commitAfter: entry.commitAfter,
           reachedCommitAfter: entry.reachedCommitAfter,
         });
       } else {
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "indeterminate",
           count: 0,
         });
@@ -1364,33 +1429,39 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const preClearMissionObservedAt =
+      commandableVehicle.mission?.missionObservedAt ?? null;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
     };
-    const token = resolvedMissionPlanStore.beginTransfer(targetKey, "clear");
+    const token = store.beginTransfer(targetKey, "clear");
     clearActiveErrors(targetKey);
     try {
-      const rawResp = await resolvedClient.clearMission(req);
+      const rawResp = await client.clearMission!(req);
       const resp = validateMissionClearResponse(rawResp, req);
-      if (!resolvedMissionPlanStore.isCurrentTransfer(targetKey, token)) {
+      if (!store.isCurrentTransfer(targetKey, token)) {
         return;
       }
-      const liveVehicle = skgStore.getCommandableVehicle(targetId);
+      const liveVehicle = skg.getCommandableVehicle(targetId);
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
-        resolvedMissionPlanStore.setAutoReadLatched(targetKey, true);
-        resolvedMissionPlanStore.setTransferNotice(
+        store.setAutoReadLatched(targetKey, true);
+        store.setTransferNotice(
           targetKey,
           "Vehicle plan state indeterminate after transfer — re-upload or clear plan to resync",
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "indeterminate",
           count: 0,
         });
         if (!resp.ok) {
-          resolvedMissionPlanStore.setTransferError(targetKey, {
+          store.setTransferError(targetKey, {
             source: "clear",
             error: resp.error,
           });
@@ -1398,34 +1469,34 @@
         return;
       }
       if (resp.ok) {
-        resolvedMissionPlanStore.setAutoReadLatched(targetKey, true);
-        resolvedMissionPlanStore.setTransferNotice(
+        store.recordClearConfirmed(
           targetKey,
-          "Vehicle plan cleared (read-back confirmed)",
+          preClearMissionObservedAt,
+          liveVehicle,
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "clear",
           count: 0,
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
-          resolvedMissionPlanStore.setAutoReadLatched(targetKey, true);
-          resolvedMissionPlanStore.setTransferNotice(
+          store.setAutoReadLatched(targetKey, true);
+          store.setTransferNotice(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure — re-upload or clear plan to resync",
           );
-          onCommittedUpdate(targetKey, null, {
+          onCommitted(targetKey, null, {
             kind: "indeterminate",
             count: 0,
           });
         }
-        resolvedMissionPlanStore.setTransferError(targetKey, {
+        store.setTransferError(targetKey, {
           source: "clear",
           error: resp.error,
         });
       }
     } finally {
-      resolvedMissionPlanStore.endTransfer(targetKey, token);
+      store.endTransfer(targetKey, token);
     }
   }
 
@@ -1436,19 +1507,45 @@
       return;
     }
     const targetKey = activeVkey;
-    clearActiveErrors(targetKey);
-    const resp = await actuationController.sendDiscreteCommand(
+    const store = resolvedMissionPlanStore;
+    const ctrl = actuationController;
+    if (action === "mission-pause") {
+      store.setPauseError(targetKey, null);
+      const existingTransferErr = store.getTransferError(targetKey);
+      if (
+        existingTransferErr?.source === "mission-start" ||
+        existingTransferErr?.source === "mission-continue"
+      ) {
+        store.setTransferError(targetKey, null);
+      }
+    } else {
+      if (!hasInFlightPauseForVehicle) {
+        store.setPauseError(targetKey, null);
+      }
+      clearActiveErrors(targetKey);
+    }
+    const resp = await ctrl.sendDiscreteCommand(
       commandableVehicle,
       action,
       {},
       freshnessContext,
     );
     if (!resp.ok) {
-      const existing = resolvedMissionPlanStore.getTransferError(targetKey);
-      if (action !== "mission-pause" && existing?.source === "mission-pause") {
+      if (action === "mission-pause") {
+        store.setPauseError(targetKey, resp.error);
+        const existingTransferErr = store.getTransferError(targetKey);
+        if (
+          existingTransferErr?.source === "mission-start" ||
+          existingTransferErr?.source === "mission-continue"
+        ) {
+          store.setTransferError(targetKey, null);
+        }
         return;
       }
-      resolvedMissionPlanStore.setTransferError(targetKey, {
+      if (store.getPauseError(targetKey) !== null) {
+        return;
+      }
+      store.setTransferError(targetKey, {
         source: action,
         error: resp.error,
       });
@@ -1746,14 +1843,33 @@
         </p>
       {/if}
 
-      {#if activeErrorBanner}
+      {#if activePauseErrorBanner}
         <p
           class="ms-error"
           data-testid="mission-error-banner"
-          title={activeErrorBanner.rawTitle}
+          title={activePauseErrorBanner.rawTitle}
           role="alert"
         >
-          {activeErrorBanner.text}
+          {activePauseErrorBanner.text}
+        </p>
+        {#if activeSecondaryErrorBanner}
+          <p
+            class="ms-error"
+            data-testid="mission-transfer-error-banner"
+            title={activeSecondaryErrorBanner.rawTitle}
+            role="alert"
+          >
+            {activeSecondaryErrorBanner.text}
+          </p>
+        {/if}
+      {:else if activeSecondaryErrorBanner}
+        <p
+          class="ms-error"
+          data-testid="mission-error-banner"
+          title={activeSecondaryErrorBanner.rawTitle}
+          role="alert"
+        >
+          {activeSecondaryErrorBanner.text}
         </p>
       {/if}
 

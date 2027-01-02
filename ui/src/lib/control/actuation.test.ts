@@ -14139,7 +14139,7 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
     };
 
     try {
-      // (a) Paused where #46 reached WP 1 at .100Z BEFORE #42 paused at .250Z: both attribute!
+      // (a) Paused where #46 reached WP 1 at .100Z BEFORE #42 paused at .250Z (first-read session without upload floors): both attribute!
       const pausedVeh = putMissionEntity(
         1,
         "paused",
@@ -14154,11 +14154,12 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         pausedVeh.mission,
         pausedVeh.mission,
       );
-      expect(pausedEntry.commitAfter).toBe("2026-12-31T12:00:10.250000000Z");
-      expect(pausedEntry.reachedCommitAfter).toBe(
+      expect(pausedEntry).not.toBeNull();
+      expect(pausedEntry!.commitAfter).toBe("2026-12-31T12:00:10.250000000Z");
+      expect(pausedEntry!.reachedCommitAfter).toBe(
         "2026-12-31T12:00:08.100000000Z",
       );
-      expect(evaluateCommittedMissionEntry(pausedEntry, pausedVeh)).toEqual({
+      expect(evaluateCommittedMissionEntry(pausedEntry!, pausedVeh)).toEqual({
         keepRoute: true,
         attributeProgress: true,
         attributeReached: true,
@@ -14179,16 +14180,94 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         readyVeh.mission,
         readyVeh.mission,
       );
-      expect(evaluateCommittedMissionEntry(readyEntry, readyVeh)).toEqual({
+      expect(readyEntry).not.toBeNull();
+      expect(evaluateCommittedMissionEntry(readyEntry!, readyVeh)).toEqual({
         keepRoute: true,
         attributeProgress: true,
         attributeReached: false,
       });
 
-      // (c) Lagging SKG still showing old 6-waypoint plan at .500000000Z when download returned 2 waypoints:
-      //     keeps the 2-waypoint route with progress withheld until fresh 2-waypoint #42 (>= .500000001Z) arrives!
-      const stale6Veh = putMissionEntity(
+      // (c) Independent lower-bound preservation across route refreshes:
+      //     (c1) Both #42 and #46 stale (< upload floor .500Z): clamps both floors to .500Z and withholds both!
+      const uploadFloorNs = parseMissionTimestampNs(
+        "2026-12-31T12:00:15.500000000Z",
+      )!;
+      const bothStaleRefresh = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        pausedVeh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(bothStaleRefresh.commitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(bothStaleRefresh.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(
+        evaluateCommittedMissionEntry(bothStaleRefresh, pausedVeh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      });
+
+      //     (c2) Fresh Active #42 (.800Z > .500Z) with stale #46 (.100Z < .500Z):
+      //          attributes #42 while clamping #46 floor at .500Z independently!
+      const fresh42Stale46Veh = putMissionEntity(
         3,
+        "active",
+        1,
+        2,
+        "2026-12-31T12:00:15.800000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const splitRefresh = buildRestoredMissionEntry(
+        twoWps,
+        fresh42Stale46Veh.mission,
+        fresh42Stale46Veh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(splitRefresh.commitAfter).toBe("2026-12-31T12:00:15.800000000Z");
+      expect(splitRefresh.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(
+        evaluateCommittedMissionEntry(splitRefresh, fresh42Stale46Veh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: false,
+      });
+
+      //     (c3) Equality at the upload boundary (#42 === .500Z and #46 === .500Z): both attribute!
+      const boundaryEqVeh = putMissionEntity(
+        4,
+        "active",
+        1,
+        2,
+        "2026-12-31T12:00:15.500000000Z",
+        0,
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      const boundaryEqRefresh = buildRestoredMissionEntry(
+        twoWps,
+        boundaryEqVeh.mission,
+        boundaryEqVeh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(
+        evaluateCommittedMissionEntry(boundaryEqRefresh, boundaryEqVeh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: true,
+      });
+
+      // (d) Mismatched SKG total or no-mission fails closed (returns null so cleared/mismatched plans are never republished).
+      const stale6Veh = putMissionEntity(
+        5,
         "active",
         4,
         6,
@@ -14196,30 +14275,23 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         3,
         "2026-12-31T12:00:20.400000000Z",
       );
-      const aheadEntry = buildRestoredMissionEntry(
-        twoWps,
-        stale6Veh.mission,
-        stale6Veh.mission,
-      );
-      expect(aheadEntry.commitAfter).toBe("2026-12-31T12:00:20.500000001Z");
-      expect(evaluateCommittedMissionEntry(aheadEntry, stale6Veh)).toEqual({
-        keepRoute: true,
-        attributeProgress: false,
-        attributeReached: false,
-      });
-
-      const caughtUp2Veh = putMissionEntity(
-        4,
-        "not-started",
+      expect(
+        buildRestoredMissionEntry(twoWps, stale6Veh.mission, stale6Veh.mission),
+      ).toBeNull();
+      const clearedVeh = putMissionEntity(
+        6,
+        "no-mission",
         0,
-        2,
-        "2026-12-31T12:00:20.500000005Z",
+        65535,
+        "2026-12-31T12:00:21.000000000Z",
       );
-      expect(evaluateCommittedMissionEntry(aheadEntry, caughtUp2Veh)).toEqual({
-        keepRoute: true,
-        attributeProgress: true,
-        attributeReached: false,
-      });
+      expect(
+        buildRestoredMissionEntry(
+          twoWps,
+          clearedVeh.mission,
+          clearedVeh.mission,
+        ),
+      ).toBeNull();
     } finally {
       skgStore.disconnect();
     }

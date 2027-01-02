@@ -27,7 +27,6 @@
     createControlClient,
     createMissionPlanStore,
     evaluateCommittedMissionEntry,
-    hasStoredSkgMissionPlan,
     isVehicle2DSitlMissionEligible,
     resolveLiveActuationSafety,
   } from "$lib/control/actuation.svelte";
@@ -402,11 +401,8 @@
       veh === null ||
       vkey === null ||
       !selectedMissionEligible ||
-      !hasStoredSkgMissionPlan(veh) ||
       typeof resolvedControlClient.downloadMission !== "function" ||
-      resolvedMissionPlanStore.getCommitted(vkey) !== null ||
-      resolvedMissionPlanStore.getInFlightTransfer(vkey) !== null ||
-      resolvedMissionPlanStore.isAutoReadLatched(vkey)
+      !resolvedMissionPlanStore.canAutoRead(veh)
     ) {
       return;
     }

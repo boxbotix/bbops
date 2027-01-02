@@ -1087,12 +1087,21 @@ export function evaluateCommittedMissionEntry(
   };
 }
 
+export interface MissionKnownTimestampFloors {
+  readonly progressFloorNs?: bigint | null;
+  readonly reachedFloorNs?: bigint | null;
+}
+
 export function buildRestoredMissionEntry(
   items: readonly MissionWireWaypoint[],
-  startMission: VehicleEntityState["mission"] | null | undefined,
+  _startMission: VehicleEntityState["mission"] | null | undefined,
   endMission: VehicleEntityState["mission"] | null | undefined,
-): MissionCommittedEntry {
+  knownFloors?: MissionKnownTimestampFloors,
+): MissionCommittedEntry | null {
   const count = items.length;
+  if (count <= 0 || count > MAX_MISSION_WAYPOINTS) {
+    return null;
+  }
   const endObsNs =
     endMission?.hasMission === true
       ? parseMissionTimestampNs(endMission.missionObservedAt)
@@ -1104,49 +1113,46 @@ export function buildRestoredMissionEntry(
     endMission.total === count &&
     endObsNs !== null;
 
-  if (endMatchesPlan && endMission?.missionObservedAt) {
-    const commitAfter = endMission.missionObservedAt.trim();
-    const endReachedNs =
-      endMission.state !== "not-started" &&
-      endMission.hasMissionReached === true &&
-      endMission.reachedSeq >= 0 &&
-      endMission.reachedSeq < count
-        ? parseMissionTimestampNs(endMission.missionReachedObservedAt)
-        : null;
-    const reachedCommitAfter =
-      endReachedNs !== null &&
-      endObsNs !== null &&
-      endReachedNs < endObsNs &&
-      endMission.missionReachedObservedAt
-        ? endMission.missionReachedObservedAt.trim()
-        : commitAfter;
-    return {
-      waypoints: items,
-      commitAfter,
-      reachedCommitAfter,
-      source: "download",
-    };
+  if (!endMatchesPlan || endObsNs === null) {
+    return null;
   }
 
-  let staleFloorNs = 0n;
-  for (const cand of [
-    startMission?.missionObservedAt,
-    startMission?.missionReachedObservedAt,
-    endMission?.missionObservedAt,
-    endMission?.missionReachedObservedAt,
-  ]) {
-    const parsed = parseMissionTimestampNs(cand);
-    if (parsed !== null && parsed > staleFloorNs) {
-      staleFloorNs = parsed;
-    }
+  const minProgressNs = knownFloors?.progressFloorNs ?? null;
+  const minReachedNs = knownFloors?.reachedFloorNs ?? null;
+
+  const finalProgressNs =
+    minProgressNs !== null && minProgressNs > endObsNs
+      ? minProgressNs
+      : endObsNs;
+
+  const endReachedNs =
+    endMission.state !== "not-started" &&
+    endMission.hasMissionReached === true &&
+    endMission.reachedSeq >= 0 &&
+    endMission.reachedSeq < count
+      ? parseMissionTimestampNs(endMission.missionReachedObservedAt)
+      : null;
+
+  let candidateReachedNs: bigint;
+  if (endMission.state === "not-started") {
+    candidateReachedNs = finalProgressNs;
+  } else if (endReachedNs !== null && endReachedNs < endObsNs) {
+    candidateReachedNs = endReachedNs;
+  } else if (endReachedNs === null && minReachedNs !== null) {
+    candidateReachedNs = minReachedNs;
+  } else {
+    candidateReachedNs = finalProgressNs;
   }
-  const fenceIso = formatMissionTimestampNs(
-    staleFloorNs > 0n ? staleFloorNs + 1n : 1n,
-  );
+
+  const finalReachedNs =
+    minReachedNs !== null && minReachedNs > candidateReachedNs
+      ? minReachedNs
+      : candidateReachedNs;
+
   return {
     waypoints: items,
-    commitAfter: fenceIso,
-    reachedCommitAfter: fenceIso,
+    commitAfter: formatMissionTimestampNs(finalProgressNs),
+    reachedCommitAfter: formatMissionTimestampNs(finalReachedNs),
     source: "download",
   };
 }
@@ -1166,8 +1172,13 @@ export type MissionControlErrorSource =
   | "mission-pause"
   | "mission-continue";
 
+export type MissionNonPauseErrorSource = Exclude<
+  MissionControlErrorSource,
+  "mission-pause"
+>;
+
 export interface MissionTransferErrorEntry {
-  readonly source: MissionControlErrorSource;
+  readonly source: MissionNonPauseErrorSource;
   readonly error: ControlErrorDetail;
 }
 
@@ -1182,27 +1193,162 @@ export interface MissionPlanStore {
   setTransferNotice(vkey: string, notice: string | null): void;
   getTransferError(vkey: string): MissionTransferErrorEntry | null;
   setTransferError(vkey: string, error: MissionTransferErrorEntry | null): void;
+  getPauseError(vkey: string): ControlErrorDetail | null;
+  setPauseError(vkey: string, error: ControlErrorDetail | null): void;
   isAutoReadLatched(vkey: string): boolean;
   setAutoReadLatched(vkey: string, latched: boolean): void;
+  canAutoRead(vehicle: VehicleEntityState | null | undefined): boolean;
+  recordUploadCommitAfter(vkey: string, commitAfter: string): void;
+  recordClearConfirmed(
+    vkey: string,
+    preClearMissionObservedAt: string | null | undefined,
+    liveVehicle: VehicleEntityState | null,
+  ): void;
   reconcileVehicles(vehicles: readonly VehicleEntityState[]): void;
   downloadPlan(params: DownloadVehiclePlanParams): Promise<void>;
 }
+
+const CLEARED_CONFIRMED_TRANSFER_NOTICE =
+  "Vehicle plan cleared (read-back confirmed)";
 
 export function createMissionPlanStore(): MissionPlanStore {
   let nextTransferToken = 1;
   const committedByKey = new SvelteMap<string, MissionCommittedEntry>();
   const activeTransferByKey = new SvelteMap<
     string,
-    { readonly token: number; readonly kind: MissionTransferKind }
+    {
+      readonly token: number;
+      readonly kind: MissionTransferKind;
+      readonly startNoMissionObsNs: bigint | null;
+    }
   >();
   const transferNoticeByKey = new SvelteMap<string, string>();
   const transferErrorByKey = new SvelteMap<string, MissionTransferErrorEntry>();
+  const pauseErrorByKey = new SvelteMap<string, ControlErrorDetail>();
   const autoReadLatchedByKey = new SvelteSet<string>();
+  const knownProgressFloorNsByKey = new SvelteMap<string, bigint>();
+  const knownReachedFloorNsByKey = new SvelteMap<string, bigint>();
+  const uploadFloorNsByKey = new SvelteMap<string, bigint>();
+  const preClearPlanObsNsByKey = new SvelteMap<string, bigint>();
+  const lastClearNoMissionObsNsByKey = new SvelteMap<string, bigint>();
+  const lastSeenNonEmptyPlanByKey = new SvelteSet<string>();
 
-  function beginTransfer(vkey: string, kind: MissionTransferKind): number {
+  function advanceProgressFloor(vkey: string, floorNs: bigint): void {
+    const prev = knownProgressFloorNsByKey.get(vkey);
+    if (prev === undefined || floorNs > prev) {
+      knownProgressFloorNsByKey.set(vkey, floorNs);
+    }
+  }
+
+  function advanceReachedFloor(vkey: string, floorNs: bigint): void {
+    const prev = knownReachedFloorNsByKey.get(vkey);
+    if (prev === undefined || floorNs > prev) {
+      knownReachedFloorNsByKey.set(vkey, floorNs);
+    }
+  }
+
+  function resolveKnownFloorsForRefresh(
+    vkey: string,
+  ): MissionKnownTimestampFloors {
+    let progressFloorNs = knownProgressFloorNsByKey.get(vkey) ?? null;
+    let reachedFloorNs = knownReachedFloorNsByKey.get(vkey) ?? null;
+    const existing = committedByKey.get(vkey);
+    if (existing !== undefined) {
+      const existingCommitNs = parseMissionTimestampNs(existing.commitAfter);
+      const existingReachedNs =
+        parseMissionTimestampNs(
+          existing.reachedCommitAfter ?? existing.commitAfter,
+        ) ?? existingCommitNs;
+      if (
+        existingCommitNs !== null &&
+        (progressFloorNs === null || existingCommitNs > progressFloorNs)
+      ) {
+        progressFloorNs = existingCommitNs;
+      }
+      if (
+        existingReachedNs !== null &&
+        (reachedFloorNs === null || existingReachedNs > reachedFloorNs)
+      ) {
+        reachedFloorNs = existingReachedNs;
+      }
+    }
+    return { progressFloorNs, reachedFloorNs };
+  }
+
+  function isClearedStaleMissionSnapshot(
+    vkey: string,
+    mission: VehicleEntityState["mission"] | null | undefined,
+  ): boolean {
+    const obsNs = parseMissionTimestampNs(mission?.missionObservedAt);
+    const preClearNs = preClearPlanObsNsByKey.get(vkey);
+    if (preClearNs !== undefined && (obsNs === null || obsNs <= preClearNs)) {
+      return true;
+    }
+    const clearNoMissionNs = lastClearNoMissionObsNsByKey.get(vkey);
+    if (
+      clearNoMissionNs !== undefined &&
+      (obsNs === null || obsNs < clearNoMissionNs)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function canAutoRead(
+    vehicle: VehicleEntityState | null | undefined,
+  ): boolean {
+    if (!hasStoredSkgMissionPlan(vehicle) || !vehicle) {
+      return false;
+    }
+    const vkey = resolveVehicleKey(vehicle);
+    if (
+      committedByKey.has(vkey) ||
+      activeTransferByKey.has(vkey) ||
+      autoReadLatchedByKey.has(vkey)
+    ) {
+      return false;
+    }
+    return !isClearedStaleMissionSnapshot(vkey, vehicle.mission);
+  }
+
+  function recordCommittedEntry(
+    vkey: string,
+    entry: MissionCommittedEntry | null,
+  ): void {
+    if (entry !== null) {
+      const cNs = parseMissionTimestampNs(entry.commitAfter);
+      const rNs =
+        parseMissionTimestampNs(
+          entry.reachedCommitAfter ?? entry.commitAfter,
+        ) ?? cNs;
+      if (cNs !== null) {
+        advanceProgressFloor(vkey, cNs);
+        if (entry.source === "upload") {
+          const prevUp = uploadFloorNsByKey.get(vkey);
+          if (prevUp === undefined || cNs > prevUp) {
+            uploadFloorNsByKey.set(vkey, cNs);
+          }
+          preClearPlanObsNsByKey.delete(vkey);
+        }
+      }
+      if (rNs !== null) {
+        advanceReachedFloor(vkey, rNs);
+      }
+      lastSeenNonEmptyPlanByKey.add(vkey);
+      committedByKey.set(vkey, entry);
+    } else {
+      committedByKey.delete(vkey);
+    }
+  }
+
+  function beginTransfer(
+    vkey: string,
+    kind: MissionTransferKind,
+    startNoMissionObsNs: bigint | null = null,
+  ): number {
     const token = nextTransferToken;
     nextTransferToken += 1;
-    activeTransferByKey.set(vkey, { token, kind });
+    activeTransferByKey.set(vkey, { token, kind, startNoMissionObsNs });
     return token;
   }
 
@@ -1220,13 +1366,7 @@ export function createMissionPlanStore(): MissionPlanStore {
     getCommitted(vkey) {
       return committedByKey.get(vkey) ?? null;
     },
-    setCommitted(vkey, entry) {
-      if (entry !== null) {
-        committedByKey.set(vkey, entry);
-      } else {
-        committedByKey.delete(vkey);
-      }
-    },
+    setCommitted: recordCommittedEntry,
     getInFlightTransfer(vkey) {
       return activeTransferByKey.get(vkey)?.kind ?? null;
     },
@@ -1253,6 +1393,16 @@ export function createMissionPlanStore(): MissionPlanStore {
         transferErrorByKey.delete(vkey);
       }
     },
+    getPauseError(vkey) {
+      return pauseErrorByKey.get(vkey) ?? null;
+    },
+    setPauseError(vkey, error) {
+      if (error !== null) {
+        pauseErrorByKey.set(vkey, error);
+      } else {
+        pauseErrorByKey.delete(vkey);
+      }
+    },
     isAutoReadLatched(vkey) {
       return autoReadLatchedByKey.has(vkey);
     },
@@ -1263,53 +1413,202 @@ export function createMissionPlanStore(): MissionPlanStore {
         autoReadLatchedByKey.delete(vkey);
       }
     },
+    canAutoRead,
+    recordUploadCommitAfter(vkey, commitAfter) {
+      const cNs = parseMissionTimestampNs(commitAfter);
+      if (cNs !== null) {
+        advanceProgressFloor(vkey, cNs);
+        advanceReachedFloor(vkey, cNs);
+        const prevUp = uploadFloorNsByKey.get(vkey);
+        if (prevUp === undefined || cNs > prevUp) {
+          uploadFloorNsByKey.set(vkey, cNs);
+        }
+        preClearPlanObsNsByKey.delete(vkey);
+      }
+    },
+    recordClearConfirmed(vkey, preClearMissionObservedAt, liveVehicle) {
+      committedByKey.delete(vkey);
+      lastSeenNonEmptyPlanByKey.delete(vkey);
+      if (activeTransferByKey.get(vkey)?.kind === "download") {
+        activeTransferByKey.delete(vkey);
+      }
+      autoReadLatchedByKey.delete(vkey);
+      transferNoticeByKey.set(vkey, CLEARED_CONFIRMED_TRANSFER_NOTICE);
+      const liveMission = liveVehicle?.mission;
+      if (
+        liveMission?.hasMission === true &&
+        liveMission.state === "no-mission"
+      ) {
+        const clearNs = parseMissionTimestampNs(liveMission.missionObservedAt);
+        preClearPlanObsNsByKey.delete(vkey);
+        if (clearNs !== null) {
+          const prevClear = lastClearNoMissionObsNsByKey.get(vkey);
+          if (prevClear === undefined || clearNs > prevClear) {
+            lastClearNoMissionObsNsByKey.set(vkey, clearNs);
+          }
+          advanceProgressFloor(vkey, clearNs);
+          advanceReachedFloor(vkey, clearNs);
+        }
+      } else {
+        const preNs = parseMissionTimestampNs(preClearMissionObservedAt);
+        if (preNs !== null) {
+          const prevPre = preClearPlanObsNsByKey.get(vkey);
+          if (prevPre === undefined || preNs > prevPre) {
+            preClearPlanObsNsByKey.set(vkey, preNs);
+          }
+          advanceProgressFloor(vkey, preNs + 1n);
+          advanceReachedFloor(vkey, preNs + 1n);
+        }
+      }
+    },
     reconcileVehicles(vehicles) {
-      // eslint-disable-next-line svelte/prefer-svelte-reactivity
-      const liveKeys = new Set<string>();
-      for (const v of vehicles) {
-        const vkey = resolveVehicleKey(v);
-        liveKeys.add(vkey);
-        const committed = committedByKey.get(vkey);
-        if (committed !== undefined && !v.poisoned) {
-          if (!evaluateCommittedMissionEntry(committed, v).keepRoute) {
-            committedByKey.delete(vkey);
+      untrack(() => {
+        // eslint-disable-next-line svelte/prefer-svelte-reactivity
+        const liveKeys = new Set<string>();
+        for (const v of vehicles) {
+          const vkey = resolveVehicleKey(v);
+          liveKeys.add(vkey);
+          if (v.poisoned) {
+            if (activeTransferByKey.get(vkey)?.kind === "download") {
+              activeTransferByKey.delete(vkey);
+              autoReadLatchedByKey.add(vkey);
+              committedByKey.delete(vkey);
+              transferNoticeByKey.set(
+                vkey,
+                "Vehicle plan read-back indeterminate — not retried automatically",
+              );
+            }
+            continue;
+          }
+          const committed = committedByKey.get(vkey);
+          if (committed !== undefined) {
+            if (!evaluateCommittedMissionEntry(committed, v).keepRoute) {
+              committedByKey.delete(vkey);
+            }
+          }
+          if (
+            v.mission?.hasMission === true &&
+            v.mission.state === "no-mission"
+          ) {
+            const obsNs = parseMissionTimestampNs(v.mission.missionObservedAt);
+            const upFloorNs = uploadFloorNsByKey.get(vkey);
+            const isStalePreUploadNoMission =
+              upFloorNs !== undefined && obsNs !== null && obsNs < upFloorNs;
+            if (!isStalePreUploadNoMission) {
+              const prevNoMissionNs = lastClearNoMissionObsNsByKey.get(vkey);
+              const isNewNoMissionObs =
+                obsNs !== null &&
+                (prevNoMissionNs === undefined || obsNs > prevNoMissionNs);
+              const activeTransfer = activeTransferByKey.get(vkey);
+              const shouldInvalidateDownload =
+                activeTransfer?.kind === "download" &&
+                (activeTransfer.startNoMissionObsNs === null ||
+                  (obsNs !== null &&
+                    obsNs > activeTransfer.startNoMissionObsNs));
+              const hadPriorEpisodeState =
+                isNewNoMissionObs ||
+                committed !== undefined ||
+                shouldInvalidateDownload ||
+                preClearPlanObsNsByKey.has(vkey) ||
+                lastSeenNonEmptyPlanByKey.has(vkey);
+
+              committedByKey.delete(vkey);
+              preClearPlanObsNsByKey.delete(vkey);
+              lastSeenNonEmptyPlanByKey.delete(vkey);
+              if (obsNs !== null) {
+                if (prevNoMissionNs === undefined || obsNs > prevNoMissionNs) {
+                  lastClearNoMissionObsNsByKey.set(vkey, obsNs);
+                }
+                advanceProgressFloor(vkey, obsNs);
+                advanceReachedFloor(vkey, obsNs);
+              }
+              if (shouldInvalidateDownload) {
+                activeTransferByKey.delete(vkey);
+              }
+              if (hadPriorEpisodeState) {
+                if (transferErrorByKey.get(vkey)?.source === "download") {
+                  transferErrorByKey.delete(vkey);
+                }
+                const notice = transferNoticeByKey.get(vkey);
+                if (
+                  notice !== undefined &&
+                  notice !== CLEARED_CONFIRMED_TRANSFER_NOTICE
+                ) {
+                  transferNoticeByKey.delete(vkey);
+                }
+              }
+              if (!activeTransferByKey.has(vkey)) {
+                autoReadLatchedByKey.delete(vkey);
+              }
+            }
+          } else if (hasStoredSkgMissionPlan(v)) {
+            if (!isClearedStaleMissionSnapshot(vkey, v.mission)) {
+              lastSeenNonEmptyPlanByKey.add(vkey);
+              preClearPlanObsNsByKey.delete(vkey);
+            }
           }
         }
-        if (
-          !v.poisoned &&
-          v.mission?.hasMission === true &&
-          v.mission.state === "no-mission" &&
-          !activeTransferByKey.has(vkey) &&
-          autoReadLatchedByKey.has(vkey)
-        ) {
-          autoReadLatchedByKey.delete(vkey);
+        for (const key of committedByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            committedByKey.delete(key);
+          }
         }
-      }
-      for (const key of committedByKey.keys()) {
-        if (!liveKeys.has(key)) {
-          committedByKey.delete(key);
+        for (const key of activeTransferByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            activeTransferByKey.delete(key);
+          }
         }
-      }
-      for (const key of activeTransferByKey.keys()) {
-        if (!liveKeys.has(key)) {
-          activeTransferByKey.delete(key);
+        for (const key of transferNoticeByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            transferNoticeByKey.delete(key);
+          }
         }
-      }
-      for (const key of transferNoticeByKey.keys()) {
-        if (!liveKeys.has(key)) {
-          transferNoticeByKey.delete(key);
+        for (const key of transferErrorByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            transferErrorByKey.delete(key);
+          }
         }
-      }
-      for (const key of transferErrorByKey.keys()) {
-        if (!liveKeys.has(key)) {
-          transferErrorByKey.delete(key);
+        for (const key of pauseErrorByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            pauseErrorByKey.delete(key);
+          }
         }
-      }
-      for (const key of autoReadLatchedByKey) {
-        if (!liveKeys.has(key)) {
-          autoReadLatchedByKey.delete(key);
+        for (const key of autoReadLatchedByKey) {
+          if (!liveKeys.has(key)) {
+            autoReadLatchedByKey.delete(key);
+          }
         }
-      }
+        for (const key of knownProgressFloorNsByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            knownProgressFloorNsByKey.delete(key);
+          }
+        }
+        for (const key of knownReachedFloorNsByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            knownReachedFloorNsByKey.delete(key);
+          }
+        }
+        for (const key of uploadFloorNsByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            uploadFloorNsByKey.delete(key);
+          }
+        }
+        for (const key of preClearPlanObsNsByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            preClearPlanObsNsByKey.delete(key);
+          }
+        }
+        for (const key of lastClearNoMissionObsNsByKey.keys()) {
+          if (!liveKeys.has(key)) {
+            lastClearNoMissionObsNsByKey.delete(key);
+          }
+        }
+        for (const key of lastSeenNonEmptyPlanByKey) {
+          if (!liveKeys.has(key)) {
+            lastSeenNonEmptyPlanByKey.delete(key);
+          }
+        }
+      });
     },
     async downloadPlan({ vehicle, skgStore, client, manual }) {
       if (typeof client.downloadMission !== "function" || vehicle.poisoned) {
@@ -1320,10 +1619,7 @@ export function createMissionPlanStore(): MissionPlanStore {
         return;
       }
       if (!manual) {
-        if (
-          committedByKey.has(targetKey) ||
-          autoReadLatchedByKey.has(targetKey)
-        ) {
+        if (!canAutoRead(vehicle)) {
           return;
         }
         autoReadLatchedByKey.add(targetKey);
@@ -1331,11 +1627,15 @@ export function createMissionPlanStore(): MissionPlanStore {
       const targetId = vehicle.id;
       const targetSysId = vehicle.sysid;
       const startMission = vehicle.mission ?? null;
+      const startNoMissionObsNs =
+        startMission?.hasMission === true && startMission.state === "no-mission"
+          ? parseMissionTimestampNs(startMission.missionObservedAt)
+          : null;
       const req: ControlMissionDownloadRequest = {
         sysid: targetSysId,
         ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
       };
-      const token = beginTransfer(targetKey, "download");
+      const token = beginTransfer(targetKey, "download", startNoMissionObsNs);
       transferErrorByKey.delete(targetKey);
       try {
         const rawResp = await client.downloadMission(req);
@@ -1373,14 +1673,25 @@ export function createMissionPlanStore(): MissionPlanStore {
             );
             return;
           }
-          const nextEntry = buildRestoredMissionEntry(
-            resp.result.items,
-            startMission,
+          const staleCleared = isClearedStaleMissionSnapshot(
+            targetKey,
             liveVehicle.mission,
           );
-          if (evaluateCommittedMissionEntry(nextEntry, liveVehicle).keepRoute) {
+          const knownFloors = resolveKnownFloorsForRefresh(targetKey);
+          const nextEntry = staleCleared
+            ? null
+            : buildRestoredMissionEntry(
+                resp.result.items,
+                startMission,
+                liveVehicle.mission,
+                knownFloors,
+              );
+          if (
+            nextEntry !== null &&
+            evaluateCommittedMissionEntry(nextEntry, liveVehicle).keepRoute
+          ) {
             transferNoticeByKey.delete(targetKey);
-            committedByKey.set(targetKey, nextEntry);
+            recordCommittedEntry(targetKey, nextEntry);
           } else {
             autoReadLatchedByKey.add(targetKey);
             committedByKey.delete(targetKey);
@@ -1393,7 +1704,8 @@ export function createMissionPlanStore(): MissionPlanStore {
           autoReadLatchedByKey.add(targetKey);
           const isIndeterminate =
             resp.error.code === "mission_commit_unknown" ||
-            resp.error.code === "malformed_response";
+            resp.error.code === "malformed_response" ||
+            resp.error.status === 502;
           if (
             isIndeterminate ||
             !isDefinitelyNonMutatingMissionRefusal(resp.error)
