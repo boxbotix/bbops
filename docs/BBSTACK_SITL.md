@@ -34,7 +34,7 @@ Both `bbops` and `bbnav sitl` bind their own MAVLink v2 UDP sockets, and `bbnav 
 BBSTACK_DIR=/path/to/bbstack task demo:sitl
 ```
 
-`task demo:sitl` delegates to POSIX `scripts/demo-sitl.sh`, which builds `ui/build`, `./bin/bbops`, `./bin/bbops-mock-sitl`, and `bbnav` (or uses `BBNAV_BIN` if set), starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` and `./bin/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550` in the background (with `EXIT`/`INT`/`TERM` cleanup), and launches unmodified `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550`.
+`task demo:sitl` delegates to POSIX `scripts/demo-sitl.sh`, which builds `ui/build`, `./bin/bbops`, `./bin/bbops-mock-sitl`, and `bbnav` (or uses `BBNAV_BIN` if set), starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` and `./bin/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550` in the background (with `EXIT`/`INT`/`TERM` cleanup), and launches unmodified `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550` (automatically appending `-tiles-dir .bbops/tiles` whenever `.bbops/tiles` exists; run `task tiles:fetch` first per [docs/TILES.md](TILES.md) for regional street-level basemap and `terrarium` DEM elevation).
 
 ### Option B — Manual Three-Terminal Bring-Up
 
@@ -50,7 +50,7 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
    GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550
    ```
 
-3. **Terminal 3 — Start unmodified `bbops` on `:14550`:**
+3. **Terminal 3 — Start unmodified `bbops` on `:14550` (adding `-tiles-dir .bbops/tiles` if fetched via `task tiles:fetch`):**
    ```sh
    ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550
    ```
@@ -79,18 +79,23 @@ In GitHub Actions, `.github/workflows/bbstack-sitl-drift.yml` runs this qualific
 
 ## 3. Standalone Pure-Go Swarm (`bbops-mock-sitl`, No Rust)
 
-Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly toward `127.0.0.1:14550` from per-vehicle ephemeral loopback sockets (`1..=25` vehicles):
+Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly toward `127.0.0.1:14550` from per-vehicle ephemeral loopback sockets (`1..=25` vehicles).
 
-1. **Terminal 1 — Start `bbops` host:**
-   ```sh
-   task build && ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data
-   ```
-2. **Terminal 2 — Start `bbops-mock-sitl`:**
-   ```sh
-   task demo:mock-sitl
-   # Custom swarm size / rate:
-   VEHICLES=20 HZ=20 task demo:mock-sitl
-   ```
+- **Single-command launch (`task demo:mock-sitl`, auto-passing `-tiles-dir .bbops/tiles` when present; see [docs/TILES.md](TILES.md)):**
+  ```sh
+  task demo:mock-sitl
+  # Custom swarm size / rate:
+  VEHICLES=20 HZ=20 task demo:mock-sitl
+  ```
+- **Manual two-terminal launch (for custom `bbops` flags such as `-video-config`):**
+  1. **Terminal 1 — Start `bbops` host (add `-tiles-dir .bbops/tiles` if fetched):**
+     ```sh
+     task build && ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data
+     ```
+  2. **Terminal 2 — Start `bbops-mock-sitl` sender:**
+     ```sh
+     GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 3 -hz 20 -target 127.0.0.1:14550
+     ```
 
 ---
 
@@ -211,7 +216,7 @@ Create `/tmp/sitl-video.json`:
 ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data -video-config /tmp/sitl-video.json
 ```
 
-With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP server (such as MediaMTX) publishing on `127.0.0.1:8889/quad1/whep`:
+With `GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 3 -hz 20 -target 127.0.0.1:14550` (or `bbnav sitl` + `-bridge-sitl`) running against that `-video-config` host and a WHEP server (such as MediaMTX) publishing on `127.0.0.1:8889/quad1/whep`:
 
 1. Open `http://127.0.0.1:8080` and select `UXS #1`:
    - In **Fleet (`G`)**, live video plays inside the inset PiP surface with status and **Pause Video** in the `Summary` tab.
