@@ -892,11 +892,13 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 
 	selectModeTeleopAndAwaitObs := func(v DomainSummary) (teleopEngageObservation, error) {
 		preRev := obs.latestObservationRev(v.VehicleID)
+		// Repeat #76 DO_SET_MODE (cmdID=176, after Stage 3's confirmed mode-autonomous) can settle
+		// to commit_unknown on an unsigned 8-bit MAVLink seq wrap collision; SKG + WS #1 state below is authoritative.
 		if _, err := submitCommand(control.CommandRequest{
 			VehicleID: v.VehicleID,
 			SysID:     v.SysID,
 			Action:    control.ActionModeTeleop,
-		}, false); err != nil {
+		}, true); err != nil {
 			return teleopEngageObservation{}, err
 		}
 		if err := awaitVehiclePredicates(v.SysID, "teleop-velocity / companion-teleop", func(tr map[string]any) (bool, error) {
@@ -990,7 +992,7 @@ func QualifyHTTPStack(ctx context.Context, baseURL string, opts QualifyOptions) 
 			VehicleID: v.VehicleID,
 			SysID:     sysid,
 			Action:    control.ActionHoldPosition,
-		}, false); err != nil {
+		}, true); err != nil {
 			return nil, err
 		}
 		if err := awaitVehiclePredicates(sysid, "hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
@@ -1211,7 +1213,7 @@ func qualifyRoverTeleopToHold(
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
 		Action:    control.ActionHoldPosition,
-	}, false); err != nil {
+	}, true); err != nil {
 		return 0, err
 	}
 	if err := awaitVehiclePredicates(rover.SysID, "Rover hold-position / companion-autonomous confirmed", func(tr map[string]any) (bool, error) {
@@ -1452,7 +1454,7 @@ func qualifyBoatFaultsAndArmLifecycle(
 		Action:    control.ActionSITLCrossCurrent,
 		Param1:    1.8,
 		Param2:    -2.4,
-	}, false); err != nil {
+	}, true); err != nil {
 		return boatQualificationResult{}, err
 	}
 
@@ -1681,7 +1683,7 @@ func qualifyBoatFaultsAndArmLifecycle(
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
 		Action:    control.ActionHoldPosition,
-	}, false); err != nil {
+	}, true); err != nil {
 		return boatQualificationResult{}, err
 	}
 	if err := awaitVehiclePredicates(boat.SysID, "pre-rearm hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
@@ -1766,7 +1768,13 @@ func qualifyRover2DMissionLifecycle(
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
 		Action:    control.ActionHoldPosition,
-	}, false); err != nil {
+	}, true); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(rover.SysID, "Rover #2 pre-mission hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
 		return err
 	}
 	if err := awaitHorizontalRest(obs, rover.VehicleID, 0.25, physicsTimeout, "Rover #2 pre-mission rest", pollUntil); err != nil {
@@ -1913,7 +1921,7 @@ func qualifyRover2DMissionLifecycle(
 		VehicleID: rover.VehicleID,
 		SysID:     rover.SysID,
 		Action:    control.ActionMissionContinue,
-	}, false); err != nil {
+	}, true); err != nil {
 		return err
 	}
 	roverStep1Err := pollUntil(physicsTimeout, "Rover #2 #46(1) + mission complete", func() (bool, error) {
@@ -1998,7 +2006,13 @@ func qualifySurfaceBoat2DMissionAndTakeover(
 		VehicleID: boat.VehicleID,
 		SysID:     boat.SysID,
 		Action:    control.ActionHoldPosition,
-	}, false); err != nil {
+	}, true); err != nil {
+		return err
+	}
+	if err := awaitVehiclePredicates(boat.SysID, "SurfaceBoat #3 pre-mission hold-position / companion-autonomous", func(tr map[string]any) (bool, error) {
+		return tr[uxsvocab.PredicateModeCompanion] == uxsvocab.ModeHoldPosition &&
+			tr[uxsvocab.PredicateAuthorityState] == uxsvocab.AuthorityCompanionAutonomous, nil
+	}); err != nil {
 		return err
 	}
 	if err := awaitHorizontalRest(obs, boat.VehicleID, 0.25, physicsTimeout, "SurfaceBoat #3 pre-mission rest", pollUntil); err != nil {

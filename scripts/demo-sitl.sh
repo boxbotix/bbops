@@ -11,10 +11,24 @@ case "$DEMO_MODE" in
 esac
 
 if [ "$DEMO_MODE" = "sitl" ] && [ -z "${BBNAV_BIN:-}" ]; then
+  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+  SWARM_GO="$REPO_ROOT/internal/mocksitl/swarm.go"
+  PINNED_BBSTACK_SHA=$(sed -n 's/^[[:space:]]*UpstreamBBStackCommit[[:space:]]*=[[:space:]]*"\([0-9a-f]\{40\}\)"$/\1/p' "$SWARM_GO" 2>/dev/null || true)
+  if [ -z "$PINNED_BBSTACK_SHA" ]; then
+    echo "demo:sitl: failed to extract 40-char UpstreamBBStackCommit from $SWARM_GO" >&2
+    exit 1
+  fi
   if [ -z "${BBSTACK_DIR:-}" ] || [ ! -d "$BBSTACK_DIR" ]; then
-    echo "demo:sitl requires BBSTACK_DIR pointing to a boxbotix/bbstack checkout (pinned @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b)." >&2
+    echo "demo:sitl requires BBSTACK_DIR pointing to a boxbotix/bbstack checkout (pinned @ $PINNED_BBSTACK_SHA)." >&2
     echo "For a standalone pure-Go swarm without Rust, run 'task demo:mock-sitl'. See docs/BBSTACK_SITL.md." >&2
     exit 1
+  fi
+  BBSTACK_HEAD=$(git -C "$BBSTACK_DIR" rev-parse --verify HEAD 2>/dev/null || true)
+  if [ -z "$BBSTACK_HEAD" ]; then
+    echo "demo:sitl: warning: could not resolve git HEAD in BBSTACK_DIR ($BBSTACK_DIR); pinned UpstreamBBStackCommit is $PINNED_BBSTACK_SHA." >&2
+  elif [ "$BBSTACK_HEAD" != "$PINNED_BBSTACK_SHA" ]; then
+    echo "demo:sitl: warning: BBSTACK_DIR HEAD ($BBSTACK_HEAD) differs from pinned UpstreamBBStackCommit ($PINNED_BBSTACK_SHA); building checked-out revision." >&2
   fi
   (cd "$BBSTACK_DIR" && cargo build --release -p bbnav)
   BBNAV_BIN="${CARGO_TARGET_DIR:-$BBSTACK_DIR/target}/release/bbnav"

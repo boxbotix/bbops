@@ -2,21 +2,21 @@
 # Copyright (c) 2026 boxbotix
 #
 # Non-required scheduled and manually dispatched contract-drift qualification
-# against private boxbotix/bbstack (`bbnav sitl`).
+# against public boxbotix/bbstack (`bbnav sitl`).
 #
 # Security & merge-gate invariants:
 # - Never triggers on `pull_request`, `pull_request_target`, or `push`, so
-#   untrusted forks never run here, private logs never attach to PR checks, and
-#   `bbops` PR merges remain gated strictly by `CI` (`Required`) and `Merge check`.
-# - Authenticates cross-repo checkout of `boxbotix/bbstack` via the scoped
-#   read-only secret `BBSTACK_READ_TOKEN` (`Contents: Read-only` on `boxbotix/bbstack`)
-#   with `persist-credentials: false`, failing fast with a secret-free setup
-#   diagnostic when the secret is not configured.
+#   untrusted forks never run here and `bbops` PR merges remain gated strictly
+#   by `CI` (`Required`) and `Merge check`.
+# - Checks out public `boxbotix/bbstack` directly via `actions/checkout` with
+#   `persist-credentials: false` (zero custom PAT secrets) while keeping
+#   `qualify` at read-only `contents: read`.
 # - Per-leg `if: ${{ always() }}` reporting records target, revisions, failing stage
 #   (starting from `checkout-bbops`), and leg result (`success`, `failure`, `cancelled`,
 #   `skipped`, or `missing`) without guessing cross-leg causality; `upstream-main-drift`
 #   is reserved strictly for the `compare` job when `pinned` passed and `main` failed
-#   at `qualify-test`, keeping build failures, setup failures, and incomplete evidence separate.
+#   at `qualify-test`, keeping build failures, setup failures, and incomplete evidence
+#   separate, and any failed `compare` run opens or updates one single open tracking issue.
 name: bbstack SITL Contract Drift
 
 on:
@@ -56,24 +56,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify BBSTACK_READ_TOKEN secret is configured
-        id: preflight
-        env:
-          BBSTACK_TOKEN_PRESENT: ${{ secrets.BBSTACK_READ_TOKEN != '' && '1' || '0' }}
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: |
-          if [ "$BBSTACK_TOKEN_PRESENT" != "1" ]; then
-            {
-              echo "### Live \`bbstack\` SITL Preflight (\`$MATRIX_TARGET\`)"
-              echo ""
-              echo "Missing repository secret \`BBSTACK_READ_TOKEN\`."
-              echo ""
-              echo "Configure a fine-grained personal access token or machine token in \`boxbotix/bbops\` **Settings -> Secrets and variables -> Actions** named \`BBSTACK_READ_TOKEN\` scoped strictly to \`boxbotix/bbstack\` with **Contents: Read-only** permission."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Missing repository secret BBSTACK_READ_TOKEN. Configure a fine-grained GitHub token with read-only Contents access to boxbotix/bbstack in boxbotix/bbops Actions secrets."
-            exit 1
-          fi
-
       - name: Resolve target boxbotix/bbstack ref
         id: resolve-ref
         env:
@@ -99,14 +81,13 @@ jobs:
           printf 'pinned_sha=%s\n' "$pinned_sha" >> "$GITHUB_OUTPUT"
           printf 'bbstack_ref=%s\n' "$bbstack_ref" >> "$GITHUB_OUTPUT"
 
-      - name: Check out private boxbotix/bbstack
+      - name: Check out boxbotix/bbstack
         id: checkout-bbstack
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: boxbotix/bbstack
           ref: ${{ steps.resolve-ref.outputs.bbstack_ref }}
           path: .bbstack
-          token: ${{ secrets.BBSTACK_READ_TOKEN }}
           persist-credentials: false
 
       - name: Set up Go
@@ -153,7 +134,6 @@ jobs:
           MATRIX_TARGET: ${{ matrix.target }}
           PINNED_SHA: ${{ steps.resolve-ref.outputs.pinned_sha }}
           CHECKOUT_BBOPS_OUTCOME: ${{ steps.checkout-bbops.outcome }}
-          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
           RESOLVE_OUTCOME: ${{ steps.resolve-ref.outcome }}
           CHECKOUT_BBSTACK_OUTCOME: ${{ steps.checkout-bbstack.outcome }}
           SETUP_GO_OUTCOME: ${{ steps.setup-go.outcome }}
@@ -168,7 +148,6 @@ jobs:
           failed_stage="none"
           for pair in \
             "checkout-bbops:$CHECKOUT_BBOPS_OUTCOME" \
-            "preflight-secret:$PREFLIGHT_OUTCOME" \
             "resolve-ref:$RESOLVE_OUTCOME" \
             "checkout-bbstack:$CHECKOUT_BBSTACK_OUTCOME" \
             "setup-go:$SETUP_GO_OUTCOME" \
@@ -251,6 +230,9 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Compare pinned baseline and upstream main outcomes
         id: compare-drift
@@ -275,7 +257,7 @@ jobs:
 
           is_setup_stage() {
             case "$1" in
-              checkout-bbops|preflight-secret|resolve-ref|checkout-bbstack|setup-go|rust-toolchain)
+              checkout-bbops|resolve-ref|checkout-bbstack|setup-go|rust-toolchain)
                 return 0
                 ;;
               *)
@@ -286,7 +268,7 @@ jobs:
 
           is_valid_failure_stage() {
             case "$1" in
-              checkout-bbops|preflight-secret|resolve-ref|checkout-bbstack|setup-go|rust-toolchain|build|qualify-test)
+              checkout-bbops|resolve-ref|checkout-bbstack|setup-go|rust-toolchain|build|qualify-test)
                 return 0
                 ;;
               *)
@@ -317,7 +299,7 @@ jobs:
             exit_code=0
           elif is_setup_stage "$pinned_stage" || is_setup_stage "$main_stage"; then
             classification="setup-failed"
-            note="Runner, secret, or checkout/toolchain setup failed (pinned: $pinned_res/$pinned_stage, main: $main_res/$main_stage) before both legs built and ran qualification — neutral setup failure, not contract drift."
+            note="Runner or checkout/toolchain setup failed (pinned: $pinned_res/$pinned_stage, main: $main_res/$main_stage) before both legs built and ran qualification — neutral setup failure, not contract drift."
           elif [ "$pinned_res" = "success" ] && [ "$main_res" = "failure" ]; then
             if [ "$main_stage" = "qualify-test" ]; then
               classification="upstream-main-drift"
@@ -344,6 +326,7 @@ jobs:
           fi
 
           printf 'classification=%s\n' "$classification" >> "$GITHUB_OUTPUT"
+          printf 'note=%s\n' "$note" >> "$GITHUB_OUTPUT"
           {
             echo "### \`bbstack\` SITL Cross-Leg Drift Comparison"
             echo ""
@@ -352,3 +335,118 @@ jobs:
             printf '| `%s` | **%s** (`%s`) | **%s** (`%s`) | `%s` | `%s` | %s |\n' "$classification" "$pinned_res" "$pinned_stage" "$main_res" "$main_stage" "$upstream_pin" "$bbops_sha" "$note"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$exit_code"
+
+      - name: Open or update tracking issue on drift or failure
+        id: report-failure
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          CLASSIFICATION: ${{ steps.compare-drift.outputs.classification }}
+          FAILURE_NOTE: ${{ steps.compare-drift.outputs.note }}
+          PINNED_RESULT: ${{ needs.qualify.outputs.pinned_result }}
+          PINNED_STAGE: ${{ needs.qualify.outputs.pinned_stage }}
+          PINNED_BBSTACK_SHA: ${{ needs.qualify.outputs.pinned_bbstack_sha }}
+          UPSTREAM_PIN_SHA: ${{ needs.qualify.outputs.upstream_pin_sha }}
+          BBOPS_SHA: ${{ needs.qualify.outputs.bbops_sha }}
+          MAIN_RESULT: ${{ needs.qualify.outputs.main_result }}
+          MAIN_STAGE: ${{ needs.qualify.outputs.main_stage }}
+          MAIN_BBSTACK_SHA: ${{ needs.qualify.outputs.main_bbstack_sha }}
+        run: |
+          if [ -z "${GH_TOKEN:-}" ] || [ -z "${GITHUB_API_URL:-}" ] || [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::Missing GH_TOKEN, GITHUB_API_URL, or GITHUB_REPOSITORY for tracking issue upsert."
+            exit 1
+          fi
+
+          classification="${CLASSIFICATION:-unknown-failure}"
+          note="${FAILURE_NOTE:-Compare job failed before producing a drift note.}"
+          pinned_res="${PINNED_RESULT:-missing}"
+          pinned_stage="${PINNED_STAGE:-missing}"
+          pinned_sha="${PINNED_BBSTACK_SHA:-unknown}"
+          upstream_pin="${UPSTREAM_PIN_SHA:-unknown}"
+          bbops_sha="${BBOPS_SHA:-${GITHUB_SHA:-unknown}}"
+          main_res="${MAIN_RESULT:-missing}"
+          main_stage="${MAIN_STAGE:-missing}"
+          main_sha="${MAIN_BBSTACK_SHA:-unknown}"
+          ref_name="${GITHUB_REF_NAME:-unknown}"
+          event_name="${GITHUB_EVENT_NAME:-unknown}"
+          server_url="${GITHUB_SERVER_URL:-https://github.com}"
+          run_id="${GITHUB_RUN_ID:-unknown}"
+          run_url="${server_url%/}/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+
+          marker="<!-- bbops-sitl-drift-tracker -->"
+          title="ci(sitldrift): bbstack SITL contract-drift workflow failed (${classification})"
+          body=$(printf '%s\n%s\n\n- **Latest failing run:** %s (`%s` on `%s`)\n- **Classification:** `%s`\n\n| Classification | Pinned (`%s`) | `main` (`%s`) | Pinned `UpstreamBBStackCommit` | `bbops` Commit | Notes |\n| :--- | :--- | :--- | :--- | :--- | :--- |\n| `%s` | **%s** (`%s`) | **%s** (`%s`) | `%s` | `%s` | %s |\n\n%s\n' \
+            "$marker" \
+            "Automated tracking issue for a failed **bbstack SITL Contract Drift** \`compare\` job." \
+            "$run_url" "$event_name" "$ref_name" \
+            "$classification" \
+            "$pinned_sha" "$main_sha" \
+            "$classification" "$pinned_res" "$pinned_stage" "$main_res" "$main_stage" "$upstream_pin" "$bbops_sha" "$note" \
+            "Subsequent failed \`compare\` runs update this open issue in place until the failure is resolved and this issue is closed.")
+
+          api_base="${GITHUB_API_URL%/}/repos/${GITHUB_REPOSITORY}/issues"
+          all_matches=""
+          page=1
+          while [ "$page" -le 20 ]; do
+            resp=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${api_base}?state=open&per_page=100&page=${page}")
+            count=$(printf '%s' "$resp" | jq -e 'if type == "array" then length else error("expected JSON array") end')
+            page_matches=$(printf '%s' "$resp" | jq -r --arg marker "$marker" \
+              '.[] | select((has("pull_request") | not) and ((.body // "") | contains($marker))) | .number')
+            if [ -n "$page_matches" ]; then
+              all_matches=$(printf '%s\n%s\n' "$all_matches" "$page_matches")
+            fi
+            if [ "$count" -lt 100 ]; then
+              break
+            fi
+            page=$((page + 1))
+          done
+          if [ "$page" -gt 20 ]; then
+            echo "::error::Exceeded 20 pages (2000 open issues/PRs) while scanning for existing tracking issue."
+            exit 1
+          fi
+
+          existing_number=$(printf '%s\n' "$all_matches" | sed '/^$/d' | sort -n | head -n 1)
+          payload_file=$(mktemp "${TMPDIR:-/tmp}/bbops-drift-issue.XXXXXX")
+          trap 'rm -f "$payload_file"' EXIT
+
+          if [ -n "$existing_number" ]; then
+            jq -n --arg title "$title" --arg body "$body" '{title: $title, body: $body}' > "$payload_file"
+            issue_resp=$(curl -fsSL -X PATCH \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              --data @"$payload_file" \
+              "${api_base}/${existing_number}")
+            tracking_action="updated"
+          else
+            jq -n --arg title "$title" --arg body "$body" '{title: $title, body: $body, labels: ["bug"]}' > "$payload_file"
+            issue_resp=$(curl -fsSL -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              --data @"$payload_file" \
+              "$api_base")
+            tracking_action="created"
+          fi
+
+          issue_number=$(printf '%s' "$issue_resp" | jq -er '.number')
+          issue_url=$(printf '%s' "$issue_resp" | jq -er '.html_url')
+          printf 'tracking_action=%s\n' "$tracking_action" >> "$GITHUB_OUTPUT"
+          printf 'tracking_issue_number=%s\n' "$issue_number" >> "$GITHUB_OUTPUT"
+          printf 'tracking_issue_url=%s\n' "$issue_url" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            printf 'Tracking issue **%s**: [#%s](%s)\n' "$tracking_action" "$issue_number" "$issue_url"
+          } >> "$GITHUB_STEP_SUMMARY"

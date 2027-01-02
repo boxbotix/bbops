@@ -1,0 +1,23 @@
+## MODIFIED Requirements
+
+### Requirement: Scheduled non-required live bbstack SITL contract-drift workflow and closed-loop qualification
+`.github/workflows/bbstack-sitl-drift.yml`, `internal/sitldrift`, and `scripts/demo-sitl.sh` SHALL verify 3-domain `0xB1` C2 and 2D `Rover`/`SurfaceBoat` mission parity across always-on `task verify` passive-peer checks (skipping live `bbnav sitl` when unconfigured) and non-required `schedule`/`workflow_dispatch` public `boxbotix/bbstack` live legs (`pinned` and `main`) with single-issue `compare` failure tracking and local pin warnings.
+
+#### Scenario: Workflow enforces non-PR triggers, secret-safe preflight, and non-canceling pinned-versus-main matrix
+- **WHEN** `.github/workflows/bbstack-sitl-drift.yml` is evaluated for workflow triggers, permissions, public cross-repository checkout, target matrix selection, and `compare` failure tracking
+- **THEN** it triggers strictly on `schedule` and `workflow_dispatch` (never `pull_request`, `pull_request_target`, or `push`), keeps `qualify` at `contents: read` with job names disjoint from `Required` and `Merge check`, and checks out public `boxbotix/bbstack` with `persist-credentials: false` and zero custom PAT secrets across `fail-fast: false` `pinned` (`mocksitl.UpstreamBBStackCommit`) and `main` legs
+- **AND** `qualify` and `compare` write `$GITHUB_STEP_SUMMARY` drift attribution across `checkout-bbops` through `qualify-test`, while `compare` (`permissions: { contents: read, issues: write }`) opens or updates in place one single open `bug`-labeled tracking issue (`<!-- bbops-sitl-drift-tracker -->`) whenever `classification != no-drift` and touches no issues on `no-drift`
+
+#### Scenario: Closed-loop qualification verifies three-domain 0xB1 admission, MAV_CMD_USER_1 arming and faults, #84 deadman teleop, and #76 mode transitions
+- **WHEN** `internal/sitldrift` executes against a passive-discovery 3-domain `0xB1` SITL stack (`bbnav sitl` subprocesses under `BBOPS_REQUIRE_LIVE_SITL=1` or an in-process passive `mocksitl` peer during `task verify`) alongside failure checks
+- **THEN** `BBOPS_REQUIRE_LIVE_SITL=1` fails closed without skipping when `BBNAV_BIN`, `BBOPS_BIN`, or `BRIDGE_BIN` is missing or invalid, and a valid stack admits `Quadcopter (#1)`, `Rover (#2)`, and `SurfaceBoat (#3)` via `-bridge-sitl` onto `/ws/telemetry`, `/ws/graph`, `GET /control/status`, and GraphQL (`27` `signal` triples on `sitl-local`)
+- **AND** it verifies positional `MAV_CMD_USER_1 (31010)` `arm`/`disarm` and `SurfaceBoat` cross-current, `350 ms` blackout (`P4 -> P2` preserving drift), and `P1`/`P2` CRSF override, `#84` `Quadcopter` velocity teleop plus stalled-nudge deadman clamp, and `confirmed` `#76` `DO_SET_MODE` and `NAV_LOITER_UNLIM` transitions across all three domains with clean child teardown
+
+#### Scenario: Closed-loop qualification verifies 2D Rover and SurfaceBoat 0xB1 mission upload, execution, pause, active-run teleop takeover, resume, completion, and clear
+- **WHEN** `internal/sitldrift` qualifies the 17-message `0xB1` mission lifecycle on `Rover (#2)` and `SurfaceBoat (#3)` against the passive `mocksitl` fixture in required `CI` (`task verify`, skipping `TestLiveBBStackSITLContractQualification` when unconfigured) and fail-closed against live `bbnav sitl` (`mocksitl.UpstreamBBStackCommit` and `main`) on `schedule` and `workflow_dispatch`
+- **THEN** both 2D peers upload a 2-waypoint plan (`not-started`), start (`active`), progress across `#42/#46`, resume (`mission-continue`), complete (`complete` + `hold-position`), and clear (`no-mission`, `total = 65535`)
+- **AND** `Rover (#2)` verifies lossless download round-trip, `Running` `#45` clear denial (`MAV_MISSION_DENIED`), manual `mission-pause` (`paused` + rest), and post-clear empty read-back (`count = 0`), while `SurfaceBoat (#3)` executes `mode-teleop` + `#84` takeover from `active`, holds stationary `hold-position / companion-autonomous` (`paused`, no auto-resume) after `> 300 ms` release, and verifies `mission-set-current` `complete -> paused`
+
+#### Scenario: Local demo-sitl launcher checks BBSTACK_DIR HEAD against UpstreamBBStackCommit and warns on mismatch
+- **WHEN** `scripts/demo-sitl.sh` runs without `BBNAV_BIN` across missing `BBSTACK_DIR`, a `BBSTACK_DIR` checkout at `mocksitl.UpstreamBBStackCommit`, a checkout at another commit, and a non-git directory
+- **THEN** it extracts `UpstreamBBStackCommit` dynamically from `internal/mocksitl/swarm.go` (failing closed if malformed), names that current pin when `BBSTACK_DIR` is missing, emits no mismatch warning when `HEAD` matches `UpstreamBBStackCommit`, and warns on stderr naming both revisions on mismatch or unresolvable `HEAD` before continuing
