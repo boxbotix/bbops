@@ -79,7 +79,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	rawParam1 := bytes.TrimSpace(wire.Param1)
 	if len(rawParam1) > 0 && !bytes.Equal(rawParam1, []byte("null")) {
 		rawToken := string(rawParam1)
-		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+		if !isJSONNumberStart(rawToken) {
 			return errors.New("param1 must be a JSON number")
 		}
 		parsed, _ := strconv.ParseFloat(rawToken, 64)
@@ -90,7 +90,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	rawParam2 := bytes.TrimSpace(wire.Param2)
 	if len(rawParam2) > 0 && !bytes.Equal(rawParam2, []byte("null")) {
 		rawToken := string(rawParam2)
-		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+		if !isJSONNumberStart(rawToken) {
 			return errors.New("param2 must be a JSON number")
 		}
 		parsed, _ := strconv.ParseFloat(rawToken, 64)
@@ -99,6 +99,14 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 		r.Param2 = parsed
 	}
 	return nil
+}
+
+func isJSONNumberStart(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	c := tok[0]
+	return c == '-' || (c >= '0' && c <= '9')
 }
 
 const (
@@ -139,17 +147,35 @@ func exceedsJSONIntTokenBounds(s string, maxLen, maxAbsExp int) bool {
 	return false
 }
 
-// parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
-// integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
-func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
-	if exceedsJSONIntTokenBounds(s, maxUint32JSONTokenLen, maxUint32JSONTokenExp) {
+func parseBoundedExactJSONInt(s string, maxLen, maxAbsExp int, minVal, maxVal int64) (int64, bool) {
+	if exceedsJSONIntTokenBounds(s, maxLen, maxAbsExp) {
 		return 0, false
 	}
 	r, ok := new(big.Rat).SetString(s)
-	if !ok || !r.IsInt() || !r.Num().IsUint64() || r.Num().Uint64() > uint64(maxVal) {
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
 		return 0, false
 	}
-	return uint32(r.Num().Uint64()), true
+	v := r.Num().Int64()
+	if v < minVal || v > maxVal {
+		return 0, false
+	}
+	return v, true
+}
+
+// parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
+// integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
+func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
+	v, ok := parseBoundedExactJSONInt(s, maxUint32JSONTokenLen, maxUint32JSONTokenExp, 0, int64(maxVal))
+	if !ok {
+		return 0, false
+	}
+	return uint32(v), true
+}
+
+// parseExactJSONInt64Token parses an RFC 8259 JSON number token as an exact mathematical
+// integer in [minVal..maxVal] using math/big.Rat without float64 rounding or underflow.
+func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
+	return parseBoundedExactJSONInt(s, maxInt64JSONTokenLen, maxInt64JSONTokenExp, minVal, maxVal)
 }
 
 // ServeCommand handles POST /control/command after host middleware validates

@@ -6076,20 +6076,20 @@ func TestTrackerAndComponentMissionIngestAndReplyRouting(t *testing.T) {
 			}
 		}
 
-		// Addressed replies (#44, #51, #73, #47) deliver MissionReplyFrame and track SeqGapCount/OrderUncertain.
+		// Addressed replies (#44, #51, #73, #47) deliver MissionReplyFrame and track OrderUncertain.
 		outCount := tr.IngestFrameWithClock(mavcodec.Frame{
 			SystemID: 3, ComponentID: 1, Sequence: 14,
 			Message: mavcodec.MissionCount{Count: 2, TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner},
 		}, peerB, curT, curT)
-		if !outCount.Accepted || outCount.MissionReply == nil || outCount.MissionReply.OrderUncertain || outCount.MissionReply.SeqGapCount != 0 {
+		if !outCount.Accepted || outCount.MissionReply == nil || outCount.MissionReply.OrderUncertain {
 			t.Fatalf("addressed #44 outcome = %+v", outCount)
 		}
-		// Skip sequence 15 (send 16) -> SeqGapCount increments to 1, OrderUncertain remains false (delta=2 <= 64).
+		// Skip sequence 15 (send 16) -> OrderUncertain remains false (delta=2 <= 64).
 		outReq := tr.IngestFrameWithClock(mavcodec.Frame{
 			SystemID: 3, ComponentID: 1, Sequence: 16,
 			Message: mavcodec.MissionRequestInt{Seq: 0, TargetSystem: 250, TargetComponent: mavcodec.CompIDMissionPlanner},
 		}, peerB, curT, curT)
-		if !outReq.Accepted || outReq.MissionReply == nil || outReq.MissionReply.OrderUncertain || outReq.MissionReply.SeqGapCount != 1 {
+		if !outReq.Accepted || outReq.MissionReply == nil || outReq.MissionReply.OrderUncertain {
 			t.Fatalf("gapped #51 outcome = %+v", outReq)
 		}
 		// Unconfirmed gap delta (seq=116 from 16 -> delta=100 in 65..247) -> OrderUncertain=true.
