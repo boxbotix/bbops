@@ -27,6 +27,7 @@
     createControlClient,
     createMissionPlanStore,
     evaluateCommittedMissionEntry,
+    evaluateMissionFloorAttribution,
     isVehicle2DSitlMissionEligible,
     resolveLiveActuationSafety,
   } from "$lib/control/actuation.svelte";
@@ -358,14 +359,22 @@
   const activeMissionCommitted = $derived(
     activeMissionEvaluation?.entry ?? null,
   );
+  const activeMissionFloorAttribution = $derived(
+    activeMissionVkey !== null
+      ? evaluateMissionFloorAttribution(
+          selectedCommandableMissionVehicle,
+          resolvedMissionPlanStore.getKnownFloors(activeMissionVkey),
+        )
+      : { attributeProgress: true, attributeReached: true },
+  );
   const activeMissionProgressAttributed = $derived(
     activeMissionEvaluation === null
-      ? true
+      ? activeMissionFloorAttribution.attributeProgress
       : activeMissionEvaluation.attributeProgress,
   );
   const activeMissionReachedAttributed = $derived(
     activeMissionEvaluation === null
-      ? true
+      ? activeMissionFloorAttribution.attributeReached
       : activeMissionEvaluation.attributeReached,
   );
 
@@ -375,9 +384,12 @@
     }
   });
 
+  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
+
   $effect(() => {
     const vehicles = skgStore.vehicles;
     resolvedMissionPlanStore.reconcileVehicles(vehicles);
+    resolvedMissionPlanStore.reconcileCommandEntities(skgStore);
     const liveKeys = new SvelteSet<string>();
     for (const v of vehicles) {
       liveKeys.add(resolveVehicleKey(v));
@@ -397,19 +409,21 @@
   $effect(() => {
     const veh = selectedCommandableMissionVehicle;
     const vkey = activeMissionVkey;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedControlClient;
     if (
       veh === null ||
       vkey === null ||
       !selectedMissionEligible ||
-      typeof resolvedControlClient.downloadMission !== "function" ||
-      !resolvedMissionPlanStore.canAutoRead(veh)
+      typeof client.downloadMission !== "function" ||
+      !store.canAutoRead(veh)
     ) {
       return;
     }
-    void resolvedMissionPlanStore.downloadPlan({
+    void store.downloadPlan({
       vehicle: veh,
       skgStore,
-      client: resolvedControlClient,
+      client,
       manual: false,
     });
   });

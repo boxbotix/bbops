@@ -19,6 +19,8 @@
     createControlClient,
     createMissionPlanStore,
     evaluateCommittedMissionEntry,
+    evaluateMissionFloorAttribution,
+    isCommandRecordOlderThanRetainedPause,
     isDefinitelyNonMutatingMissionRefusal,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
@@ -48,6 +50,7 @@
   import {
     type UxsMissionState,
     isEndpointVehicleKey,
+    parseEndpointVehicleKey,
     resolveVehicleKey,
   } from "$lib/uxs";
 
@@ -152,9 +155,12 @@
   >();
   const editErrorByKey = new SvelteMap<string, DrawerErrorBanner | null>();
 
+  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
+
   $effect(() => {
     const vehicles = skgStore.vehicles;
     resolvedMissionPlanStore.reconcileVehicles(vehicles);
+    resolvedMissionPlanStore.reconcileCommandEntities(skgStore);
     const liveKeys = new SvelteSet<string>();
     for (const v of vehicles) {
       liveKeys.add(resolveVehicleKey(v));
@@ -274,9 +280,30 @@
     return `WP ${displaySeq} / ${missionProgress.total}`;
   });
 
+  const knownFloors = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.getKnownFloors(activeVkey)
+      : null,
+  );
+  const floorAttribution = $derived(
+    activeVkey !== null
+      ? evaluateMissionFloorAttribution(commandableVehicle, knownFloors)
+      : { attributeProgress: true, attributeReached: true },
+  );
+  const effectiveProgressAttributed = $derived(
+    committedWaypoints !== null
+      ? committedProgressAttributed && floorAttribution.attributeProgress
+      : floorAttribution.attributeProgress,
+  );
+  const effectiveReachedAttributed = $derived(
+    committedWaypoints !== null
+      ? committedReachedAttributed && floorAttribution.attributeReached
+      : floorAttribution.attributeReached,
+  );
+
   const missionReachedLabel = $derived.by(() => {
     if (
-      (committedWaypoints !== null && !committedReachedAttributed) ||
+      !effectiveReachedAttributed ||
       !missionProgress?.hasMissionReached ||
       missionProgress.reachedSeq < 0
     ) {
@@ -314,6 +341,11 @@
   const pauseError = $derived(
     activeVkey !== null
       ? resolvedMissionPlanStore.getPauseError(activeVkey)
+      : null,
+  );
+  const retainedPauseOutcome = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.getPauseCommandOutcome(activeVkey)
       : null,
   );
   const effectiveCommittedSource = $derived<MissionRouteSource>(
@@ -358,7 +390,7 @@
     return rec.sysid === commandableVehicle.sysid ? rec : null;
   });
 
-  const latestMissionCommand = $derived.by(() => {
+  const controllerLatestMissionCommand = $derived.by(() => {
     const rec = latestVehicleScopedCommand;
     if (
       !rec ||
@@ -369,6 +401,30 @@
       return null;
     }
     return rec;
+  });
+
+  const latestMissionCommand = $derived.by<VehicleCommandRecord | null>(() => {
+    const ctrlRec = controllerLatestMissionCommand;
+    const retained = retainedPauseOutcome;
+    if (!retained) {
+      return ctrlRec;
+    }
+    if (!ctrlRec) {
+      return retained.record;
+    }
+    if (ctrlRec.id === retained.record.id) {
+      if (ctrlRec.phase === "confirmed") {
+        return ctrlRec;
+      }
+      if (ctrlRec.phase === "pending" && retained.record.phase !== "pending") {
+        return retained.record;
+      }
+      return ctrlRec;
+    }
+    if (isCommandRecordOlderThanRetainedPause(ctrlRec, retained)) {
+      return retained.record;
+    }
+    return ctrlRec;
   });
 
   const signingGateReason = $derived(
@@ -426,8 +482,17 @@
         actuationController.latestCommand?.phase === "pending"),
   );
 
+  const hasKnownActivePlanFloor = $derived(
+    Boolean(
+      knownFloors?.progressFloorNs !== null &&
+      knownFloors?.progressFloorNs !== undefined &&
+      missionProgress?.state !== "no-mission",
+    ),
+  );
+
   const hasStoredOrUploadedMission = $derived(
     committedWaypoints !== null ||
+      hasKnownActivePlanFloor ||
       (missionProgress?.hasMission === true &&
         missionProgress.state !== "no-mission" &&
         missionProgress.total > 0 &&
@@ -436,7 +501,7 @@
 
   const isPausedOnCurrentPlan = $derived(
     Boolean(
-      (committedWaypoints === null || committedProgressAttributed) &&
+      effectiveProgressAttributed &&
       missionProgress?.hasMission &&
       missionProgress.state === "paused",
     ),
@@ -533,15 +598,19 @@
     if (!(
       missionProgress?.state === "active" ||
       hasPendingStartOrContinue ||
-      (!missionProgress?.hasMission && committedWaypoints !== null)
+      (!missionProgress?.hasMission &&
+        (committedWaypoints !== null || hasKnownActivePlanFloor))
     )) {
-      if (missionProgress?.state === "paused") {
+      if (missionProgress?.state === "paused" && effectiveProgressAttributed) {
         return "Mission is already paused.";
       }
       if (!hasStoredOrUploadedMission) {
         return "No mission plan is loaded.";
       }
-      if (missionProgress?.state === "complete") {
+      if (
+        missionProgress?.state === "complete" &&
+        effectiveProgressAttributed
+      ) {
         return "Mission is already complete.";
       }
       return "Mission is not running.";
@@ -556,10 +625,7 @@
     if (sharedReason !== null) {
       return sharedReason;
     }
-    if (
-      !(committedWaypoints !== null && !committedProgressAttributed) &&
-      missionProgress?.state === "active"
-    ) {
+    if (effectiveProgressAttributed && missionProgress?.state === "active") {
       return "Mission is already running.";
     }
     if (!hasStoredOrUploadedMission) {
@@ -579,13 +645,13 @@
       return sharedReason;
     }
     if (!isPausedOnCurrentPlan) {
-      if (missionProgress?.state === "active") {
+      if (effectiveProgressAttributed && missionProgress?.state === "active") {
         return "Mission is already running.";
       }
       if (!hasStoredOrUploadedMission) {
         return "No mission plan is loaded.";
       }
-      if (committedWaypoints !== null && !committedProgressAttributed) {
+      if (!effectiveProgressAttributed) {
         return "A new mission plan is loaded and has not been started.";
       }
       if (missionProgress?.state === "complete") {
@@ -1011,6 +1077,9 @@
     if (pauseError !== null) {
       return formatMissionControlError("mission-pause", pauseError);
     }
+    if (retainedPauseOutcome?.record.phase === "rejected") {
+      return formatRejectedMissionCommand(retainedPauseOutcome.record);
+    }
     if (
       latestMissionCommand?.action === "mission-pause" &&
       latestMissionCommand.phase === "rejected"
@@ -1045,7 +1114,10 @@
     readonly text: string;
     readonly rawTitle: string;
   } | null>(() => {
-    const rec = latestMissionCommand;
+    const rec =
+      retainedPauseOutcome?.record.phase === "commit_unknown"
+        ? retainedPauseOutcome.record
+        : latestMissionCommand;
     if (!rec || rec.phase !== "commit_unknown") {
       return null;
     }
@@ -1506,49 +1578,118 @@
     if (!commandableVehicle || activeVkey === null) {
       return;
     }
+    if (
+      (action === "mission-pause" && !canPause) ||
+      (action === "mission-start" && !canStart) ||
+      (action === "mission-continue" && !canResume)
+    ) {
+      return;
+    }
+    const targetVehicle = commandableVehicle;
     const targetKey = activeVkey;
+    const targetId = targetVehicle.id;
     const store = resolvedMissionPlanStore;
     const ctrl = actuationController;
-    if (action === "mission-pause") {
-      store.setPauseError(targetKey, null);
-      const existingTransferErr = store.getTransferError(targetKey);
-      if (
-        existingTransferErr?.source === "mission-start" ||
-        existingTransferErr?.source === "mission-continue"
-      ) {
-        store.setTransferError(targetKey, null);
-      }
-    } else {
-      if (!hasInFlightPauseForVehicle) {
-        store.setPauseError(targetKey, null);
-      }
+    const skg = skgStore;
+    const priorGraphCommandIds = store.collectVehicleCommandIds(
+      skg,
+      targetVehicle,
+    );
+    const cmdToken = store.beginMissionCommand(targetKey, action);
+    if (action !== "mission-pause") {
       clearActiveErrors(targetKey);
     }
-    const resp = await ctrl.sendDiscreteCommand(
-      commandableVehicle,
-      action,
-      {},
-      freshnessContext,
-    );
-    if (!resp.ok) {
-      if (action === "mission-pause") {
-        store.setPauseError(targetKey, resp.error);
-        const existingTransferErr = store.getTransferError(targetKey);
-        if (
-          existingTransferErr?.source === "mission-start" ||
-          existingTransferErr?.source === "mission-continue"
-        ) {
-          store.setTransferError(targetKey, null);
+    try {
+      const resp = await ctrl.sendDiscreteCommand(
+        targetVehicle,
+        action,
+        {},
+        freshnessContext,
+      );
+      if (!store.isCurrentMissionCommand(targetKey, cmdToken)) {
+        return;
+      }
+      const liveVehicle = skg.getCommandableVehicle(targetId);
+      if (
+        liveVehicle === null ||
+        resolveVehicleKey(liveVehicle) !== targetKey
+      ) {
+        return;
+      }
+      if (!resp.ok) {
+        if (action === "mission-pause") {
+          store.setPauseError(targetKey, resp.error, priorGraphCommandIds);
+          const existingTransferErr = store.getTransferError(targetKey);
+          if (
+            existingTransferErr?.source === "mission-start" ||
+            existingTransferErr?.source === "mission-continue"
+          ) {
+            store.setTransferError(targetKey, null);
+          }
+          return;
         }
+        if (
+          store.getPauseError(targetKey) !== null ||
+          store.getPauseCommandOutcome(targetKey) !== null
+        ) {
+          return;
+        }
+        store.setTransferError(targetKey, {
+          source: action,
+          error: resp.error,
+        });
         return;
       }
-      if (store.getPauseError(targetKey) !== null) {
-        return;
+      if (action === "mission-pause") {
+        const phase = resp.result.phase;
+        if (phase === "confirmed") {
+          store.setPauseError(targetKey, null);
+          store.setPauseCommandOutcome(targetKey, null);
+        } else if (
+          phase === "rejected" ||
+          phase === "commit_unknown" ||
+          phase === "preempted"
+        ) {
+          // eslint-disable-next-line svelte/prefer-svelte-reactivity
+          const priorWithoutSelf = new Set<string>(priorGraphCommandIds);
+          priorWithoutSelf.delete(resp.result.command_id);
+          const resolvedPeer = isEndpointVehicleKey(targetKey)
+            ? parseEndpointVehicleKey(targetKey)?.endpoint
+            : undefined;
+          const wireAckResult =
+            typeof resp.result.ack_result === "number" &&
+            Number.isFinite(resp.result.ack_result)
+              ? Math.trunc(resp.result.ack_result)
+              : -1;
+          store.setPauseCommandOutcome(targetKey, {
+            record: {
+              id: resp.result.command_id,
+              sysid: resp.result.sysid,
+              target: targetId,
+              ...(resolvedPeer !== undefined ? { peer: resolvedPeer } : {}),
+              ...(isEndpointVehicleKey(targetKey)
+                ? { vehicleKey: targetKey }
+                : {}),
+              cmdId: resp.result.cmd_id,
+              action: "mission-pause",
+              phase,
+              ackResult: wireAckResult,
+              detail:
+                resp.result.detail.length > 0
+                  ? resp.result.detail
+                  : phase === "commit_unknown"
+                    ? COMMIT_UNKNOWN_BANNER_TEXT
+                    : "",
+              issuedMs: resp.result.issued_ms,
+              updatedMs: resp.result.issued_ms,
+              kvRevision: 0,
+            },
+            priorGraphIds: priorWithoutSelf,
+          });
+        }
       }
-      store.setTransferError(targetKey, {
-        source: action,
-        error: resp.error,
-      });
+    } finally {
+      store.endMissionCommand(targetKey, action, cmdToken);
     }
   }
 </script>

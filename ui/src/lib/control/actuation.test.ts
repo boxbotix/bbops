@@ -28,6 +28,7 @@ import {
   type ControlAuthority,
   type LinkTier,
   MAX_TRACKED_VEHICLE_KEYS,
+  resolveVehicleKey,
 } from "../uxs";
 import { handleViewportHotkey } from "../viewport/hotkeys";
 import {
@@ -48,7 +49,9 @@ import {
   buildRestoredMissionEntry,
   createActuationController,
   createControlClient,
+  createMissionPlanStore,
   evaluateCommittedMissionEntry,
+  evaluateMissionFloorAttribution,
   extractLatestVehicleCommand,
   isDefinitelyNonMutatingMissionRefusal,
   parseMissionTimestampNs,
@@ -14292,6 +14295,178 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           clearedVeh.mission,
         ),
       ).toBeNull();
+
+      // (e) Floor-only attribution without committed geometry (evaluateMissionFloorAttribution)
+      //     and mid-flight stale no-mission replay protection on buildRestoredMissionEntry:
+      expect(
+        evaluateMissionFloorAttribution(pausedVeh, {
+          progressFloorNs: null,
+          reachedFloorNs: null,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: true,
+      });
+      expect(
+        evaluateMissionFloorAttribution(readyVeh, {
+          progressFloorNs: null,
+          reachedFloorNs: null,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: false,
+      });
+      expect(
+        evaluateMissionFloorAttribution(pausedVeh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: false,
+        attributeReached: false,
+      });
+      expect(
+        evaluateMissionFloorAttribution(fresh42Stale46Veh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: false,
+      });
+      const stale42Fresh46Veh = putMissionEntity(
+        7,
+        "paused",
+        1,
+        2,
+        "2026-12-31T12:00:10.250000000Z",
+        0,
+        "2026-12-31T12:00:15.800000000Z",
+      );
+      expect(
+        evaluateMissionFloorAttribution(stale42Fresh46Veh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: false,
+        attributeReached: true,
+      });
+      const stalePreEpisodeNoMissionVeh = putMissionEntity(
+        8,
+        "no-mission",
+        0,
+        65535,
+        "2026-12-31T12:00:00.000000000Z",
+      );
+      const midFlightStaleReplayEntry = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        stalePreEpisodeNoMissionVeh.mission,
+      );
+      expect(midFlightStaleReplayEntry).not.toBeNull();
+      expect(midFlightStaleReplayEntry!.commitAfter).toBe(
+        "2026-12-31T12:00:10.250000000Z",
+      );
+
+      // (f) MissionPlanStore rejects stale pre-episode no-mission replay across failed and succeeded reads
+      //     with zero local upload, while accepting a genuinely newer clear:
+      const planStore = createMissionPlanStore();
+      const unbindSkg = planStore.bindSkgStore(skgStore);
+      try {
+        const v0 = putMissionEntity(
+          9,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:00.000000000Z",
+        );
+        const v10 = putMissionEntity(
+          10,
+          "paused",
+          1,
+          2,
+          "2026-12-31T12:00:10.000000000Z",
+          0,
+          "2026-12-31T12:00:08.000000000Z",
+        );
+        expect(planStore.canAutoRead(v10)).toBe(true);
+        let dlCount = 0;
+        await planStore.downloadPlan({
+          vehicle: v10,
+          skgStore,
+          manual: false,
+          client: {
+            submitCommand: async () => {
+              throw new Error("unexpected submitCommand");
+            },
+            submitTeleop: async () => {
+              throw new Error("unexpected submitTeleop");
+            },
+            downloadMission: async () => {
+              dlCount += 1;
+              return {
+                ok: false,
+                error: {
+                  code: "mission_commit_unknown",
+                  message: "download timeout",
+                  status: 504,
+                },
+              };
+            },
+          },
+        });
+        const v10Key = resolveVehicleKey(v10);
+        expect(dlCount).toBe(1);
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.getTransferError(v10Key)?.error.code).toBe(
+          "mission_commit_unknown",
+        );
+
+        // Replay t=0 no-mission at higher revision (11), then t=10 paused at revision (12):
+        putMissionEntity(
+          11,
+          "no-mission",
+          0,
+          65535,
+          v0.mission!.missionObservedAt!,
+        );
+        const v10Replayed = putMissionEntity(
+          12,
+          "paused",
+          1,
+          2,
+          "2026-12-31T12:00:10.000000000Z",
+          0,
+          "2026-12-31T12:00:08.000000000Z",
+        );
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.canAutoRead(v10Replayed)).toBe(false);
+        expect(planStore.getTransferError(v10Key)?.error.code).toBe(
+          "mission_commit_unknown",
+        );
+
+        // Genuinely newer clear at t=20 resets the episode and allows one read for t=30 plan:
+        putMissionEntity(
+          13,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:20.000000000Z",
+        );
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(false);
+        expect(planStore.getTransferError(v10Key)).toBeNull();
+        const v30 = putMissionEntity(
+          14,
+          "paused",
+          0,
+          2,
+          "2026-12-31T12:00:30.000000000Z",
+        );
+        expect(planStore.canAutoRead(v30)).toBe(true);
+      } finally {
+        unbindSkg();
+      }
     } finally {
       skgStore.disconnect();
     }
