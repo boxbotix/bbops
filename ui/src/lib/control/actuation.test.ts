@@ -14455,7 +14455,9 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           "2026-12-31T12:00:20.000000000Z",
         );
         expect(planStore.isAutoReadLatched(v10Key)).toBe(false);
-        expect(planStore.getTransferError(v10Key)).toBeNull();
+        expect(planStore.getTransferError(v10Key)?.error.code ?? null).toBe(
+          null,
+        );
         const v30 = putMissionEntity(
           14,
           "paused",
@@ -14464,6 +14466,93 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
           "2026-12-31T12:00:30.000000000Z",
         );
         expect(planStore.canAutoRead(v30)).toBe(true);
+
+        // (g) Round-3 newestAcceptedObsNs monotonic episode freshness (t=10 -> t=30 -> stale t=20 vs equal-time t=30 tie)
+        //     and explicit hasConfirmedUpload lifecycle:
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+        await planStore.downloadPlan({
+          vehicle: v30,
+          skgStore,
+          manual: false,
+          client: {
+            submitCommand: async () => {
+              throw new Error("unexpected submitCommand");
+            },
+            submitTeleop: async () => {
+              throw new Error("unexpected submitTeleop");
+            },
+            downloadMission: async () => ({
+              ok: true,
+              result: {
+                sysid: 2,
+                vehicle_id: v10Key,
+                count: twoWps.length,
+                items: twoWps,
+              },
+            }),
+          },
+        });
+        expect(planStore.getCommitted(v10Key)?.waypoints).toEqual(twoWps);
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+
+        const v50Active = putMissionEntity(
+          15,
+          "active",
+          1,
+          2,
+          "2026-12-31T12:00:50.000000000Z",
+        );
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:00:50.000000000Z"),
+        );
+
+        // Stale no-mission at t=30 and t=40 (< t=50) MUST NOT delete established route or lower newestAcceptedObsNs:
+        putMissionEntity(
+          16,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:30.000000000Z",
+        );
+        putMissionEntity(
+          17,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:40.000000000Z",
+        );
+        expect(planStore.getCommitted(v10Key)?.waypoints).toEqual(twoWps);
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:00:50.000000000Z"),
+        );
+
+        // Equal-timestamp tie at t=50 (higher KV revision) is a real clear ending the episode:
+        putMissionEntity(
+          18,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:50.000000000Z",
+        );
+        expect(planStore.getCommitted(v10Key)).toBeNull();
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(false);
+
+        // Confirmed upload sets hasConfirmedUpload=true; confirmed clear removes it and sets newestAcceptedObsNs to preClear + 1n:
+        planStore.recordUploadCommitAfter(
+          v10Key,
+          "2026-12-31T12:01:00.000000000Z",
+        );
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(true);
+        planStore.recordClearConfirmed(
+          v10Key,
+          "2026-12-31T12:01:00.000000000Z",
+          v50Active,
+        );
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:01:00.000000000Z")! + 1n,
+        );
       } finally {
         unbindSkg();
       }

@@ -20,7 +20,6 @@
     createMissionPlanStore,
     evaluateCommittedMissionEntry,
     evaluateMissionFloorAttribution,
-    isCommandRecordOlderThanRetainedPause,
     isDefinitelyNonMutatingMissionRefusal,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
@@ -50,7 +49,6 @@
   import {
     type UxsMissionState,
     isEndpointVehicleKey,
-    parseEndpointVehicleKey,
     resolveVehicleKey,
   } from "$lib/uxs";
 
@@ -149,18 +147,28 @@
     readonly reason: string;
   }
 
+  let nextDrawerCommandSeq = 1;
   const surveyParamsByKey = new SvelteMap<
     string,
     { readonly spacingInput: string; readonly headingInput: string }
   >();
   const editErrorByKey = new SvelteMap<string, DrawerErrorBanner | null>();
+  const pauseRequestErrorByKey = new SvelteMap<string, ControlErrorDetail>();
+  const motionRequestErrorByKey = new SvelteMap<
+    string,
+    {
+      readonly source: "mission-start" | "mission-continue";
+      readonly error: ControlErrorDetail;
+    }
+  >();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestDrawerPauseSeqByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestDrawerCommandSeqByKey = new Map<string, number>();
 
-  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
-
-  $effect(() => {
-    const vehicles = skgStore.vehicles;
-    resolvedMissionPlanStore.reconcileVehicles(vehicles);
-    resolvedMissionPlanStore.reconcileCommandEntities(skgStore);
+  function reconcileDrawerVehicleState(
+    vehicles: readonly VehicleEntityState[],
+  ): void {
     const liveKeys = new SvelteSet<string>();
     for (const v of vehicles) {
       liveKeys.add(resolveVehicleKey(v));
@@ -175,6 +183,45 @@
         editErrorByKey.delete(key);
       }
     }
+    for (const key of pauseRequestErrorByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        pauseRequestErrorByKey.delete(key);
+      }
+    }
+    for (const key of motionRequestErrorByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        motionRequestErrorByKey.delete(key);
+      }
+    }
+    for (const key of latestDrawerPauseSeqByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        latestDrawerPauseSeqByKey.delete(key);
+      }
+    }
+    for (const key of latestDrawerCommandSeqByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        latestDrawerCommandSeqByKey.delete(key);
+      }
+    }
+  }
+
+  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
+
+  $effect(() => {
+    if (typeof skgStore.onEntityUpdated !== "function") {
+      return;
+    }
+    return skgStore.onEntityUpdated((entity) => {
+      if (entity === null || entity.poisoned) {
+        reconcileDrawerVehicleState(skgStore.vehicles);
+      }
+    });
+  });
+
+  $effect(() => {
+    const vehicles = skgStore.vehicles;
+    resolvedMissionPlanStore.reconcileVehicles(vehicles);
+    reconcileDrawerVehicleState(vehicles);
   });
 
   const commandableVehicle = $derived<VehicleEntityState | null>(
@@ -338,14 +385,14 @@
       ? resolvedMissionPlanStore.getTransferError(activeVkey)
       : null,
   );
-  const pauseError = $derived(
+  const pauseRequestError = $derived(
     activeVkey !== null
-      ? resolvedMissionPlanStore.getPauseError(activeVkey)
+      ? (pauseRequestErrorByKey.get(activeVkey) ?? null)
       : null,
   );
-  const retainedPauseOutcome = $derived(
+  const motionRequestError = $derived(
     activeVkey !== null
-      ? resolvedMissionPlanStore.getPauseCommandOutcome(activeVkey)
+      ? (motionRequestErrorByKey.get(activeVkey) ?? null)
       : null,
   );
   const effectiveCommittedSource = $derived<MissionRouteSource>(
@@ -390,7 +437,7 @@
     return rec.sysid === commandableVehicle.sysid ? rec : null;
   });
 
-  const controllerLatestMissionCommand = $derived.by(() => {
+  const latestMissionCommand = $derived.by(() => {
     const rec = latestVehicleScopedCommand;
     if (
       !rec ||
@@ -401,30 +448,6 @@
       return null;
     }
     return rec;
-  });
-
-  const latestMissionCommand = $derived.by<VehicleCommandRecord | null>(() => {
-    const ctrlRec = controllerLatestMissionCommand;
-    const retained = retainedPauseOutcome;
-    if (!retained) {
-      return ctrlRec;
-    }
-    if (!ctrlRec) {
-      return retained.record;
-    }
-    if (ctrlRec.id === retained.record.id) {
-      if (ctrlRec.phase === "confirmed") {
-        return ctrlRec;
-      }
-      if (ctrlRec.phase === "pending" && retained.record.phase !== "pending") {
-        return retained.record;
-      }
-      return ctrlRec;
-    }
-    if (isCommandRecordOlderThanRetainedPause(ctrlRec, retained)) {
-      return retained.record;
-    }
-    return ctrlRec;
   });
 
   const signingGateReason = $derived(
@@ -490,11 +513,18 @@
     ),
   );
 
+  const hasConfirmedUpload = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.hasConfirmedUpload(activeVkey)
+      : false,
+  );
+
   const hasStoredOrUploadedMission = $derived(
     committedWaypoints !== null ||
-      hasKnownActivePlanFloor ||
+      hasConfirmedUpload ||
       (missionProgress?.hasMission === true &&
         missionProgress.state !== "no-mission" &&
+        missionProgress.state !== "unknown" &&
         missionProgress.total > 0 &&
         missionProgress.total <= 128),
   );
@@ -1074,11 +1104,8 @@
   }
 
   const activePauseErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
-    if (pauseError !== null) {
-      return formatMissionControlError("mission-pause", pauseError);
-    }
-    if (retainedPauseOutcome?.record.phase === "rejected") {
-      return formatRejectedMissionCommand(retainedPauseOutcome.record);
+    if (pauseRequestError !== null) {
+      return formatMissionControlError("mission-pause", pauseRequestError);
     }
     if (
       latestMissionCommand?.action === "mission-pause" &&
@@ -1100,6 +1127,12 @@
           transferError.error,
         );
       }
+      if (motionRequestError !== null) {
+        return formatMissionControlError(
+          motionRequestError.source,
+          motionRequestError.error,
+        );
+      }
       if (
         latestMissionCommand?.phase === "rejected" &&
         latestMissionCommand.action !== "mission-pause"
@@ -1114,10 +1147,7 @@
     readonly text: string;
     readonly rawTitle: string;
   } | null>(() => {
-    const rec =
-      retainedPauseOutcome?.record.phase === "commit_unknown"
-        ? retainedPauseOutcome.record
-        : latestMissionCommand;
+    const rec = latestMissionCommand;
     if (!rec || rec.phase !== "commit_unknown") {
       return null;
     }
@@ -1189,6 +1219,7 @@
 
   function clearActiveErrors(vkey: string): void {
     editErrorByKey.delete(vkey);
+    motionRequestErrorByKey.delete(vkey);
     resolvedMissionPlanStore.setTransferError(vkey, null);
   }
 
@@ -1387,6 +1418,7 @@
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
+        store.clearConfirmedUpload(targetKey);
         store.setAutoReadLatched(targetKey, true);
         if (!hasSharedStore) {
           localMissionPlanStore.setCommitted(targetKey, null);
@@ -1418,7 +1450,11 @@
           };
           localMissionPlanStore.setCommitted(
             targetKey,
-            evaluateCommittedMissionEntry(nextEntry, liveVehicle).keepRoute
+            evaluateCommittedMissionEntry(
+              nextEntry,
+              liveVehicle,
+              localMissionPlanStore.getNewestAcceptedObsNs(targetKey),
+            ).keepRoute
               ? nextEntry
               : null,
           );
@@ -1431,6 +1467,7 @@
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
+          store.clearConfirmedUpload(targetKey);
           store.setAutoReadLatched(targetKey, true);
           if (!hasSharedStore) {
             localMissionPlanStore.setCommitted(targetKey, null);
@@ -1523,6 +1560,7 @@
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
+        store.clearConfirmedUpload(targetKey);
         store.setAutoReadLatched(targetKey, true);
         store.setTransferNotice(
           targetKey,
@@ -1552,6 +1590,7 @@
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
+          store.clearConfirmedUpload(targetKey);
           store.setAutoReadLatched(targetKey, true);
           store.setTransferNotice(
             targetKey,
@@ -1588,108 +1627,57 @@
     const targetVehicle = commandableVehicle;
     const targetKey = activeVkey;
     const targetId = targetVehicle.id;
-    const store = resolvedMissionPlanStore;
     const ctrl = actuationController;
     const skg = skgStore;
-    const priorGraphCommandIds = store.collectVehicleCommandIds(
-      skg,
-      targetVehicle,
-    );
-    const cmdToken = store.beginMissionCommand(targetKey, action);
-    if (action !== "mission-pause") {
+    const seq = nextDrawerCommandSeq;
+    nextDrawerCommandSeq += 1;
+    latestDrawerCommandSeqByKey.set(targetKey, seq);
+    if (action === "mission-pause") {
+      latestDrawerPauseSeqByKey.set(targetKey, seq);
+      pauseRequestErrorByKey.delete(targetKey);
+      motionRequestErrorByKey.delete(targetKey);
+    } else {
+      if (!hasInFlightPauseForVehicle) {
+        pauseRequestErrorByKey.delete(targetKey);
+      }
       clearActiveErrors(targetKey);
     }
-    try {
-      const resp = await ctrl.sendDiscreteCommand(
-        targetVehicle,
-        action,
-        {},
-        freshnessContext,
-      );
-      if (!store.isCurrentMissionCommand(targetKey, cmdToken)) {
+    const resp = await ctrl.sendDiscreteCommand(
+      targetVehicle,
+      action,
+      {},
+      freshnessContext,
+    );
+    if (!latestDrawerCommandSeqByKey.has(targetKey)) {
+      return;
+    }
+    const liveVehicle = skg.getCommandableVehicle(targetId);
+    if (liveVehicle === null || resolveVehicleKey(liveVehicle) !== targetKey) {
+      return;
+    }
+    if (!resp.ok) {
+      if (action === "mission-pause") {
+        if (
+          latestDrawerPauseSeqByKey.get(targetKey) !== seq ||
+          (latestDrawerCommandSeqByKey.get(targetKey) ?? 0) > seq
+        ) {
+          return;
+        }
+        pauseRequestErrorByKey.set(targetKey, resp.error);
+        motionRequestErrorByKey.delete(targetKey);
         return;
       }
-      const liveVehicle = skg.getCommandableVehicle(targetId);
       if (
-        liveVehicle === null ||
-        resolveVehicleKey(liveVehicle) !== targetKey
+        (latestDrawerPauseSeqByKey.get(targetKey) ?? 0) > seq ||
+        pauseRequestErrorByKey.has(targetKey) ||
+        (latestDrawerCommandSeqByKey.get(targetKey) ?? 0) > seq
       ) {
         return;
       }
-      if (!resp.ok) {
-        if (action === "mission-pause") {
-          store.setPauseError(targetKey, resp.error, priorGraphCommandIds);
-          const existingTransferErr = store.getTransferError(targetKey);
-          if (
-            existingTransferErr?.source === "mission-start" ||
-            existingTransferErr?.source === "mission-continue"
-          ) {
-            store.setTransferError(targetKey, null);
-          }
-          return;
-        }
-        if (
-          store.getPauseError(targetKey) !== null ||
-          store.getPauseCommandOutcome(targetKey) !== null
-        ) {
-          return;
-        }
-        store.setTransferError(targetKey, {
-          source: action,
-          error: resp.error,
-        });
-        return;
-      }
-      if (action === "mission-pause") {
-        const phase = resp.result.phase;
-        if (phase === "confirmed") {
-          store.setPauseError(targetKey, null);
-          store.setPauseCommandOutcome(targetKey, null);
-        } else if (
-          phase === "rejected" ||
-          phase === "commit_unknown" ||
-          phase === "preempted"
-        ) {
-          // eslint-disable-next-line svelte/prefer-svelte-reactivity
-          const priorWithoutSelf = new Set<string>(priorGraphCommandIds);
-          priorWithoutSelf.delete(resp.result.command_id);
-          const resolvedPeer = isEndpointVehicleKey(targetKey)
-            ? parseEndpointVehicleKey(targetKey)?.endpoint
-            : undefined;
-          const wireAckResult =
-            typeof resp.result.ack_result === "number" &&
-            Number.isFinite(resp.result.ack_result)
-              ? Math.trunc(resp.result.ack_result)
-              : -1;
-          store.setPauseCommandOutcome(targetKey, {
-            record: {
-              id: resp.result.command_id,
-              sysid: resp.result.sysid,
-              target: targetId,
-              ...(resolvedPeer !== undefined ? { peer: resolvedPeer } : {}),
-              ...(isEndpointVehicleKey(targetKey)
-                ? { vehicleKey: targetKey }
-                : {}),
-              cmdId: resp.result.cmd_id,
-              action: "mission-pause",
-              phase,
-              ackResult: wireAckResult,
-              detail:
-                resp.result.detail.length > 0
-                  ? resp.result.detail
-                  : phase === "commit_unknown"
-                    ? COMMIT_UNKNOWN_BANNER_TEXT
-                    : "",
-              issuedMs: resp.result.issued_ms,
-              updatedMs: resp.result.issued_ms,
-              kvRevision: 0,
-            },
-            priorGraphIds: priorWithoutSelf,
-          });
-        }
-      }
-    } finally {
-      store.endMissionCommand(targetKey, action, cmdToken);
+      motionRequestErrorByKey.set(targetKey, {
+        source: action,
+        error: resp.error,
+      });
     }
   }
 </script>

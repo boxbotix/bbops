@@ -346,6 +346,7 @@
     const evalRes = evaluateCommittedMissionEntry(
       entry,
       selectedCommandableMissionVehicle,
+      resolvedMissionPlanStore.getNewestAcceptedObsNs(activeMissionVkey),
     );
     if (!evalRes.keepRoute) {
       return null;
@@ -389,7 +390,6 @@
   $effect(() => {
     const vehicles = skgStore.vehicles;
     resolvedMissionPlanStore.reconcileVehicles(vehicles);
-    resolvedMissionPlanStore.reconcileCommandEntities(skgStore);
     const liveKeys = new SvelteSet<string>();
     for (const v of vehicles) {
       liveKeys.add(resolveVehicleKey(v));
@@ -4179,7 +4179,11 @@
             if (
               liveVeh !== null &&
               !liveVeh.poisoned &&
-              evaluateCommittedMissionEntry(nextEntry, liveVeh).keepRoute
+              evaluateCommittedMissionEntry(
+                nextEntry,
+                liveVeh,
+                resolvedMissionPlanStore.getNewestAcceptedObsNs(vkey),
+              ).keepRoute
             ) {
               resolvedMissionPlanStore.setCommitted(vkey, nextEntry);
             } else {

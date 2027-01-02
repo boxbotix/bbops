@@ -135,7 +135,6 @@
   $effect(() => missionPlanStore.bindSkgStore(skgStore));
   $effect(() => {
     missionPlanStore.reconcileVehicles(skgStore.vehicles);
-    missionPlanStore.reconcileCommandEntities(skgStore);
   });
 
   let freshnessTick = $state(0);
