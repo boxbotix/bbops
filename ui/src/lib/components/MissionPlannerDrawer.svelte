@@ -11,8 +11,15 @@
     type ControlClient,
     type ControlErrorDetail,
     type DiscreteCommandAction,
+    type MissionControlErrorSource,
+    type MissionPlanStore,
+    type MissionRouteSource,
+    type MissionWireWaypoint,
     type VehicleCommandRecord,
     createControlClient,
+    createMissionPlanStore,
+    evaluateCommittedMissionEntry,
+    evaluateMissionFloorAttribution,
     isDefinitelyNonMutatingMissionRefusal,
     resolveCommandRecordEndpoint,
     resolveLiveActuationSafety,
@@ -53,9 +60,10 @@
   }
 
   export interface MissionCommittedUpdateMeta {
-    readonly kind: "upload" | "clear" | "indeterminate";
+    readonly kind: "upload" | "download" | "clear" | "indeterminate";
     readonly count: number;
     readonly commitAfter?: string;
+    readonly reachedCommitAfter?: string;
   }
 
   interface Props {
@@ -66,13 +74,15 @@
     skgStore: SkgStore;
     actuationController: ActuationController;
     controlClient?: ControlClient;
+    missionPlanStore?: MissionPlanStore;
     freshnessContext?: FleetFreshnessContext;
     originAnchored: boolean;
     drawActive: boolean;
     draftVertices: readonly GeoCoord[];
     candidateWaypoints: readonly MissionWaypoint[];
     candidateMeta: MissionCandidateMeta | null;
-    committedWaypoints: readonly MissionWaypoint[] | null;
+    committedWaypoints: readonly MissionWireWaypoint[] | null;
+    committedSource?: MissionRouteSource;
     committedProgressAttributed?: boolean;
     committedReachedAttributed?: boolean;
     onToggleDraw: (next: boolean) => void;
@@ -83,7 +93,7 @@
     ) => void;
     onCommittedUpdate: (
       vkey: string,
-      waypoints: readonly MissionWaypoint[] | null,
+      waypoints: readonly MissionWireWaypoint[] | null,
       meta: MissionCommittedUpdateMeta,
     ) => void;
     onClose: () => void;
@@ -98,6 +108,7 @@
     skgStore,
     actuationController,
     controlClient,
+    missionPlanStore,
     freshnessContext,
     originAnchored,
     drawActive,
@@ -105,6 +116,7 @@
     candidateWaypoints,
     candidateMeta,
     committedWaypoints,
+    committedSource = "upload",
     committedProgressAttributed = true,
     committedReachedAttributed = committedProgressAttributed,
     onToggleDraw,
@@ -116,6 +128,10 @@
   }: Props = $props();
 
   const resolvedClient = $derived(controlClient ?? createControlClient());
+  const localMissionPlanStore = createMissionPlanStore();
+  const resolvedMissionPlanStore = $derived(
+    missionPlanStore ?? localMissionPlanStore,
+  );
 
   const DEFAULT_SPACING_INPUT = "10";
   const DEFAULT_HEADING_INPUT = "0";
@@ -125,64 +141,87 @@
     readonly rawTitle?: string;
   }
 
-  type MissionControlSource =
-    "upload" | "clear" | "mission-start" | "mission-pause" | "mission-continue";
-
-  type StoredDrawerError =
-    | {
-        readonly kind: "validation";
-        readonly text: string;
-        readonly rawTitle?: string;
-      }
-    | {
-        readonly kind: "control";
-        readonly source: MissionControlSource;
-        readonly error: ControlErrorDetail;
-      };
-
   interface DisabledReasonGroup {
     readonly id: string;
     readonly labels: readonly string[];
     readonly reason: string;
   }
 
-  let nextTransferToken = 1;
-  const activeTransferByKey = new SvelteMap<
-    string,
-    { readonly token: number; readonly kind: "upload" | "clear" }
-  >();
+  let nextDrawerCommandSeq = 1;
   const surveyParamsByKey = new SvelteMap<
     string,
     { readonly spacingInput: string; readonly headingInput: string }
   >();
-  const errorByKey = new SvelteMap<string, StoredDrawerError | null>();
-  const transferNoticeByKey = new SvelteMap<string, string | null>();
-
-  $effect(() => {
-    const liveKeys = new SvelteSet<string>();
-    for (const v of skgStore.vehicles) {
-      liveKeys.add(resolveVehicleKey(v));
+  const editErrorByKey = new SvelteMap<string, DrawerErrorBanner | null>();
+  const pauseRequestErrorByKey = new SvelteMap<string, ControlErrorDetail>();
+  const motionRequestErrorByKey = new SvelteMap<
+    string,
+    {
+      readonly source: "mission-start" | "mission-continue";
+      readonly error: ControlErrorDetail;
     }
-    for (const key of activeTransferByKey.keys()) {
-      if (!liveKeys.has(key)) {
-        activeTransferByKey.delete(key);
-      }
+  >();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestDrawerPauseSeqByKey = new Map<string, number>();
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity
+  const latestDrawerCommandSeqByKey = new Map<string, number>();
+
+  function reconcileDrawerVehicleState(
+    vehicles: readonly VehicleEntityState[],
+  ): void {
+    const liveKeys = new SvelteSet<string>();
+    for (const v of vehicles) {
+      liveKeys.add(resolveVehicleKey(v));
     }
     for (const key of surveyParamsByKey.keys()) {
       if (!liveKeys.has(key)) {
         surveyParamsByKey.delete(key);
       }
     }
-    for (const key of errorByKey.keys()) {
+    for (const key of editErrorByKey.keys()) {
       if (!liveKeys.has(key)) {
-        errorByKey.delete(key);
+        editErrorByKey.delete(key);
       }
     }
-    for (const key of transferNoticeByKey.keys()) {
+    for (const key of pauseRequestErrorByKey.keys()) {
       if (!liveKeys.has(key)) {
-        transferNoticeByKey.delete(key);
+        pauseRequestErrorByKey.delete(key);
       }
     }
+    for (const key of motionRequestErrorByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        motionRequestErrorByKey.delete(key);
+      }
+    }
+    for (const key of latestDrawerPauseSeqByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        latestDrawerPauseSeqByKey.delete(key);
+      }
+    }
+    for (const key of latestDrawerCommandSeqByKey.keys()) {
+      if (!liveKeys.has(key)) {
+        latestDrawerCommandSeqByKey.delete(key);
+      }
+    }
+  }
+
+  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
+
+  $effect(() => {
+    if (typeof skgStore.onEntityUpdated !== "function") {
+      return;
+    }
+    return skgStore.onEntityUpdated((entity) => {
+      if (entity === null || entity.poisoned) {
+        reconcileDrawerVehicleState(skgStore.vehicles);
+      }
+    });
+  });
+
+  $effect(() => {
+    const vehicles = skgStore.vehicles;
+    resolvedMissionPlanStore.reconcileVehicles(vehicles);
+    reconcileDrawerVehicleState(vehicles);
   });
 
   const commandableVehicle = $derived<VehicleEntityState | null>(
@@ -236,7 +275,7 @@
   const isMissionEligible = $derived(is2DSupportedDomain && isSitlLocal);
 
   // Require originAnchored strictly for Draw Area vertex placement; losing
-  // originAnchored MUST NEVER disable Pause, Start, Resume, or Clear.
+  // originAnchored MUST NEVER disable Pause, Start, Resume, Read Plan, or Clear Plan.
   const canDrawArea = $derived(isMissionEligible && originAnchored);
 
   $effect(() => {
@@ -288,9 +327,30 @@
     return `WP ${displaySeq} / ${missionProgress.total}`;
   });
 
+  const knownFloors = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.getKnownFloors(activeVkey)
+      : null,
+  );
+  const floorAttribution = $derived(
+    activeVkey !== null
+      ? evaluateMissionFloorAttribution(commandableVehicle, knownFloors)
+      : { attributeProgress: true, attributeReached: true },
+  );
+  const effectiveProgressAttributed = $derived(
+    committedWaypoints !== null
+      ? committedProgressAttributed && floorAttribution.attributeProgress
+      : floorAttribution.attributeProgress,
+  );
+  const effectiveReachedAttributed = $derived(
+    committedWaypoints !== null
+      ? committedReachedAttributed && floorAttribution.attributeReached
+      : floorAttribution.attributeReached,
+  );
+
   const missionReachedLabel = $derived.by(() => {
     if (
-      (committedWaypoints !== null && !committedReachedAttributed) ||
+      !effectiveReachedAttributed ||
       !missionProgress?.hasMissionReached ||
       missionProgress.reachedSeq < 0
     ) {
@@ -314,20 +374,45 @@
 
   const inFlightTransfer = $derived(
     activeVkey !== null
-      ? (activeTransferByKey.get(activeVkey)?.kind ?? null)
+      ? resolvedMissionPlanStore.getInFlightTransfer(activeVkey)
       : null,
   );
-  const localError = $derived(
-    activeVkey !== null ? (errorByKey.get(activeVkey) ?? null) : null,
+  const localEditError = $derived(
+    activeVkey !== null ? (editErrorByKey.get(activeVkey) ?? null) : null,
+  );
+  const transferError = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.getTransferError(activeVkey)
+      : null,
+  );
+  const pauseRequestError = $derived(
+    activeVkey !== null
+      ? (pauseRequestErrorByKey.get(activeVkey) ?? null)
+      : null,
+  );
+  const motionRequestError = $derived(
+    activeVkey !== null
+      ? (motionRequestErrorByKey.get(activeVkey) ?? null)
+      : null,
+  );
+  const effectiveCommittedSource = $derived<MissionRouteSource>(
+    activeVkey !== null && missionPlanStore
+      ? (missionPlanStore.getCommitted(activeVkey)?.source ?? committedSource)
+      : committedSource,
   );
   const transferNotice = $derived.by(() => {
     if (activeVkey === null) {
       return "No vehicle selected";
     }
-    if (committedWaypoints !== null) {
-      return `Uploaded ${committedWaypoints.length} waypoints (read-back confirmed)`;
+    if (inFlightTransfer === "download" && committedWaypoints === null) {
+      return "Reading plan from vehicle…";
     }
-    const explicit = transferNoticeByKey.get(activeVkey);
+    if (committedWaypoints !== null) {
+      return effectiveCommittedSource === "download"
+        ? `Restored ${committedWaypoints.length} waypoints from vehicle (read-back confirmed)`
+        : `Uploaded ${committedWaypoints.length} waypoints (read-back confirmed)`;
+    }
+    const explicit = resolvedMissionPlanStore.getTransferNotice(activeVkey);
     if (explicit) {
       return explicit;
     }
@@ -420,17 +505,33 @@
         actuationController.latestCommand?.phase === "pending"),
   );
 
+  const hasKnownActivePlanFloor = $derived(
+    Boolean(
+      knownFloors?.progressFloorNs !== null &&
+      knownFloors?.progressFloorNs !== undefined &&
+      missionProgress?.state !== "no-mission",
+    ),
+  );
+
+  const hasConfirmedUpload = $derived(
+    activeVkey !== null
+      ? resolvedMissionPlanStore.hasConfirmedUpload(activeVkey)
+      : false,
+  );
+
   const hasStoredOrUploadedMission = $derived(
     committedWaypoints !== null ||
+      hasConfirmedUpload ||
       (missionProgress?.hasMission === true &&
         missionProgress.state !== "no-mission" &&
+        missionProgress.state !== "unknown" &&
         missionProgress.total > 0 &&
         missionProgress.total <= 128),
   );
 
   const isPausedOnCurrentPlan = $derived(
     Boolean(
-      (committedWaypoints === null || committedProgressAttributed) &&
+      effectiveProgressAttributed &&
       missionProgress?.hasMission &&
       missionProgress.state === "paused",
     ),
@@ -467,6 +568,9 @@
     }
     if (inFlightTransfer === "upload") {
       return "Plan upload is in progress.";
+    }
+    if (inFlightTransfer === "download") {
+      return "Plan read-back is in progress.";
     }
     if (inFlightTransfer === "clear") {
       return "Plan clear is in progress.";
@@ -524,15 +628,19 @@
     if (!(
       missionProgress?.state === "active" ||
       hasPendingStartOrContinue ||
-      (!missionProgress?.hasMission && committedWaypoints !== null)
+      (!missionProgress?.hasMission &&
+        (committedWaypoints !== null || hasKnownActivePlanFloor))
     )) {
-      if (missionProgress?.state === "paused") {
+      if (missionProgress?.state === "paused" && effectiveProgressAttributed) {
         return "Mission is already paused.";
       }
       if (!hasStoredOrUploadedMission) {
         return "No mission plan is loaded.";
       }
-      if (missionProgress?.state === "complete") {
+      if (
+        missionProgress?.state === "complete" &&
+        effectiveProgressAttributed
+      ) {
         return "Mission is already complete.";
       }
       return "Mission is not running.";
@@ -547,10 +655,7 @@
     if (sharedReason !== null) {
       return sharedReason;
     }
-    if (
-      !(committedWaypoints !== null && !committedProgressAttributed) &&
-      missionProgress?.state === "active"
-    ) {
+    if (effectiveProgressAttributed && missionProgress?.state === "active") {
       return "Mission is already running.";
     }
     if (!hasStoredOrUploadedMission) {
@@ -570,13 +675,13 @@
       return sharedReason;
     }
     if (!isPausedOnCurrentPlan) {
-      if (missionProgress?.state === "active") {
+      if (effectiveProgressAttributed && missionProgress?.state === "active") {
         return "Mission is already running.";
       }
       if (!hasStoredOrUploadedMission) {
         return "No mission plan is loaded.";
       }
-      if (committedWaypoints !== null && !committedProgressAttributed) {
+      if (!effectiveProgressAttributed) {
         return "A new mission plan is loaded and has not been started.";
       }
       if (missionProgress?.state === "complete") {
@@ -591,6 +696,30 @@
   });
 
   const canResume = $derived(resumeDisabledReason === null);
+
+  const readPlanDisabledReason = $derived.by<string | null>(() => {
+    if (!is2DSupportedDomain) {
+      return "2D survey missions support Rover and Surface Boat only.";
+    }
+    if (!isSitlLocal) {
+      return `Mission execution requires a sitl-local link (current link: ${effectiveLinkTier ?? "unknown"}).`;
+    }
+    if (typeof resolvedClient.downloadMission !== "function") {
+      return "Plan read-back is unavailable on this control client.";
+    }
+    if (inFlightTransfer === "download") {
+      return "Plan read-back is in progress.";
+    }
+    if (inFlightTransfer === "upload") {
+      return "Plan upload is in progress.";
+    }
+    if (inFlightTransfer === "clear") {
+      return "Plan clear is in progress.";
+    }
+    return null;
+  });
+
+  const canReadPlan = $derived(readPlanDisabledReason === null);
 
   // Keep Clear Plan enabled whenever a plan is uploaded or SKG reports a
   // stored/active mission so attempting clear during Active exercises and
@@ -611,6 +740,9 @@
     if (inFlightTransfer === "upload") {
       return "Plan upload is in progress.";
     }
+    if (inFlightTransfer === "download") {
+      return "Plan read-back is in progress.";
+    }
     if (!(
       committedWaypoints !== null ||
       (missionProgress?.hasMission === true &&
@@ -625,7 +757,7 @@
 
   const disabledReasonMetadata = $derived.by(() => {
     const entries: ReadonlyArray<{
-      readonly key: "start" | "pause" | "resume" | "clear";
+      readonly key: "start" | "pause" | "resume" | "read" | "clear";
       readonly label: string;
       readonly reason: string | null;
     }> = [
@@ -636,6 +768,7 @@
       },
       { key: "pause", label: "Pause", reason: pauseDisabledReason },
       { key: "resume", label: "Resume", reason: resumeDisabledReason },
+      { key: "read", label: "Read Plan", reason: readPlanDisabledReason },
       { key: "clear", label: "Clear Plan", reason: clearPlanDisabledReason },
     ];
     const groups: Array<{
@@ -644,7 +777,7 @@
       readonly reason: string;
     }> = [];
     const idByKey: Partial<
-      Record<"start" | "pause" | "resume" | "clear", string>
+      Record<"start" | "pause" | "resume" | "read" | "clear", string>
     > = {};
     for (const entry of entries) {
       if (entry.reason === null) {
@@ -704,12 +837,14 @@
   }
 
   function formatMissionControlError(
-    source: MissionControlSource,
+    source: MissionControlErrorSource,
     err: ControlErrorDetail,
   ): DrawerErrorBanner {
     const rawTitle = `${err.message} (${err.code})`;
     const execAction =
-      source === "upload" || source === "clear" ? null : source;
+      source === "upload" || source === "download" || source === "clear"
+        ? null
+        : source;
     const execLabel =
       execAction !== null ? formatMissionActionName(execAction) : null;
 
@@ -725,6 +860,12 @@
             execAction,
             `Received an unreadable host response for ${execLabel}`,
           ),
+          rawTitle,
+        };
+      }
+      if (source === "download") {
+        return {
+          text: "Received an unreadable or mismatched plan read-back from the host — vehicle plan state could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
           rawTitle,
         };
       }
@@ -750,6 +891,12 @@
           rawTitle,
         };
       }
+      if (source === "download") {
+        return {
+          text: "Connection to the control service failed while reading the plan — read-back was not retried automatically. Check Vehicle State once connectivity recovers, then use Read Plan to try again.",
+          rawTitle,
+        };
+      }
       return {
         text: `Connection to the control service failed during plan ${source} — vehicle plan state could not be verified. Check Vehicle State once connectivity recovers before uploading or clearing the plan.`,
         rawTitle,
@@ -766,6 +913,12 @@
           rawTitle,
         };
       }
+      if (source === "download") {
+        return {
+          text: "Reading the plan from the vehicle timed out before confirmation and was not retried automatically. Check Vehicle State once the link is steady, then use Read Plan to try again.",
+          rawTitle,
+        };
+      }
       return {
         text:
           source === "clear"
@@ -777,6 +930,12 @@
 
     switch (err.code) {
       case "mission_denied":
+        if (source === "download") {
+          return {
+            text: "Vehicle denied reading the plan — read-back was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         if (source === "clear" || source === "upload") {
           return {
             text: `Vehicle denied the plan ${source}. A running mission must be paused first. Once Vehicle State is no longer Active, try the ${source} again.`,
@@ -796,6 +955,12 @@
           rawTitle,
         };
       case "mission_cancelled": {
+        if (source === "download") {
+          return {
+            text: "Reading the plan was cancelled on the vehicle and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         const transferKind = source === "upload" ? "upload" : "clear";
         return {
           text: `Plan ${transferKind} was cancelled because a mission started on the vehicle. A running mission must be paused first. Once Vehicle State is no longer Active, try the ${transferKind} again.`,
@@ -804,6 +969,12 @@
       }
       case "mission_no_space":
       case "mission_count_exceeds_limit":
+        if (source === "download") {
+          return {
+            text: "Host rejected the vehicle's reported plan count as exceeding the 128-waypoint limit — vehicle plan state could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         return {
           text: "This plan has too many waypoints for the vehicle. Increase track spacing or draw a smaller area, regenerate the sweep, and upload again.",
           rawTitle,
@@ -820,6 +991,12 @@
       case "mission_invalid_param6_y":
       case "mission_invalid_param7":
       case "mission_error":
+        if (source === "download") {
+          return {
+            text: "Host rejected one or more downloaded waypoints from the vehicle as invalid or unsupported — vehicle plan state could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         return {
           text: "Vehicle rejected one or more mission waypoints as invalid or unsupported. Regenerate the sweep and upload the rebuilt plan.",
           rawTitle,
@@ -884,6 +1061,12 @@
             rawTitle,
           };
         }
+        if (source === "download") {
+          return {
+            text: "Reading the plan from the vehicle could not be verified and was not retried automatically. Check Vehicle State, then use Read Plan to try again.",
+            rawTitle,
+          };
+        }
         return {
           text: `Plan ${source} could not be verified. Check Vehicle State before uploading or clearing the plan again.`,
           rawTitle,
@@ -920,23 +1103,45 @@
     };
   }
 
-  const activeErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
-    if (localError) {
-      if (localError.kind === "validation") {
-        return {
-          text: localError.text,
-          ...(localError.rawTitle !== undefined
-            ? { rawTitle: localError.rawTitle }
-            : {}),
-        };
-      }
-      return formatMissionControlError(localError.source, localError.error);
+  const activePauseErrorBanner = $derived.by<DrawerErrorBanner | null>(() => {
+    if (pauseRequestError !== null) {
+      return formatMissionControlError("mission-pause", pauseRequestError);
     }
-    if (latestMissionCommand?.phase === "rejected") {
+    if (
+      latestMissionCommand?.action === "mission-pause" &&
+      latestMissionCommand.phase === "rejected"
+    ) {
       return formatRejectedMissionCommand(latestMissionCommand);
     }
     return null;
   });
+
+  const activeSecondaryErrorBanner = $derived.by<DrawerErrorBanner | null>(
+    () => {
+      if (localEditError !== null) {
+        return localEditError;
+      }
+      if (transferError !== null) {
+        return formatMissionControlError(
+          transferError.source,
+          transferError.error,
+        );
+      }
+      if (motionRequestError !== null) {
+        return formatMissionControlError(
+          motionRequestError.source,
+          motionRequestError.error,
+        );
+      }
+      if (
+        latestMissionCommand?.phase === "rejected" &&
+        latestMissionCommand.action !== "mission-pause"
+      ) {
+        return formatRejectedMissionCommand(latestMissionCommand);
+      }
+      return null;
+    },
+  );
 
   const formattedCommitUnknownBanner = $derived.by<{
     readonly text: string;
@@ -1012,14 +1217,10 @@
     };
   });
 
-  function allocateTransferToken(
-    vkey: string,
-    kind: "upload" | "clear",
-  ): number {
-    const token = nextTransferToken;
-    nextTransferToken += 1;
-    activeTransferByKey.set(vkey, { token, kind });
-    return token;
+  function clearActiveErrors(vkey: string): void {
+    editErrorByKey.delete(vkey);
+    motionRequestErrorByKey.delete(vkey);
+    resolvedMissionPlanStore.setTransferError(vkey, null);
   }
 
   function handleSurveyParamInput(
@@ -1042,7 +1243,7 @@
       spacingInput: nextSpacing,
       headingInput: nextHeading,
     });
-    errorByKey.delete(activeVkey);
+    clearActiveErrors(activeVkey);
     if (candidateWaypoints.length > 0) {
       onStageCandidate([], null);
     }
@@ -1150,8 +1351,7 @@
     const rawHeading = activeHeadingInput.trim();
     if (rawSpacing.length === 0 || rawHeading.length === 0) {
       onStageCandidate([], null);
-      errorByKey.set(activeVkey, {
-        kind: "validation",
+      editErrorByKey.set(activeVkey, {
         text: "Track spacing and sweep heading are required numeric values. Enter numbers in both fields, then click Generate Sweep.",
       });
       return;
@@ -1165,14 +1365,13 @@
     });
     if (!res.ok) {
       onStageCandidate([], null);
-      errorByKey.set(activeVkey, {
-        kind: "validation",
+      editErrorByKey.set(activeVkey, {
         text: res.message,
         rawTitle: res.code,
       });
       return;
     }
-    errorByKey.delete(activeVkey);
+    clearActiveErrors(activeVkey);
     if (drawActive) {
       onToggleDraw(false);
     }
@@ -1196,35 +1395,44 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const hasSharedStore = Boolean(missionPlanStore);
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
     const itemsSnapshot = [...candidateWaypoints];
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
       items: itemsSnapshot,
     };
-    const token = allocateTransferToken(targetKey, "upload");
-    errorByKey.delete(targetKey);
+    const token = store.beginTransfer(targetKey, "upload");
+    clearActiveErrors(targetKey);
     try {
-      const rawResp = await resolvedClient.uploadMission(req);
+      const rawResp = await client.uploadMission!(req);
       const resp = validateMissionUploadResponse(rawResp, req);
-      if (activeTransferByKey.get(targetKey)?.token !== token) {
+      if (!store.isCurrentTransfer(targetKey, token)) {
         return;
       }
-      const liveVehicle = skgStore.getCommandableVehicle(targetId);
+      const liveVehicle = skg.getCommandableVehicle(targetId);
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
-        transferNoticeByKey.set(
+        store.clearConfirmedUpload(targetKey);
+        store.setAutoReadLatched(targetKey, true);
+        if (!hasSharedStore) {
+          localMissionPlanStore.setCommitted(targetKey, null);
+        }
+        store.setTransferNotice(
           targetKey,
           "Vehicle plan state indeterminate after transfer — re-upload or clear plan to resync",
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "indeterminate",
           count: 0,
         });
         if (!resp.ok) {
-          errorByKey.set(targetKey, {
-            kind: "control",
+          store.setTransferError(targetKey, {
             source: "upload",
             error: resp.error,
           });
@@ -1232,32 +1440,88 @@
         return;
       }
       if (resp.ok) {
-        transferNoticeByKey.delete(targetKey);
-        onCommittedUpdate(targetKey, itemsSnapshot, {
+        store.recordUploadCommitAfter(targetKey, resp.result.commit_after);
+        if (!hasSharedStore) {
+          const nextEntry = {
+            waypoints: itemsSnapshot,
+            commitAfter: resp.result.commit_after,
+            reachedCommitAfter: resp.result.commit_after,
+            source: "upload" as const,
+          };
+          localMissionPlanStore.setCommitted(
+            targetKey,
+            evaluateCommittedMissionEntry(
+              nextEntry,
+              liveVehicle,
+              localMissionPlanStore.getNewestAcceptedObsNs(targetKey),
+            ).keepRoute
+              ? nextEntry
+              : null,
+          );
+        }
+        store.setTransferNotice(targetKey, null);
+        onCommitted(targetKey, itemsSnapshot, {
           kind: "upload",
           count: resp.result.count,
           commitAfter: resp.result.commit_after,
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
-          transferNoticeByKey.set(
+          store.clearConfirmedUpload(targetKey);
+          store.setAutoReadLatched(targetKey, true);
+          if (!hasSharedStore) {
+            localMissionPlanStore.setCommitted(targetKey, null);
+          }
+          store.setTransferNotice(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure — re-upload or clear plan to resync",
           );
-          onCommittedUpdate(targetKey, null, {
+          onCommitted(targetKey, null, {
             kind: "indeterminate",
             count: 0,
           });
         }
-        errorByKey.set(targetKey, {
-          kind: "control",
+        store.setTransferError(targetKey, {
           source: "upload",
           error: resp.error,
         });
       }
     } finally {
-      if (activeTransferByKey.get(targetKey)?.token === token) {
-        activeTransferByKey.delete(targetKey);
+      store.endTransfer(targetKey, token);
+    }
+  }
+
+  async function handleReadPlan(): Promise<void> {
+    if (!commandableVehicle || activeVkey === null || !canReadPlan) {
+      return;
+    }
+    const targetKey = activeVkey;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const hasSharedStore = Boolean(missionPlanStore);
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
+    editErrorByKey.delete(targetKey);
+    await store.downloadPlan({
+      vehicle: commandableVehicle,
+      skgStore: skg,
+      client,
+      manual: true,
+    });
+    if (!hasSharedStore) {
+      const entry = store.getCommitted(targetKey);
+      if (entry !== null) {
+        onCommitted(targetKey, entry.waypoints, {
+          kind: "download",
+          count: entry.waypoints.length,
+          commitAfter: entry.commitAfter,
+          reachedCommitAfter: entry.reachedCommitAfter,
+        });
+      } else {
+        onCommitted(targetKey, null, {
+          kind: "indeterminate",
+          count: 0,
+        });
       }
     }
   }
@@ -1274,33 +1538,40 @@
     const targetKey = activeVkey;
     const targetId = commandableVehicle.id;
     const targetSysId = commandableVehicle.sysid;
+    const preClearMissionObservedAt =
+      commandableVehicle.mission?.missionObservedAt ?? null;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedClient;
+    const skg = skgStore;
+    const onCommitted = onCommittedUpdate;
     const req = {
       sysid: targetSysId,
       ...(isEndpointVehicleKey(targetKey) ? { vehicle_id: targetKey } : {}),
     };
-    const token = allocateTransferToken(targetKey, "clear");
-    errorByKey.delete(targetKey);
+    const token = store.beginTransfer(targetKey, "clear");
+    clearActiveErrors(targetKey);
     try {
-      const rawResp = await resolvedClient.clearMission(req);
+      const rawResp = await client.clearMission!(req);
       const resp = validateMissionClearResponse(rawResp, req);
-      if (activeTransferByKey.get(targetKey)?.token !== token) {
+      if (!store.isCurrentTransfer(targetKey, token)) {
         return;
       }
-      const liveVehicle = skgStore.getCommandableVehicle(targetId);
+      const liveVehicle = skg.getCommandableVehicle(targetId);
       const targetUsable =
         liveVehicle !== null && resolveVehicleKey(liveVehicle) === targetKey;
       if (!targetUsable) {
-        transferNoticeByKey.set(
+        store.clearConfirmedUpload(targetKey);
+        store.setAutoReadLatched(targetKey, true);
+        store.setTransferNotice(
           targetKey,
           "Vehicle plan state indeterminate after transfer — re-upload or clear plan to resync",
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "indeterminate",
           count: 0,
         });
         if (!resp.ok) {
-          errorByKey.set(targetKey, {
-            kind: "control",
+          store.setTransferError(targetKey, {
             source: "clear",
             error: resp.error,
           });
@@ -1308,35 +1579,35 @@
         return;
       }
       if (resp.ok) {
-        transferNoticeByKey.set(
+        store.recordClearConfirmed(
           targetKey,
-          "Vehicle plan cleared (read-back confirmed)",
+          preClearMissionObservedAt,
+          liveVehicle,
         );
-        onCommittedUpdate(targetKey, null, {
+        onCommitted(targetKey, null, {
           kind: "clear",
           count: 0,
         });
       } else {
         if (!isDefinitelyNonMutatingMissionRefusal(resp.error)) {
-          transferNoticeByKey.set(
+          store.clearConfirmedUpload(targetKey);
+          store.setAutoReadLatched(targetKey, true);
+          store.setTransferNotice(
             targetKey,
             "Vehicle plan state indeterminate after transfer failure — re-upload or clear plan to resync",
           );
-          onCommittedUpdate(targetKey, null, {
+          onCommitted(targetKey, null, {
             kind: "indeterminate",
             count: 0,
           });
         }
-        errorByKey.set(targetKey, {
-          kind: "control",
+        store.setTransferError(targetKey, {
           source: "clear",
           error: resp.error,
         });
       }
     } finally {
-      if (activeTransferByKey.get(targetKey)?.token === token) {
-        activeTransferByKey.delete(targetKey);
-      }
+      store.endTransfer(targetKey, token);
     }
   }
 
@@ -1346,25 +1617,64 @@
     if (!commandableVehicle || activeVkey === null) {
       return;
     }
+    if (
+      (action === "mission-pause" && !canPause) ||
+      (action === "mission-start" && !canStart) ||
+      (action === "mission-continue" && !canResume)
+    ) {
+      return;
+    }
+    const targetVehicle = commandableVehicle;
     const targetKey = activeVkey;
-    errorByKey.delete(targetKey);
-    const resp = await actuationController.sendDiscreteCommand(
-      commandableVehicle,
+    const targetId = targetVehicle.id;
+    const ctrl = actuationController;
+    const skg = skgStore;
+    const seq = nextDrawerCommandSeq;
+    nextDrawerCommandSeq += 1;
+    latestDrawerCommandSeqByKey.set(targetKey, seq);
+    if (action === "mission-pause") {
+      latestDrawerPauseSeqByKey.set(targetKey, seq);
+      pauseRequestErrorByKey.delete(targetKey);
+      motionRequestErrorByKey.delete(targetKey);
+    } else {
+      if (!hasInFlightPauseForVehicle) {
+        pauseRequestErrorByKey.delete(targetKey);
+      }
+      clearActiveErrors(targetKey);
+    }
+    const resp = await ctrl.sendDiscreteCommand(
+      targetVehicle,
       action,
       {},
       freshnessContext,
     );
+    if (!latestDrawerCommandSeqByKey.has(targetKey)) {
+      return;
+    }
+    const liveVehicle = skg.getCommandableVehicle(targetId);
+    if (liveVehicle === null || resolveVehicleKey(liveVehicle) !== targetKey) {
+      return;
+    }
     if (!resp.ok) {
-      const existing = errorByKey.get(targetKey);
+      if (action === "mission-pause") {
+        if (
+          latestDrawerPauseSeqByKey.get(targetKey) !== seq ||
+          (latestDrawerCommandSeqByKey.get(targetKey) ?? 0) > seq
+        ) {
+          return;
+        }
+        pauseRequestErrorByKey.set(targetKey, resp.error);
+        motionRequestErrorByKey.delete(targetKey);
+        return;
+      }
       if (
-        action !== "mission-pause" &&
-        existing?.kind === "control" &&
-        existing.source === "mission-pause"
+        (latestDrawerPauseSeqByKey.get(targetKey) ?? 0) > seq ||
+        pauseRequestErrorByKey.has(targetKey) ||
+        (latestDrawerCommandSeqByKey.get(targetKey) ?? 0) > seq
       ) {
         return;
       }
-      errorByKey.set(targetKey, {
-        kind: "control",
+      motionRequestErrorByKey.set(targetKey, {
         source: action,
         error: resp.error,
       });
@@ -1599,17 +1909,30 @@
         aria-label="Stored vehicle plan actions"
       >
         <span class="ms-plan-manage-label">Vehicle Plan</span>
-        <button
-          type="button"
-          class="ms-chip"
-          data-testid="mission-clear-btn"
-          disabled={!canClearPlan}
-          title={clearPlanDisabledReason ?? undefined}
-          aria-describedby={disabledReasonMetadata.idByKey.clear}
-          onclick={handleClearPlan}
-        >
-          {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
-        </button>
+        <div class="ms-btn-row">
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-read-btn"
+            disabled={!canReadPlan}
+            title={readPlanDisabledReason ?? undefined}
+            aria-describedby={disabledReasonMetadata.idByKey.read}
+            onclick={handleReadPlan}
+          >
+            {inFlightTransfer === "download" ? "Reading…" : "Read Plan"}
+          </button>
+          <button
+            type="button"
+            class="ms-chip"
+            data-testid="mission-clear-btn"
+            disabled={!canClearPlan}
+            title={clearPlanDisabledReason ?? undefined}
+            aria-describedby={disabledReasonMetadata.idByKey.clear}
+            onclick={handleClearPlan}
+          >
+            {inFlightTransfer === "clear" ? "Clearing…" : "Clear Plan"}
+          </button>
+        </div>
       </div>
 
       {#if disabledReasonMetadata.groups.length > 0}
@@ -1649,14 +1972,33 @@
         </p>
       {/if}
 
-      {#if activeErrorBanner}
+      {#if activePauseErrorBanner}
         <p
           class="ms-error"
           data-testid="mission-error-banner"
-          title={activeErrorBanner.rawTitle}
+          title={activePauseErrorBanner.rawTitle}
           role="alert"
         >
-          {activeErrorBanner.text}
+          {activePauseErrorBanner.text}
+        </p>
+        {#if activeSecondaryErrorBanner}
+          <p
+            class="ms-error"
+            data-testid="mission-transfer-error-banner"
+            title={activeSecondaryErrorBanner.rawTitle}
+            role="alert"
+          >
+            {activeSecondaryErrorBanner.text}
+          </p>
+        {/if}
+      {:else if activeSecondaryErrorBanner}
+        <p
+          class="ms-error"
+          data-testid="mission-error-banner"
+          title={activeSecondaryErrorBanner.rawTitle}
+          role="alert"
+        >
+          {activeSecondaryErrorBanner.text}
         </p>
       {/if}
 
@@ -1678,7 +2020,7 @@
             disabled={!canDrawArea}
             onclick={() => {
               if (activeVkey !== null) {
-                errorByKey.delete(activeVkey);
+                clearActiveErrors(activeVkey);
               }
               onToggleDraw(!drawActive);
             }}
@@ -1693,7 +2035,7 @@
               (draftVertices.length === 0 && candidateWaypoints.length === 0)}
             onclick={() => {
               if (activeVkey !== null) {
-                errorByKey.delete(activeVkey);
+                clearActiveErrors(activeVkey);
               }
               onClearDraft();
             }}
@@ -1955,11 +2297,19 @@
     color: var(--ui-text-primary, #f1f5f9);
     border: 1px solid var(--ui-border-strong, #475569);
     border-radius: 5px;
+    min-height: 24px;
     padding: 3px 8px;
     font: inherit;
     font-size: var(--ui-type-meta, 12px);
     font-weight: 600;
     cursor: pointer;
+  }
+
+  @media (pointer: coarse), (max-width: 480px) {
+    .ms-chip {
+      min-height: 44px;
+      padding: 6px 10px;
+    }
   }
 
   .ms-primary {
@@ -2042,9 +2392,10 @@
 
   .ms-plan-manage-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
     padding-top: 5px;
     border-top: 1px solid var(--ui-border-subtle, #243248);
   }

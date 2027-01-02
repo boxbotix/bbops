@@ -19,7 +19,11 @@
   import CortexWorkspace from "$lib/components/CortexWorkspace.svelte";
   import FleetFilmstrip from "$lib/components/FleetFilmstrip.svelte";
   import PilotWorkspace from "$lib/components/PilotWorkspace.svelte";
-  import type { ControlClient } from "$lib/control/actuation.svelte";
+  import {
+    type ControlClient,
+    type MissionPlanStore,
+    createMissionPlanStore,
+  } from "$lib/control/actuation.svelte";
   import {
     type GraphSearchClient,
     createGraphSearchClient,
@@ -75,6 +79,7 @@
     searchClient?: GraphSearchClient;
     traceBook?: TelemetryTraceBook;
     diagnosticsDraftStore?: DiagnosticsDraftStore;
+    missionPlanStore?: MissionPlanStore;
     analysisSession?: AnalysisSessionStore;
     filmstripItems?: readonly FilmstripItemView[];
     now?: () => number;
@@ -91,6 +96,7 @@
     searchClient = createGraphSearchClient(),
     traceBook = new TelemetryTraceBook(),
     diagnosticsDraftStore = createDiagnosticsDraftStore(),
+    missionPlanStore = createMissionPlanStore(),
     analysisSession,
     filmstripItems,
     now = () => Date.now(),
@@ -125,6 +131,11 @@
   const resolvedVideoStore = $derived.by(
     () => videoStore ?? getShellVideoStore(),
   );
+
+  $effect(() => missionPlanStore.bindSkgStore(skgStore));
+  $effect(() => {
+    missionPlanStore.reconcileVehicles(skgStore.vehicles);
+  });
 
   let freshnessTick = $state(0);
   const clockNowMs = $derived.by(() => {
@@ -718,6 +729,8 @@
         {skgStore}
         {viewportStore}
         videoStore={resolvedVideoStore}
+        {controlClient}
+        {missionPlanStore}
         {freshnessContext}
         {now}
         {onSyncHash}
@@ -739,6 +752,7 @@
         {viewportStore}
         videoStore={resolvedVideoStore}
         {controlClient}
+        {missionPlanStore}
         {freshnessContext}
         {viewportWidth}
         onActiveControlStateChange={(next) => {

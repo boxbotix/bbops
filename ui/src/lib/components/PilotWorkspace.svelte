@@ -11,7 +11,9 @@
   import {
     type ActuationController,
     type ControlClient,
+    type MissionPlanStore,
     createActuationController,
+    createMissionPlanStore,
   } from "$lib/control/actuation.svelte";
   import { buildStoreVehicleCollisionIndex } from "$lib/hud/store-bindings";
   import {
@@ -58,6 +60,7 @@
     viewportStore: ViewportStore;
     videoStore?: VideoStreamStore;
     controlClient?: ControlClient;
+    missionPlanStore?: MissionPlanStore;
     freshnessContext?: FleetFreshnessContext;
     viewportWidth?: number;
     onActiveControlStateChange?: (
@@ -74,6 +77,7 @@
     viewportStore,
     videoStore,
     controlClient,
+    missionPlanStore,
     freshnessContext,
     viewportWidth,
     onActiveControlStateChange,
@@ -147,6 +151,11 @@
     return ownedController;
   }
   const actuationController = $derived(getActuationController());
+
+  const localMissionPlanStore = createMissionPlanStore();
+  const resolvedMissionPlanStore = $derived(
+    missionPlanStore ?? localMissionPlanStore,
+  );
 
   let localControlState = $state<ActiveVehicleControlPanelState | null>(null);
   function handlePanelControlStateChange(
@@ -607,6 +616,7 @@
           {viewportStore}
           {actuationController}
           {controlClient}
+          missionPlanStore={resolvedMissionPlanStore}
           {freshnessContext}
           {now}
           {onSyncHash}
@@ -626,6 +636,7 @@
           {viewportStore}
           {actuationController}
           {controlClient}
+          missionPlanStore={resolvedMissionPlanStore}
           {freshnessContext}
           videoPrimary={showPilotLiveVideoSurface}
           surfaceSlot={pilotVideoSurfaceSlot}
@@ -682,6 +693,7 @@
         {viewportStore}
         {actuationController}
         {controlClient}
+        missionPlanStore={resolvedMissionPlanStore}
         {freshnessContext}
         videoPrimary={showPilotLiveVideoSurface}
         floatingOverlayInsets={!viewportStore.lightsOut
@@ -776,6 +788,7 @@
           {viewportStore}
           {actuationController}
           {controlClient}
+          missionPlanStore={resolvedMissionPlanStore}
           {freshnessContext}
           videoPrimary={showPilotLiveVideoSurface}
           surfaceSlot={pilotVideoSurfaceSlot}

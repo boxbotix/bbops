@@ -2173,11 +2173,52 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
 
   // spec: cop-ui / Full-stack headless browser COP end-to-end verification and visual legibility
   // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
-  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, active-clear denial, pause, resume, completion, and clear", async ({
+  test("executes 2D convex lawnmower survey mission journey across Quadcopter/tier denials, Rover/SurfaceBoat SITL eligibility, area drawing, upload, #42/#46 progress, mid-run reload route restoration, active-clear denial, pause, resume, completion, and clear", async ({
     copStack,
   }) => {
     test.setTimeout(120_000);
     const { page, info } = copStack;
+
+    let missionDownloadRequests = 0;
+    page.on("request", (req) => {
+      try {
+        if (
+          req.method() === "POST" &&
+          new URL(req.url()).pathname === "/control/mission/download"
+        ) {
+          missionDownloadRequests += 1;
+        }
+      } catch {
+        // Ignore non-URL request events.
+      }
+    });
+
+    const countReachedRoutePixels = async (): Promise<number> =>
+      page.evaluate(() => {
+        const hud =
+          document.querySelector<HTMLCanvasElement>(".safety-hud-canvas");
+        const ctx = hud?.getContext("2d");
+        if (!hud || !ctx || hud.width === 0 || hud.height === 0) {
+          return 0;
+        }
+        const { data } = ctx.getImageData(0, 0, hud.width, hud.height);
+        let hits = 0;
+        for (let i = 0; i + 3 < data.length; i += 4) {
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          const a = data[i + 3] ?? 0;
+          if (
+            a >= 160 &&
+            Math.abs(r - 129) <= 12 &&
+            Math.abs(g - 140) <= 12 &&
+            Math.abs(b - 248) <= 12
+          ) {
+            hits += 1;
+          }
+        }
+        return hits;
+      });
 
     // Independent WGS-84 + half-plane convex-polygon containment oracle (zero survey.ts / ned-grid.ts imports).
     const HARNESS_ORIGIN_LAT_DEG = 37.7749;
@@ -2312,6 +2353,7 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       page.getByTestId("mission-domain-denial-reason"),
     ).toContainText("Quadcopter");
     await expect(page.getByTestId("mission-draw-area-btn")).toBeDisabled();
+    await expect(page.getByTestId("mission-read-btn")).toBeDisabled();
 
     // 2. Rover #2 (default mesh-high-rate): verify explicit sitl-local tier denial.
     await page
@@ -2428,6 +2470,58 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
       "None",
       { timeout: 12_000 },
     );
+    expect(missionDownloadRequests).toBe(0);
+
+    // Switch selection to Quadcopter #1 (retaining #ned=0,0,4,0 for subsequent 4 px/m polygon containment check),
+    // reload mid-run so all in-memory UI route state is lost, confirm zero startup download fan-out while Rover #2
+    // is unselected, then re-select Rover #2 and verify single-shot route restoration + live #42/#46 continuity.
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.quadcopter}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    await page.evaluate(() => {
+      const h = window.location.hash;
+      if (!h.includes("ned=")) {
+        window.history.replaceState(null, "", `${h}&ned=0,0,4,0`);
+      }
+    });
+
+    await page.reload();
+    await expect(page.getByTestId("fleet-nominal-badge")).toHaveText(
+      "FLEET NOMINAL (3)",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("tactical-viewport")).toHaveAttribute(
+      "data-origin-anchored",
+      "true",
+      { timeout: 10_000 },
+    );
+    await expect(panel).toHaveAttribute("data-sysid", "1");
+    expect(missionDownloadRequests).toBe(0);
+    expect(await countReachedRoutePixels()).toBe(0);
+
+    await page
+      .locator(
+        `[data-testid="filmstrip-item"][data-entity-id="${info.vehicles.rover}"]`,
+      )
+      .click();
+    await expect(panel).toHaveAttribute("data-sysid", "2");
+    await page.getByTestId("mission-drawer-toggle").click();
+    await expect(page.getByTestId("mission-drawer")).toBeVisible();
+    await expect(page.getByTestId("mission-transfer-status")).toHaveText(
+      "Restored 4 waypoints from vehicle (read-back confirmed)",
+      { timeout: 10_000 },
+    );
+    await expect(page.getByTestId("mission-state-label")).toHaveText("Active");
+    await expect(page.getByTestId("mission-reached-progress")).not.toHaveText(
+      "None",
+    );
+    await expect
+      .poll(countReachedRoutePixels, { timeout: 5_000 })
+      .toBeGreaterThan(0);
+    expect(missionDownloadRequests).toBe(1);
 
     // Attempting Clear Plan while Active exercises wire 409 MAV_MISSION_DENIED and surfaces plain-English pause-first guidance with raw wire code in title.
     await page.getByTestId("mission-clear-btn").click();
@@ -2478,6 +2572,8 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("mission-reached-progress")).toHaveText(
       "None",
     );
+    await expect.poll(countReachedRoutePixels, { timeout: 5_000 }).toBe(0);
+    expect(missionDownloadRequests).toBe(1);
 
     // 5. Select default-current sitl-local SurfaceBoat #3 ([0.5, 0.0] m/s northward current, zero override),
     //    place near [-1, 29, 0] NED, draw an oblique 10m x 10m rotated convex quadrilateral (all 4 edges non-axis-aligned),
@@ -2564,6 +2660,8 @@ test.describe("Human-operator multi-vehicle Playwright journeys (M5.2 #153)", ()
     await expect(page.getByTestId("hud-readout-gs")).toContainText("0.0 m/s", {
       timeout: 5_000,
     });
+
+    expect(missionDownloadRequests).toBe(1);
 
     assertZeroUnexpectedBrowserErrors(
       copStack.pageErrors,

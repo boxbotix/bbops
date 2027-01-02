@@ -5,6 +5,10 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import TacticalCanvas from "$lib/components/TacticalCanvas.svelte";
+  import type {
+    ControlClient,
+    MissionPlanStore,
+  } from "$lib/control/actuation.svelte";
   import {
     buildStoreVehicleCollisionIndex,
     getTelemetryVehicleKeysForSysId,
@@ -79,6 +83,8 @@
     skgStore: SkgStore;
     viewportStore: ViewportStore;
     videoStore?: VideoStreamStore;
+    controlClient?: ControlClient;
+    missionPlanStore?: MissionPlanStore;
     freshnessContext?: FleetFreshnessContext;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
@@ -95,6 +101,8 @@
     skgStore,
     viewportStore,
     videoStore,
+    controlClient,
+    missionPlanStore,
     freshnessContext,
     now,
     onSyncHash,
@@ -1135,6 +1143,9 @@
       {telemetryStore}
       {skgStore}
       {viewportStore}
+      {controlClient}
+      {missionPlanStore}
+      {freshnessContext}
       freshLoadWidthDeltaPx={freshLoadCanvasFitDelta.widthDeltaPx}
       freshLoadHeightDeltaPx={freshLoadCanvasFitDelta.heightDeltaPx}
       {now}

@@ -21,7 +21,15 @@
   import {
     type ActuationController,
     type ControlClient,
-    parseMissionTimestampNs,
+    type MissionCommittedEntry,
+    type MissionPlanStore,
+    type MissionWireWaypoint,
+    createControlClient,
+    createMissionPlanStore,
+    evaluateCommittedMissionEntry,
+    evaluateMissionFloorAttribution,
+    isVehicle2DSitlMissionEligible,
+    resolveLiveActuationSafety,
   } from "$lib/control/actuation.svelte";
   import {
     ANNOTATION_PALETTE,
@@ -133,6 +141,7 @@
     copilotClient?: CopilotClient;
     actuationController?: ActuationController;
     controlClient?: ControlClient;
+    missionPlanStore?: MissionPlanStore;
     freshnessContext?: FleetFreshnessContext;
     now?: () => number;
     onSyncHash?: (hash: string) => void;
@@ -153,6 +162,7 @@
     copilotClient,
     actuationController,
     controlClient,
+    missionPlanStore,
     freshnessContext,
     now = () => Date.now(),
     onSyncHash,
@@ -268,10 +278,13 @@
   let drawMode = $state<DrawToolMode>("select");
   let draftPoints = $state.raw<readonly GeoCoord[]>([]);
 
-  interface MissionCommittedEntry {
-    readonly waypoints: readonly MissionWaypoint[];
-    readonly commitAfter: string;
-  }
+  const localMissionPlanStore = createMissionPlanStore();
+  const resolvedMissionPlanStore = $derived(
+    missionPlanStore ?? localMissionPlanStore,
+  );
+  const resolvedControlClient = $derived(
+    controlClient ?? createControlClient(),
+  );
 
   const missionDraftByKey = new SvelteMap<string, readonly GeoCoord[]>();
   const missionCandidateByKey = new SvelteMap<
@@ -281,72 +294,6 @@
       readonly meta: MissionCandidateMeta;
     }
   >();
-  const missionCommittedByKey = new SvelteMap<string, MissionCommittedEntry>();
-
-  interface MissionCommittedEvaluation {
-    readonly keepRoute: boolean;
-    readonly attributeProgress: boolean;
-    readonly attributeReached: boolean;
-  }
-
-  function evaluateCommittedMissionEntry(
-    committed: MissionCommittedEntry,
-    vehicle: VehicleEntityState | null,
-  ): MissionCommittedEvaluation {
-    const commitAfterNs = parseMissionTimestampNs(committed.commitAfter);
-    if (commitAfterNs === null) {
-      return {
-        keepRoute: false,
-        attributeProgress: false,
-        attributeReached: false,
-      };
-    }
-    if (!vehicle || vehicle.poisoned || vehicle.mission?.hasMission !== true) {
-      return {
-        keepRoute: true,
-        attributeProgress: false,
-        attributeReached: false,
-      };
-    }
-    const m = vehicle.mission;
-    const obsNs = parseMissionTimestampNs(m.missionObservedAt);
-    const isFresh = obsNs !== null && obsNs >= commitAfterNs;
-    if (!isFresh) {
-      return {
-        keepRoute: true,
-        attributeProgress: false,
-        attributeReached: false,
-      };
-    }
-    if (m.state === "unknown") {
-      return {
-        keepRoute: true,
-        attributeProgress: false,
-        attributeReached: false,
-      };
-    }
-    if (m.state === "no-mission" || m.total !== committed.waypoints.length) {
-      return {
-        keepRoute: false,
-        attributeProgress: false,
-        attributeReached: false,
-      };
-    }
-    const reachedObsNs =
-      m.hasMissionReached === true
-        ? parseMissionTimestampNs(m.missionReachedObservedAt)
-        : null;
-    const isReachedFresh =
-      reachedObsNs !== null &&
-      reachedObsNs >= commitAfterNs &&
-      m.reachedSeq >= 0 &&
-      m.reachedSeq < committed.waypoints.length;
-    return {
-      keepRoute: true,
-      attributeProgress: true,
-      attributeReached: isReachedFresh,
-    };
-  }
 
   const selectedMissionEntity = $derived(
     viewportStore.selectedEntityId
@@ -360,6 +307,23 @@
     selectedCommandableMissionVehicle
       ? resolveVehicleKey(selectedCommandableMissionVehicle)
       : null,
+  );
+  const selectedMissionLiveSafety = $derived(
+    selectedCommandableMissionVehicle
+      ? resolveLiveActuationSafety(
+          selectedCommandableMissionVehicle,
+          telemetryStore,
+          skgStore,
+          freshnessContext,
+          now(),
+        )
+      : null,
+  );
+  const selectedMissionEligible = $derived(
+    isVehicle2DSitlMissionEligible(
+      selectedCommandableMissionVehicle,
+      selectedMissionLiveSafety?.linkTier ?? null,
+    ),
   );
   const activeMissionDraftVertices = $derived(
     activeMissionVkey !== null
@@ -375,13 +339,14 @@
     if (activeMissionVkey === null) {
       return null;
     }
-    const entry = missionCommittedByKey.get(activeMissionVkey) ?? null;
+    const entry = resolvedMissionPlanStore.getCommitted(activeMissionVkey);
     if (entry === null) {
       return null;
     }
     const evalRes = evaluateCommittedMissionEntry(
       entry,
       selectedCommandableMissionVehicle,
+      resolvedMissionPlanStore.getNewestAcceptedObsNs(activeMissionVkey),
     );
     if (!evalRes.keepRoute) {
       return null;
@@ -395,14 +360,22 @@
   const activeMissionCommitted = $derived(
     activeMissionEvaluation?.entry ?? null,
   );
+  const activeMissionFloorAttribution = $derived(
+    activeMissionVkey !== null
+      ? evaluateMissionFloorAttribution(
+          selectedCommandableMissionVehicle,
+          resolvedMissionPlanStore.getKnownFloors(activeMissionVkey),
+        )
+      : { attributeProgress: true, attributeReached: true },
+  );
   const activeMissionProgressAttributed = $derived(
     activeMissionEvaluation === null
-      ? true
+      ? activeMissionFloorAttribution.attributeProgress
       : activeMissionEvaluation.attributeProgress,
   );
   const activeMissionReachedAttributed = $derived(
     activeMissionEvaluation === null
-      ? true
+      ? activeMissionFloorAttribution.attributeReached
       : activeMissionEvaluation.attributeReached,
   );
 
@@ -412,17 +385,14 @@
     }
   });
 
+  $effect(() => resolvedMissionPlanStore.bindSkgStore(skgStore));
+
   $effect(() => {
+    const vehicles = skgStore.vehicles;
+    resolvedMissionPlanStore.reconcileVehicles(vehicles);
     const liveKeys = new SvelteSet<string>();
-    for (const v of skgStore.vehicles) {
-      const vkey = resolveVehicleKey(v);
-      liveKeys.add(vkey);
-      const committed = missionCommittedByKey.get(vkey);
-      if (committed !== undefined && !v.poisoned) {
-        if (!evaluateCommittedMissionEntry(committed, v).keepRoute) {
-          missionCommittedByKey.delete(vkey);
-        }
-      }
+    for (const v of vehicles) {
+      liveKeys.add(resolveVehicleKey(v));
     }
     for (const key of missionDraftByKey.keys()) {
       if (!liveKeys.has(key)) {
@@ -434,11 +404,28 @@
         missionCandidateByKey.delete(key);
       }
     }
-    for (const key of missionCommittedByKey.keys()) {
-      if (!liveKeys.has(key)) {
-        missionCommittedByKey.delete(key);
-      }
+  });
+
+  $effect(() => {
+    const veh = selectedCommandableMissionVehicle;
+    const vkey = activeMissionVkey;
+    const store = resolvedMissionPlanStore;
+    const client = resolvedControlClient;
+    if (
+      veh === null ||
+      vkey === null ||
+      !selectedMissionEligible ||
+      typeof client.downloadMission !== "function" ||
+      !store.canAutoRead(veh)
+    ) {
+      return;
     }
+    void store.downloadPlan({
+      vehicle: veh,
+      skgStore,
+      client,
+      manual: false,
+    });
   });
   let opticsOverlayActive = $state(false);
   let opticsSourceIsSurfaceCanvas = $state(false);
@@ -2174,7 +2161,7 @@
     drawAnnotationsOverlay(ctx);
 
     function drawMissionOverlay(ctx2d: CanvasRenderingContext2D): void {
-      if (actuationController === undefined || activeMissionVkey === null) {
+      if (activeMissionVkey === null) {
         return;
       }
       // Strictly non-safety cyan/indigo/violet hues (#ef4444/#f59e0b/#22c55e banned).
@@ -2190,7 +2177,11 @@
       ): p is { x: number; y: number; visible: boolean } =>
         p !== null && Number.isFinite(p.x) && Number.isFinite(p.y);
 
-      if (missionDrawerOpen && activeMissionDraftVertices.length > 0) {
+      if (
+        actuationController !== undefined &&
+        missionDrawerOpen &&
+        activeMissionDraftVertices.length > 0
+      ) {
         const draftPts = activeMissionDraftVertices.map((pt) =>
           projectGeoLonLat(pt.lon, pt.lat),
         );
@@ -2229,6 +2220,7 @@
       }
 
       if (
+        actuationController !== undefined &&
         missionDrawerOpen &&
         activeMissionCandidate !== null &&
         activeMissionCandidate.waypoints.length > 0
@@ -3063,9 +3055,9 @@
             skgStore.annotations.length > 0) ||
           (drawMode !== "select" && draftPoints.length > 0);
         const hasMissionDraw =
-          actuationController !== undefined &&
           activeMissionVkey !== null &&
-          ((missionDrawerOpen &&
+          ((actuationController !== undefined &&
+            missionDrawerOpen &&
             (activeMissionDraftVertices.length > 0 ||
               (activeMissionCandidate?.waypoints.length ?? 0) > 0)) ||
             (viewportStore.isLayerVisible("vehicles") &&
@@ -4134,6 +4126,7 @@
         {skgStore}
         {actuationController}
         {controlClient}
+        missionPlanStore={resolvedMissionPlanStore}
         {freshnessContext}
         {originAnchored}
         drawActive={missionDrawActive}
@@ -4141,6 +4134,7 @@
         candidateWaypoints={activeMissionCandidate?.waypoints ?? []}
         candidateMeta={activeMissionCandidate?.meta ?? null}
         committedWaypoints={activeMissionCommitted?.waypoints ?? null}
+        committedSource={activeMissionCommitted?.source ?? "upload"}
         committedProgressAttributed={activeMissionProgressAttributed}
         committedReachedAttributed={activeMissionReachedAttributed}
         onToggleDraw={(next) => {
@@ -4165,7 +4159,7 @@
         }}
         onCommittedUpdate={(
           vkey: string,
-          waypoints: readonly MissionWaypoint[] | null,
+          waypoints: readonly MissionWireWaypoint[] | null,
           meta: MissionCommittedUpdateMeta,
         ) => {
           if (
@@ -4179,18 +4173,24 @@
             const nextEntry: MissionCommittedEntry = {
               waypoints,
               commitAfter: meta.commitAfter,
+              reachedCommitAfter: meta.reachedCommitAfter ?? meta.commitAfter,
+              source: meta.kind === "download" ? "download" : "upload",
             };
             if (
               liveVeh !== null &&
               !liveVeh.poisoned &&
-              evaluateCommittedMissionEntry(nextEntry, liveVeh).keepRoute
+              evaluateCommittedMissionEntry(
+                nextEntry,
+                liveVeh,
+                resolvedMissionPlanStore.getNewestAcceptedObsNs(vkey),
+              ).keepRoute
             ) {
-              missionCommittedByKey.set(vkey, nextEntry);
+              resolvedMissionPlanStore.setCommitted(vkey, nextEntry);
             } else {
-              missionCommittedByKey.delete(vkey);
+              resolvedMissionPlanStore.setCommitted(vkey, null);
             }
           } else {
-            missionCommittedByKey.delete(vkey);
+            resolvedMissionPlanStore.setCommitted(vkey, null);
           }
         }}
         onClose={closeMissionDrawer}

@@ -28,10 +28,16 @@ import {
   type ControlAuthority,
   type LinkTier,
   MAX_TRACKED_VEHICLE_KEYS,
+  resolveVehicleKey,
 } from "../uxs";
 import { handleViewportHotkey } from "../viewport/hotkeys";
 import {
   COMMIT_UNKNOWN_BANNER_TEXT,
+  CONTROL_MISSION_DOWNLOAD_PATH,
+  MAX_MISSION_LAT_E7,
+  MAX_MISSION_LON_E7,
+  MIN_MISSION_LAT_E7,
+  MIN_MISSION_LON_E7,
   type ControlClient,
   type ControlCommandRequest,
   type ControlCommandWireResult,
@@ -40,12 +46,17 @@ import {
   type ControlTeleopRequest,
   type DiscreteCommandAction,
   type DiscreteCommandPhase,
+  buildRestoredMissionEntry,
   createActuationController,
   createControlClient,
+  createMissionPlanStore,
+  evaluateCommittedMissionEntry,
+  evaluateMissionFloorAttribution,
   extractLatestVehicleCommand,
   isDefinitelyNonMutatingMissionRefusal,
   parseMissionTimestampNs,
   resolveLiveActuationSafety,
+  validateMissionDownloadResponse,
 } from "./actuation.svelte";
 
 const realPerfNow = performance.now.bind(performance);
@@ -13729,6 +13740,824 @@ describe("M3.1 Actuation Client, Controller & ControlPanel (OQ2 + OQ3 Option A)"
         telemetryStore.disconnect();
         skgStore.disconnect();
       }
+    }
+  });
+
+  // spec: cop-ui / Convex boustrophedon survey generation, 2D SITL mission planning drawer, and live progress overlay
+  it("validates POST /control/mission/download wire identity, 0..=128 sequential waypoints, inclusive [-900000000,900000000] / [-1800000000,1800000000] lat_e7/lon_e7 bounds, and restored-route freshness floors", async () => {
+    const recordedCalls: Array<{
+      readonly url: string;
+      readonly method: string;
+      readonly body: unknown;
+    }> = [];
+    let nextStatus = 200;
+    let nextBodyText = "";
+
+    const client = createControlClient({
+      baseUrl: "http://127.0.0.1:18080",
+      fetchImpl: (async (input, init) => {
+        recordedCalls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          body:
+            typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+        });
+        return new Response(nextBodyText, {
+          status: nextStatus,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+
+    const vkeyA = "v4-127-0-0-1-p14561-s2";
+    const reqA = { sysid: 2, vehicle_id: vkeyA } as const;
+
+    // 1. Empty store (count = 0, items = []) round-trips cleanly.
+    nextStatus = 200;
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        entity_id: `boxbotix.local.robotics.uxs.vehicle.${vkeyA}`,
+        endpoint: "127.0.0.1:14561",
+        sysid: 2,
+        count: 0,
+        items: [],
+      },
+    });
+    const emptyResp = await client.downloadMission!(reqA);
+    expect(recordedCalls.at(-1)).toEqual({
+      url: `http://127.0.0.1:18080${CONTROL_MISSION_DOWNLOAD_PATH}`,
+      method: "POST",
+      body: reqA,
+    });
+    expect(emptyResp).toEqual({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        entity_id: `boxbotix.local.robotics.uxs.vehicle.${vkeyA}`,
+        endpoint: "127.0.0.1:14561",
+        sysid: 2,
+        count: 0,
+        items: [],
+      },
+    });
+
+    // 2. Exact inclusive lat_e7 / lon_e7 endpoints (-900000000, 900000000, -1800000000, 1800000000),
+    //    both supported coordinate frames, Go omitempty accept_radius_m, [0.5, 50.0] accept_radius_m bounds,
+    //    and null / finite yaw_deg succeed.
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 2,
+        items: [
+          {
+            seq: 0,
+            frame: "global-relative-alt-int",
+            lat_e7: MIN_MISSION_LAT_E7,
+            lon_e7: MIN_MISSION_LON_E7,
+            alt_m: 0,
+            yaw_deg: null, // accept_radius_m omitted as Go json:",omitempty" emits for 0
+          },
+          {
+            seq: 1,
+            frame: "global-int",
+            lat_e7: MAX_MISSION_LAT_E7,
+            lon_e7: MAX_MISSION_LON_E7,
+            alt_m: 12.5,
+            accept_radius_m: 50,
+            yaw_deg: -180,
+          },
+        ],
+      },
+    });
+    const boundaryOkResp = await client.downloadMission!(reqA);
+    expect(boundaryOkResp).toEqual({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 2,
+        items: [
+          {
+            seq: 0,
+            frame: "global-relative-alt-int",
+            lat_e7: -900_000_000,
+            lon_e7: -1_800_000_000,
+            alt_m: 0,
+            accept_radius_m: 0,
+            yaw_deg: null,
+          },
+          {
+            seq: 1,
+            frame: "global-int",
+            lat_e7: 900_000_000,
+            lon_e7: 1_800_000_000,
+            alt_m: 12.5,
+            accept_radius_m: 50,
+            yaw_deg: -180,
+          },
+        ],
+      },
+    });
+
+    // Also verify accept_radius_m = 0.5 lower positive bound and 128-item capacity ceiling.
+    const maxCapItems = Array.from({ length: 128 }, (_, idx) => ({
+      seq: idx,
+      frame: "global-relative-alt-int" as const,
+      lat_e7: 377_749_000 + idx,
+      lon_e7: -1_224_194_000 + idx,
+      alt_m: 0,
+      accept_radius_m: idx === 0 ? 0.5 : 0,
+      yaw_deg: idx % 2 === 0 ? null : 90,
+    }));
+    nextBodyText = JSON.stringify({
+      ok: true,
+      result: {
+        vehicle_id: vkeyA,
+        sysid: 2,
+        count: 128,
+        items: maxCapItems,
+      },
+    });
+    const maxCapResp = await client.downloadMission!(reqA);
+    expect(maxCapResp.ok).toBe(true);
+    if (maxCapResp.ok) {
+      expect(maxCapResp.result.count).toBe(128);
+      expect(maxCapResp.result.items).toHaveLength(128);
+    }
+
+    // 3. One unit outside each geographic limit (-900000001, 900000001, -1800000001, 1800000001),
+    //    fractional coordinates, count > 128, mismatched count/items, non-sequential seq,
+    //    unsupported frame, bad accept_radius_m / yaw_deg, wrong peer identity, and truncated 200 fail closed (502).
+    const baseValidWp = {
+      seq: 0,
+      frame: "global-relative-alt-int",
+      lat_e7: 377_749_000,
+      lon_e7: -1_224_194_000,
+      alt_m: 0,
+      accept_radius_m: 0,
+      yaw_deg: null,
+    };
+    const badDownloadBodies: readonly string[] = [
+      "{truncated",
+      JSON.stringify({ ok: true }),
+      JSON.stringify({
+        ok: true,
+        result: { sysid: 2, count: 0, items: [] }, // missing endpoint vehicle_id
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: "v4-127-0-0-1-p14562-s2",
+          sysid: 2,
+          count: 0,
+          items: [],
+        }, // wrong colliding peer
+      }),
+      JSON.stringify({
+        ok: true,
+        result: { vehicle_id: vkeyA, sysid: 2, count: -1, items: [] },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 129,
+          items: Array.from({ length: 129 }, (_, idx) => ({
+            ...baseValidWp,
+            seq: idx,
+          })),
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 2,
+          items: [baseValidWp],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, seq: 1 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, frame: "local-ned" }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: MIN_MISSION_LAT_E7 - 1 }], // -900000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: MAX_MISSION_LAT_E7 + 1 }], // 900000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lon_e7: MIN_MISSION_LON_E7 - 1 }], // -1800000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lon_e7: MAX_MISSION_LON_E7 + 1 }], // 1800000001
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, lat_e7: 377_749_000.5 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, accept_radius_m: 0.49 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, accept_radius_m: 50.01 }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [{ ...baseValidWp, yaw_deg: "north" }],
+        },
+      }),
+      JSON.stringify({
+        ok: true,
+        result: {
+          vehicle_id: vkeyA,
+          sysid: 2,
+          count: 1,
+          items: [
+            {
+              seq: 0,
+              frame: "global-relative-alt-int",
+              lat_e7: 377_749_000,
+              lon_e7: -1_224_194_000,
+              alt_m: 0,
+            }, // missing yaw_deg (undefined instead of null/number)
+          ],
+        },
+      }),
+    ];
+
+    for (const badBody of badDownloadBodies) {
+      nextStatus = 200;
+      nextBodyText = badBody;
+      const resp = await client.downloadMission!(reqA);
+      expect(resp).toMatchObject({
+        ok: false,
+        error: { code: "malformed_response", status: 502 },
+      });
+    }
+
+    // Direct validateMissionDownloadResponse check on synthetic 200 failure envelope.
+    expect(
+      validateMissionDownloadResponse(
+        {
+          ok: false,
+          error: { code: "http_200", message: "empty", status: 200 },
+        },
+        reqA,
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "malformed_response", status: 502 },
+    });
+
+    // 4. Restored-route freshness floor derivation across paused (reachedObs < missionObs),
+    //    not-started (withholds pre-ready reachedseq), and mismatched-total SKG lag.
+    const twoWps = boundaryOkResp.ok ? boundaryOkResp.result.items : [];
+    expect(twoWps).toHaveLength(2);
+
+    const skgRig = new MockWebSocketRig();
+    const skgStore = createSkgStore({
+      url: "ws://127.0.0.1:18082/ws",
+      createSocket: skgRig.createSocket,
+    });
+    skgStore.connect();
+    skgRig.latest.serverOpen();
+
+    const putMissionEntity = (
+      rev: number,
+      state: string,
+      seq: number,
+      total: number,
+      obsIso: string,
+      reachedSeq?: number,
+      reachedIso?: string,
+    ): VehicleEntityState => {
+      const base = buildVehicleStoredPayload(
+        2,
+        {
+          "uxs.domain.kind": "rover",
+          "uxs.link.tier": "sitl-local",
+          "uxs.mission.state": state,
+          "uxs.mission.seq": seq,
+          "uxs.mission.total": total,
+          ...(reachedSeq !== undefined
+            ? { "uxs.mission.reachedseq": reachedSeq }
+            : {}),
+        },
+        { vehicleKey: vkeyA, observedAt: obsIso },
+      );
+      const patchedTriples = base.triples.map((t) => {
+        if (t.predicate === "uxs.mission.reachedseq" && reachedIso) {
+          return { ...t, timestamp: reachedIso };
+        }
+        if (t.predicate.startsWith("uxs.mission.")) {
+          return { ...t, timestamp: obsIso };
+        }
+        return t;
+      });
+      skgRig.latest.serverMessage(
+        JSON.stringify({
+          type: "put",
+          bucket: "ENTITY_STATES",
+          key: base.id,
+          revision: rev,
+          payload: { ...base, triples: patchedTriples },
+        }),
+      );
+      if (rev === 1) {
+        skgRig.latest.serverMessage(
+          JSON.stringify({
+            type: "synced",
+            bucket: "ENTITY_STATES",
+            revision: rev,
+          }),
+        );
+      }
+      return skgStore.getCommandableVehicle(base.id)!;
+    };
+
+    try {
+      // (a) Paused where #46 reached WP 1 at .100Z BEFORE #42 paused at .250Z (first-read session without upload floors): both attribute!
+      const pausedVeh = putMissionEntity(
+        1,
+        "paused",
+        1,
+        2,
+        "2026-12-31T12:00:10.250000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const pausedEntry = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        pausedVeh.mission,
+      );
+      expect(pausedEntry).not.toBeNull();
+      expect(pausedEntry!.commitAfter).toBe("2026-12-31T12:00:10.250000000Z");
+      expect(pausedEntry!.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      expect(evaluateCommittedMissionEntry(pausedEntry!, pausedVeh)).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: true,
+      });
+
+      // (b) Ready ("not-started") with stale pre-ready reachedseq at .100Z withholds reached attribution!
+      const readyVeh = putMissionEntity(
+        2,
+        "not-started",
+        0,
+        2,
+        "2026-12-31T12:00:12.000000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const readyEntry = buildRestoredMissionEntry(
+        twoWps,
+        readyVeh.mission,
+        readyVeh.mission,
+      );
+      expect(readyEntry).not.toBeNull();
+      expect(evaluateCommittedMissionEntry(readyEntry!, readyVeh)).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: false,
+      });
+
+      // (c) Independent lower-bound preservation across route refreshes:
+      //     (c1) Both #42 and #46 stale (< upload floor .500Z): clamps both floors to .500Z and withholds both!
+      const uploadFloorNs = parseMissionTimestampNs(
+        "2026-12-31T12:00:15.500000000Z",
+      )!;
+      const bothStaleRefresh = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        pausedVeh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(bothStaleRefresh.commitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(bothStaleRefresh.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(
+        evaluateCommittedMissionEntry(bothStaleRefresh, pausedVeh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: false,
+        attributeReached: false,
+      });
+
+      //     (c2) Fresh Active #42 (.800Z > .500Z) with stale #46 (.100Z < .500Z):
+      //          attributes #42 while clamping #46 floor at .500Z independently!
+      const fresh42Stale46Veh = putMissionEntity(
+        3,
+        "active",
+        1,
+        2,
+        "2026-12-31T12:00:15.800000000Z",
+        0,
+        "2026-12-31T12:00:08.100000000Z",
+      );
+      const splitRefresh = buildRestoredMissionEntry(
+        twoWps,
+        fresh42Stale46Veh.mission,
+        fresh42Stale46Veh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(splitRefresh.commitAfter).toBe("2026-12-31T12:00:15.800000000Z");
+      expect(splitRefresh.reachedCommitAfter).toBe(
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      expect(
+        evaluateCommittedMissionEntry(splitRefresh, fresh42Stale46Veh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: false,
+      });
+
+      //     (c3) Equality at the upload boundary (#42 === .500Z and #46 === .500Z): both attribute!
+      const boundaryEqVeh = putMissionEntity(
+        4,
+        "active",
+        1,
+        2,
+        "2026-12-31T12:00:15.500000000Z",
+        0,
+        "2026-12-31T12:00:15.500000000Z",
+      );
+      const boundaryEqRefresh = buildRestoredMissionEntry(
+        twoWps,
+        boundaryEqVeh.mission,
+        boundaryEqVeh.mission,
+        { progressFloorNs: uploadFloorNs, reachedFloorNs: uploadFloorNs },
+      )!;
+      expect(
+        evaluateCommittedMissionEntry(boundaryEqRefresh, boundaryEqVeh),
+      ).toEqual({
+        keepRoute: true,
+        attributeProgress: true,
+        attributeReached: true,
+      });
+
+      // (d) Mismatched SKG total or no-mission fails closed (returns null so cleared/mismatched plans are never republished).
+      const stale6Veh = putMissionEntity(
+        5,
+        "active",
+        4,
+        6,
+        "2026-12-31T12:00:20.500000000Z",
+        3,
+        "2026-12-31T12:00:20.400000000Z",
+      );
+      expect(
+        buildRestoredMissionEntry(twoWps, stale6Veh.mission, stale6Veh.mission),
+      ).toBeNull();
+      const clearedVeh = putMissionEntity(
+        6,
+        "no-mission",
+        0,
+        65535,
+        "2026-12-31T12:00:21.000000000Z",
+      );
+      expect(
+        buildRestoredMissionEntry(
+          twoWps,
+          clearedVeh.mission,
+          clearedVeh.mission,
+        ),
+      ).toBeNull();
+
+      // (e) Floor-only attribution without committed geometry (evaluateMissionFloorAttribution)
+      //     and mid-flight stale no-mission replay protection on buildRestoredMissionEntry:
+      expect(
+        evaluateMissionFloorAttribution(pausedVeh, {
+          progressFloorNs: null,
+          reachedFloorNs: null,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: true,
+      });
+      expect(
+        evaluateMissionFloorAttribution(readyVeh, {
+          progressFloorNs: null,
+          reachedFloorNs: null,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: false,
+      });
+      expect(
+        evaluateMissionFloorAttribution(pausedVeh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: false,
+        attributeReached: false,
+      });
+      expect(
+        evaluateMissionFloorAttribution(fresh42Stale46Veh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: true,
+        attributeReached: false,
+      });
+      const stale42Fresh46Veh = putMissionEntity(
+        7,
+        "paused",
+        1,
+        2,
+        "2026-12-31T12:00:10.250000000Z",
+        0,
+        "2026-12-31T12:00:15.800000000Z",
+      );
+      expect(
+        evaluateMissionFloorAttribution(stale42Fresh46Veh, {
+          progressFloorNs: uploadFloorNs,
+          reachedFloorNs: uploadFloorNs,
+        }),
+      ).toEqual({
+        attributeProgress: false,
+        attributeReached: true,
+      });
+      const stalePreEpisodeNoMissionVeh = putMissionEntity(
+        8,
+        "no-mission",
+        0,
+        65535,
+        "2026-12-31T12:00:00.000000000Z",
+      );
+      const midFlightStaleReplayEntry = buildRestoredMissionEntry(
+        twoWps,
+        pausedVeh.mission,
+        stalePreEpisodeNoMissionVeh.mission,
+      );
+      expect(midFlightStaleReplayEntry).not.toBeNull();
+      expect(midFlightStaleReplayEntry!.commitAfter).toBe(
+        "2026-12-31T12:00:10.250000000Z",
+      );
+
+      // (f) MissionPlanStore rejects stale pre-episode no-mission replay across failed and succeeded reads
+      //     with zero local upload, while accepting a genuinely newer clear:
+      const planStore = createMissionPlanStore();
+      const unbindSkg = planStore.bindSkgStore(skgStore);
+      try {
+        const v0 = putMissionEntity(
+          9,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:00.000000000Z",
+        );
+        const v10 = putMissionEntity(
+          10,
+          "paused",
+          1,
+          2,
+          "2026-12-31T12:00:10.000000000Z",
+          0,
+          "2026-12-31T12:00:08.000000000Z",
+        );
+        expect(planStore.canAutoRead(v10)).toBe(true);
+        let dlCount = 0;
+        await planStore.downloadPlan({
+          vehicle: v10,
+          skgStore,
+          manual: false,
+          client: {
+            submitCommand: async () => {
+              throw new Error("unexpected submitCommand");
+            },
+            submitTeleop: async () => {
+              throw new Error("unexpected submitTeleop");
+            },
+            downloadMission: async () => {
+              dlCount += 1;
+              return {
+                ok: false,
+                error: {
+                  code: "mission_commit_unknown",
+                  message: "download timeout",
+                  status: 504,
+                },
+              };
+            },
+          },
+        });
+        const v10Key = resolveVehicleKey(v10);
+        expect(dlCount).toBe(1);
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.getTransferError(v10Key)?.error.code).toBe(
+          "mission_commit_unknown",
+        );
+
+        // Replay t=0 no-mission at higher revision (11), then t=10 paused at revision (12):
+        putMissionEntity(
+          11,
+          "no-mission",
+          0,
+          65535,
+          v0.mission!.missionObservedAt!,
+        );
+        const v10Replayed = putMissionEntity(
+          12,
+          "paused",
+          1,
+          2,
+          "2026-12-31T12:00:10.000000000Z",
+          0,
+          "2026-12-31T12:00:08.000000000Z",
+        );
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.canAutoRead(v10Replayed)).toBe(false);
+        expect(planStore.getTransferError(v10Key)?.error.code).toBe(
+          "mission_commit_unknown",
+        );
+
+        // Genuinely newer clear at t=20 resets the episode and allows one read for t=30 plan:
+        putMissionEntity(
+          13,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:20.000000000Z",
+        );
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(false);
+        expect(planStore.getTransferError(v10Key)?.error.code ?? null).toBe(
+          null,
+        );
+        const v30 = putMissionEntity(
+          14,
+          "paused",
+          0,
+          2,
+          "2026-12-31T12:00:30.000000000Z",
+        );
+        expect(planStore.canAutoRead(v30)).toBe(true);
+
+        // (g) Round-3 newestAcceptedObsNs monotonic episode freshness (t=10 -> t=30 -> stale t=20 vs equal-time t=30 tie)
+        //     and explicit hasConfirmedUpload lifecycle:
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+        await planStore.downloadPlan({
+          vehicle: v30,
+          skgStore,
+          manual: false,
+          client: {
+            submitCommand: async () => {
+              throw new Error("unexpected submitCommand");
+            },
+            submitTeleop: async () => {
+              throw new Error("unexpected submitTeleop");
+            },
+            downloadMission: async () => ({
+              ok: true,
+              result: {
+                sysid: 2,
+                vehicle_id: v10Key,
+                count: twoWps.length,
+                items: twoWps,
+              },
+            }),
+          },
+        });
+        expect(planStore.getCommitted(v10Key)?.waypoints).toEqual(twoWps);
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+
+        const v50Active = putMissionEntity(
+          15,
+          "active",
+          1,
+          2,
+          "2026-12-31T12:00:50.000000000Z",
+        );
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:00:50.000000000Z"),
+        );
+
+        // Stale no-mission at t=30 and t=40 (< t=50) MUST NOT delete established route or lower newestAcceptedObsNs:
+        putMissionEntity(
+          16,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:30.000000000Z",
+        );
+        putMissionEntity(
+          17,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:40.000000000Z",
+        );
+        expect(planStore.getCommitted(v10Key)?.waypoints).toEqual(twoWps);
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(true);
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:00:50.000000000Z"),
+        );
+
+        // Equal-timestamp tie at t=50 (higher KV revision) is a real clear ending the episode:
+        putMissionEntity(
+          18,
+          "no-mission",
+          0,
+          65535,
+          "2026-12-31T12:00:50.000000000Z",
+        );
+        expect(planStore.getCommitted(v10Key)).toBeNull();
+        expect(planStore.isAutoReadLatched(v10Key)).toBe(false);
+
+        // Confirmed upload sets hasConfirmedUpload=true; confirmed clear removes it and sets newestAcceptedObsNs to preClear + 1n:
+        planStore.recordUploadCommitAfter(
+          v10Key,
+          "2026-12-31T12:01:00.000000000Z",
+        );
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(true);
+        planStore.recordClearConfirmed(
+          v10Key,
+          "2026-12-31T12:01:00.000000000Z",
+          v50Active,
+        );
+        expect(planStore.hasConfirmedUpload(v10Key)).toBe(false);
+        expect(planStore.getNewestAcceptedObsNs(v10Key)).toBe(
+          parseMissionTimestampNs("2026-12-31T12:01:00.000000000Z")! + 1n,
+        );
+      } finally {
+        unbindSkg();
+      }
+    } finally {
+      skgStore.disconnect();
     }
   });
 });
