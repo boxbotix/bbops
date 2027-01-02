@@ -259,7 +259,6 @@ func TestMissionPreValidationSafetyGatesAndNonBlockingTransferSlot(t *testing.T)
 				SessionGen:  1,
 				PeerAddr:    loopPeer,
 				SysID:       2,
-				Seq:         11,
 				LinkEpoch:   1,
 				PacketOrder: 11,
 				Message: mavcodec.MissionCount{
@@ -4634,7 +4633,7 @@ func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *tes
 		curTgt4s, _ := tracker.ActuationTarget(2)
 		directOp := newMissionTransferOp(vkey, 2, curTgt4s.SessionGen, normalizeControlPeer(curTgt4s.PeerAddr))
 		beforeDirect := len(proxy.sentSnapshot())
-		_, directCountErr := svc.requestAttributableCount(ctx, directOp)
+		_, _, directCountErr := svc.requestAttributableReply(ctx, directOp, -1)
 		if len(proxy.sentSnapshot()) != beforeDirect {
 			t.Fatalf("direct requestAttributableCount at +4 s sent %d UDP frames, want 0", len(proxy.sentSnapshot())-beforeDirect)
 		}
@@ -4716,7 +4715,7 @@ func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *tes
 
 		// 1. Time out requestAttributableItem(seq=1) once so hasUnansweredSignedItem[1] latches at outTs = 10,100.
 		op := newMissionTransferOp(vkey, 2, 1, peer)
-		if _, err := svc.requestAttributableItem(context.Background(), op, 1); err == nil {
+		if _, _, err := svc.requestAttributableReply(context.Background(), op, 1); err == nil {
 			t.Fatal("expected unanswered signed #51(1) step to time out")
 		}
 		svc.mu.Lock()
@@ -4739,7 +4738,7 @@ func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *tes
 			inSigTs.Store(probe.inTs)
 			setTarget()
 			before := sentCount.Load()
-			_, itemErr := svc.requestAttributableItem(context.Background(), op, 1)
+			_, _, itemErr := svc.requestAttributableReply(context.Background(), op, 1)
 			if got := sentCount.Load() - before; got != 0 {
 				t.Fatalf("inTs=%d refused requestAttributableItem sent %d UDP frames, want 0", probe.inTs, got)
 			}
@@ -4778,7 +4777,7 @@ func TestSignedMissionRefusedCountAndItemSendZeroUDPAndDoNotExtendLockout(t *tes
 				})
 			}
 		})
-		gotItem, recErr := svc.requestAttributableItem(context.Background(), op, 1)
+		_, gotItem, recErr := svc.requestAttributableReply(context.Background(), op, 1)
 		svc.mu.Lock()
 		delete(svc.activeMissions, vkey)
 		svc.mu.Unlock()

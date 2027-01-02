@@ -1,7 +1,59 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 boxbotix
 
+import type { Locator } from "@playwright/test";
 import { expect, test } from "./fixtures";
+
+async function readCurrentCommandId(
+  cmdStatus: Locator,
+): Promise<string | null> {
+  if ((await cmdStatus.count()) === 0) {
+    return null;
+  }
+  return await cmdStatus.getAttribute("data-command-id");
+}
+
+async function awaitConfirmedCommand(
+  cmdStatus: Locator,
+  priorCommandId: string | null,
+  seenCommandIds: Set<string>,
+  expectedAction: string,
+  timeout = 10_000,
+): Promise<string> {
+  const escapedAction = expectedAction.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const actionScopedStatus = cmdStatus.filter({
+    has: cmdStatus.page().locator(".cmd-action", {
+      hasText: new RegExp(`^\\s*${escapedAction}\\s*$`),
+    }),
+  });
+  let settledId: string | null = null;
+  await expect
+    .poll(
+      async () => {
+        if ((await actionScopedStatus.count()) === 0) {
+          return "missing";
+        }
+        const id = await actionScopedStatus.getAttribute("data-command-id");
+        if (!id || id === priorCommandId || seenCommandIds.has(id)) {
+          return "waiting-new-id";
+        }
+        const phase = await actionScopedStatus.getAttribute("data-phase");
+        if (!phase || phase === "pending") {
+          return "pending";
+        }
+        settledId = id;
+        return phase;
+      },
+      { timeout },
+    )
+    .toBe("confirmed");
+  if (settledId === null) {
+    throw new Error("settled command id missing after poll");
+  }
+  await expect(actionScopedStatus).toContainText("COMMAND ACCEPTED");
+  seenCommandIds.add(settledId);
+  return settledId;
+}
 
 // File-scoped timeout covers both Before Hooks (context + e2eharness -signing boot)
 // and the real 5-second post-restoration warmup + ~4-second link_lost staleness
@@ -154,13 +206,17 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
 
   // Issue signed Hold Position immediately during warmup and verify signed ACK acceptance
   // WITHOUT incrementing the signed peer Disarm counter.
-  const preHoldStats = await signingStack.getPeerStats(1);
-  await holdBtn.click();
   const cmdStatus = controlPanel.getByTestId("control-command-status");
-  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 10_000,
-  });
-  await expect(cmdStatus).toContainText("COMMAND ACCEPTED");
+  const seenCommandIds = new Set<string>();
+  const preHoldStats = await signingStack.getPeerStats(1);
+  const priorHoldId = await readCurrentCommandId(cmdStatus);
+  await holdBtn.click();
+  await awaitConfirmedCommand(
+    cmdStatus,
+    priorHoldId,
+    seenCommandIds,
+    "hold-position",
+  );
   const postHoldStats = await signingStack.getPeerStats(1);
   expect(postHoldStats.verified_disarm_count).toBe(
     preHoldStats.verified_disarm_count,
@@ -174,11 +230,14 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
     "warmup_holdoff",
   );
   await expect(disarmBtn).toHaveAttribute("data-hold-mode", "instant");
+  const priorDisarmId = await readCurrentCommandId(cmdStatus);
   await disarmBtn.click();
-  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 10_000,
-  });
-  await expect(cmdStatus).toContainText("disarm");
+  await awaitConfirmedCommand(
+    cmdStatus,
+    priorDisarmId,
+    seenCommandIds,
+    "disarm",
+  );
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED", {
     timeout: 10_000,
   });
@@ -195,19 +254,13 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await armBtn.click();
   await expect(banner.getByTestId("armed-badge")).toHaveText("DISARMED");
   // Continuous 600 ms pointer hold dispatches signed Arm once (2nd MAV_CMD_USER_1 on sysid 1 >256 frames after Disarm).
+  const priorArmId = await readCurrentCommandId(cmdStatus);
   await armBtn.hover();
   await page.mouse.down();
   await expect(armBtn).toHaveAttribute("data-holding", "true");
   await page.waitForTimeout(680);
   await page.mouse.up();
-  await expect(cmdStatus).toHaveAttribute(
-    "data-phase",
-    /^(confirmed|commit_unknown)$/,
-    {
-      timeout: 10_000,
-    },
-  );
-  await expect(cmdStatus).toContainText("arm", { timeout: 10_000 });
+  await awaitConfirmedCommand(cmdStatus, priorArmId, seenCommandIds, "arm");
   await expect(banner.getByTestId("armed-badge")).toHaveText("ARMED", {
     timeout: 10_000,
   });
@@ -239,11 +292,14 @@ test("Signed MAVLink v2 qualification: verified telemetry, forged/replayed rejec
   await expect(modeTeleopBtn).toBeEnabled({ timeout: 10_000 });
   await expect(engageBtn).toBeEnabled({ timeout: 10_000 });
 
+  const priorModeId = await readCurrentCommandId(cmdStatus);
   await modeTeleopBtn.click();
-  await expect(cmdStatus).toHaveAttribute("data-phase", "confirmed", {
-    timeout: 10_000,
-  });
-  await expect(cmdStatus).toContainText("mode-teleop", { timeout: 10_000 });
+  await awaitConfirmedCommand(
+    cmdStatus,
+    priorModeId,
+    seenCommandIds,
+    "mode-teleop",
+  );
 
   await engageBtn.click();
   await expect(controlPanel).toHaveAttribute("data-engaged", "true", {
