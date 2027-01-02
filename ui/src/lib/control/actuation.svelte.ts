@@ -1158,6 +1158,19 @@ export interface DownloadVehiclePlanParams {
   readonly manual: boolean;
 }
 
+export type MissionControlErrorSource =
+  | "upload"
+  | "download"
+  | "clear"
+  | "mission-start"
+  | "mission-pause"
+  | "mission-continue";
+
+export interface MissionTransferErrorEntry {
+  readonly source: MissionControlErrorSource;
+  readonly error: ControlErrorDetail;
+}
+
 export interface MissionPlanStore {
   getCommitted(vkey: string): MissionCommittedEntry | null;
   setCommitted(vkey: string, entry: MissionCommittedEntry | null): void;
@@ -1167,8 +1180,8 @@ export interface MissionPlanStore {
   endTransfer(vkey: string, token: number): void;
   getTransferNotice(vkey: string): string | null;
   setTransferNotice(vkey: string, notice: string | null): void;
-  getTransferError(vkey: string): string | null;
-  setTransferError(vkey: string, error: string | null): void;
+  getTransferError(vkey: string): MissionTransferErrorEntry | null;
+  setTransferError(vkey: string, error: MissionTransferErrorEntry | null): void;
   isAutoReadLatched(vkey: string): boolean;
   setAutoReadLatched(vkey: string, latched: boolean): void;
   reconcileVehicles(vehicles: readonly VehicleEntityState[]): void;
@@ -1183,7 +1196,7 @@ export function createMissionPlanStore(): MissionPlanStore {
     { readonly token: number; readonly kind: MissionTransferKind }
   >();
   const transferNoticeByKey = new SvelteMap<string, string>();
-  const transferErrorByKey = new SvelteMap<string, string>();
+  const transferErrorByKey = new SvelteMap<string, MissionTransferErrorEntry>();
   const autoReadLatchedByKey = new SvelteSet<string>();
 
   function beginTransfer(vkey: string, kind: MissionTransferKind): number {
@@ -1234,7 +1247,7 @@ export function createMissionPlanStore(): MissionPlanStore {
       return transferErrorByKey.get(vkey) ?? null;
     },
     setTransferError(vkey, error) {
-      if (error !== null && error.length > 0) {
+      if (error !== null) {
         transferErrorByKey.set(vkey, error);
       } else {
         transferErrorByKey.delete(vkey);
@@ -1341,10 +1354,10 @@ export function createMissionPlanStore(): MissionPlanStore {
             "Vehicle plan read-back indeterminate — not retried automatically",
           );
           if (!resp.ok) {
-            transferErrorByKey.set(
-              targetKey,
-              `${resp.error.message} (${resp.error.code})`,
-            );
+            transferErrorByKey.set(targetKey, {
+              source: "download",
+              error: resp.error,
+            });
           }
           return;
         }
@@ -1393,10 +1406,10 @@ export function createMissionPlanStore(): MissionPlanStore {
               ? "Vehicle plan read-back indeterminate — not retried automatically"
               : "Vehicle plan read-back failed — not retried automatically",
           );
-          transferErrorByKey.set(
-            targetKey,
-            `${resp.error.message} (${resp.error.code})`,
-          );
+          transferErrorByKey.set(targetKey, {
+            source: "download",
+            error: resp.error,
+          });
         }
       } finally {
         endTransfer(targetKey, token);
@@ -2952,6 +2965,7 @@ export function createActuationController(
         sysid,
         "mcu-failsafe",
         "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
+        { linkTier: liveSafety.linkTier, linkLost: liveSafety.linkLost },
       );
     } else if (liveSafety.linkLost) {
       const liveTargetTag = formatControllerTargetTag(sysid, vkey);
@@ -3228,6 +3242,7 @@ export function createActuationController(
     sysid: number,
     source: ControlAuthority | "link-lost",
     message: string,
+    p4Snapshot?: { readonly linkTier: LinkTier; readonly linkLost: boolean },
   ): void {
     const startPerf = perfNow();
     const wasEngaged = engagedVehicleKey === vkey;
@@ -3252,10 +3267,17 @@ export function createActuationController(
       }
     }
     const existingOpt = optimisticByKey.get(vkey);
+    const isExemptNonLossP4Disarm =
+      source === "mcu-failsafe" &&
+      p4Snapshot !== undefined &&
+      !p4Snapshot.linkLost &&
+      existingOpt?.record.action === "disarm" &&
+      p4Snapshot.linkTier === "sitl-local";
     if (
       existingOpt &&
       existingOpt.record.phase === "pending" &&
-      existingOpt.inferredRecord === null
+      existingOpt.inferredRecord === null &&
+      !isExemptNonLossP4Disarm
     ) {
       const targetRef =
         activeVehicleKey === vkey && activeEntityId ? activeEntityId : vkey;
@@ -3988,6 +4010,7 @@ export function createActuationController(
         ev.sysid,
         "mcu-failsafe",
         "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
+        { linkTier: ev.link_tier, linkLost: false },
       );
       return;
     }
@@ -4273,6 +4296,7 @@ export function createActuationController(
           vehicle.sysid,
           "mcu-failsafe",
           "Vehicle failsafe active · manual control unavailable — click Engage Teleop after recovery (P4 McuFailsafe)",
+          { linkTier: safety.linkTier, linkLost: safety.linkLost },
         );
       } else if (safety.linkLost && engagedVehicleKey === vkey) {
         applyPreemptionEdge(
