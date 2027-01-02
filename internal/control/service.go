@@ -438,11 +438,21 @@ const (
 	dispatchSent
 )
 
+type ackReceiptMeta struct {
+	fromTracker   bool
+	linkEpoch     uint64
+	packetOrder   uint64
+	ackOrder      uint64
+	seqGapCount   uint64
+	signingActive bool
+}
+
 type earlyCommandAck struct {
 	peer       netip.AddrPort
 	seq        uint8
 	hasSeq     bool
 	uncertain  bool
+	meta       ackReceiptMeta
 	ack        mavcodec.CommandAck
 	observedAt time.Time
 }
@@ -596,32 +606,37 @@ type ackMetaState struct {
 }
 
 type inFlightCommand struct {
-	entityID          string
-	vkey              string
-	sessionGen        uint64
-	orderSeq          uint64
-	sysid             uint8
-	cmdID             uint16
-	action            string
-	issuedPeer        netip.AddrPort
-	issuedTargetID    string
-	issuedDomain      string
-	issuedIncarnation string
-	issuedLinkTier    string
-	fromRecovery      bool
-	sitlOnly          bool
-	targetDisplaced   bool
-	dispatch          cmdDispatchState
-	abortedNote       string
-	abortedDetail     string
-	phase             string
-	ackResult         int
-	detail            string
-	ackAccounted      bool
-	ackAmbiguous      bool
-	wrapReceiptHeld   bool
-	ackDeadline       time.Time
-	earlyAcks         []earlyCommandAck
+	entityID            string
+	vkey                string
+	sessionGen          uint64
+	orderSeq            uint64
+	sysid               uint8
+	cmdID               uint16
+	action              string
+	issuedPeer          netip.AddrPort
+	issuedTargetID      string
+	issuedDomain        string
+	issuedIncarnation   string
+	issuedLinkTier      string
+	issuedFromTracker   bool
+	issuedLinkEpoch     uint64
+	issuedPacketOrder   uint64
+	issuedSeqGapCount   uint64
+	issuedSigningActive bool
+	fromRecovery        bool
+	sitlOnly            bool
+	targetDisplaced     bool
+	dispatch            cmdDispatchState
+	abortedNote         string
+	abortedDetail       string
+	phase               string
+	ackResult           int
+	detail              string
+	ackAccounted        bool
+	ackAmbiguous        bool
+	wrapReceiptHeld     bool
+	ackDeadline         time.Time
+	earlyAcks           []earlyCommandAck
 }
 
 func (c *inFlightCommand) poolKey() cmdKey {
@@ -4141,7 +4156,8 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		(initialTarget.SessionGen > 0 && sendTarget.SessionGen != initialTarget.SessionGen) ||
 		(entity.Target != "" && sendTargetEntityID != "" && sendTargetEntityID != entity.Target) ||
 		(entity.Domain != "" && sendTarget.Domain != entity.Domain))
-	epochRevoked := !isSITLFaultAction(actionSlug) && s.authEpoch[vkey] != startEpoch &&
+	p4EligibleDisarm := actionSlug == ActionDisarm && targetErr == nil && inflight.abortedNote == ""
+	epochRevoked := !isSITLFaultAction(actionSlug) && !p4EligibleDisarm && s.authEpoch[vkey] != startEpoch &&
 		(s.isPreemptLatchedLocked(vkey) || inflight.abortedNote != "")
 
 	if inflight.abortedNote == "" && targetErr == nil && !peerChanged && !epochRevoked {
@@ -4236,6 +4252,11 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 	inflight.issuedDomain = sendTarget.Domain
 	inflight.issuedIncarnation = sendTarget.AuthorityIncarnation
 	inflight.issuedLinkTier = sendTarget.LinkTier
+	inflight.issuedFromTracker = sendTarget.LinkEpoch > 0 && sendTarget.PacketOrder > 0
+	inflight.issuedLinkEpoch = sendTarget.LinkEpoch
+	inflight.issuedPacketOrder = sendTarget.PacketOrder
+	inflight.issuedSeqGapCount = sendTarget.SeqGapCount
+	inflight.issuedSigningActive = sendTarget.SigningActive
 	inflight.sessionGen = sendTarget.SessionGen
 	inflight.dispatch = dispatchSending
 	s.mu.Unlock()
@@ -4266,7 +4287,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		s.flushPendingWrites(ctx)
 		s.signalPersistWake()
 		for _, ea := range earlyAcks {
-			s.processDedupedCommandAck(vkey, sysid, ea.peer, ea.seq, ea.hasSeq, ea.uncertain, ea.ack, ea.observedAt)
+			s.processDedupedCommandAck(vkey, sysid, ea.peer, ea.seq, ea.hasSeq, ea.uncertain, ea.meta, ea.ack, ea.observedAt)
 		}
 		return CommandResult{}, &ControlError{
 			Status:  http.StatusServiceUnavailable,
@@ -4376,7 +4397,7 @@ func (s *Service) SubmitCommand(ctx context.Context, req CommandRequest) (Comman
 		s.signalPersistWake()
 	}
 	for _, ea := range earlyAcks {
-		s.processDedupedCommandAck(vkey, sysid, ea.peer, ea.seq, ea.hasSeq, ea.uncertain, ea.ack, ea.observedAt)
+		s.processDedupedCommandAck(vkey, sysid, ea.peer, ea.seq, ea.hasSeq, ea.uncertain, ea.meta, ea.ack, ea.observedAt)
 	}
 	s.signalLeaseWake()
 
@@ -4496,7 +4517,10 @@ func (s *Service) handleCommandAck(vkey string, peer netip.AddrPort, sysid, seq 
 		vkey = canonicalVehicleKey(sysid, ackPeer, target)
 	}
 
-	var ackOrderUncertain bool
+	var (
+		ackOrderUncertain bool
+		receiptMeta       ackReceiptMeta
+	)
 	s.mu.Lock()
 	if targetOK && target.SessionGen > 0 {
 		if s.isRetiredSessionLocked(vkey, target.SessionGen) {
@@ -4551,6 +4575,14 @@ func (s *Service) handleCommandAck(vkey string, peer netip.AddrPort, sysid, seq 
 					streamOrder: candidateOrder,
 				}
 			}
+			receiptMeta = ackReceiptMeta{
+				fromTracker:   true,
+				linkEpoch:     target.LinkEpoch,
+				packetOrder:   target.PacketOrder,
+				ackOrder:      candidateOrder,
+				seqGapCount:   target.SeqGapCount,
+				signingActive: target.SigningActive,
+			}
 		} else {
 			var baseOrder uint64
 			if targetOK && target.PacketOrder > 0 {
@@ -4575,10 +4607,58 @@ func (s *Service) handleCommandAck(vkey string, peer netip.AddrPort, sysid, seq 
 	}
 	s.mu.Unlock()
 
-	s.processDedupedCommandAck(vkey, sysid, ackPeer, seq, hasSeq, ackOrderUncertain, ack, obsUTC)
+	s.processDedupedCommandAck(vkey, sysid, ackPeer, seq, hasSeq, ackOrderUncertain, receiptMeta, ack, obsUTC)
 }
 
-func (s *Service) processDedupedCommandAck(vkey string, sysid uint8, ackPeer netip.AddrPort, seq uint8, hasSeq, ackOrderUncertain bool, ack mavcodec.CommandAck, obsUTC time.Time) {
+func canClearSoleWrappedAck(
+	cmd *inFlightCommand,
+	ackPeer netip.AddrPort,
+	ackOrderUncertain bool,
+	meta ackReceiptMeta,
+) bool {
+	if cmd == nil || !cmd.issuedFromTracker || !meta.fromTracker {
+		return false
+	}
+	if cmd.issuedLinkEpoch == 0 || meta.linkEpoch != cmd.issuedLinkEpoch {
+		return false
+	}
+	if meta.signingActive && cmd.issuedSigningActive {
+		return true
+	}
+	// shortcut: unsigned loopback #77 wrap attribution relies on direct OS loopback non-duplicating <256-packet delivery while bbnav sitl@c3227154 lacks --mavlink-signing-key-file, upgrade when #170 lands
+	return !meta.signingActive &&
+		!cmd.issuedSigningActive &&
+		ackPeer.IsValid() &&
+		ackPeer.Addr().IsLoopback() &&
+		!ackOrderUncertain &&
+		cmd.issuedPacketOrder > 0 &&
+		meta.ackOrder > cmd.issuedPacketOrder &&
+		meta.packetOrder == meta.ackOrder &&
+		meta.seqGapCount == cmd.issuedSeqGapCount
+}
+
+func isEligibleP4EmergencyDisarm(
+	cmd *inFlightCommand,
+	ev mavlink.TransitionEvent,
+	target mavlink.ActuationTarget,
+	targetOK bool,
+) bool {
+	if cmd == nil || cmd.action != ActionDisarm || cmd.targetDisplaced {
+		return false
+	}
+	if ev.Kind == mavlink.EventKindLinkLost || ev.Authority != uxsvocab.AuthorityMCUFailsafe {
+		return false
+	}
+	if ev.LinkTier != "" && ev.LinkTier != uxsvocab.LinkTierSITLLocal {
+		return false
+	}
+	if targetOK {
+		return !target.LinkLost && isApplicableCommandLinkTier(cmd, target)
+	}
+	return ev.LinkTier == uxsvocab.LinkTierSITLLocal
+}
+
+func (s *Service) processDedupedCommandAck(vkey string, sysid uint8, ackPeer netip.AddrPort, seq uint8, hasSeq, ackOrderUncertain bool, receiptMeta ackReceiptMeta, ack mavcodec.CommandAck, obsUTC time.Time) {
 	updatedMs := obsUTC.UnixMilli()
 
 	s.mu.Lock()
@@ -4615,6 +4695,7 @@ func (s *Service) processDedupedCommandAck(vkey string, sysid uint8, ackPeer net
 				seq:        seq,
 				hasSeq:     hasSeq,
 				uncertain:  ackOrderUncertain,
+				meta:       receiptMeta,
 				ack:        ack,
 				observedAt: obsUTC,
 			})
@@ -4809,6 +4890,10 @@ func (s *Service) processDedupedCommandAck(vkey string, sysid uint8, ackPeer net
 		s.surplusAckTainted[key] ||
 		seenBeforeSeqReset ||
 		(!hasSeq && seenSameResultBefore)
+	if !nonWrapAmbiguous && wrapAmbiguous && priorUnacked == 1 && !holdingWrapReceipt && !matches[0].ackAccounted &&
+		canClearSoleWrappedAck(matches[0], ackPeer, ackOrderUncertain, receiptMeta) {
+		wrapAmbiguous = false
+	}
 	ambiguous := nonWrapAmbiguous || wrapAmbiguous
 
 	if ambiguous {
@@ -5179,6 +5264,9 @@ func (s *Service) OnTransitionEvent(ev mavlink.TransitionEvent) {
 				continue
 			}
 			if normObsPeer.IsValid() && cmd.issuedPeer.IsValid() && cmd.issuedPeer != normObsPeer {
+				continue
+			}
+			if isEligibleP4EmergencyDisarm(cmd, ev, targetForObs, targetForObsOK) {
 				continue
 			}
 			delete(s.inFlight, id)

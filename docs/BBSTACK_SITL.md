@@ -34,7 +34,7 @@ Both `bbops` and `bbnav sitl` bind their own MAVLink v2 UDP sockets, and `bbnav 
 BBSTACK_DIR=/path/to/bbstack task demo:sitl
 ```
 
-`task demo:sitl` delegates to POSIX `scripts/demo-sitl.sh`, which extracts `mocksitl.UpstreamBBStackCommit` dynamically from `internal/mocksitl/swarm.go` (naming that current pin when `BBSTACK_DIR` is missing and warning on stderr naming both revisions when `BBSTACK_DIR`'s `HEAD` differs or cannot be resolved before continuing), builds `ui/build`, `./bin/bbops`, `./bin/bbops-mock-sitl`, and `bbnav` (or uses `BBNAV_BIN` if set), starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` and `./bin/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550` in the background (with `EXIT`/`INT`/`TERM` cleanup), and launches unmodified `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550`.
+`task demo:sitl` delegates to POSIX `scripts/demo-sitl.sh`, which extracts `mocksitl.UpstreamBBStackCommit` dynamically from `internal/mocksitl/swarm.go` (naming that current pin when `BBSTACK_DIR` is missing and warning on stderr naming both revisions when `BBSTACK_DIR`'s `HEAD` differs or cannot be resolved before continuing), builds `ui/build`, `./bin/bbops`, `./bin/bbops-mock-sitl`, and `bbnav` (or uses `BBNAV_BIN` if set), starts `bbnav sitl --vehicles quad,rover,boat --sysid-base 1 --mavlink-udp 127.0.0.1:14551` and `./bin/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550` in the background (with `EXIT`/`INT`/`TERM` cleanup), and launches unmodified `./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550` (automatically appending `-tiles-dir .bbops/tiles` whenever `.bbops/tiles` exists; run `task tiles:fetch` first per [docs/TILES.md](TILES.md) for regional street-level basemap and `terrarium` DEM elevation).
 
 ### Option B — Manual Three-Terminal Bring-Up
 
@@ -50,7 +50,7 @@ BBSTACK_DIR=/path/to/bbstack task demo:sitl
    GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -bridge-sitl 127.0.0.1:14551 -target 127.0.0.1:14550
    ```
 
-3. **Terminal 3 — Start unmodified `bbops` on `:14550`:**
+3. **Terminal 3 — Start unmodified `bbops` on `:14550` (adding `-tiles-dir .bbops/tiles` if fetched via `task tiles:fetch`):**
    ```sh
    ./bin/bbops -ui-dir ui/build -data-dir .bbops/sitl-data -mavlink-udp-port 14550
    ```
@@ -79,18 +79,23 @@ In GitHub Actions, required pull-request and `main` `CI` (`task verify`) always 
 
 ## 3. Standalone Pure-Go Swarm (`bbops-mock-sitl`, No Rust)
 
-Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly toward `127.0.0.1:14550` from per-vehicle ephemeral loopback sockets (`1..=25` vehicles):
+Unlike `bbnav sitl`, `bbops-mock-sitl` initiates outbound telemetry directly toward `127.0.0.1:14550` from per-vehicle ephemeral loopback sockets (`1..=25` vehicles).
 
-1. **Terminal 1 — Start `bbops` host:**
-   ```sh
-   task build && ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data
-   ```
-2. **Terminal 2 — Start `bbops-mock-sitl`:**
-   ```sh
-   task demo:mock-sitl
-   # Custom swarm size / rate:
-   VEHICLES=20 HZ=20 task demo:mock-sitl
-   ```
+- **Single-command launch (`task demo:mock-sitl`, auto-passing `-tiles-dir .bbops/tiles` when present; see [docs/TILES.md](TILES.md)):**
+  ```sh
+  task demo:mock-sitl
+  # Custom swarm size / rate:
+  VEHICLES=20 HZ=20 task demo:mock-sitl
+  ```
+- **Manual two-terminal launch (for custom `bbops` flags such as `-video-config`):**
+  1. **Terminal 1 — Start `bbops` host (add `-tiles-dir .bbops/tiles` if fetched):**
+     ```sh
+     task build && ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data
+     ```
+  2. **Terminal 2 — Start `bbops-mock-sitl` sender:**
+     ```sh
+     GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 3 -hz 20 -target 127.0.0.1:14550
+     ```
 
 ---
 
@@ -211,7 +216,7 @@ Create `/tmp/sitl-video.json`:
 ./bin/bbops -ui-dir ui/build -data-dir .bbops/mock-data -video-config /tmp/sitl-video.json
 ```
 
-With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP server (such as MediaMTX) publishing on `127.0.0.1:8889/quad1/whep`:
+With `GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles 3 -hz 20 -target 127.0.0.1:14550` (or `bbnav sitl` + `-bridge-sitl`) running against that `-video-config` host and a WHEP server (such as MediaMTX) publishing on `127.0.0.1:8889/quad1/whep`:
 
 1. Open `http://127.0.0.1:8080` and select `UXS #1`:
    - In **Fleet (`G`)**, live video plays inside the inset PiP surface with status and **Pause Video** in the `Summary` tab.
@@ -239,7 +244,7 @@ With `task demo:mock-sitl` (or `bbnav sitl` + `-bridge-sitl`) running and a WHEP
 ### Known Pre-Existing Interoperability Gaps (Pinned to `bbstack @ c3227154686a562c3871e92086ff9cd938d947a9`)
 
 1. **Physical / Bench `MAV_CMD_COMPONENT_ARM_DISARM (400)` (`boxbotix/bbstack#90`):** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2793-2796`) intentionally returns `MAV_RESULT_DENIED` for `MAV_CMD_COMPONENT_ARM_DISARM (400)` until companion arm-request framing and MCU-side checks land (`boxbotix/bbstack#90`). On `sitl-local`, `bbops` arms and disarms end-to-end via Option-B positional `MAV_CMD_USER_1 (31010)` (`param5 = 1.0 | 0.0`); on physical and mesh links (`direct-bench`, `mesh-high-rate`, `mesh-supervisory`), `bbops` disables `Arm` and `Disarm` in `ControlPanel.svelte` (`"Use RC hardware arm switch"`) and rejects direct `POST /control/command` `arm`/`disarm` calls locally (`403 sitl_only_action`, `0` UDP packets).
-2. **Uncommanded Startup / Pre-Restart SITL Drift Reset (`#160`):** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2822-2863`) and `bbops-mock-sitl` (`internal/mocksitl/swarm.go:1104-1109`) overwrite `[param3, param4]` (`drift_ned_m_s`) on every accepted `MAV_CMD_USER_1 (31010)` directive for non-`Rover` vehicles with no wire unchanged-drift sentinel, and none of the 9 `0xB1` wire messages reports ambient drift separately from total velocity. `bbops` initializes tracked per-vehicle drift to `[0, 0]` on admission (matching cold-start `bbnav sitl`) and updates it after each successful `sitl-cross-current` send; therefore, sending `350 ms Blackout`, `Inject P1 CRSF Override`, or `Disarm` before `Apply Current` resets uncommanded `bbops-mock-sitl` startup current (`SurfaceBoat #3` `[1.8, 0]` m/s) or pre-restart simulator drift to `[0, 0]`. Issue `Apply Current` (`sitl-cross-current`) first when testing non-zero drift; upstream `bbstack` unchanged-drift sentinel support and `bbops` adoption are tracked in `#160`.
+2. **Uncommanded Startup / Pre-Restart SITL Drift Reset (`#160`):** At `327a2f15`, `bbnav` (`crates/bbnav/src/mavlink.rs:2822-2863`) and `bbops-mock-sitl` (`internal/mocksitl/swarm.go:1104-1109`) overwrite `[param3, param4]` (`drift_ned_m_s`) on every accepted `MAV_CMD_USER_1 (31010)` directive for non-`Rover` vehicles with no wire unchanged-drift sentinel, and none of the 9 `0xB1` wire messages reports ambient drift separately from total velocity. `bbops` initializes tracked per-vehicle drift to `[0, 0]` on admission (matching cold-start `bbnav sitl`) and updates it after each successful `sitl-cross-current` send; therefore, sending `350 ms Blackout`, `Inject P1 CRSF Override`, or `Disarm` before `Apply Current` resets uncommanded `bbops-mock-sitl` startup current (`SurfaceBoat #3` `[0.5, 0]` m/s) or pre-restart simulator drift to `[0, 0]`. Issue `Apply Current` (`sitl-cross-current`) first when testing non-zero drift; upstream `bbstack` unchanged-drift sentinel support and `bbops` adoption are tracked in `#160`.
 3. **Unsigned Loopback-Only `/control/mission/*` Transport Boundary & `bbnav sitl` Signing CLI (`#170`):** In MIT `common.xml` (`b864fb4d6da1ca9edf41ca23669e9a1b5543329c`) and `bbstack @ c3227154686a562c3871e92086ff9cd938d947a9`, `#43` (`3 B`), `#51` (`5 B`), and `#73` (`38 B`) carry no `opaque_id` correlation nonce and `bbnav` answers unsigned `LoopbackTrusted` `#43/#51` statelessly (`opaque_id = 0`, `u8` wrapping `sequence`) while dropping unsigned non-loopback `MISSION_*` under `UntrustedNetworkTelemetryOnly` (`crates/bbnav/src/mavlink.rs:3369-3416`), and `bbnav sitl` (`crates/bbnav/src/sitl.rs:95-150`) does not yet expose `--mavlink-signing-key-file`. Accordingly, `bbops` requires MAVLink v2 signing (`-mavlink-signing-key-file`, `SigningActive == true`) for all non-loopback `/control/mission/{upload,download,clear}` calls (rejecting unsigned non-loopback peers with `403 unsigned_network_mission_unsupported` and `0` UDP datagrams) and enforces 48-bit SHA-256 replay watermarks on signed mission transfers; unsigned `/control/mission/*` is restricted strictly to direct local OS loopback (`127.0.0.1` / `::1`) under OS loopback's non-duplicating `< 256`-packet delivery bound (returning `504 mission_commit_unknown` on any unresolved prior GCS `#43`/`#51` retry across a sequence gap or `>= 256`-packet wrap). Do **not** tunnel or forward remote/network vehicle UDP sockets onto a local loopback bridge without `-mavlink-signing-key-file`; upstream `bbnav sitl` signing-key CLI support and signed loopback mission qualification are tracked in `#170`.
 
 ---

@@ -79,7 +79,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	rawParam1 := bytes.TrimSpace(wire.Param1)
 	if len(rawParam1) > 0 && !bytes.Equal(rawParam1, []byte("null")) {
 		rawToken := string(rawParam1)
-		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+		if !isJSONNumberStart(rawToken) {
 			return errors.New("param1 must be a JSON number")
 		}
 		parsed, _ := strconv.ParseFloat(rawToken, 64)
@@ -90,7 +90,7 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	rawParam2 := bytes.TrimSpace(wire.Param2)
 	if len(rawParam2) > 0 && !bytes.Equal(rawParam2, []byte("null")) {
 		rawToken := string(rawParam2)
-		if c := rawToken[0]; c != '-' && (c < '0' || c > '9') {
+		if !isJSONNumberStart(rawToken) {
 			return errors.New("param2 must be a JSON number")
 		}
 		parsed, _ := strconv.ParseFloat(rawToken, 64)
@@ -101,14 +101,81 @@ func (r *CommandRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func isJSONNumberStart(tok string) bool {
+	if len(tok) == 0 {
+		return false
+	}
+	c := tok[0]
+	return c == '-' || (c >= '0' && c <= '9')
+}
+
+const (
+	// maxUint32JSONTokenLen bounds validated JSON number tokens for uint32 (24 bytes).
+	maxUint32JSONTokenLen = 24
+	// maxUint32JSONTokenExp bounds |exponent| on validated JSON number tokens for uint32 (±10).
+	maxUint32JSONTokenExp = 10
+
+	// maxInt64JSONTokenLen bounds validated JSON number tokens for int64 (32 bytes).
+	maxInt64JSONTokenLen = 32
+	// maxInt64JSONTokenExp bounds |exponent| on validated JSON number tokens for int64 (±19).
+	maxInt64JSONTokenExp = 19
+)
+
+// exceedsJSONIntTokenBounds reports whether an already validated JSON number token exceeds
+// maxLen bytes or carries a signed decimal exponent after e/E outside ±maxAbsExp.
+func exceedsJSONIntTokenBounds(s string, maxLen, maxAbsExp int) bool {
+	if len(s) > maxLen {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != 'e' && s[i] != 'E' {
+			continue
+		}
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		absExp := 0
+		for ; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+			absExp = absExp*10 + int(s[i]-'0')
+			if absExp > maxAbsExp {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func parseBoundedExactJSONInt(s string, maxLen, maxAbsExp int, minVal, maxVal int64) (int64, bool) {
+	if exceedsJSONIntTokenBounds(s, maxLen, maxAbsExp) {
+		return 0, false
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	v := r.Num().Int64()
+	if v < minVal || v > maxVal {
+		return 0, false
+	}
+	return v, true
+}
+
 // parseExactJSONUint32Token parses an RFC 8259 JSON number token as an exact mathematical
 // integer in [0..maxVal] using math/big.Rat without float64 rounding or underflow.
 func parseExactJSONUint32Token(s string, maxVal uint32) (uint32, bool) {
-	r, ok := new(big.Rat).SetString(s)
-	if !ok || !r.IsInt() || !r.Num().IsUint64() || r.Num().Uint64() > uint64(maxVal) {
+	v, ok := parseBoundedExactJSONInt(s, maxUint32JSONTokenLen, maxUint32JSONTokenExp, 0, int64(maxVal))
+	if !ok {
 		return 0, false
 	}
-	return uint32(r.Num().Uint64()), true
+	return uint32(v), true
+}
+
+// parseExactJSONInt64Token parses an RFC 8259 JSON number token as an exact mathematical
+// integer in [minVal..maxVal] using math/big.Rat without float64 rounding or underflow.
+func parseExactJSONInt64Token(s string, minVal, maxVal int64) (int64, bool) {
+	return parseBoundedExactJSONInt(s, maxInt64JSONTokenLen, maxInt64JSONTokenExp, minVal, maxVal)
 }
 
 // ServeCommand handles POST /control/command after host middleware validates
@@ -260,6 +327,11 @@ func decodeStrictBodyWithLimit(w http.ResponseWriter, r *http.Request, maxBytes 
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(target); err != nil {
+		var ce *ControlError
+		if errors.As(err, &ce) {
+			writeControlFailure[struct{}](w, ce)
+			return false
+		}
 		writeControlError[struct{}](w, http.StatusBadRequest, "invalid_json", err.Error())
 		return false
 	}

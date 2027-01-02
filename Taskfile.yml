@@ -70,15 +70,20 @@ tasks:
       - mkdir -p bin
       - GOTOOLCHAIN=auto go build -ldflags "-X main.version={{.VERSION}} -X main.commit={{.COMMIT}}" -o bin/bbops ./cmd/bbops
 
-  demo:mock-sitl:
-    desc: Run pure-Go synthetic 0xB1 MAVLink v2 swarm generator against bbops (VEHICLES=3 HZ=20 TARGET=127.0.0.1:14550)
+  tiles:fetch:
+    desc: Fetch regional street-level vector basemap and Terrarium DEM .pmtiles extracts into .bbops/tiles via external pmtiles CLI (BBOX=-122.55,37.70,-122.35,37.85; see docs/TILES.md)
     cmds:
-      - GOTOOLCHAIN=auto go run ./cmd/bbops-mock-sitl -vehicles "{{.VEHICLES | default "3"}}" -hz "{{.HZ | default "20"}}" -target "{{.TARGET | default "127.0.0.1:14550"}}"
+      - '{{if hasKey . "PMTILES_BIN"}}PMTILES_BIN={{.PMTILES_BIN | shellQuote}} {{end}}{{if hasKey . "NODE_BIN"}}NODE_BIN={{.NODE_BIN | shellQuote}} {{end}}{{if hasKey . "CURL_BIN"}}CURL_BIN={{.CURL_BIN | shellQuote}} {{end}}{{if hasKey . "TILES_DIR"}}TILES_DIR={{.TILES_DIR | shellQuote}} {{end}}{{if hasKey . "BBOX"}}BBOX={{.BBOX | shellQuote}} {{end}}{{if hasKey . "BASEMAP_URL"}}BASEMAP_URL={{.BASEMAP_URL | shellQuote}} {{end}}{{if hasKey . "TERRAIN_URL"}}TERRAIN_URL={{.TERRAIN_URL | shellQuote}} {{end}}{{if hasKey . "BASEMAP_MAXZOOM"}}BASEMAP_MAXZOOM={{.BASEMAP_MAXZOOM | shellQuote}} {{end}}{{if hasKey . "TERRAIN_MAXZOOM"}}TERRAIN_MAXZOOM={{.TERRAIN_MAXZOOM | shellQuote}} {{end}}{{if hasKey . "PROTOMAPS_BUILDS_URL"}}PROTOMAPS_BUILDS_URL={{.PROTOMAPS_BUILDS_URL | shellQuote}} {{end}}{{if hasKey . "PROTOMAPS_BUILD_BASE"}}PROTOMAPS_BUILD_BASE={{.PROTOMAPS_BUILD_BASE | shellQuote}} {{end}}sh scripts/fetch-tiles.sh'
+
+  demo:mock-sitl:
+    desc: Launch unmodified bbops (:14550, passing -tiles-dir .bbops/tiles when present) and pure-Go synthetic 0xB1 MAVLink v2 swarm (VEHICLES=3 HZ=20; see docs/BBSTACK_SITL.md)
+    cmds:
+      - 'DEMO_MODE=mock-sitl {{if hasKey . "TILES_DIR"}}TILES_DIR={{.TILES_DIR | shellQuote}} {{end}}{{if hasKey . "HTTP_PORT"}}HTTP_PORT={{.HTTP_PORT | shellQuote}} {{end}}{{if hasKey . "BBOPS_UDP_PORT"}}BBOPS_UDP_PORT={{.BBOPS_UDP_PORT | shellQuote}} {{end}}{{if hasKey . "START_SYSID"}}START_SYSID={{.START_SYSID | shellQuote}} {{end}}{{if hasKey . "SYSID_BASE"}}SYSID_BASE={{.SYSID_BASE | shellQuote}} {{end}}{{if hasKey . "DATA_DIR"}}DATA_DIR={{.DATA_DIR | shellQuote}} {{end}}VEHICLES={{.VEHICLES | default "3" | shellQuote}} HZ={{.HZ | default "20" | shellQuote}} VERSION={{.VERSION | shellQuote}} COMMIT={{.COMMIT | shellQuote}} sh scripts/demo-sitl.sh'
 
   demo:sitl:
-    desc: Launch unmodified bbops (:14550), discovery bridge, and live boxbotix/bbstack bbnav sitl (:14551) across quad, rover, and boat (requires BBSTACK_DIR; see docs/BBSTACK_SITL.md)
+    desc: Launch unmodified bbops (:14550, passing -tiles-dir .bbops/tiles when present), discovery bridge, and live boxbotix/bbstack bbnav sitl (:14551) across quad, rover, and boat (requires BBSTACK_DIR; see docs/BBSTACK_SITL.md)
     cmds:
-      - VERSION="{{.VERSION}}" COMMIT="{{.COMMIT}}" sh scripts/demo-sitl.sh
+      - '{{if hasKey . "TILES_DIR"}}TILES_DIR={{.TILES_DIR | shellQuote}} {{end}}{{if hasKey . "BBSTACK_DIR"}}BBSTACK_DIR={{.BBSTACK_DIR | shellQuote}} {{end}}{{if hasKey . "HTTP_PORT"}}HTTP_PORT={{.HTTP_PORT | shellQuote}} {{end}}{{if hasKey . "BBOPS_UDP_PORT"}}BBOPS_UDP_PORT={{.BBOPS_UDP_PORT | shellQuote}} {{end}}{{if hasKey . "SITL_UDP"}}SITL_UDP={{.SITL_UDP | shellQuote}} {{end}}{{if hasKey . "VEHICLES"}}VEHICLES={{.VEHICLES | shellQuote}} {{end}}{{if hasKey . "SYSID_BASE"}}SYSID_BASE={{.SYSID_BASE | shellQuote}} {{end}}{{if hasKey . "DATA_DIR"}}DATA_DIR={{.DATA_DIR | shellQuote}} {{end}}VERSION={{.VERSION | shellQuote}} COMMIT={{.COMMIT | shellQuote}} sh scripts/demo-sitl.sh'
 
   soak:
     desc: Run 65-second 20-vehicle x 20 Hz SKG/WebSocket soak qualification (1 Hz -> 5 Hz live SKG dial)

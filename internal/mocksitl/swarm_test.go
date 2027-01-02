@@ -71,9 +71,9 @@ func TestResolveConfigValidationAndBounds(t *testing.T) {
 }
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
-func TestUpstreamBBStack327a2f15LiteralContractFixtures(t *testing.T) {
-	// Independent literal wire/ACK fixtures pinned to boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b
-	// (crates/bbnav/src/mavlink.rs:2725-2863, crates/bbnav/src/sitl.rs:149-181).
+func TestUpstreamBBStackLiteralContractFixtures(t *testing.T) {
+	// Independent literal wire/ACK fixtures introduced at boxbotix/bbstack @ 327a2f1549f6e274d1e0d1c8db49c453cfb7ab5b
+	// and preserved under UpstreamBBStackCommit (crates/bbnav/src/mavlink.rs:2725-2863, crates/bbnav/src/sitl.rs:149-181).
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 
 	t.Run("targetsThisNode enforces both target_system and target_component", func(t *testing.T) {
@@ -1544,12 +1544,12 @@ func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(
 	})
 
 	t.Run("DO_SET_MODE(Hold) and CRSF-on with nonzero current stop autonomous and teleop motion cleanly while retaining current", func(t *testing.T) {
-		s, boat, _ := newConnectedPeer(t, 2, 3) // SurfaceBoat #3 (startup current [1.8, 0])
+		s, boat, _ := newConnectedPeer(t, 2, 3) // SurfaceBoat #3 (startup current [0.5, 0])
 		const boatTeleopWord uint32 = 0xB1002100
 		const boatAutoWord uint32 = 0xB1002200
 		const boatHoldWord uint32 = 0xB1002300
 
-		// 1a. Cruising boat with startup current [1.8, 0] receives DO_SET_MODE(ModeHoldPosition).
+		// 1a. Cruising boat with startup current [0.5, 0] receives DO_SET_MODE(ModeHoldPosition).
 		s.handleInboundFrameLocked(boat, mavcodec.Frame{
 			SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner,
 			Message: mavcodec.CommandLong{
@@ -1562,8 +1562,8 @@ func TestAutonomousBootHoldStationarityOnEveryEntryAndReanchoredOrbitResumption(
 			t.Fatalf("DO_SET_MODE(Hold) from Auto: mode=%v auth=%v, want ModeHoldPosition / AuthorityCompanionTeleop",
 				boat.mode, boat.authority)
 		}
-		if boat.vel != [3]float64{} || boat.crossCurrentNED != [2]float64{1.8, 0.0} {
-			t.Fatalf("DO_SET_MODE(Hold) from Auto: vel=%v current=%v, want [0 0 0] and [1.8 0]",
+		if boat.vel != [3]float64{} || boat.crossCurrentNED != [2]float64{0.5, 0.0} {
+			t.Fatalf("DO_SET_MODE(Hold) from Auto: vel=%v current=%v, want [0 0 0] and [0.5 0]",
 				boat.vel, boat.crossCurrentNED)
 		}
 		autoHeldNED := boat.ned
@@ -2783,7 +2783,7 @@ func TestTestControlHooksPauseContinuityKinematicsAndHardwareBursts(t *testing.T
 		boatCRSF.Mode != mavcodec.ModeHoldPosition ||
 		boatCRSF.LinkTier != mavcodec.LinkTierDirectBench ||
 		boatCRSF.Vel != ([3]float64{}) ||
-		boatCRSF.CrossCurrentNED != ([2]float64{1.8, 0}) {
+		boatCRSF.CrossCurrentNED != ([2]float64{0.5, 0}) {
 		t.Fatalf("PulseCRSFOverride(3) state = %+v", boatCRSF)
 	}
 	if err := swarm.RestoreCompanionTeleop(3); err != nil {
@@ -3840,11 +3840,7 @@ func makeWaypointItem(seq uint16, northM, eastM float64, originLLA [3]float64) m
 }
 
 // spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
-func TestUpstreamBBStackPinAndPeerIngressConfigValidation(t *testing.T) {
-	if UpstreamBBStackCommit != "c3227154686a562c3871e92086ff9cd938d947a9" {
-		t.Fatalf("UpstreamBBStackCommit = %q, want M2.5 c3227154686a562c3871e92086ff9cd938d947a9", UpstreamBBStackCommit)
-	}
-
+func TestPeerIngressConfigValidation(t *testing.T) {
 	rawKey := make([]byte, mavcodec.SigningKeySize)
 	for i := range rawKey {
 		rawKey[i] = byte(0x31 + i)
@@ -6155,16 +6151,9 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 		udpRover := net.UDPAddrFromAddrPort(apRover)
 		udpBoat := net.UDPAddrFromAddrPort(apBoat)
 
-		// Configure SurfaceBoat cross-current [0.5, 0.0] m/s North (below 1.5 m/s cruise speed so crab sweep tracks cleanly).
-		sendUDP(t, sink, udpBoat, 1, mavcodec.CommandLong{
-			TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdUser1,
-			Param1: 0, Param2: -1, Param3: 0.5, Param4: 0.0, Param5: -1,
-		}, mavcodec.SigningKey{}, 0)
-		if _, ok := awaitMatching(t, sink, udpBoat, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			ack, isAck := m.(mavcodec.CommandAck)
-			return isAck && ack.Command == mavcodec.MAVCmdUser1 && ack.Result == mavcodec.MAVResultAccepted
-		}); !ok {
-			t.Fatal("SurfaceBoat cross-current 31010 ACK missing")
+		// SurfaceBoat #3 boots at its default [0.5, 0.0] m/s North cross-current (below 1.5 m/s cruise speed) with zero MAV_CMD_USER_1 override.
+		if stInit, ok := sw.VehicleState(3); !ok || stInit.CrossCurrentNED != ([2]float64{0.5, 0.0}) {
+			t.Fatalf("SurfaceBoat #3 default startup current = %+v, want [0.5 0]", stInit.CrossCurrentNED)
 		}
 
 		// Upload 3-waypoint 180° hairpin sweep to Rover: (6, 0) -> (6, 5) -> (0, 5) (total ~17m at 2.0 m/s => ~6.5s).
@@ -6317,30 +6306,43 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 			t.Fatalf("after #84 deadman release: got %+v, want P3 ModeHoldPosition unclamped vel=0", st)
 		}
 
+		requireRoverResumedActive := func(seq uint8, step string) {
+			t.Helper()
+			sendUDP(t, sink, udpRover, seq, mavcodec.CommandLong{
+				TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1,
+			}, mavcodec.SigningKey{}, 0)
+			if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+				curr, isCurr := m.(mavcodec.MissionCurrent)
+				return isCurr && curr.MissionState == mavcodec.MissionStateActive
+			}); !ok {
+				t.Fatalf("%s: 193(1) resume MISSION_STATE_ACTIVE missing", step)
+			}
+			if st, ok := sw.VehicleState(2); !ok ||
+				st.Mode != mavcodec.ModeAutonomousVelocity ||
+				st.Authority != mavcodec.AuthorityCompanionAutonomous ||
+				st.Vel == ([3]float64{}) {
+				t.Fatalf("%s: after 193(1) resume got %+v (ok=%v), want moving P3 ModeAutonomousVelocity", step, st, ok)
+			}
+		}
+
 		// (b) Resume (193(1)) -> explicit DO_SET_MODE(Auto) pauses with zeroed propulsion velocity (no demo orbit jump).
-		sendUDP(t, sink, udpRover, 42, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(42, "step (b) DO_SET_MODE(Auto)")
 		sendUDP(t, sink, udpRover, 43, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoSetMode,
 			Param1: 1, Param2: float32(uint32(0xB1001200)),
 		}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+		if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
 			curr, isCurr := m.(mavcodec.MissionCurrent)
 			return isCurr && curr.MissionState == mavcodec.MissionStatePaused
-		})
+		}); !ok {
+			t.Fatal("step (b): explicit DO_SET_MODE(Auto) MISSION_STATE_PAUSED missing")
+		}
 		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeAutonomousVelocity || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after explicit DO_SET_MODE(Auto): got %+v, want zeroed P3 ModeAutonomousVelocity", st)
 		}
 
 		// (c) Resume -> PulseCRSFOverride / RestoreCompanionTeleop & TriggerTrunkPull / RestoreTrunkHealth hold P3 HoldPosition without auto-resume.
-		sendUDP(t, sink, udpRover, 44, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(44, "step (c) PulseCRSFOverride")
 		if err := sw.PulseCRSFOverride(2); err != nil {
 			t.Fatalf("PulseCRSFOverride: %v", err)
 		}
@@ -6351,11 +6353,7 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 			t.Fatalf("after RestoreCompanionTeleop: got %+v, want P3 HoldPosition", st)
 		}
 
-		sendUDP(t, sink, udpRover, 45, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(45, "step (c) TriggerTrunkPull")
 		if err := sw.TriggerTrunkPull(2); err != nil {
 			t.Fatalf("TriggerTrunkPull: %v", err)
 		}
@@ -6367,27 +6365,21 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 		}
 
 		// (d) SetVehicleLinkTier(DirectBench -> SitlLocal) and SetVehicleLocalKinematics pause a Running mission cleanly.
-		sendUDP(t, sink, udpRover, 46, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		requireRoverResumedActive(46, "step (d) SetVehicleLinkTier(DirectBench)")
 		if err := sw.SetVehicleLinkTier(2, mavcodec.LinkTierDirectBench); err != nil {
 			t.Fatalf("SetVehicleLinkTier(DirectBench): %v", err)
 		}
-		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Vel != ([3]float64{}) {
+		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after SetVehicleLinkTier(DirectBench): %+v", st)
 		}
-		_ = sw.SetVehicleLinkTier(2, mavcodec.LinkTierSITLLocal)
-		sendUDP(t, sink, udpRover, 47, mavcodec.CommandLong{TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
-			curr, isCurr := m.(mavcodec.MissionCurrent)
-			return isCurr && curr.MissionState == mavcodec.MissionStateActive
-		})
+		if err := sw.SetVehicleLinkTier(2, mavcodec.LinkTierSITLLocal); err != nil {
+			t.Fatalf("SetVehicleLinkTier(SITLLocal): %v", err)
+		}
+		requireRoverResumedActive(47, "step (d) SetVehicleLocalKinematics")
 		if err := sw.SetVehicleLocalKinematics(2, [3]float64{1, 1, 0}, [3]float64{}); err != nil {
 			t.Fatalf("SetVehicleLocalKinematics: %v", err)
 		}
-		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous {
+		if st, _ := sw.VehicleState(2); st.Mode != mavcodec.ModeHoldPosition || st.Authority != mavcodec.AuthorityCompanionAutonomous || st.Vel != ([3]float64{}) {
 			t.Fatalf("after SetVehicleLocalKinematics: %+v", st)
 		}
 
@@ -6404,10 +6396,12 @@ func TestLoopbackUDPWirePurePursuitRoverBoatIngressAndTakeovers(t *testing.T) {
 		sendUDP(t, sink, udpRover, 49, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdUser1, Param1: 0, Param2: -1, Param5: 1,
 		}, mavcodec.SigningKey{}, 0)
-		_, _ = awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
+		if _, ok := awaitMatching(t, sink, udpRover, mavcodec.SigningKey{}, 600*time.Millisecond, func(m mavcodec.Message) bool {
 			ack, isAck := m.(mavcodec.CommandAck)
 			return isAck && ack.Command == mavcodec.MAVCmdUser1 && ack.Result == mavcodec.MAVResultAccepted
-		})
+		}); !ok {
+			t.Fatal("re-arm MAV_CMD_USER_1 ACCEPTED missing")
+		}
 		sendUDP(t, sink, udpRover, 50, mavcodec.CommandLong{
 			TargetSystem: 2, TargetComponent: 1, Command: mavcodec.MAVCmdDoPauseContinue, Param1: 1,
 		}, mavcodec.SigningKey{}, 0)
@@ -7154,7 +7148,7 @@ func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCad
 	t.Run("Finding 4a: MeshSupervisory tier change and stationary SetVehicleLocalKinematics finish mission takeover release to P3 Hold with zero SurfaceBoat drift", func(t *testing.T) {
 		base := time.Date(2026, 12, 30, 2, 0, 0, 0, time.UTC)
 
-		// Public Swarm UDP reproducer across Rover (#2) and default-current SurfaceBoat (#3, 1.8 m/s North),
+		// Public Swarm UDP reproducer across Rover (#2) and default-current SurfaceBoat (#3, 0.5 m/s North),
 		// both #84 and 176(Teleop) takeovers, and both with and without #45 Clear at +20 ms.
 		for _, useSetMode := range []bool{false, true} {
 			for _, clearAt20ms := range []bool{false, true} {
@@ -7169,7 +7163,7 @@ func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCad
 					cur = next
 					clkMu.Unlock()
 				}
-				// Default 3-vehicle swarm seeds Rover (#2) and crabbing SurfaceBoat (#3 with [1.8, 0.0] m/s North current).
+				// Default 3-vehicle swarm seeds Rover (#2) and crabbing SurfaceBoat (#3 with [0.5, 0.0] m/s North current).
 				sw, err := Start(context.Background(), Config{
 					TargetAddr:     sink.LocalAddr().String(),
 					Vehicles:       3,
@@ -7276,7 +7270,7 @@ func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCad
 						useSetMode, clearAt20ms, stRover)
 				}
 				if stBoat.Authority != mavcodec.AuthorityCompanionAutonomous || stBoat.Mode != mavcodec.ModeHoldPosition ||
-					stBoat.Vel != ([3]float64{}) || stBoat.CrossCurrentNED != ([2]float64{1.8, 0}) ||
+					stBoat.Vel != ([3]float64{}) || stBoat.CrossCurrentNED != ([2]float64{0.5, 0}) ||
 					stBoat.NED != boatNEDAt100ms.NED {
 					_ = sw.Stop(context.Background())
 					_ = sink.Close()
@@ -7298,7 +7292,7 @@ func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCad
 				}
 
 				// Sibling check on SurfaceBoat: stationary SetVehicleLocalKinematics(..., [0,0,0]) during active #84 takeover
-				// also finishes release to P3 ModeHoldPosition with zero 1.8 m/s current drift!
+				// also finishes release to P3 ModeHoldPosition with zero 0.5 m/s current drift!
 				if !clearAt20ms && !useSetMode {
 					apB, _ := sw.VehicleLocalAddr(3)
 					udpB := net.UDPAddrFromAddrPort(apB)
@@ -7530,4 +7524,216 @@ func TestRound2ReviewFindingsSupervisoryTakeoverReleaseMaxDeadmanAndZeroClockCad
 			}
 		}
 	})
+}
+
+// spec: host-runtime / Synthetic 0xB1 MAVLink v2 swarm generator and SKG/WebSocket soak qualification
+func TestDefaultCurrentSurfaceBoatCompletesMultiLegLawnmowerSurvey(t *testing.T) {
+	// Independent analytical kinematics oracle:
+	// - BoatDefaultCruiseSpeedMPS = 1.5 m/s, BoatDefaultAcceptRadiusM = 3.0 m.
+	// - Default SurfaceBoat #3 seeds crossCurrentNED = [0.5, 0.0] m/s North (< 1.5 m/s cruise).
+	// - On 24 m East/West cross-current legs, steady-state water-relative bow crabs South by
+	//   arcsin(0.5 / 1.5) = 19.47 deg (|crab| > 10 deg) with along-track groundspeed sqrt(1.5^2 - 0.5^2) = 1.414 m/s
+	//   and steady cross-track offset L_d * (0.5 / 1.5) = 3.0 * (1/3) = 1.0 m (< 3.0 m accept radius).
+	// - On 8 m Southbound turnaround legs directly opposing the +0.5 m/s North current, net groundspeed is
+	//   -1.5 + 0.5 = -1.0 m/s Southward (whereas the old [1.8, 0.0] m/s default yielded -1.5 + 1.8 = +0.3 m/s
+	//   Northward drift away from the waypoint, stalling mission completion indefinitely).
+	origin := [3]float64{37.7749, -122.4194, 10.0}
+	base := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
+
+	sink, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	var clkMu sync.Mutex
+	cur := base
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return cur
+	}
+
+	// Start the unmodified default 3-vehicle demo swarm (zero Peers override, zero MAV_CMD_USER_1 current command).
+	sw, err := Start(context.Background(), Config{
+		TargetAddr:   sink.LocalAddr().String(),
+		Vehicles:     DefaultVehicles,
+		KinematicsHz: 1.0,
+		HeartbeatHz:  0.2,
+		HasOriginLLA: true,
+		OriginLLA:    origin,
+		Now:          nowFn,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sw.Stop(context.Background()) }()
+
+	bootState, ok := sw.VehicleState(3)
+	if !ok {
+		t.Fatal("missing SurfaceBoat #3 in default 3-vehicle swarm")
+	}
+	if bootState.Domain != mavcodec.DomainSurfaceBoat ||
+		bootState.LinkTier != mavcodec.LinkTierSITLLocal ||
+		bootState.CrossCurrentNED[0] <= 0 ||
+		bootState.Vel[1] < 3.0 {
+		t.Fatalf("SurfaceBoat #3 default startup state = %+v, want sitl-local with positive North current and Eastward surge", bootState)
+	}
+
+	apBoat, _ := sw.VehicleLocalAddr(3)
+	udpBoat := net.UDPAddrFromAddrPort(apBoat)
+
+	sendBoatWire := func(seq uint8, msg mavcodec.Message) {
+		t.Helper()
+		raw, encErr := mavcodec.EncodeFrame(mavcodec.Frame{
+			Sequence: seq, SystemID: mavcodec.GCSSystemID, ComponentID: mavcodec.CompIDMissionPlanner, Message: msg,
+		})
+		if encErr != nil {
+			t.Fatalf("EncodeFrame: %v", encErr)
+		}
+		if _, wErr := sink.WriteToUDP(raw, udpBoat); wErr != nil {
+			t.Fatalf("WriteToUDP: %v", wErr)
+		}
+	}
+	awaitBoatWire := func(pred func(mavcodec.Message) bool) mavcodec.Message {
+		t.Helper()
+		buf := make([]byte, 512)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = sink.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				continue
+			}
+			if from.Port != udpBoat.Port {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr == nil && pred(f.Message) {
+				return f.Message
+			}
+		}
+		t.Fatal("timed out awaiting matching SurfaceBoat #3 wire frame")
+		return nil
+	}
+
+	// Build a 4-waypoint 24 m x 16 m boustrophedon lawnmower survey anchored at bootState.NED:
+	// East (+24 m cross-current) -> South (-8 m head-current) -> West (-24 m cross-current) -> South (-8 m head-current).
+	startN, startE := bootState.NED[0], bootState.NED[1]
+	coords := [][2]float64{
+		{startN, startE + 24.0},
+		{startN - 8.0, startE + 24.0},
+		{startN - 8.0, startE},
+		{startN - 16.0, startE},
+	}
+	sendBoatWire(1, mavcodec.MissionCount{TargetSystem: 3, TargetComponent: 1, Count: uint16(len(coords))})
+	for i, ne := range coords {
+		awaitBoatWire(func(m mavcodec.Message) bool {
+			req, isReq := m.(mavcodec.MissionRequestInt)
+			return isReq && int(req.Seq) == i
+		})
+		wp := makeWaypointItem(uint16(i), ne[0], ne[1], origin)
+		wp.TargetSystem = 3
+		sendBoatWire(uint8(2+i), wp)
+	}
+	awaitBoatWire(func(m mavcodec.Message) bool {
+		ack, isAck := m.(mavcodec.MissionAck)
+		return isAck && ack.Type == mavcodec.MAVMissionAccepted
+	})
+
+	// Start survey with zero GCS HEARTBEATs and zero current overrides.
+	sendBoatWire(10, mavcodec.CommandLong{
+		TargetSystem: 3, TargetComponent: 1, Command: mavcodec.MAVCmdMissionStart,
+	})
+	awaitBoatWire(func(m mavcodec.Message) bool {
+		curr, isCurr := m.(mavcodec.MissionCurrent)
+		return isCurr && curr.MissionState == mavcodec.MissionStateActive && curr.Seq == 0 && curr.Total == 4
+	})
+
+	var (
+		reached        []uint16
+		sawEastCrab    bool
+		sawSouthbound  bool
+		completed      bool
+		completedAfter time.Duration
+	)
+	drainBoatMissionFrames := func() {
+		buf := make([]byte, 512)
+		for {
+			_ = sink.SetReadDeadline(time.Now().Add(2 * time.Millisecond))
+			n, from, rErr := sink.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			if from.Port != udpBoat.Port {
+				continue
+			}
+			f, dErr := mavcodec.DecodeFrame(buf[:n])
+			if dErr != nil {
+				continue
+			}
+			switch m := f.Message.(type) {
+			case mavcodec.MissionItemReached:
+				reached = append(reached, m.Seq)
+			case mavcodec.MissionCurrent:
+				if m.MissionState == mavcodec.MissionStateComplete && m.Seq == 3 && m.Total == 4 {
+					completed = true
+				}
+			}
+		}
+	}
+
+	// Step virtual clock deterministically at 200 ms increments (internally subdivided at purePursuitMaxStepSec = 50 ms)
+	// up to 90 simulated seconds. Analytical completion time is ~45-54 s.
+	for step := 1; step <= 450 && !completed; step++ {
+		next := base.Add(time.Duration(step) * 200 * time.Millisecond)
+		clkMu.Lock()
+		cur = next
+		clkMu.Unlock()
+
+		sw.mu.Lock()
+		vs := sw.vehicles[3]
+		advanceVehicleMotionLocked(vs, next)
+		sw.flushPendingMissionLocked(vs, next)
+		stVel := vs.vel
+		stYaw := vs.yawDeg
+		stMode := vs.mode
+		if vs.mission.runnerState == missionRunnerCompleted {
+			completed = true
+			completedAfter = next.Sub(base)
+		}
+		sw.mu.Unlock()
+
+		if stMode == mavcodec.ModeAutonomousVelocity {
+			if stVel[1] > 1.2 && stYaw > 98.0 && stYaw < 130.0 {
+				sawEastCrab = true
+			}
+			if stVel[0] <= -0.95 {
+				sawSouthbound = true
+			}
+		}
+	}
+	drainBoatMissionFrames()
+
+	if !completed {
+		finalSt, _ := sw.VehicleState(3)
+		t.Fatalf("default-current SurfaceBoat failed to complete 4-waypoint survey within 90s: reached=%v finalNED=%v (start=[%.1f %.1f]) current=%v",
+			reached, finalSt.NED, startN, startE, finalSt.CrossCurrentNED)
+	}
+	if completedAfter < 32*time.Second || completedAfter > 65*time.Second {
+		t.Fatalf("completedAfter = %v, want within analytical [32s, 65s] bound", completedAfter)
+	}
+	if len(reached) != 4 || reached[0] != 0 || reached[1] != 1 || reached[2] != 2 || reached[3] != 3 {
+		t.Fatalf("reached sequence = %v, want [0 1 2 3]", reached)
+	}
+	if !sawEastCrab || !sawSouthbound {
+		t.Fatalf("kinematic crab/southbound checks: sawEastCrab=%v sawSouthbound=%v", sawEastCrab, sawSouthbound)
+	}
+	postSt, _ := sw.VehicleState(3)
+	if postSt.Mode != mavcodec.ModeHoldPosition ||
+		postSt.Authority != mavcodec.AuthorityCompanionAutonomous ||
+		postSt.Vel != ([3]float64{}) ||
+		postSt.CrossCurrentNED != ([2]float64{0.5, 0.0}) {
+		t.Fatalf("post-survey SurfaceBoat state = %+v, want P3 ModeHoldPosition vel=[0 0 0] current=[0.5 0]", postSt)
+	}
 }

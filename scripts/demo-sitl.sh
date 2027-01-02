@@ -1,16 +1,24 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-SWARM_GO="$REPO_ROOT/internal/mocksitl/swarm.go"
-PINNED_BBSTACK_SHA=$(sed -n 's/^[[:space:]]*UpstreamBBStackCommit[[:space:]]*=[[:space:]]*"\([0-9a-f]\{40\}\)"$/\1/p' "$SWARM_GO" 2>/dev/null || true)
-if [ -z "$PINNED_BBSTACK_SHA" ]; then
-  echo "demo:sitl: failed to extract 40-char UpstreamBBStackCommit from $SWARM_GO" >&2
-  exit 1
-fi
+DEMO_MODE="${DEMO_MODE:-sitl}"
+case "$DEMO_MODE" in
+  sitl|mock-sitl) ;;
+  *)
+    echo "demo-sitl: unsupported DEMO_MODE '$DEMO_MODE' (want 'sitl' or 'mock-sitl')." >&2
+    exit 1
+    ;;
+esac
 
-if [ -z "${BBNAV_BIN:-}" ]; then
+if [ "$DEMO_MODE" = "sitl" ] && [ -z "${BBNAV_BIN:-}" ]; then
+  SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+  SWARM_GO="$REPO_ROOT/internal/mocksitl/swarm.go"
+  PINNED_BBSTACK_SHA=$(sed -n 's/^[[:space:]]*UpstreamBBStackCommit[[:space:]]*=[[:space:]]*"\([0-9a-f]\{40\}\)"$/\1/p' "$SWARM_GO" 2>/dev/null || true)
+  if [ -z "$PINNED_BBSTACK_SHA" ]; then
+    echo "demo:sitl: failed to extract 40-char UpstreamBBStackCommit from $SWARM_GO" >&2
+    exit 1
+  fi
   if [ -z "${BBSTACK_DIR:-}" ] || [ ! -d "$BBSTACK_DIR" ]; then
     echo "demo:sitl requires BBSTACK_DIR pointing to a boxbotix/bbstack checkout (pinned @ $PINNED_BBSTACK_SHA)." >&2
     echo "For a standalone pure-Go swarm without Rust, run 'task demo:mock-sitl'. See docs/BBSTACK_SITL.md." >&2
@@ -45,9 +53,26 @@ fi
 
 SITL_UDP="${SITL_UDP:-127.0.0.1:14551}"
 BBOPS_UDP_PORT="${BBOPS_UDP_PORT:-14550}"
-VEHICLES="${VEHICLES:-quad,rover,boat}"
+HTTP_PORT="${HTTP_PORT:-}"
 SYSID_BASE="${SYSID_BASE:-1}"
-DATA_DIR="${DATA_DIR:-.bbops/sitl-data}"
+if [ "$DEMO_MODE" = "mock-sitl" ]; then
+  VEHICLES="${VEHICLES:-3}"
+  HZ="${HZ:-20}"
+  START_SYSID="${START_SYSID:-$SYSID_BASE}"
+  DATA_DIR="${DATA_DIR:-.bbops/mock-sitl-data}"
+else
+  VEHICLES="${VEHICLES:-quad,rover,boat}"
+  DATA_DIR="${DATA_DIR:-.bbops/sitl-data}"
+fi
+
+RESOLVED_TILES_DIR=""
+if [ "${TILES_DIR+x}" = "x" ]; then
+  if [ -n "$TILES_DIR" ]; then
+    RESOLVED_TILES_DIR="$TILES_DIR"
+  fi
+elif [ -d ".bbops/tiles" ] && [ ! -L ".bbops/tiles" ]; then
+  RESOLVED_TILES_DIR=".bbops/tiles"
+fi
 
 STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bbops-demo-sitl.XXXXXX")
 FIFO="$STATE_DIR/events.fifo"
@@ -56,6 +81,7 @@ exec 3<>"$FIFO"
 
 SITL_WATCH_PID=""
 BRIDGE_WATCH_PID=""
+MOCK_WATCH_PID=""
 BBOPS_WATCH_PID=""
 CLEANED=0
 
@@ -80,9 +106,10 @@ cleanup() {
   fi
   CLEANED=1
   stop_role bbops "$BBOPS_WATCH_PID"
+  stop_role mock-sitl "$MOCK_WATCH_PID"
   stop_role bridge "$BRIDGE_WATCH_PID"
   stop_role sitl "$SITL_WATCH_PID"
-  for pid in "$BBOPS_WATCH_PID" "$BRIDGE_WATCH_PID" "$SITL_WATCH_PID"; do
+  for pid in "$BBOPS_WATCH_PID" "$MOCK_WATCH_PID" "$BRIDGE_WATCH_PID" "$SITL_WATCH_PID"; do
     if [ -n "$pid" ]; then
       wait "$pid" 2>/dev/null || true
     fi
@@ -114,16 +141,31 @@ launch_worker() {
   LAUNCHED_WATCH_PID=$!
 }
 
-echo "Starting bbnav sitl ($VEHICLES, sysid_base=$SYSID_BASE) on $SITL_UDP ..."
-launch_worker sitl "$BBNAV_BIN" sitl --vehicles "$VEHICLES" --sysid-base "$SYSID_BASE" --mavlink-udp "$SITL_UDP"
-SITL_WATCH_PID="$LAUNCHED_WATCH_PID"
+if [ "$DEMO_MODE" = "mock-sitl" ]; then
+  echo "Starting bbops-mock-sitl swarm (vehicles=$VEHICLES, start_sysid=$START_SYSID, hz=$HZ) -> 127.0.0.1:$BBOPS_UDP_PORT ..."
+  launch_worker mock-sitl "$BRIDGE_BIN" -vehicles "$VEHICLES" -start-sysid "$START_SYSID" -hz "$HZ" -target "127.0.0.1:$BBOPS_UDP_PORT"
+  MOCK_WATCH_PID="$LAUNCHED_WATCH_PID"
+else
+  echo "Starting bbnav sitl ($VEHICLES, sysid_base=$SYSID_BASE) on $SITL_UDP ..."
+  launch_worker sitl "$BBNAV_BIN" sitl --vehicles "$VEHICLES" --sysid-base "$SYSID_BASE" --mavlink-udp "$SITL_UDP"
+  SITL_WATCH_PID="$LAUNCHED_WATCH_PID"
 
-echo "Starting bbops-mock-sitl discovery bridge ($SITL_UDP <-> 127.0.0.1:$BBOPS_UDP_PORT) ..."
-launch_worker bridge "$BRIDGE_BIN" -bridge-sitl "$SITL_UDP" -target "127.0.0.1:$BBOPS_UDP_PORT"
-BRIDGE_WATCH_PID="$LAUNCHED_WATCH_PID"
+  echo "Starting bbops-mock-sitl discovery bridge ($SITL_UDP <-> 127.0.0.1:$BBOPS_UDP_PORT) ..."
+  launch_worker bridge "$BRIDGE_BIN" -bridge-sitl "$SITL_UDP" -target "127.0.0.1:$BBOPS_UDP_PORT"
+  BRIDGE_WATCH_PID="$LAUNCHED_WATCH_PID"
+fi
 
-echo "Starting bbops host (UI=$UI_DIR, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT) ..."
-launch_worker bbops "$BBOPS_BIN" -ui-dir "$UI_DIR" -data-dir "$DATA_DIR" -mavlink-udp-port "$BBOPS_UDP_PORT"
+set -- "$BBOPS_BIN" -ui-dir "$UI_DIR" -data-dir "$DATA_DIR" -mavlink-udp-port "$BBOPS_UDP_PORT"
+if [ -n "$HTTP_PORT" ]; then
+  set -- "$@" -http-port "$HTTP_PORT"
+fi
+if [ -n "$RESOLVED_TILES_DIR" ]; then
+  echo "Starting bbops host (UI=$UI_DIR, HTTP=${HTTP_PORT:-8080}, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT, tiles-dir=$RESOLVED_TILES_DIR) ..."
+  set -- "$@" -tiles-dir "$RESOLVED_TILES_DIR"
+else
+  echo "Starting bbops host (UI=$UI_DIR, HTTP=${HTTP_PORT:-8080}, MAVLink UDP=127.0.0.1:$BBOPS_UDP_PORT) ..."
+fi
+launch_worker bbops "$@"
 BBOPS_WATCH_PID="$LAUNCHED_WATCH_PID"
 
 EXIT_CODE=0
@@ -150,6 +192,13 @@ else
       echo "demo:sitl: bbops-mock-sitl bridge exited unexpectedly (status $EXIT_RC); stopping remaining processes." >&2
       EXIT_CODE="$EXIT_RC"
       ;;
+    mock-sitl)
+      if [ "$EXIT_RC" -eq 0 ]; then
+        EXIT_RC=1
+      fi
+      echo "demo:mock-sitl: bbops-mock-sitl exited unexpectedly (status $EXIT_RC); stopping remaining processes." >&2
+      EXIT_CODE="$EXIT_RC"
+      ;;
     bbops)
       EXIT_CODE="$EXIT_RC"
       if [ "$EXIT_CODE" -eq 0 ]; then
@@ -166,6 +215,13 @@ else
             worker_rc=1
           fi
           echo "demo:sitl: bbops-mock-sitl bridge exited unexpectedly (status $worker_rc)." >&2
+          EXIT_CODE="$worker_rc"
+        elif [ -f "$STATE_DIR/mock-sitl.rc" ]; then
+          worker_rc=$(cat "$STATE_DIR/mock-sitl.rc" 2>/dev/null || echo 1)
+          if [ "$worker_rc" -eq 0 ]; then
+            worker_rc=1
+          fi
+          echo "demo:mock-sitl: bbops-mock-sitl exited unexpectedly (status $worker_rc)." >&2
           EXIT_CODE="$worker_rc"
         fi
       fi

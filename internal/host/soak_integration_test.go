@@ -517,7 +517,7 @@ func TestMockSITLClosedLoopIntegration(t *testing.T) {
 		hdg, hOK := triples[uxsvocab.PredicateKinematicsHeadingDeg].(float64)
 		vx, vxOK := triples[uxsvocab.PredicateKinematicsVx].(float64)
 		vy, vyOK := triples[uxsvocab.PredicateKinematicsVy].(float64)
-		return hOK && vxOK && vyOK && math.Abs(hdg-90.0) < 0.5 && vx > 1.0 && vy > 2.0
+		return hOK && vxOK && vyOK && math.Abs(hdg-90.0) < 0.5 && vx > 0.3 && vx < 1.0 && vy > 2.0
 	})
 
 	postControl := func(path string, body any) (int, []byte) {
